@@ -63,6 +63,20 @@ export interface WorldEngineOptions {
 
 const EMPTY_USAGE: TokenUsage = { prompt: 0, completion: 0, cached: 0 };
 
+const MEMORY_MODE_RANK: Record<RunTrace['memory_mode'], number> = {
+  fallback_local: 0,
+  degraded_no_l2: 1,
+  degraded_no_l3: 2,
+  full: 3,
+};
+
+function mergeMemoryMode(
+  current: RunTrace['memory_mode'],
+  next: RunTrace['memory_mode'],
+): RunTrace['memory_mode'] {
+  return MEMORY_MODE_RANK[next] > MEMORY_MODE_RANK[current] ? next : current;
+}
+
 function summarizeToolArgs(raw: string): string {
   return raw.length > 160 ? `${raw.slice(0, 160)}…` : raw;
 }
@@ -356,6 +370,7 @@ export class WorldEngine {
                   fetchFn: this.fetchFn,
                   signal: req.signal,
                 });
+                trace.memory_mode = mergeMemoryMode(trace.memory_mode, res.mode);
                 if (res.degrade_reasons.length) {
                   trace.degrade_reasons.push(...res.degrade_reasons);
                 }
@@ -548,6 +563,7 @@ export class WorldEngine {
         }
       }
 
+      trace.degrade_reasons = [...new Set(trace.degrade_reasons)];
       trace.duration_ms = Date.now() - started;
       await this.repo.saveRunTrace(trace);
       await this.onWorldCommitted?.(finalRev);

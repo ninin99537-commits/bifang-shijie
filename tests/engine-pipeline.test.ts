@@ -3,7 +3,12 @@ import { MemoryWorldRepository } from '@/storage/repository';
 import { WorldEngine } from '@/engine/pipeline';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 import { createWorldReadAPI } from '@/director-bridge/api';
-import type { LlmRequest, LlmResponse } from '@/engine/llm-client';
+import {
+  extractTokenUsage,
+  formatMessagesForModel,
+  type LlmRequest,
+  type LlmResponse,
+} from '@/engine/llm-client';
 
 describe('双阶段缓存 Agent 管线与防全知投影', () => {
   it('验证物理隔离、前缀缓存一致、tool_calls 循环、cached_tokens 统计与世界书防剧透', async () => {
@@ -213,5 +218,30 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     expect(seenToolChoices[2]).toBe('none');
     expect(res.revision.stage2_status).toBe('ok');
     expect(res.trace.stage2_turns[1].kind).toBe('final_forced');
+  });
+
+  it('extractTokenUsage 兼容多厂商缓存字段，Claude 多轮注入 cache_control 断点', () => {
+    expect(
+      extractTokenUsage({
+        prompt_tokens: 1000,
+        completion_tokens: 100,
+        prompt_tokens_details: { cache_read_input_tokens: 800 },
+      }).cached,
+    ).toBe(800);
+    expect(extractTokenUsage({ input_tokens: 500, cache_read_tokens: 420 }).cached).toBe(420);
+    expect(extractTokenUsage({ promptTokenCount: 900, cachedContentTokenCount: 700 }).cached).toBe(700);
+
+    const msgs = [
+      { role: 'system' as const, content: 'sys' },
+      { role: 'user' as const, content: 'turn0' },
+      { role: 'assistant' as const, content: 'ok' },
+    ];
+    const claudeMsgs = formatMessagesForModel('claude-sonnet-4-5', msgs);
+    expect(Array.isArray(claudeMsgs[0].content)).toBe(true);
+    expect(Array.isArray(claudeMsgs[1].content)).toBe(true);
+    expect(claudeMsgs[2].content).toBe('ok');
+
+    const deepseekMsgs = formatMessagesForModel('deepseek-chat', msgs);
+    expect(deepseekMsgs[0].content).toBe('sys');
   });
 });

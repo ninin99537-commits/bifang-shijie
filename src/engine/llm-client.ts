@@ -60,17 +60,23 @@ export function normalizeEndpoint(baseUrl: string): string {
   return `${clean}/v1/chat/completions`;
 }
 
-/** 归一化提取多厂商前缀缓存命中 token（OpenAI / DeepSeek / Anthropic / Gemini 兼容） */
+/** 归一化提取多厂商前缀缓存命中 token（OpenAI / DeepSeek / Anthropic / Gemini / 代理兼容） */
 export function extractTokenUsage(rawUsage: unknown): TokenUsage {
   const u = (rawUsage ?? {}) as Record<string, unknown>;
-  const prompt = Number(u.prompt_tokens ?? u.input_tokens ?? 0) || 0;
-  const completion = Number(u.completion_tokens ?? u.output_tokens ?? 0) || 0;
-  const details = (u.prompt_tokens_details ?? {}) as Record<string, unknown>;
+  const prompt = Number(u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount ?? 0) || 0;
+  const completion =
+    Number(u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount ?? 0) || 0;
+  const promptDetails = (u.prompt_tokens_details ?? {}) as Record<string, unknown>;
+  const inputDetails = (u.input_tokens_details ?? {}) as Record<string, unknown>;
   const cached =
     Number(
-      details.cached_tokens ??
+      promptDetails.cached_tokens ??
+        promptDetails.cache_read_input_tokens ??
+        inputDetails.cached_tokens ??
         u.prompt_cache_hit_tokens ??
         u.cache_read_input_tokens ??
+        u.cache_read_tokens ??
+        u.cachedContentTokenCount ??
         u.cached_tokens ??
         0,
     ) || 0;
@@ -79,6 +85,26 @@ export function extractTokenUsage(rawUsage: unknown): TokenUsage {
     completion: Math.max(0, Math.round(completion)),
     cached: Math.max(0, Math.round(cached)),
   };
+}
+
+/** 为 Claude 多轮会话静态前缀（system 与首条 user）附加 ephemeral 缓存断点，其它模型保持纯字符串 */
+export function formatMessagesForModel(
+  model: string,
+  messages: LlmMessage[],
+): Array<Record<string, unknown>> {
+  const needsBreakpoints = /claude/i.test(model) && messages.length > 2;
+  if (!needsBreakpoints) {
+    return messages as unknown as Array<Record<string, unknown>>;
+  }
+  return messages.map((msg, idx) => {
+    if (idx <= 1 && (msg.role === 'system' || msg.role === 'user') && typeof msg.content === 'string') {
+      return {
+        ...msg,
+        content: [{ type: 'text', text: msg.content, cache_control: { type: 'ephemeral' } }],
+      };
+    }
+    return msg as unknown as Record<string, unknown>;
+  });
 }
 
 /** 宽松提取 JSON 对象（兼容 ```json 围栏与前后说明文字） */
@@ -123,7 +149,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
     try {
       const body: Record<string, unknown> = {
         model: config.model.trim(),
-        messages: req.messages,
+        messages: formatMessagesForModel(config.model, req.messages),
         temperature: req.temperature ?? config.temperature ?? 0.3,
         max_tokens: req.maxTokens ?? config.maxTokens ?? 4096,
       };

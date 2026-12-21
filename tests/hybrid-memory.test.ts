@@ -34,6 +34,8 @@ describe('三路满配记忆引擎与逐级降级', () => {
 
     let embedCalls = 0;
     let decKeyOrder: string[] = [];
+    let capturedDecisionBody: Record<string, unknown> | null = null;
+    let capturedDecisionUrl = '';
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
@@ -47,8 +49,11 @@ describe('三路满配记忆引擎与逐级降级', () => {
         return new Response(JSON.stringify({ data }), { status: 200 });
       }
       if (url.includes('/decisions')) {
-        const key = new URL(url).searchParams.get('key') ?? '';
+        capturedDecisionUrl = url;
+        const headers = new Headers(init?.headers);
+        const key = headers.get('x-goog-api-key') ?? '';
         decKeyOrder.push(key);
+        capturedDecisionBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
         if (key === 'k1') {
           return new Response('rate limit', { status: 429 });
         }
@@ -85,6 +90,11 @@ describe('三路满配记忆引擎与逐级降级', () => {
     expect(res1.mode).toBe('full');
     expect(res1.hits[0].memory.memory_id).toBe('m1');
     expect(decKeyOrder).toEqual(['k1', 'k2']); // k1 429 后同次切换至 k2
+    expect(capturedDecisionUrl).not.toContain('key='); // 必须走 x-goog-api-key 请求头
+    const q0 = ((capturedDecisionBody as { questions?: Record<string, { instructions?: string; criteria?: unknown[] }> } | null)?.questions ?? {}).q0;
+    expect(typeof q0?.instructions).toBe('string');
+    expect(Array.isArray(q0?.criteria)).toBe(true);
+    expect(q0?.criteria?.length).toBe(4);
     expect(embedCalls).toBe(2); // 1 次批量编码脏记录 + 1 次编码 query
 
     // 第二次查询同一批记忆：向量指纹未变，不应再次批量编码记忆
