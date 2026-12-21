@@ -360,7 +360,7 @@ export function applyStage1Output(
       source_quote: p.source_quote,
       visibility: 'public',
       status: 'active',
-      due_day: p.due_day ?? null,
+      due_day: p.due_day ?? (p.due_label ? parseStoryDay(p.due_label, null) : null),
       due_label: p.due_label,
       last_progress_time: ctx.storyTime,
       stagnant_rounds: 0,

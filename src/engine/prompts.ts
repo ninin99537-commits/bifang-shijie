@@ -64,7 +64,7 @@ export function buildStage1Messages(input: {
       '  "presence_map": [{"name":"","mode":"on_scene|mentioned|remote"}],',
       '  "new_entities": [{"name":"","kind":"npc|faction|region","identity_anchor":"","speech_habit":"","location_detail":""}],',
       '  "on_scene_updates": [{"name":"","doing":"","mood_state":"","next_intent":"","location_detail":"","afterglow_note":""}],',
-      '  "new_promises": [{"owner_name":"","title":"","content":"","source_quote":"","due_day":null,"due_label":""}],',
+      '  "new_promises": [{"owner_name":"","title":"","content":"","source_quote":"","due_label":"明天/周五/第5天（选填）"}],',
       '  "resolved_promise_ids": [{"thread_id":"T1","status":"completed|cancelled","result":""}],',
       '  "stance_events": [],',
       '  "romance_events": [],',

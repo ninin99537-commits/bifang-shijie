@@ -7,6 +7,7 @@ import {
 } from '@/rules/world-rules';
 import { applyRomanceEvents, applyStanceEvents } from '@/rules/relation-rules';
 import {
+  Stage1OutputSchema,
   WorldDeltaSchema,
   createEmptySnapshot,
   type EntityRecord,
@@ -200,5 +201,82 @@ describe('确定性规则引擎', () => {
     expect(s2.formal_title).toBeUndefined();
     // 饥渴下界 76 - (35 * 0.2 = 7) = 69
     expect(s2.desire_value).toBe(69);
+  });
+
+  it('LLM 边界契约宽容解析：due_day 文本、null 字段、中文枚举、数字字符串与单条脏项', () => {
+    const s1 = Stage1OutputSchema.parse({
+      story_time: '第3天 傍晚',
+      time_span_hours: '约2小时',
+      player_location: null,
+      presence_map: [
+        { name: '林薇', mode: '在场' },
+        '坏数据应跳过',
+      ],
+      new_promises: [
+        {
+          owner_name: '林薇',
+          title: '送药',
+          content: '明天上午把金创药送到茶馆',
+          source_quote: null,
+          due_day: '明天',
+        },
+        {
+          owner_name: '沈言',
+          title: '赴约',
+          content: '第5天去码头',
+          due_day: '第5天',
+        },
+      ],
+      memory_events: [
+        {
+          owner_names: '林薇',
+          entity_names: ['林薇', null],
+          summary: '在医馆聊起旧伤',
+          source_type: '亲历',
+          source_detail: '现场',
+          salience: '重要',
+        },
+      ],
+      world_ripples: [
+        {
+          title: '查税',
+          content: '城门盘查变严',
+          visibility: '公开',
+          channels: '青石镇',
+        },
+      ],
+    });
+
+    expect(s1.time_span_hours).toBe(2);
+    expect(s1.player_location).toBe('');
+    expect(s1.presence_map).toEqual([{ name: '林薇', mode: 'on_scene' }]);
+    expect(s1.new_promises[0].due_day).toBeNull();
+    expect(s1.new_promises[0].due_label).toBe('明天');
+    expect(s1.new_promises[1].due_day).toBe(5);
+    expect(s1.memory_events[0].owner_names).toEqual(['林薇']);
+    expect(s1.memory_events[0].source_type).toBe('witnessed');
+    expect(s1.memory_events[0].salience).toBe('high');
+    expect(s1.world_ripples[0].visibility).toBe('public');
+    expect(s1.world_ripples[0].channels).toEqual(['青石镇']);
+
+    const delta = WorldDeltaSchema.parse({
+      narrative_note: null,
+      focal_highlights: '一条焦点',
+      thread_ops: [{ op: '新增', kind: '暗线', title: '查账', content: '查旧账', due_day: '三天后' }],
+      metric_ops: [{ name: '城防压力', kind: '压力', delta: '5', trend: '上升', visibility: '保密' }],
+      memory_appends: [{ summary: '听到风声', source_type: '传闻', salience: 'medium' }],
+    });
+
+    expect(delta.narrative_note).toBe('');
+    expect(delta.focal_highlights).toEqual(['一条焦点']);
+    expect(delta.thread_ops[0].op).toBe('add');
+    expect(delta.thread_ops[0].kind).toBe('personal_plot');
+    expect(delta.thread_ops[0].due_day).toBeNull();
+    expect(delta.thread_ops[0].due_label).toBe('三天后');
+    expect(delta.metric_ops[0].delta).toBe(5);
+    expect(delta.metric_ops[0].trend).toBe('rising');
+    expect(delta.metric_ops[0].visibility).toBe('secret');
+    expect(delta.memory_appends[0].source_type).toBe('rumor');
+    expect(delta.memory_appends[0].salience).toBe('normal');
   });
 });

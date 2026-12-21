@@ -344,255 +344,497 @@ export const RunTraceSchema = z.object({
   error: z.string().optional(),
 });
 
+// ── LLM 边界宽松原语（仅用于 AI 输出解析，6 张存储表保持 100% 严格） ──
+function llmStr(fallback = '') {
+  return z.preprocess((v) => {
+    if (v === null || v === undefined) return fallback;
+    if (typeof v === 'string') return v.trim();
+    if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+    return fallback;
+  }, z.string());
+}
+
+function llmOptStr() {
+  return z.preprocess((v) => {
+    if (v === null || v === undefined) return undefined;
+    if (typeof v === 'string') {
+      const t = v.trim();
+      return t === '' ? undefined : t;
+    }
+    if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+    return undefined;
+  }, z.string().optional());
+}
+
+function llmStrArr() {
+  return z.preprocess((v) => {
+    if (Array.isArray(v)) {
+      return v
+        .map((x) => (typeof x === 'string' ? x.trim() : x == null ? '' : String(x).trim()))
+        .filter(Boolean);
+    }
+    if (typeof v === 'string' && v.trim()) {
+      return v
+        .split(/[,，;；、]/)
+        .map((x) => x.trim())
+        .filter(Boolean);
+    }
+    return [];
+  }, z.array(z.string()));
+}
+
+function parseLooseNumber(v: unknown): number | undefined {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : undefined;
+  if (typeof v === 'string') {
+    const m = v.trim().match(/-?\d+(?:\.\d+)?/);
+    if (!m) return undefined;
+    const n = Number(m[0]);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+}
+
+function llmOptNum(min?: number, max?: number) {
+  return z.preprocess((v) => {
+    const n = parseLooseNumber(v);
+    if (n === undefined) return undefined;
+    let out = n;
+    if (min !== undefined && out < min) out = min;
+    if (max !== undefined && out > max) out = max;
+    return out;
+  }, z.number().optional());
+}
+
+function llmOptInt(min?: number, max?: number) {
+  return z.preprocess((v) => {
+    const n = parseLooseNumber(v);
+    if (n === undefined) return undefined;
+    let out = Math.round(n);
+    if (min !== undefined && out < min) out = min;
+    if (max !== undefined && out > max) out = max;
+    return out;
+  }, z.number().optional());
+}
+
+function parseLooseDay(v: unknown): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  if (typeof v === 'number') return Number.isFinite(v) ? Math.trunc(v) : null;
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (!s) return null;
+    if (/^-?\d+$/.test(s)) return Number(s);
+    const dayMatch = s.match(/(?:第\s*(\d+)\s*[天日]|day\s*(\d+))/i);
+    if (dayMatch) return Number(dayMatch[1] ?? dayMatch[2]);
+    const dateMatch = s.match(/(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})/);
+    if (dateMatch) {
+      return Math.floor(
+        Date.UTC(Number(dateMatch[1]), Number(dateMatch[2]) - 1, Number(dateMatch[3])) / 86_400_000,
+      );
+    }
+  }
+  return null;
+}
+
+function llmDay() {
+  return z.preprocess((v) => parseLooseDay(v), z.number().nullable());
+}
+
+function llmEnum<const T extends readonly [string, ...string[]]>(
+  values: T,
+  fallback: T[number],
+  aliases: Record<string, T[number]> = {},
+) {
+  const allowed = new Set<string>(values);
+  return z.preprocess((v) => {
+    if (typeof v !== 'string') return fallback;
+    const raw = v.trim();
+    if (allowed.has(raw)) return raw;
+    const low = raw.toLowerCase();
+    if (allowed.has(low)) return low;
+    if (Object.hasOwn(aliases, raw)) return aliases[raw];
+    if (Object.hasOwn(aliases, low)) return aliases[low];
+    return fallback;
+  }, z.enum(values));
+}
+
+function llmOptEnum<const T extends readonly [string, ...string[]]>(
+  values: T,
+  aliases: Record<string, T[number]> = {},
+) {
+  const allowed = new Set<string>(values);
+  return z.preprocess((v) => {
+    if (typeof v !== 'string') return undefined;
+    const raw = v.trim();
+    if (!raw) return undefined;
+    if (allowed.has(raw)) return raw;
+    const low = raw.toLowerCase();
+    if (allowed.has(low)) return low;
+    if (Object.hasOwn(aliases, raw)) return aliases[raw];
+    if (Object.hasOwn(aliases, low)) return aliases[low];
+    return undefined;
+  }, z.enum(values).optional());
+}
+
+function llmSafeArray<S extends z.ZodTypeAny>(itemSchema: S) {
+  return z.preprocess(
+    (v) => (Array.isArray(v) ? v : []),
+    z.array(z.unknown()).transform((arr): z.output<S>[] => {
+      const out: z.output<S>[] = [];
+      for (const item of arr) {
+        const res = itemSchema.safeParse(item);
+        if (res.success) out.push(res.data);
+      }
+      return out;
+    }),
+  );
+}
+
+/** 若模型把描述性期限（如“明天”）填进 due_day 且 due_label 为空，无损迁回 due_label */
+function normalizeDueObject(v: unknown): unknown {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return v;
+  const obj = { ...(v as Record<string, unknown>) };
+  const rawDay = obj.due_day;
+  const hasLabel = typeof obj.due_label === 'string' && obj.due_label.trim().length > 0;
+  if (typeof rawDay === 'string' && rawDay.trim() && !hasLabel) {
+    obj.due_label = rawDay.trim();
+  }
+  return obj;
+}
+
+const SOURCE_TYPE_ALIASES: Record<string, z.infer<typeof MemorySourceTypeSchema>> = {
+  亲历: 'witnessed',
+  目击: 'witnessed',
+  听某人说: 'told',
+  听说: 'told',
+  转述: 'told',
+  推测: 'inferred',
+  推断: 'inferred',
+  传闻: 'rumor',
+  流言: 'rumor',
+  系统: 'system',
+};
+
+const VISIBILITY_ALIASES: Record<string, z.infer<typeof VisibilitySchema>> = {
+  公开: 'public',
+  保密: 'secret',
+  私密: 'secret',
+  隐秘: 'secret',
+  暗线: 'secret',
+};
+
+const SALIENCE_ALIASES: Record<string, 'milestone' | 'high' | 'normal' | 'low'> = {
+  medium: 'normal',
+  mid: 'normal',
+  一般: 'normal',
+  重要: 'high',
+  关键: 'milestone',
+  里程碑: 'milestone',
+  低: 'low',
+};
+
+const PRESENCE_ALIASES: Record<string, 'on_scene' | 'mentioned' | 'remote'> = {
+  在场: 'on_scene',
+  同场: 'on_scene',
+  仅提及: 'mentioned',
+  提及: 'mentioned',
+  远端联络: 'remote',
+  远端: 'remote',
+  传讯: 'remote',
+};
+
+const ENTITY_KIND_ALIASES: Record<string, z.infer<typeof EntityKindSchema>> = {
+  人物: 'npc',
+  角色: 'npc',
+  组织: 'faction',
+  势力: 'faction',
+  地区: 'region',
+  地点: 'region',
+};
+
+const THREAD_KIND_ALIASES: Record<string, z.infer<typeof ThreadKindSchema>> = {
+  承诺: 'promise',
+  约定: 'promise',
+  个人暗线: 'personal_plot',
+  暗线: 'personal_plot',
+  世界暗线: 'world_plot',
+  日程: 'schedule',
+};
+
+const RISK_ALIASES: Record<string, z.infer<typeof RiskLevelSchema>> = {
+  低: 'low',
+  中: 'mid',
+  medium: 'mid',
+  高: 'high',
+};
+
+const TREND_ALIASES: Record<string, 'rising' | 'stable' | 'falling'> = {
+  上升: 'rising',
+  涨: 'rising',
+  平稳: 'stable',
+  稳定: 'stable',
+  下降: 'falling',
+  跌: 'falling',
+};
+
 // ── Stage 1 输出契约（唯一看见本轮正文） ─────────────────────
 export const StanceEventInputSchema = z.object({
-  entity_name: z.string(),
-  kind: z.enum(['init', 'shift']).default('shift'),
-  direction: z.enum(['拉近', '疏远']).optional(),
-  strength: z.enum(['微', '小', '中', '大']).optional(),
-  init_stage: z.enum(['对立', '提防', '路人', '相熟', '交好', '亲近']).optional(),
-  evidence: z.string(),
+  entity_name: llmStr(),
+  kind: llmEnum(['init', 'shift'] as const, 'shift', { 开局: 'init', 变动: 'shift' }),
+  direction: llmOptEnum(['拉近', '疏远'] as const, { 涨: '拉近', 亲近: '拉近', 落: '疏远', 降温: '疏远' }),
+  strength: llmOptEnum(['微', '小', '中', '大'] as const),
+  init_stage: llmOptEnum(['对立', '提防', '路人', '相熟', '交好', '亲近'] as const),
+  evidence: llmStr(),
 });
 
 export const RomanceEventInputSchema = z.object({
-  entity_name: z.string(),
-  axis: z.enum(['init', 'affection', 'desire', 'title', 'tags']),
-  type: z.string(),
-  strength: z.enum(['微', '小', '中', '大']).optional(),
-  init_affection_stage: z.string().optional(),
-  init_desire_stage: z.string().optional(),
-  init_title: z.string().optional(),
-  tags: z.array(z.string()).optional(),
-  evidence: z.string().default(''),
+  entity_name: llmStr(),
+  axis: llmEnum(['init', 'affection', 'desire', 'title', 'tags'] as const, 'affection', {
+    开局: 'init',
+    好感: 'affection',
+    情欲: 'desire',
+    名分: 'title',
+    标签: 'tags',
+  }),
+  type: llmStr(),
+  strength: llmOptEnum(['微', '小', '中', '大'] as const),
+  init_affection_stage: llmOptStr(),
+  init_desire_stage: llmOptStr(),
+  init_title: llmOptStr(),
+  tags: llmStrArr().optional(),
+  evidence: llmStr(),
 });
 
 export const PhysiologyEventInputSchema = z.object({
-  entity_name: z.string(),
-  kind: z.enum(['init', 'intercourse', 'awareness', 'birth']),
-  protection: z.string().optional(),
-  count: z.number().int().min(1).max(10).default(1),
-  awareness: z.enum(['未知', '疑似', '已确认']).optional(),
+  entity_name: llmStr(),
+  kind: llmEnum(['init', 'intercourse', 'awareness', 'birth'] as const, 'init', {
+    初始化: 'init',
+    性行为: 'intercourse',
+    知晓: 'awareness',
+    分娩: 'birth',
+  }),
+  protection: llmOptStr(),
+  count: llmOptNum(1, 10).transform((n) => (n !== undefined ? Math.max(1, Math.min(10, Math.round(n))) : 1)),
+  awareness: llmOptEnum(['未知', '疑似', '已确认'] as const),
   applicable: z.boolean().optional(),
-  cycle_day: z.number().int().min(1).max(40).optional(),
-  evidence: z.string().default(''),
+  cycle_day: llmOptInt(1, 40),
+  evidence: llmStr(),
 });
 
+const PromiseInputSchema = z.preprocess(
+  normalizeDueObject,
+  z.object({
+    owner_name: llmStr(),
+    title: llmStr(),
+    content: llmStr(),
+    source_quote: llmStr(),
+    due_day: llmDay().optional().default(null),
+    due_label: llmOptStr(),
+  }),
+);
+
 export const Stage1OutputSchema = z.object({
-  story_time: z.string().default(''),
-  time_span_hours: z.number().min(0).optional(),
-  player_location: z.string().default(''),
-  presence_map: z
-    .array(
-      z.object({
-        name: z.string(),
-        mode: z.enum(['on_scene', 'mentioned', 'remote']),
+  story_time: llmStr(),
+  time_span_hours: llmOptNum(0),
+  player_location: llmStr(),
+  presence_map: llmSafeArray(
+    z.object({
+      name: llmStr(),
+      mode: llmEnum(['on_scene', 'mentioned', 'remote'] as const, 'mentioned', PRESENCE_ALIASES),
+    }),
+  ),
+  new_entities: llmSafeArray(
+    z.object({
+      name: llmStr(),
+      kind: llmEnum(['npc', 'faction', 'region'] as const, 'npc', ENTITY_KIND_ALIASES),
+      identity_anchor: llmStr(),
+      speech_habit: llmOptStr(),
+      location_detail: llmOptStr(),
+      aliases: llmStrArr().optional(),
+    }),
+  ),
+  on_scene_updates: llmSafeArray(
+    z.object({
+      name: llmStr(),
+      doing: llmOptStr(),
+      mood_state: llmOptStr(),
+      next_intent: llmOptStr(),
+      location_detail: llmOptStr(),
+      attire_items: llmOptStr(),
+      injury_stamina: llmOptStr(),
+      afterglow_note: llmOptStr(),
+    }),
+  ),
+  new_promises: llmSafeArray(PromiseInputSchema),
+  resolved_promise_ids: llmSafeArray(
+    z.object({
+      thread_id: llmStr(),
+      status: llmEnum(['completed', 'cancelled'] as const, 'completed', {
+        已完成: 'completed',
+        已作废: 'cancelled',
+        取消: 'cancelled',
       }),
-    )
-    .default([]),
-  new_entities: z
-    .array(
-      z.object({
-        name: z.string(),
-        kind: EntityKindSchema.default('npc'),
-        identity_anchor: z.string().default(''),
-        speech_habit: z.string().optional(),
-        location_detail: z.string().optional(),
-        aliases: z.array(z.string()).optional(),
-      }),
-    )
-    .default([]),
-  on_scene_updates: z
-    .array(
-      z.object({
-        name: z.string(),
-        doing: z.string().optional(),
-        mood_state: z.string().optional(),
-        next_intent: z.string().optional(),
-        location_detail: z.string().optional(),
-        attire_items: z.string().optional(),
-        injury_stamina: z.string().optional(),
-        afterglow_note: z.string().optional(),
-      }),
-    )
-    .default([]),
-  new_promises: z
-    .array(
-      z.object({
-        owner_name: z.string(),
-        title: z.string(),
-        content: z.string(),
-        source_quote: z.string().default(''),
-        due_day: z.number().nullable().optional(),
-        due_label: z.string().optional(),
-      }),
-    )
-    .default([]),
-  resolved_promise_ids: z
-    .array(
-      z.object({
-        thread_id: z.string(),
-        status: z.enum(['completed', 'cancelled']),
-        result: z.string().default(''),
-      }),
-    )
-    .default([]),
-  stance_events: z.array(StanceEventInputSchema).default([]),
-  romance_events: z.array(RomanceEventInputSchema).default([]),
-  physiology_events: z.array(PhysiologyEventInputSchema).default([]),
-  memory_events: z
-    .array(
-      z.object({
-        owner_names: z.array(z.string()).default([]),
-        entity_names: z.array(z.string()).default([]),
-        summary: z.string(),
-        source_type: MemorySourceTypeSchema.default('witnessed'),
-        source_detail: z.string().default(''),
-        salience: z.enum(['milestone', 'high', 'normal', 'low']).default('normal'),
-      }),
-    )
-    .default([]),
-  world_ripples: z
-    .array(
-      z.object({
-        title: z.string(),
-        content: z.string(),
-        visibility: VisibilitySchema.default('public'),
-        channels: z.array(z.string()).default([]),
-        mutated_text: z.string().optional(),
-      }),
-    )
-    .default([]),
-  deceased_reports: z
-    .array(
-      z.object({
-        name: z.string(),
-        deceased_at: z.string().default(''),
-        reason: z.string().default(''),
-      }),
-    )
-    .default([]),
+      result: llmStr(),
+    }),
+  ),
+  stance_events: llmSafeArray(StanceEventInputSchema),
+  romance_events: llmSafeArray(RomanceEventInputSchema),
+  physiology_events: llmSafeArray(PhysiologyEventInputSchema),
+  memory_events: llmSafeArray(
+    z.object({
+      owner_names: llmStrArr(),
+      entity_names: llmStrArr(),
+      summary: llmStr(),
+      source_type: llmEnum(
+        ['witnessed', 'told', 'inferred', 'rumor', 'system'] as const,
+        'witnessed',
+        SOURCE_TYPE_ALIASES,
+      ),
+      source_detail: llmStr(),
+      salience: llmEnum(['milestone', 'high', 'normal', 'low'] as const, 'normal', SALIENCE_ALIASES),
+    }),
+  ),
+  world_ripples: llmSafeArray(
+    z.object({
+      title: llmStr(),
+      content: llmStr(),
+      visibility: llmEnum(['public', 'secret'] as const, 'public', VISIBILITY_ALIASES),
+      channels: llmStrArr(),
+      mutated_text: llmOptStr(),
+    }),
+  ),
+  deceased_reports: llmSafeArray(
+    z.object({
+      name: llmStr(),
+      deceased_at: llmStr(),
+      reason: llmStr(),
+    }),
+  ),
 });
 
 // ── Stage 2 commit_world_delta 参数契约（物理隔离） ───────────
+const ThreadOpInputSchema = z.preprocess(
+  normalizeDueObject,
+  z.object({
+    op: llmEnum(['add', 'update', 'complete', 'cancel'] as const, 'update', {
+      新增: 'add',
+      更新: 'update',
+      完成: 'complete',
+      取消: 'cancel',
+    }),
+    thread_id: llmOptStr(),
+    kind: llmOptEnum(['promise', 'personal_plot', 'world_plot', 'schedule'] as const, THREAD_KIND_ALIASES),
+    owner_id: z.preprocess((v) => (typeof v === 'string' && v.trim() ? v.trim() : null), z.string().nullable()).optional(),
+    title: llmOptStr(),
+    content: llmOptStr(),
+    visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
+    catalyst: llmOptStr(),
+    due_day: llmDay().optional(),
+    due_label: llmOptStr(),
+    missed_outcome: llmOptStr(),
+    risk_level: llmOptEnum(['low', 'mid', 'high'] as const, RISK_ALIASES),
+    result: llmOptStr(),
+  }),
+);
+
 export const WorldDeltaSchema = z.object({
-  narrative_note: z.string().default(''),
-  focal_highlights: z.array(z.string()).default([]),
-  voice_snippets: z
-    .array(z.object({ entity_name: z.string(), text: z.string() }))
-    .default([]),
-  entity_updates: z
-    .array(
-      z.object({
-        entity_id: z.string().optional(),
-        name: z.string(),
-        doing: z.string().optional(),
-        mood_state: z.string().optional(),
-        next_intent: z.string().optional(),
-        location_detail: z.string().optional(),
-        location_region_id: z.string().nullable().optional(),
-        afterglow_note: z.string().optional(),
-        doctrine: z.string().optional(),
-        leverage: z.string().optional(),
-        proactive_reach: z
-          .object({ medium: z.string(), message: z.string() })
-          .nullable()
-          .optional(),
-      }),
-    )
-    .default([]),
-  thread_ops: z
-    .array(
-      z.object({
-        op: z.enum(['add', 'update', 'complete', 'cancel']),
-        thread_id: z.string().optional(),
-        kind: ThreadKindSchema.optional(),
-        owner_id: z.string().nullable().optional(),
-        title: z.string().optional(),
-        content: z.string().optional(),
-        visibility: VisibilitySchema.optional(),
-        catalyst: z.string().optional(),
-        due_day: z.number().nullable().optional(),
-        due_label: z.string().optional(),
-        missed_outcome: z.string().optional(),
-        risk_level: RiskLevelSchema.optional(),
-        result: z.string().optional(),
-      }),
-    )
-    .default([]),
-  metric_ops: z
-    .array(
-      z.object({
-        metric_id: z.string().optional(),
-        name: z.string(),
-        kind: z.enum(['pressure', 'growth']).default('pressure'),
-        delta: z.number().optional(),
-        value: z.number().optional(),
-        trend: z.enum(['rising', 'stable', 'falling']).optional(),
-        region_id: z.string().nullable().optional(),
-        faction_id: z.string().nullable().optional(),
-        visibility: VisibilitySchema.default('public'),
-        rationale: z.string().default(''),
-      }),
-    )
-    .default([]),
-  rumor_ops: z
-    .array(
-      z.object({
-        op: z.enum(['add', 'mutate', 'adopt']),
-        rumor_id: z.string().optional(),
-        core_fact: z.string().optional(),
-        mutated_text: z.string().optional(),
-        channels: z.array(z.string()).optional(),
-        earliest_reveal_day: z.number().optional(),
-        ttl_days: z.number().positive().optional(),
-        visibility: VisibilitySchema.optional(),
-      }),
-    )
-    .default([]),
-  disclosure_ops: z
-    .array(
-      z.object({
-        subject_id: z.string(),
-        relation: z.enum(['实为', '曝光为', '隶属真相']),
-        object_id: z.string(),
-        reveal_order: z.number().int().min(0).optional(),
-      }),
-    )
-    .default([]),
-  place_traces: z
-    .array(
-      z.object({
-        place_key: z.string(),
-        source_entity_id: z.string().nullable().optional(),
-        description: z.string(),
-        expires_day: z.number().nullable().optional(),
-      }),
-    )
-    .default([]),
-  memory_appends: z
-    .array(
-      z.object({
-        owner_ids: z.array(z.string()).default([]),
-        entity_ids: z.array(z.string()).default([]),
-        concepts: z.array(z.string()).default([]),
-        summary: z.string(),
-        full_text: z.string().optional(),
-        source_type: MemorySourceTypeSchema,
-        source_detail: z.string().default(''),
-        is_fallible: z.boolean().optional(),
-        salience: z.enum(['milestone', 'high', 'normal', 'low']).default('normal'),
-      }),
-    )
-    .default([]),
-  reflections: z
-    .array(
-      z.object({
-        entity_id: z.string(),
-        trigger: z.string().default(''),
-        insight: z.string(),
-      }),
-    )
-    .default([]),
+  narrative_note: llmStr(),
+  focal_highlights: llmStrArr(),
+  voice_snippets: llmSafeArray(
+    z.object({ entity_name: llmStr(), text: llmStr() }),
+  ),
+  entity_updates: llmSafeArray(
+    z.object({
+      entity_id: llmOptStr(),
+      name: llmStr(),
+      doing: llmOptStr(),
+      mood_state: llmOptStr(),
+      next_intent: llmOptStr(),
+      location_detail: llmOptStr(),
+      location_region_id: z
+        .preprocess((v) => (typeof v === 'string' && v.trim() ? v.trim() : null), z.string().nullable())
+        .optional(),
+      afterglow_note: llmOptStr(),
+      doctrine: llmOptStr(),
+      leverage: llmOptStr(),
+      proactive_reach: z.preprocess(
+        (v) => (v === undefined ? undefined : v === null ? null : v),
+        z.object({ medium: llmStr(), message: llmStr() }).nullable().optional(),
+      ),
+    }),
+  ),
+  thread_ops: llmSafeArray(ThreadOpInputSchema),
+  metric_ops: llmSafeArray(
+    z.object({
+      metric_id: llmOptStr(),
+      name: llmStr(),
+      kind: llmEnum(['pressure', 'growth'] as const, 'pressure', { 压力: 'pressure', 积累: 'growth' }),
+      delta: llmOptNum(),
+      value: llmOptNum(0, 100),
+      trend: llmOptEnum(['rising', 'stable', 'falling'] as const, TREND_ALIASES),
+      region_id: z
+        .preprocess((v) => (typeof v === 'string' && v.trim() ? v.trim() : null), z.string().nullable())
+        .optional(),
+      faction_id: z
+        .preprocess((v) => (typeof v === 'string' && v.trim() ? v.trim() : null), z.string().nullable())
+        .optional(),
+      visibility: llmEnum(['public', 'secret'] as const, 'public', VISIBILITY_ALIASES),
+      rationale: llmStr(),
+    }),
+  ),
+  rumor_ops: llmSafeArray(
+    z.object({
+      op: llmEnum(['add', 'mutate', 'adopt'] as const, 'add'),
+      rumor_id: llmOptStr(),
+      core_fact: llmOptStr(),
+      mutated_text: llmOptStr(),
+      channels: llmStrArr().optional(),
+      earliest_reveal_day: llmOptNum(),
+      ttl_days: llmOptNum(1),
+      visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
+    }),
+  ),
+  disclosure_ops: llmSafeArray(
+    z.object({
+      subject_id: llmStr(),
+      relation: llmEnum(['实为', '曝光为', '隶属真相'] as const, '实为'),
+      object_id: llmStr(),
+      reveal_order: llmOptInt(0),
+    }),
+  ),
+  place_traces: llmSafeArray(
+    z.object({
+      place_key: llmStr(),
+      source_entity_id: z
+        .preprocess((v) => (typeof v === 'string' && v.trim() ? v.trim() : null), z.string().nullable())
+        .optional(),
+      description: llmStr(),
+      expires_day: llmDay().optional(),
+    }),
+  ),
+  memory_appends: llmSafeArray(
+    z.object({
+      owner_ids: llmStrArr(),
+      entity_ids: llmStrArr(),
+      concepts: llmStrArr(),
+      summary: llmStr(),
+      full_text: llmOptStr(),
+      source_type: llmEnum(
+        ['witnessed', 'told', 'inferred', 'rumor', 'system'] as const,
+        'inferred',
+        SOURCE_TYPE_ALIASES,
+      ),
+      source_detail: llmStr(),
+      is_fallible: z.boolean().optional(),
+      salience: llmEnum(['milestone', 'high', 'normal', 'low'] as const, 'normal', SALIENCE_ALIASES),
+    }),
+  ),
+  reflections: llmSafeArray(
+    z.object({
+      entity_id: llmStr(),
+      trigger: llmStr(),
+      insight: llmStr(),
+    }),
+  ),
   faction_turn_ran: z.boolean().optional(),
 });
 

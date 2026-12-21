@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import {
   collectAncestorRevIds,
   resolveRollbackOnDelete,
@@ -456,7 +457,12 @@ export class WorldEngine {
                 } catch (err) {
                   resultText = JSON.stringify({
                     ok: false,
-                    error: err instanceof Error ? err.message : '参数校验失败',
+                    error:
+                      err instanceof z.ZodError
+                        ? z.prettifyError(err)
+                        : err instanceof Error
+                          ? err.message
+                          : '参数校验失败',
                   });
                   summary = '校验失败';
                 }
@@ -557,9 +563,14 @@ export class WorldEngine {
       return { revision: finalRev, trace, scene, notes };
     } catch (err) {
       trace.duration_ms = Date.now() - started;
-      trace.error = err instanceof Error ? err.message : String(err);
+      trace.error =
+        err instanceof z.ZodError
+          ? z.prettifyError(err)
+          : err instanceof Error
+            ? err.message
+            : String(err);
       await this.repo.saveRunTrace(trace);
-      throw err;
+      throw err instanceof z.ZodError ? new Error(trace.error) : err;
     }
   }
 
