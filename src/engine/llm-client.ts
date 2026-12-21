@@ -1,0 +1,165 @@
+import type { TokenUsage } from '@/storage/schema';
+
+export interface LlmConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  temperature?: number;
+  maxTokens?: number;
+  timeoutMs?: number;
+}
+
+export interface LlmToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+export interface LlmMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string | null;
+  tool_calls?: LlmToolCall[];
+  tool_call_id?: string;
+}
+
+export interface LlmToolDef {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+export interface LlmRequest {
+  messages: LlmMessage[];
+  tools?: LlmToolDef[];
+  tool_choice?: 'auto' | 'none';
+  temperature?: number;
+  maxTokens?: number;
+  signal?: AbortSignal;
+}
+
+export interface LlmResponse {
+  content: string;
+  tool_calls: LlmToolCall[];
+  usage: TokenUsage;
+  raw?: unknown;
+}
+
+export type LlmCaller = (req: LlmRequest) => Promise<LlmResponse>;
+
+export function normalizeEndpoint(baseUrl: string): string {
+  const clean = baseUrl.trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  if (/\/chat\/completions$/i.test(clean)) return clean;
+  if (/\/v\d+$/i.test(clean)) return `${clean}/chat/completions`;
+  return `${clean}/v1/chat/completions`;
+}
+
+/** 归一化提取多厂商前缀缓存命中 token（OpenAI / DeepSeek / Anthropic / Gemini 兼容） */
+export function extractTokenUsage(rawUsage: unknown): TokenUsage {
+  const u = (rawUsage ?? {}) as Record<string, unknown>;
+  const prompt = Number(u.prompt_tokens ?? u.input_tokens ?? 0) || 0;
+  const completion = Number(u.completion_tokens ?? u.output_tokens ?? 0) || 0;
+  const details = (u.prompt_tokens_details ?? {}) as Record<string, unknown>;
+  const cached =
+    Number(
+      details.cached_tokens ??
+        u.prompt_cache_hit_tokens ??
+        u.cache_read_input_tokens ??
+        u.cached_tokens ??
+        0,
+    ) || 0;
+  return {
+    prompt: Math.max(0, Math.round(prompt)),
+    completion: Math.max(0, Math.round(completion)),
+    cached: Math.max(0, Math.round(cached)),
+  };
+}
+
+/** 宽松提取 JSON 对象（兼容 ```json 围栏与前后说明文字） */
+export function extractJsonObject(raw: string): Record<string, unknown> {
+  const s = String(raw ?? '').trim();
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = (fenced ? fenced[1] : s).trim();
+  try {
+    const parsed = JSON.parse(candidate);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // fallback below
+  }
+  const first = candidate.indexOf('{');
+  const last = candidate.lastIndexOf('}');
+  if (first >= 0 && last > first) {
+    const parsed = JSON.parse(candidate.slice(first, last + 1));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  }
+  throw new Error('模型输出无法解析为 JSON 对象');
+}
+
+export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fetch): LlmCaller {
+  return async (req: LlmRequest): Promise<LlmResponse> => {
+    const url = normalizeEndpoint(config.baseUrl);
+    if (!url || !config.model.trim()) {
+      throw new Error('接口地址或模型名为空');
+    }
+    const ctrl = new AbortController();
+    const timeoutMs = config.timeoutMs ?? 120_000;
+    const timer = setTimeout(() => ctrl.abort(new Error('请求超时')), timeoutMs);
+    const onOuterAbort = () => ctrl.abort(req.signal?.reason);
+    if (req.signal) {
+      if (req.signal.aborted) ctrl.abort(req.signal.reason);
+      else req.signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+
+    try {
+      const body: Record<string, unknown> = {
+        model: config.model.trim(),
+        messages: req.messages,
+        temperature: req.temperature ?? config.temperature ?? 0.3,
+        max_tokens: req.maxTokens ?? config.maxTokens ?? 4096,
+      };
+      if (req.tools?.length) {
+        body.tools = req.tools;
+        body.tool_choice = req.tool_choice ?? 'auto';
+      }
+      const res = await fetchFn(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(config.apiKey.trim() ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
+        },
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(`HTTP ${res.status}: ${text.slice(0, 240)}`);
+      }
+      const data = (await res.json()) as {
+        choices?: Array<{
+          message?: { content?: string | null; tool_calls?: LlmToolCall[] };
+        }>;
+        usage?: unknown;
+      };
+      const msg = data.choices?.[0]?.message;
+      return {
+        content: typeof msg?.content === 'string' ? msg.content : '',
+        tool_calls: Array.isArray(msg?.tool_calls) ? msg.tool_calls : [],
+        usage: extractTokenUsage(data.usage),
+        raw: data,
+      };
+    } finally {
+      clearTimeout(timer);
+      req.signal?.removeEventListener('abort', onOuterAbort);
+    }
+  };
+}

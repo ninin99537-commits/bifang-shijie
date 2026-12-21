@@ -1,0 +1,299 @@
+import type { ChatMeta, MemoryRecord, WorldSnapshot } from '@/storage/schema';
+import { collectStage1PluginPrompts, collectStage2PluginPrompts } from '@/rules/plugins';
+import type { LlmMessage, LlmToolDef } from './llm-client';
+
+const AUTONOMY_RULE: Record<ChatMeta['switches']['autonomy'], string> = {
+  calm: '自主度：静水。保持温和守序的日常推进，不制造剧烈个人转折。',
+  living: '自主度：活水。允许个人尺度的不可逆小决定（换差事、失约放弃、NPC 间闹翻或结盟）。',
+  wild: '自主度：野生。允许高风险暗线与危机在无人干预时走向局部转折或提前摊牌。',
+};
+
+// ── Stage 1：现场书记员（唯一看见本轮正文与玩家输入） ─────────
+export function buildStage1Messages(input: {
+  chat: ChatMeta;
+  baseSnapshot: WorldSnapshot;
+  previousStoryTime: string;
+  previousStoryDay: number | null;
+  latestReply: string;
+  userInput: string;
+  worldLore?: string;
+}): LlmMessage[] {
+  const activeNames = input.baseSnapshot.entities
+    .filter((e) => e.status !== 'archived')
+    .map((e) => `${e.name}(${e.kind}${e.status === 'deceased' ? ',已故' : ''})`)
+    .join('、');
+
+  const activePromises = input.baseSnapshot.threads
+    .filter((t) => t.kind === 'promise' && t.status === 'active')
+    .map((t) => `${t.thread_id}: ${t.title} — ${t.content}`)
+    .join('\n');
+
+  const pluginPrompts = collectStage1PluginPrompts(
+    input.chat,
+    input.baseSnapshot,
+    input.previousStoryDay,
+  );
+
+  const system = [
+    '你是「彼方世界」的 Stage 1 现场书记员。',
+    '职责：只从本轮正文与玩家输入中精准提取客观现场事实，严禁编造未发生的情节，严禁预测幕后角色活动。',
+    '铁律：',
+    '1. 只输出一个合法 JSON 对象，字段名严格遵循下方契约；',
+    '2. 已故角色绝不复活；锁定字段不要改写；',
+    '3. 新承诺（new_promises）写入后即冻结，必须保留具体物品名/地点/时间，严禁泛化；',
+    '4. memory_events 中 source_type 为 witnessed/told 时必须写明 source_detail；',
+    '5. 立场与恋爱只报方向/类型/强度/依据，严禁输出数字。',
+    pluginPrompts,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const user = [
+    `【上一轮权威时间】${input.previousStoryTime || '未知'}`,
+    `【已知实体】${activeNames || '无'}`,
+    activePromises ? `【进行中承诺】\n${activePromises}` : '',
+    input.worldLore ? `【相关常驻设定】\n${input.worldLore}` : '',
+    input.userInput ? `【本轮玩家输入】\n${input.userInput}` : '',
+    `【本轮最新正文】\n${input.latestReply}`,
+    [
+      '【输出 JSON 契约】',
+      '{',
+      '  "story_time": "字符串（若正文未推进时间则沿用上一轮）",',
+      '  "time_span_hours": 0,',
+      '  "player_location": "地区·细处",',
+      '  "presence_map": [{"name":"","mode":"on_scene|mentioned|remote"}],',
+      '  "new_entities": [{"name":"","kind":"npc|faction|region","identity_anchor":"","speech_habit":"","location_detail":""}],',
+      '  "on_scene_updates": [{"name":"","doing":"","mood_state":"","next_intent":"","location_detail":"","afterglow_note":""}],',
+      '  "new_promises": [{"owner_name":"","title":"","content":"","source_quote":"","due_day":null,"due_label":""}],',
+      '  "resolved_promise_ids": [{"thread_id":"T1","status":"completed|cancelled","result":""}],',
+      '  "stance_events": [],',
+      '  "romance_events": [],',
+      '  "memory_events": [{"owner_names":[],"entity_names":[],"summary":"","source_type":"witnessed|told|inferred|rumor","source_detail":"","salience":"normal"}],',
+      '  "world_ripples": [{"title":"","content":"","visibility":"public|secret","channels":[],"mutated_text":""}],',
+      '  "deceased_reports": [{"name":"","deceased_at":"","reason":""}]',
+      '}',
+    ].join('\n'),
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: user },
+  ];
+}
+
+// ── Stage 2：幕后世界主脑（物理隔离：函数签名根本不收正文与玩家输入！） ─
+export function buildStage2Turn0Messages(input: {
+  chat: ChatMeta;
+  snapshot: WorldSnapshot;
+  storyTime: string;
+  storyDay: number | null;
+  storyOrder: number;
+  offscreenNpcIds: string[];
+  hotMemories: MemoryRecord[];
+  worldLore?: string;
+}): LlmMessage[] {
+  const offscreenSet = new Set(input.offscreenNpcIds);
+  const offscreenNpcs = input.snapshot.entities.filter(
+    (e) => e.kind === 'npc' && e.status === 'active' && offscreenSet.has(e.entity_id),
+  );
+  const metricsText = input.snapshot.metrics
+    .map((m) => `- ${m.name}[${m.kind}] ${m.value}/100 (${m.trend}) ${m.rationale}`)
+    .join('\n');
+  const threadsText = input.snapshot.threads
+    .filter((t) => t.status === 'active' || t.status === 'incubating' || t.status === 'converging')
+    .map(
+      (t) =>
+        `- ${t.thread_id}[${t.kind}/${t.visibility}] ${t.title}：${t.content}` +
+        (t.due_day !== null ? `（截止日:${t.due_day}）` : '') +
+        (t.catalyst ? ` 引信:${t.catalyst}` : ''),
+    )
+    .join('\n');
+  const npcText = offscreenNpcs
+    .map(
+      (e) =>
+        `- ${e.name}(id=${e.entity_id})｜${e.identity_anchor}` +
+        (e.speech_habit ? `｜腔调:${e.speech_habit}` : '') +
+        `｜位置:${e.state.location_detail || '未知'}｜在做:${e.state.doing || '未知'}｜意图:${e.state.next_intent || '无'}`,
+    )
+    .join('\n');
+  const memText = input.hotMemories
+    .slice(0, 12)
+    .map(
+      (m) =>
+        `- [${m.kind}/${m.source_type}] ${m.summary}${m.is_fallible ? '（可能带偏见/走样）' : ''}`,
+    )
+    .join('\n');
+  const rumorText = input.snapshot.rumors
+    .filter((r) => r.status === 'latent' || r.status === 'ripe')
+    .map((r) => `- ${r.rumor_id}[${r.status}] ${r.mutated_text}`)
+    .join('\n');
+
+  const pluginPrompt = collectStage2PluginPrompts(input.chat, input.snapshot, input.storyDay);
+
+  const system = [
+    '你是「彼方世界」的 Stage 2 幕后世界主脑。',
+    '物理隔离铁律：你看不见本轮主角的现场正文与玩家输入；你只负责推演镜头之外的世界与未出场人物。',
+    AUTONOMY_RULE[input.chat.switches.autonomy],
+    '工作方式：',
+    '1. 先在脑中或通过工具（query_memory / inspect_entity / roll_resistance）核查旧账与风险，不要凭空捏造；',
+    '2. 高/中风险暗线推进前必须先调用 roll_resistance 掷阻力签，并尊重骰子结果；',
+    '3. 允许角色因信息不全而误解、传歪流言，但 witnessed/told 记忆必须带明确来源；',
+    '4. 思考完后直接调用 commit_world_delta 一次性提交本轮实质变化（低频信念结晶放进 reflections 字段）；未变化的角色不要无意义改词；',
+    '5. 严禁复活已故角色，严禁篡改冻结的 promise.content，严禁写主角现场行为。',
+    pluginPrompt,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const turn0User = [
+    `【当前权威时刻】${input.storyTime || '未知'}（剧情日:${input.storyDay ?? '未知'}｜剧情序:${input.storyOrder}）`,
+    input.worldLore ? `【常驻世界观】\n${input.worldLore}` : '',
+    `【纯幕后活跃 NPC（${offscreenNpcs.length} 人）】\n${npcText || '无'}`,
+    metricsText ? `【宏观局势刻度】\n${metricsText}` : '',
+    threadsText ? `【活跃推进项（承诺/暗线/日程）】\n${threadsText}` : '',
+    rumorText ? `【活跃传闻】\n${rumorText}` : '',
+    memText ? `【预筛热记忆】\n${memText}` : '',
+    '请开始推演：如已掌握全部信息，可直接调用 commit_world_delta 提交本轮变更；否则先调用查询或阻力工具。',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: turn0User },
+  ];
+}
+
+// ── Stage 2 正交工具集（4 把核心；开启小剧场开关才下发第 5 把） ──
+export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToolDef[] {
+  const tools: LlmToolDef[] = [
+    {
+      type: 'function',
+      function: {
+        name: 'query_memory',
+        description: '从当前分支可见记忆库中检索旧账（带延迟揭晓防剧透门禁与盲区雷达）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: '检索关键词或问题' },
+            entity_ids: { type: 'array', items: { type: 'string' }, description: '限定实体 ID' },
+            kinds: {
+              type: 'array',
+              items: { type: 'string', enum: ['episodic', 'rumor', 'reflection', 'pinned'] },
+            },
+            sort_by: { type: 'string', enum: ['hybrid', 'rarity', 'diversity'] },
+            limit: { type: 'integer', minimum: 1, maximum: 15 },
+          },
+          required: ['query'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'inspect_entity',
+        description: '按需精读指定实体的冷档案：完整关系边、历史推进项、组织底线与筹码。',
+        parameters: {
+          type: 'object',
+          properties: {
+            entity_ids: { type: 'array', items: { type: 'string' } },
+          },
+          required: ['entity_ids'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'roll_resistance',
+        description: '对中/高风险暗线或冲突行动进行代码随机阻力掷骰，决定成败与摩擦代价。',
+        parameters: {
+          type: 'object',
+          properties: {
+            actor_id: { type: 'string' },
+            action: { type: 'string' },
+            risk_level: { type: 'string', enum: ['low', 'mid', 'high'] },
+          },
+          required: ['actor_id', 'action', 'risk_level'],
+        },
+      },
+    },
+  ];
+
+  if (options?.theaterEnabled) {
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'run_backstage_scene',
+        description:
+          '每轮最多调用 1 次：拉 2~3 名在世未出场 NPC 进入各自隔离视角的对手戏实演，生成带偏见的主观记忆。',
+        parameters: {
+          type: 'object',
+          properties: {
+            participant_ids: {
+              type: 'array',
+              items: { type: 'string' },
+              minItems: 2,
+              maxItems: 3,
+            },
+            location: { type: 'string' },
+            premise: { type: 'string' },
+          },
+          required: ['participant_ids', 'location', 'premise'],
+        },
+      },
+    });
+  }
+
+  tools.push({
+    type: 'function',
+    function: {
+      name: 'commit_world_delta',
+      description: '提交本轮幕后推演的全部实质变更、手记焦点、一句心声与可选反思信念结晶。',
+      parameters: {
+        type: 'object',
+        properties: {
+          narrative_note: { type: 'string', description: '简明《幕后暗流手记》（给玩家看）' },
+          focal_highlights: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '本轮最有戏剧张力的 1~3 条焦点头条',
+          },
+          voice_snippets: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: { entity_name: { type: 'string' }, text: { type: 'string' } },
+              required: ['entity_name', 'text'],
+            },
+          },
+          entity_updates: { type: 'array', items: { type: 'object' } },
+          thread_ops: { type: 'array', items: { type: 'object' } },
+          metric_ops: { type: 'array', items: { type: 'object' } },
+          rumor_ops: { type: 'array', items: { type: 'object' } },
+          disclosure_ops: { type: 'array', items: { type: 'object' } },
+          place_traces: { type: 'array', items: { type: 'object' } },
+          memory_appends: { type: 'array', items: { type: 'object' } },
+          reflections: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                entity_id: { type: 'string' },
+                trigger: { type: 'string' },
+                insight: { type: 'string' },
+              },
+              required: ['entity_id', 'insight'],
+            },
+          },
+          faction_turn_ran: { type: 'boolean' },
+        },
+        required: ['narrative_note'],
+      },
+    },
+  });
+
+  return tools;
+}

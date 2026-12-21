@@ -1,0 +1,87 @@
+import type { ChatMeta, WorldSnapshot } from '@/storage/schema';
+
+export interface ModulePlugin {
+  id: string;
+  isEnabled: (chat: ChatMeta, snapshot: WorldSnapshot, storyDay: number | null) => boolean;
+  stage1Prompt?: () => string;
+  stage2Prompt?: (snapshot: WorldSnapshot) => string;
+}
+
+const FACTION_TURN_INTERVAL_DAYS = 3;
+
+export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
+  {
+    id: 'stance',
+    isEnabled: (chat) => chat.switches.stance,
+    stage1Prompt: () =>
+      [
+        '【立场事件（仅非恋爱在场 NPC）】',
+        '只报事实：stance_events 每项含 entity_name、kind("init"|"shift")、direction("拉近"|"疏远")、strength("微"|"小"|"中"|"大")、evidence(正文原文依据)。严禁输出数字。',
+      ].join('\n'),
+  },
+  {
+    id: 'romance',
+    isEnabled: (_chat, snapshot) =>
+      snapshot.entities.some((e) => e.kind === 'npc' && e.status !== 'deceased' && e.romance_enabled),
+    stage1Prompt: () =>
+      [
+        '【恋爱事件（仅已标记恋爱对象的 NPC）】',
+        '只报事实：romance_events 每项含 entity_name、axis("init"|"affection"|"desire"|"title"|"tags")、type、strength("微"|"小"|"中"|"大")、evidence(名分变更必填原文依据)。严禁输出数字。',
+      ].join('\n'),
+  },
+  {
+    id: 'physiology',
+    isEnabled: (chat) => chat.switches.physiology,
+    stage1Prompt: () =>
+      [
+        '【女性生理事件（仅可怀孕角色，开关已启用）】',
+        '只报事实：physiology_events 每项含 entity_name、kind("init"|"intercourse"|"awareness"|"birth")、protection(必须写明具体措施如"避孕套"/"无"/"短效避孕药")、count、awareness("未知"|"疑似"|"已确认")、evidence。严禁自行判断是否怀孕。',
+      ].join('\n'),
+  },
+  {
+    id: 'faction-turn',
+    isEnabled: (chat, snapshot, storyDay) => {
+      if (!chat.switches.faction_turn) return false;
+      const hasFactions = snapshot.entities.some((e) => e.kind === 'faction' && e.status === 'active');
+      if (!hasFactions) return false;
+      if (snapshot.last_faction_turn_day === null) return true;
+      if (storyDay !== null && storyDay - snapshot.last_faction_turn_day >= FACTION_TURN_INTERVAL_DAYS) {
+        return true;
+      }
+      return snapshot.metrics.some((m) => m.kind === 'pressure' && m.value >= 75);
+    },
+    stage2Prompt: (snapshot) => {
+      const lines = snapshot.entities
+        .filter((e) => e.kind === 'faction' && e.status === 'active')
+        .map(
+          (f) =>
+            `- ${f.name}（id=${f.entity_id}）｜底线：${f.doctrine || '未设定'}｜筹码：${f.leverage || '未设定'}`,
+        );
+      return [
+        '【本轮触发：势力博弈回合】',
+        '请根据各方底线与筹码推演组织级博弈（结盟/施压/断供/吞并/暗中反制），提交时标记 faction_turn_ran=true：',
+        ...lines,
+      ].join('\n');
+    },
+  },
+];
+
+export function collectStage1PluginPrompts(
+  chat: ChatMeta,
+  snapshot: WorldSnapshot,
+  storyDay: number | null,
+): string {
+  return BUILTIN_PLUGINS.filter((p) => p.stage1Prompt && p.isEnabled(chat, snapshot, storyDay))
+    .map((p) => p.stage1Prompt!())
+    .join('\n\n');
+}
+
+export function collectStage2PluginPrompts(
+  chat: ChatMeta,
+  snapshot: WorldSnapshot,
+  storyDay: number | null,
+): string {
+  return BUILTIN_PLUGINS.filter((p) => p.stage2Prompt && p.isEnabled(chat, snapshot, storyDay))
+    .map((p) => p.stage2Prompt!(snapshot))
+    .join('\n\n');
+}
