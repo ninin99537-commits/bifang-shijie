@@ -640,70 +640,94 @@ export async function applyWorldInjection(
 }
 
 export function subscribeHostEvents(handlers: HostEvents): () => void {
-  const ctx = getSt()?.getContext?.();
-  const bus = ctx?.eventSource;
-  const types = ctx?.event_types;
-  if (!bus || !types) return () => {};
+  const tryBind = (): (() => void) | null => {
+    const ctx = getSt()?.getContext?.();
+    const bus = ctx?.eventSource;
+    const types = ctx?.event_types;
+    if (!bus || !types) return null;
 
-  const bindings: Array<[string, (...args: unknown[]) => void]> = [];
-  const bind = (event: string | undefined, fn: (...args: unknown[]) => void) => {
-    if (!event) return;
-    bus.on(event, fn);
-    bindings.push([event, fn]);
+    const bindings: Array<[string, (...args: unknown[]) => void]> = [];
+    const bind = (event: string | undefined, fn: (...args: unknown[]) => void) => {
+      if (!event) return;
+      bus.on(event, fn);
+      bindings.push([event, fn]);
+    };
+
+    // 切聊/进聊天时的加载静音窗，避免 ST 载入旧楼层或渲染开场白时误发自动推演
+    const CHAT_LOAD_MUTE_MS = 1500;
+    let chatLoadedAt = 0;
+
+    if (handlers.onMessageReceived) {
+      bind(types.MESSAGE_RECEIVED, (id) => {
+        const floor = Number(id ?? -1);
+        if (floor <= 0) return;
+        if (chatLoadedAt > 0 && Date.now() - chatLoadedAt < CHAT_LOAD_MUTE_MS) return;
+        handlers.onMessageReceived?.(floor);
+      });
+    }
+    if (handlers.onMessageDeleted) {
+      bind(types.MESSAGE_DELETED, () => {
+        const c = readCurrentChatContext();
+        handlers.onMessageDeleted?.(c ? Math.max(-1, c.messages.length - 1) : -1);
+      });
+    }
+    if (handlers.onMessageSwiped) {
+      bind(types.MESSAGE_SWIPED, (floor) => {
+        const c = readCurrentChatContext();
+        const idx = Number(floor ?? 0);
+        const msg = c?.messages.find((m) => m.floor === idx);
+        handlers.onMessageSwiped?.(idx, msg?.swipeId ?? 0);
+      });
+    }
+    if (handlers.onMessageEdited) {
+      bind(types.MESSAGE_EDITED, (floor) => {
+        const c = readCurrentChatContext();
+        const idx = Number(floor ?? 0);
+        const msg = c?.messages.find((m) => m.floor === idx);
+        if (msg) handlers.onMessageEdited?.(idx, msg.text);
+      });
+    }
+    if (handlers.onBeforeGenerate) {
+      bind(types.GENERATION_AFTER_COMMANDS, () => {
+        handlers.onBeforeGenerate?.();
+      });
+    }
+    bind(types.CHAT_CHANGED, () => {
+      chatLoadedAt = Date.now();
+      const c = readCurrentChatContext();
+      if (c) handlers.onChatChanged?.(c.chatId);
+    });
+
+    return () => {
+      for (const [event, fn] of bindings) {
+        try {
+          bus.removeListener?.(event, fn);
+        } catch {
+          // ignore unbind errors
+        }
+      }
+    };
   };
 
-  // 切聊/进聊天时的加载静音窗，避免 ST 载入旧楼层或渲染开场白时误发自动推演
-  const CHAT_LOAD_MUTE_MS = 1500;
-  let chatLoadedAt = 0;
+  const immediate = tryBind();
+  if (immediate) return immediate;
 
-  if (handlers.onMessageReceived) {
-    bind(types.MESSAGE_RECEIVED, (id) => {
-      const floor = Number(id ?? -1);
-      if (floor <= 0) return;
-      if (chatLoadedAt > 0 && Date.now() - chatLoadedAt < CHAT_LOAD_MUTE_MS) return;
-      handlers.onMessageReceived?.(floor);
-    });
-  }
-  if (handlers.onMessageDeleted) {
-    bind(types.MESSAGE_DELETED, () => {
-      const c = readCurrentChatContext();
-      handlers.onMessageDeleted?.(c ? Math.max(-1, c.messages.length - 1) : -1);
-    });
-  }
-  if (handlers.onMessageSwiped) {
-    bind(types.MESSAGE_SWIPED, (floor) => {
-      const c = readCurrentChatContext();
-      const idx = Number(floor ?? 0);
-      const msg = c?.messages.find((m) => m.floor === idx);
-      handlers.onMessageSwiped?.(idx, msg?.swipeId ?? 0);
-    });
-  }
-  if (handlers.onMessageEdited) {
-    bind(types.MESSAGE_EDITED, (floor) => {
-      const c = readCurrentChatContext();
-      const idx = Number(floor ?? 0);
-      const msg = c?.messages.find((m) => m.floor === idx);
-      if (msg) handlers.onMessageEdited?.(idx, msg.text);
-    });
-  }
-  if (handlers.onBeforeGenerate) {
-    bind(types.GENERATION_AFTER_COMMANDS, () => {
-      handlers.onBeforeGenerate?.();
-    });
-  }
-  bind(types.CHAT_CHANGED, () => {
-    chatLoadedAt = Date.now();
-    const c = readCurrentChatContext();
-    if (c) handlers.onChatChanged?.(c.chatId);
-  });
+  // 扩展可能比酒馆的事件总线先挂载（刷新页面后常见）：隔一会儿再试，试到就绑定
+  let disposed = false;
+  let attempts = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let unbind: (() => void) | null = null;
+  const retry = () => {
+    if (disposed || attempts >= 20) return;
+    attempts++;
+    unbind = tryBind();
+    if (!unbind) timer = setTimeout(retry, 500);
+  };
+  timer = setTimeout(retry, 300);
 
   return () => {
-    for (const [event, fn] of bindings) {
-      try {
-        bus.removeListener?.(event, fn);
-      } catch {
-        // ignore unbind errors
-      }
-    }
+    disposed = true;
+    if (timer) clearTimeout(timer);
+    unbind?.();
   };
 }

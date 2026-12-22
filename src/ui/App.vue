@@ -783,6 +783,7 @@ watch(activeTab, async () => {
 onMounted(() => {
   window.addEventListener('keydown', onKeydown);
   void refresh();
+  scheduleBootRetry();
   disposeEvents = subscribeHostEvents({
     onMessageReceived: () => scheduleAutoRun(),
     onMessageDeleted: async (maxFloor) => {
@@ -828,6 +829,21 @@ onMounted(() => {
       await props.engine.syncWorldbookForChat(chatId);
     },
   });
+});
+
+// 酒馆可能比扩展晚就绪：挂载时读不到聊天上下文就隔一会儿再试几次
+let bootRetries = 0;
+function scheduleBootRetry(): void {
+  if (chat.value || bootRetries >= 8) return;
+  bootRetries++;
+  window.setTimeout(() => {
+    void refresh().then(scheduleBootRetry);
+  }, 500);
+}
+
+// 打开工作台时如果还没读到聊天（比如刚切聊、或挂载时酒馆没准备好），补读一次
+watch(open, (isOpen) => {
+  if (isOpen && !chat.value) void refresh();
 });
 
 onUnmounted(() => {
