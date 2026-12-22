@@ -1099,6 +1099,25 @@
   gap: var(--ew-gap);
   align-items: start;
 }
+/* 人物页占满主区，先保证这块不把整页撑长；两栏各自滚动 */
+#elsewhere-world-root .ew-page-people {
+  height: 100%;
+  min-height: 0;
+}
+#elsewhere-world-root .ew-page-people .ew-people {
+  flex: 1;
+  min-height: 0;
+  align-items: stretch;
+  grid-template-rows: minmax(0, 1fr);
+}
+#elsewhere-world-root .ew-page-people .ew-people-list,
+#elsewhere-world-root .ew-page-people .ew-person-detail {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ew-control) transparent;
+}
 #elsewhere-world-root .ew-people-list {
   display: flex;
   flex-direction: column;
@@ -1359,6 +1378,14 @@
   position: relative;
   flex: none;
   margin: 0 auto;
+}
+#elsewhere-world-root .ew-net-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  max-width: 420px;
+  padding: 8px 0;
 }
 #elsewhere-world-root .ew-net-canvas svg {
   position: absolute;
@@ -2179,6 +2206,15 @@
 /* 世界页：地区与组织的层级树，默认收起，点开才看详情与下级 */
 #elsewhere-world-root .ew-tree-row {
   padding: 1px 0;
+}
+/* 世界页：可展开的树与暗线列表各自有高度上限，展开再多也不把整页拉长 */
+#elsewhere-world-root .ew-scroll {
+  max-height: clamp(220px, 34vh, 360px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ew-control) transparent;
 }
 #elsewhere-world-root .ew-tree-row.is-depth-1 {
   padding-left: 18px;

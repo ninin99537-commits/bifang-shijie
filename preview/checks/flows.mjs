@@ -48,6 +48,20 @@ try {
     const h1 = await page.eval(`document.querySelector('.ew-main h1')?.textContent.trim()`);
     ok(h1 === title, `导航「${title}」→ 主区标题是「${h1}」`);
   }
+  // 世界树：点开、收起，状态要跟着变
+  await page.goto(`${base}?tab=world&open=1&immersive=0${extraQuery}`, { settleMs: 400 });
+  await page.eval(`document.querySelector('.ew-tree-head').click()`);
+  await sleep(150);
+  ok(
+    await page.eval(`document.querySelector('.ew-tree-head')?.getAttribute('aria-expanded') === 'true'`),
+    '世界：地区/组织节点点开能展开',
+  );
+  await page.eval(`document.querySelector('.ew-tree-head').click()`);
+  await sleep(150);
+  ok(
+    await page.eval(`document.querySelector('.ew-tree-head')?.getAttribute('aria-expanded') === 'false'`),
+    '世界：再点一下能收起',
+  );
 
   // ── 关系与记忆：关系网、知情泳道、选中、筛选、清除 ──────────
   await page.goto(`${base}?tab=graph&open=1&immersive=0${extraQuery}`, { settleMs: 400 });

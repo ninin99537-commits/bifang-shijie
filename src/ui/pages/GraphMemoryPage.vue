@@ -142,7 +142,7 @@ onUnmounted(() => narrowMq.removeEventListener('change', onNarrow));
 
 const maxNeighbors = computed(() => (isNarrow.value ? MAX_NEIGHBORS_NARROW : MAX_NEIGHBORS_WIDE));
 
-/** 中心默认是你；点图上任何一个人，就换成以他为中心 */
+/** 默认以你为中心；点你圈子里的人或组织，就换成它以它为中心 */
 const centerId = ref<string>('PLAYER');
 const showAllRows = ref(false);
 
@@ -183,6 +183,29 @@ const centerNode = computed<NetNode>(
   () => nodeOf(centerId.value) ?? { id: 'PLAYER', name: '你', entity: null },
 );
 
+/** 「你」没有任何直接往来时，给几个往来最多的人/组织当入口；点它就以它为中心 */
+const hubs = computed(() => {
+  const degree = new Map<string, number>();
+  for (const r of relations.value) {
+    if (!nodeOf(r.from_id) || !nodeOf(r.to_id)) continue;
+    degree.set(r.from_id, (degree.get(r.from_id) ?? 0) + 1);
+    degree.set(r.to_id, (degree.get(r.to_id) ?? 0) + 1);
+  }
+  return [...degree.entries()]
+    .filter(([id]) => id !== 'PLAYER')
+    .sort((a, b) => b[1] - a[1] || nameOf(a[0]).localeCompare(nameOf(b[0]), 'zh-Hans-CN'))
+    .slice(0, 6)
+    .flatMap(([id, n]) => {
+      const node = nodeOf(id);
+      return node ? [{ ...node, degree: n }] : [];
+    });
+});
+
+/** 以你为中心、但你一个直接往来都没有：图区域换成空状态与入口 */
+const centerIsEmptyPlayer = computed(
+  () => centerId.value === 'PLAYER' && shownNeighbors.value.length === 0,
+);
+
 /** 半径按「相邻圆心距 ≥ CHORD」反推；圆心与环上的人也不能压住，所以再兜一个下限 */
 const radius = computed(() => {
   const n = shownNeighbors.value.length;
@@ -214,14 +237,11 @@ interface NetEdge {
   a: string;
   b: string;
   label: string;
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
+  d: string;
   hot: boolean; // 牵着中心的那几条
 }
 
-/** 连线两端各缩进一个头像半径，不压在头像上；箭头指向关系里的 to 方 */
+/** 连线两端各缩进一个头像半径，不压在头像上；轻微弧线比直线柔和；箭头指向关系里的 to 方 */
 const edges = computed<NetEdge[]>(() => {
   const out: NetEdge[] = [];
   const pad = 26;
@@ -241,16 +261,20 @@ const edges = computed<NetEdge[]>(() => {
     if (len <= pad * 2) return;
     const ux = dx / len;
     const uy = dy / len;
+    const x1 = ax + ux * pad;
+    const y1 = ay + uy * pad;
+    const x2 = bx - ux * pad;
+    const y2 = by - uy * pad;
+    const bow = Math.min(18, len * 0.12);
+    const cx = (x1 + x2) / 2 - uy * bow;
+    const cy = (y1 + y2) / 2 + ux * bow;
     out.push({
       key: `${a}->${b}#${out.length}`,
       a,
       b,
       label,
       hot,
-      x1: ax + ux * pad,
-      y1: ay + uy * pad,
-      x2: bx - ux * pad,
-      y2: by - uy * pad,
+      d: `M${x1.toFixed(1)} ${y1.toFixed(1)} Q${cx.toFixed(1)} ${cy.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`,
     });
   };
   for (const rel of relations.value) {
@@ -400,7 +424,7 @@ function sourceText(m: MemoryRecord): string {
     <header class="ew-head">
       <div>
         <h1>关系与记忆</h1>
-        <p class="ew-sub">图上以当前这个人（或你）为中心，只画他这一圈往来；点一个人就换他当中心，看谁知道什么。</p>
+        <p class="ew-sub">以你为中心，只画你这一圈的往来；点你圈子里的人或组织，就换成它当中心。</p>
       </div>
     </header>
 
@@ -422,7 +446,36 @@ function sourceText(m: MemoryRecord): string {
       </p>
       <div v-else class="ew-net-wrap">
         <div class="ew-net">
-          <div class="ew-net-canvas" :style="{ width: `${side}px`, height: `${side}px` }">
+          <div v-if="centerIsEmptyPlayer" class="ew-net-empty">
+            <p class="ew-empty">你还没有与任何人或组织建立直接往来。</p>
+            <template v-if="hubs.length > 0">
+              <p class="ew-note">先从往来最多的人或组织看起——点一个就换它当中心：</p>
+              <div class="ew-row">
+                <button
+                  v-for="h in hubs"
+                  :key="h.id"
+                  type="button"
+                  class="ew-chip-person"
+                  @click="focusOn(h.id)"
+                >
+                  <img
+                    v-if="h.entity?.avatar_ref"
+                    :src="h.entity.avatar_ref"
+                    class="ew-avatar ew-avatar-sm"
+                    width="28"
+                    height="28"
+                    alt=""
+                  />
+                  <span v-else class="ew-avatar ew-avatar-sm ew-avatar-fallback" aria-hidden="true">
+                    {{ h.name.slice(0, 1) }}
+                  </span>
+                  <span>{{ h.name }}</span>
+                  <span class="ew-muted">{{ h.degree }} 条往来</span>
+                </button>
+              </div>
+            </template>
+          </div>
+          <div v-else class="ew-net-canvas" :style="{ width: `${side}px`, height: `${side}px` }">
             <svg :viewBox="`0 0 ${side} ${side}`" aria-hidden="true">
               <defs>
                 <marker
@@ -438,19 +491,16 @@ function sourceText(m: MemoryRecord): string {
                 </marker>
               </defs>
               <circle class="ew-net-ring" :cx="center" :cy="center" :r="radius" />
-              <line
+              <path
                 v-for="e in edges"
                 :key="e.key"
                 class="ew-net-edge"
                 :class="{ 'is-hot': e.hot, 'is-dim': !e.hot }"
-                :x1="e.x1"
-                :y1="e.y1"
-                :x2="e.x2"
-                :y2="e.y2"
+                :d="e.d"
                 marker-end="url(#ew-net-arrow)"
               >
                 <title>{{ e.label || '关系' }}</title>
-              </line>
+              </path>
             </svg>
 
             <div
@@ -614,7 +664,7 @@ function sourceText(m: MemoryRecord): string {
           <template v-else>
             <div>
               <h3 class="ew-block-title">你的往来<span class="ew-count">{{ relationRows.length }}</span></h3>
-              <p v-if="relationRows.length === 0" class="ew-note">还没有记录到任何往来。</p>
+              <p v-if="relationRows.length === 0" class="ew-note">还没有与「你」直接相连的往来。</p>
               <div v-for="r in visibleRows" :key="r.key" class="ew-thread">
                 <div class="ew-row">
                   <b>{{ r.direction }}</b>
@@ -632,7 +682,9 @@ function sourceText(m: MemoryRecord): string {
                 {{ showAllRows ? '收起' : `展开全部 ${relationRows.length} 条` }}
               </button>
             </div>
-            <p class="ew-note">点图上任意一个人，就以他为中心看他那一圈往来、他知道什么。</p>
+            <p v-if="!centerIsEmptyPlayer" class="ew-note">
+              点图上任意一个人，就以他为中心看他那一圈往来、他知道什么。
+            </p>
           </template>
         </aside>
       </div>
