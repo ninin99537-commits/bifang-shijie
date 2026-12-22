@@ -1,5 +1,7 @@
 import {
   cloneSnapshot,
+  computeDisplayAge,
+  deriveBirthDateFromAge,
   hashText,
   makeId,
   type CommSpeed,
@@ -1094,6 +1096,10 @@ function migrateMergedEntityRefs(
     dst.identity_anchor = src.identity_anchor;
   }
   if (!dst.speech_habit && src.speech_habit) dst.speech_habit = src.speech_habit;
+  if (!dst.appearance && src.appearance) dst.appearance = src.appearance;
+  if (!dst.personality && src.personality) dst.personality = src.personality;
+  if (!dst.background && src.background) dst.background = src.background;
+  if (!dst.age && src.age) dst.age = src.age;
   if (!dst.birth_date && src.birth_date) dst.birth_date = src.birth_date;
   if (!dst.avatar_ref && src.avatar_ref) dst.avatar_ref = src.avatar_ref;
   if ((!dst.gender || dst.gender === 'other') && src.gender) dst.gender = src.gender;
@@ -1321,6 +1327,21 @@ export function applyStage1Output(
   const memories: MemoryRecord[] = [];
   const notes: string[] = [];
 
+  // 0. 天时/天气更新与跨日自动失效（同一天未重提则保持，跨天或大跳 ≥8 小时未重提自动清空防连下七天暴雨）
+  if (out.weather?.trim() && !isPlaceholderText(out.weather)) {
+    snap.weather = out.weather.trim().slice(0, 24);
+    snap.weather_day = ctx.storyDay;
+  } else if (snap.weather) {
+    const crossedDay =
+      ctx.storyDay !== null && snap.weather_day != null && ctx.storyDay > snap.weather_day;
+    const bigSpanNoDay =
+      ctx.storyDay === null && typeof out.time_span_hours === 'number' && out.time_span_hours >= 8;
+    if (crossedDay || bigSpanNoDay) {
+      delete snap.weather;
+      snap.weather_day = null;
+    }
+  }
+
   // 1. 解析/创建主角所在地区（拦截占位词，优先匹配最具体已有地区）
   let playerRegionId: string | null = null;
   if (out.player_location.trim() && !isPlaceholderText(out.player_location)) {
@@ -1396,7 +1417,20 @@ export function applyStage1Output(
     }
   }
 
-  // 2. 新实体建档（拦截玩家本人与占位词，支持地区树/组织树 parent_name）
+  // 2. 新实体建档（拦截玩家本人与占位词，支持地区树/组织树 parent_name 与邻近地区连线）
+  const linkRegionAdjacents = (reg: EntityRecord, names?: readonly string[]) => {
+    if (!names?.length) return;
+    const regionsPool = snap.entities.filter((x) => x.kind === 'region' && x.status !== 'archived');
+    for (const rawAdj of names) {
+      const target = findEntity(regionsPool, rawAdj);
+      if (!target || target.entity_id === reg.entity_id) continue;
+      reg.adjacent_region_ids = [...new Set([...(reg.adjacent_region_ids ?? []), target.entity_id])];
+      target.adjacent_region_ids = [
+        ...new Set([...(target.adjacent_region_ids ?? []), reg.entity_id]),
+      ];
+    }
+  };
+  const pendingNewAdjacents: Array<{ reg: EntityRecord; names: string[] }> = [];
   for (const ne of out.new_entities) {
     const cleanName = ne.name.trim();
     if (!cleanName || isPlaceholderText(cleanName)) continue;
@@ -1404,7 +1438,52 @@ export function applyStage1Output(
       notes.push(`拦截主角重复建档:${cleanName}`);
       continue;
     }
-    if (findEntity(snap.entities, cleanName)) continue;
+    const existingEnt = findEntity(snap.entities, cleanName);
+    if (existingEnt) {
+      // 若同轮 Step 1 player_location 先建了同名地区空壳（或已有缺省旧档），无损补全本条新档案字段
+      if (existingEnt.kind === ne.kind) {
+        if ((!existingEnt.identity_anchor || existingEnt.identity_anchor === existingEnt.name) && ne.identity_anchor && !isPlaceholderText(ne.identity_anchor)) {
+          existingEnt.identity_anchor = ne.identity_anchor.trim();
+        }
+        for (const k of [
+          'appearance',
+          'personality',
+          'background',
+          'age',
+          'speech_habit',
+          'core_boundary',
+          'situation',
+          'controller',
+          'faction_goal',
+          'doctrine',
+          'leverage',
+          'leader_name',
+          'territory',
+          'external_relations',
+        ] as const) {
+          const val = ne[k];
+          if (!existingEnt[k] && val && !isPlaceholderText(val)) {
+            existingEnt[k] = val.trim() as never;
+          }
+        }
+        if (ne.gender && (!existingEnt.gender || existingEnt.gender === 'other')) {
+          existingEnt.gender = ne.gender;
+        }
+        if (ne.kind === 'npc' && !existingEnt.birth_date) {
+          const derived = deriveBirthDateFromAge(
+            ne.age && !isPlaceholderText(ne.age) ? ne.age : existingEnt.age,
+            ne.birth_date && !isPlaceholderText(ne.birth_date) ? ne.birth_date : undefined,
+            ctx.storyTime,
+            `${ctx.chatId}:${existingEnt.name}`,
+          );
+          if (derived) existingEnt.birth_date = derived;
+        }
+        if (ne.kind === 'region' && ne.adjacent_names?.length) {
+          pendingNewAdjacents.push({ reg: existingEnt, names: ne.adjacent_names });
+        }
+      }
+      continue;
+    }
     const parentPool =
       ne.kind === 'region'
         ? snap.entities.filter((e) => e.kind === 'region')
@@ -1423,27 +1502,45 @@ export function applyStage1Output(
       (ne.kind === 'region' && parentEnt ? parentEnt.entity_id : null) ??
       (ne.kind === 'faction' && parentEnt?.kind === 'region' ? parentEnt.entity_id : null) ??
       (ne.kind === 'region' ? null : playerRegionId);
-    snap.entities.push({
+    const derivedBirth =
+      ne.kind === 'npc'
+        ? deriveBirthDateFromAge(
+            ne.age && !isPlaceholderText(ne.age) ? ne.age : undefined,
+            ne.birth_date && !isPlaceholderText(ne.birth_date) ? ne.birth_date : undefined,
+            ctx.storyTime,
+            `${ctx.chatId}:${cleanName}`,
+          )
+        : undefined;
+    const createdEntity: EntityRecord = {
       entity_id: makeId(ne.kind),
       kind: ne.kind,
-      name: ne.name.trim(),
+      name: cleanName,
       ...(ne.name_provisional ? { name_provisional: true } : {}),
       ...(ne.gender ? { gender: ne.gender } : {}),
       ...(ne.attachment_style ? { attachment_style: ne.attachment_style } : {}),
-      ...(ne.core_boundary ? { core_boundary: ne.core_boundary } : {}),
+      ...(ne.core_boundary && !isPlaceholderText(ne.core_boundary)
+        ? { core_boundary: ne.core_boundary.trim() }
+        : {}),
       ...(parentEnt ? { parent_id: parentEnt.entity_id } : {}),
       ...(ne.visibility ? { visibility: ne.visibility } : {}),
       aliases: ne.aliases ?? [],
       identity_anchor: ne.identity_anchor,
-      speech_habit: ne.speech_habit,
-      ...(ne.birth_date ? { birth_date: ne.birth_date } : {}),
-      ...(ne.situation ? { situation: ne.situation } : {}),
-      ...(ne.controller ? { controller: ne.controller } : {}),
-      ...(ne.faction_goal ? { faction_goal: ne.faction_goal } : {}),
-      ...(ne.doctrine ? { doctrine: ne.doctrine } : {}),
-      ...(ne.leverage ? { leverage: ne.leverage } : {}),
-      ...(ne.leader_name ? { leader_name: ne.leader_name } : {}),
-      ...(ne.territory ? { territory: ne.territory } : {}),
+      ...(ne.appearance && !isPlaceholderText(ne.appearance) ? { appearance: ne.appearance.trim() } : {}),
+      ...(ne.personality && !isPlaceholderText(ne.personality) ? { personality: ne.personality.trim() } : {}),
+      ...(ne.background && !isPlaceholderText(ne.background) ? { background: ne.background.trim() } : {}),
+      ...(ne.age && !isPlaceholderText(ne.age) ? { age: ne.age.trim() } : {}),
+      speech_habit: ne.speech_habit && !isPlaceholderText(ne.speech_habit) ? ne.speech_habit.trim() : undefined,
+      ...(derivedBirth ? { birth_date: derivedBirth } : {}),
+      ...(ne.situation && !isPlaceholderText(ne.situation) ? { situation: ne.situation.trim() } : {}),
+      ...(ne.controller && !isPlaceholderText(ne.controller) ? { controller: ne.controller.trim() } : {}),
+      ...(ne.faction_goal && !isPlaceholderText(ne.faction_goal) ? { faction_goal: ne.faction_goal.trim() } : {}),
+      ...(ne.doctrine && !isPlaceholderText(ne.doctrine) ? { doctrine: ne.doctrine.trim() } : {}),
+      ...(ne.leverage && !isPlaceholderText(ne.leverage) ? { leverage: ne.leverage.trim() } : {}),
+      ...(ne.leader_name && !isPlaceholderText(ne.leader_name) ? { leader_name: ne.leader_name.trim() } : {}),
+      ...(ne.territory && !isPlaceholderText(ne.territory) ? { territory: ne.territory.trim() } : {}),
+      ...(ne.external_relations && !isPlaceholderText(ne.external_relations)
+        ? { external_relations: ne.external_relations.trim() }
+        : {}),
       locked_fields: [],
       status: 'active',
       last_mentioned_floor: ctx.floor,
@@ -1461,8 +1558,15 @@ export function applyStage1Output(
         core_stagnant_rounds: 0,
         changed_fields: ['新建'],
       },
-    });
+    };
+    snap.entities.push(createdEntity);
+    if (ne.kind === 'region' && ne.adjacent_names?.length) {
+      pendingNewAdjacents.push({ reg: createdEntity, names: ne.adjacent_names });
+    }
     notes.push(`建档:${ne.name}`);
+  }
+  for (const item of pendingNewAdjacents) {
+    linkRegionAdjacents(item.reg, item.names);
   }
 
   // 3. 在场/提及标记 + 自动唤醒休眠/待登场角色（支持别名命中）
@@ -1521,6 +1625,74 @@ export function applyStage1Output(
     setField('attire_items', u.attire_items);
     setField('injury_stamina', u.injury_stamina);
     setField('afterglow_note', u.afterglow_note);
+
+    // 增量静态档案补全（正文随游玩逐步揭晓年纪/生日/外貌/性格/来历/地区局势/组织负责人时补入，尊重 locked_fields）
+    const setProfile = <K extends keyof EntityRecord>(
+      key: K,
+      val: EntityRecord[K] | undefined,
+      onlyWhenEmpty = false,
+    ) => {
+      if (val === undefined || e.locked_fields.includes(key)) return;
+      if (onlyWhenEmpty && e[key]) return;
+      if (typeof val === 'string') {
+        const trimmed = val.trim();
+        if (!trimmed || isPlaceholderText(trimmed)) return;
+        if (!isSubstantiveTextChange(e[key] as string | undefined, trimmed)) return;
+        e[key] = trimmed as EntityRecord[K];
+      } else if (e[key] === val) {
+        return;
+      } else {
+        e[key] = val;
+      }
+      changed.push(key);
+    };
+    if (e.kind === 'npc') {
+      if (u.gender && (!e.gender || e.gender === 'other') && !e.locked_fields.includes('gender')) {
+        e.gender = u.gender;
+        changed.push('gender');
+      }
+      setProfile('age', u.age);
+      setProfile('appearance', u.appearance);
+      setProfile('personality', u.personality);
+      setProfile('background', u.background);
+      setProfile('speech_habit', u.speech_habit, true);
+      setProfile('core_boundary', u.core_boundary, true);
+      setProfile('attachment_style', u.attachment_style, true);
+      const explicitBirth =
+        u.birth_date && !isPlaceholderText(u.birth_date) ? u.birth_date.trim() : undefined;
+      if ((explicitBirth || u.age) && !e.locked_fields.includes('birth_date')) {
+        const ageForDerive =
+          (u.age && !isPlaceholderText(u.age) ? u.age.trim() : undefined) ??
+          (explicitBirth ? computeDisplayAge(e.birth_date, ctx.storyTime, e.age) || e.age : e.age);
+        const nextBirth = deriveBirthDateFromAge(
+          ageForDerive,
+          explicitBirth ?? e.birth_date,
+          ctx.storyTime,
+          `${ctx.chatId}:${e.name}`,
+        );
+        if (nextBirth && nextBirth !== e.birth_date) {
+          e.birth_date = nextBirth;
+          changed.push('birth_date');
+        }
+      }
+    } else if (e.kind === 'region') {
+      setProfile('appearance', u.appearance);
+      setProfile('background', u.background);
+      setProfile('situation', u.situation);
+      setProfile('controller', u.controller);
+      setProfile('external_relations', u.external_relations);
+      if (u.adjacent_names?.length) linkRegionAdjacents(e, u.adjacent_names);
+    } else if (e.kind === 'faction') {
+      setProfile('appearance', u.appearance);
+      setProfile('background', u.background);
+      setProfile('faction_goal', u.faction_goal);
+      setProfile('doctrine', u.doctrine);
+      setProfile('leverage', u.leverage);
+      setProfile('leader_name', u.leader_name);
+      setProfile('territory', u.territory);
+      setProfile('external_relations', u.external_relations);
+    }
+
     if (coreChanged) {
       e.state.core_changed_at_time = ctx.storyTime;
       e.state.core_stagnant_rounds = 0;

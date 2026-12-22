@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   Stage1OutputSchema,
   WorldDeltaSchema,
+  computeBirthdayReminder,
+  computeDisplayAge,
   createDefaultChatMeta,
   createEmptySnapshot,
+  deriveBirthDateFromAge,
   type EntityRecord,
   type RelationEdge,
   type Revision,
@@ -726,5 +729,237 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     expect(blocks[0].cache_control).toEqual({ type: 'ephemeral' });
     expect(blocks[1].cache_control).toBeUndefined();
     expect(formatted[1]).not.toHaveProperty('cache_prefix_len');
+  });
+
+  it('7. 游玩中新实体基础档案、确定性分散生日推导、增量补档与绿灯投影', () => {
+    // 7a. 确定性分散推导生日：多名同龄新角色绝不扎堆同一天，且跨生日自动长一岁
+    const b1 = deriveBirthDateFromAge('18岁', undefined, '2018-09-03 08:00', 'chat1:林薇');
+    const b2 = deriveBirthDateFromAge('18岁', undefined, '2018-09-03 08:00', 'chat1:苏晴');
+    const b3 = deriveBirthDateFromAge('18岁', undefined, '2018-09-03 08:00', 'chat1:周远');
+    expect(b1).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(b2).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(b3).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(new Set([b1, b2, b3]).size).toBe(3);
+    expect(computeDisplayAge(b1, '2018-09-03')).toBe('18岁');
+    expect(computeDisplayAge(b1, '2019-09-03')).toBe('19岁');
+    // MM-DD + 年龄 自动补全准确出生年份；模糊年纪或无公历年不编造假年份
+    expect(deriveBirthDateFromAge('22岁', '11-25', '2018-09-03', 'seed')).toBe('1995-11-25');
+    expect(deriveBirthDateFromAge('22岁', '05-10', '2018-09-03', 'seed')).toBe('1996-05-10');
+    expect(deriveBirthDateFromAge('三十出头', undefined, '2018-09-03', 'seed')).toBeUndefined();
+    expect(deriveBirthDateFromAge('18岁', undefined, '第3天 傍晚', 'seed')).toBeUndefined();
+
+    // 7b. Stage 1 游玩中新建 NPC / 地区 / 组织并落地基础静态字段
+    const base = createEmptySnapshot();
+    const s1 = Stage1OutputSchema.parse({
+      story_time: '2018-09-03 21:00',
+      player_location: '旧港区 / 蓝鲸酒吧',
+      presence_map: [{ name: '白露', mode: 'on_scene', interaction_kind: 'private' }],
+      new_entities: [
+        {
+          name: '旧港区',
+          kind: 'region',
+          identity_anchor: '老旧货运码头片区',
+          appearance: '潮湿石板路与褪色霓虹灯，常年飘着海盐与机油味',
+          background: '十年前新港建成后逐渐衰落，成为灰色交易聚集地',
+          controller: '港务工会',
+          situation: '明面平静，夜间巡逻稀少',
+        },
+        {
+          name: '港务工会',
+          kind: 'faction',
+          identity_anchor: '码头装卸工与船运协调组织',
+          appearance: '袖口缝有铜锚徽章的深蓝工装',
+          background: '由老一代码头工人抱团成立，掌管全部货柜排班',
+          leader_name: '陈伯',
+          faction_goal: '保住老码头自治权',
+          doctrine: '不碰违禁品底线',
+        },
+        {
+          name: '白露',
+          kind: 'npc',
+          gender: 'female',
+          age: '29岁',
+          identity_anchor: '蓝鲸酒吧老板娘',
+          appearance: '齐肩黑发、右腕有一道浅色旧疤，常穿暗红旗袍',
+          personality: '表面懒散圆滑，实则护短且记仇',
+          background: '三年前辞去公职接手这家偏僻小酒吧',
+        },
+      ],
+    });
+    const r1 = applyStage1Output(base, s1, {
+      chatId: 'c_prof',
+      revId: 'r1',
+      floor: 1,
+      storyTime: '2018-09-03 21:00',
+      storyDay: 1,
+      storyOrder: 1,
+      stanceEnabled: true,
+      physiologyEnabled: false,
+    });
+    const bailu = r1.snapshot.entities.find((e) => e.name === '白露')!;
+    const harbor = r1.snapshot.entities.find((e) => e.name === '旧港区')!;
+    const union = r1.snapshot.entities.find((e) => e.name === '港务工会')!;
+    expect(bailu.birth_date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(computeDisplayAge(bailu.birth_date, '2018-09-03')).toBe('29岁');
+    expect(bailu.appearance).toContain('右腕有一道浅色旧疤');
+    expect(bailu.personality).toContain('护短');
+    expect(harbor.appearance).toContain('褪色霓虹灯');
+    expect(union.leader_name).toBe('陈伯');
+
+    // 7c. 后续楼层正文新透露真实生日（10-15）与补充外貌/口癖，增量补档生效并精准保留年龄
+    const s2 = Stage1OutputSchema.parse({
+      story_time: '2018-09-04 22:00',
+      player_location: '旧港区 / 蓝鲸酒吧',
+      presence_map: [{ name: '白露', mode: 'on_scene', interaction_kind: 'private' }],
+      on_scene_updates: [
+        {
+          name: '白露',
+          doing: '擦拭高脚杯',
+          birth_date: '10-15',
+          speech_habit: '开口前习惯先轻笑一声',
+          background: '未知', // 占位词必须被拦截，不得覆盖已有来历
+        },
+      ],
+    });
+    const r2 = applyStage1Output(r1.snapshot, s2, {
+      chatId: 'c_prof',
+      revId: 'r2',
+      floor: 2,
+      storyTime: '2018-09-04 22:00',
+      storyDay: 2,
+      storyOrder: 2,
+      stanceEnabled: true,
+      physiologyEnabled: false,
+    });
+    const bailu2 = r2.snapshot.entities.find((e) => e.name === '白露')!;
+    expect(bailu2.birth_date).toBe('1988-10-15');
+    expect(computeDisplayAge(bailu2.birth_date, '2018-09-04')).toBe('29岁');
+    expect(computeDisplayAge(bailu2.birth_date, '2018-10-15')).toBe('30岁');
+    expect(bailu2.speech_habit).toBe('开口前习惯先轻笑一声');
+    expect(bailu2.background).toContain('辞去公职');
+
+    // 7d. 绿灯投影带上新档案字段与实时年龄
+    const rev: Revision = {
+      rev_id: 'r2',
+      chat_id: 'c_prof',
+      floor: 2,
+      swipe_id: 0,
+      parent_rev_id: 'r1',
+      story_time: '2018-09-04 22:00',
+      story_day: 2,
+      story_order: 2,
+      floor_content_hash: 'h',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'skipped',
+      created_at: Date.now(),
+      snapshot: r2.snapshot,
+    };
+    const wb = projectWorldbookEntries(rev);
+    const npcCard = wb.find((e) => e.id === `detail:${bailu2.entity_id}`)!.content;
+    const regCard = wb.find((e) => e.id === `detail:${harbor.entity_id}`)!.content;
+    const facCard = wb.find((e) => e.id === `detail:${union.entity_id}`)!.content;
+    expect(npcCard).toContain('档案：女｜29岁｜生日:1988-10-15');
+    expect(npcCard).toContain('外貌：齐肩黑发');
+    expect(npcCard).toContain('性格：表面懒散圆滑');
+    expect(npcCard).toContain('来历：三年前辞去公职');
+    expect(regCard).toContain('风貌：潮湿石板路');
+    expect(regCard).toContain('渊源：十年前新港建成后');
+    expect(facCard).toContain('风格标识：袖口缝有铜锚徽章');
+
+    // 7e. 天气跨日自动失效（当天保留、跨日未重提自动清空防连下七天暴雨）+ 3天内生日提醒 + 新地区邻接连线
+    expect(computeBirthdayReminder('1988-10-15', '2018-10-15')).toBe('今日生日');
+    expect(computeBirthdayReminder('1988-10-15', '2018-10-13')).toBe('2天后生日');
+    expect(computeBirthdayReminder('1988-10-15', '2018-10-10')).toBe('');
+    expect(computeBirthdayReminder('1995-01-02', '2018-12-31')).toBe('2天后生日');
+
+    const rRain = applyStage1Output(
+      r2.snapshot,
+      Stage1OutputSchema.parse({
+        story_time: '2018-10-13 20:00',
+        weather: '倾盆暴雨',
+        player_location: '旧港区 / 蓝鲸酒吧',
+        new_entities: [
+          {
+            name: '西城老街',
+            kind: 'region',
+            identity_anchor: '旧城商街',
+            adjacent_names: ['旧港区'],
+          },
+        ],
+      }),
+      {
+        chatId: 'c_prof',
+        revId: 'r3',
+        floor: 3,
+        storyTime: '2018-10-13 20:00',
+        storyDay: 40,
+        storyOrder: 3,
+        stanceEnabled: true,
+        physiologyEnabled: false,
+      },
+    );
+    expect(rRain.snapshot.weather).toBe('倾盆暴雨');
+    const oldHarbor = rRain.snapshot.entities.find((e) => e.name === '旧港区')!;
+    const oldStreet = rRain.snapshot.entities.find((e) => e.name === '西城老街')!;
+    expect(oldStreet.adjacent_region_ids).toContain(oldHarbor.entity_id);
+    expect(oldHarbor.adjacent_region_ids).toContain(oldStreet.entity_id);
+
+    // 同一天（storyDay=40）未重提天气 → 保留「倾盆暴雨」；且绿灯触发白露「2天后生日」提醒
+    const rSameDay = applyStage1Output(
+      rRain.snapshot,
+      Stage1OutputSchema.parse({
+        story_time: '2018-10-13 22:00',
+        player_location: '旧港区 / 蓝鲸酒吧',
+      }),
+      {
+        chatId: 'c_prof',
+        revId: 'r4',
+        floor: 4,
+        storyTime: '2018-10-13 22:00',
+        storyDay: 40,
+        storyOrder: 4,
+        stanceEnabled: true,
+        physiologyEnabled: false,
+      },
+    );
+    expect(rSameDay.snapshot.weather).toBe('倾盆暴雨');
+    const wbSameDay = projectWorldbookEntries({
+      ...rev,
+      rev_id: 'r4',
+      story_time: '2018-10-13 22:00',
+      story_day: 40,
+      snapshot: rSameDay.snapshot,
+    });
+    expect(wbSameDay.find((e) => e.id === 'overview')!.content).toContain('天时：倾盆暴雨');
+    expect(wbSameDay.find((e) => e.id === `detail:${bailu2.entity_id}`)!.content).toContain('2天后生日');
+
+    // 跨天（storyDay=41）未重提天气 → 自动清空，绝不连下七天暴雨
+    const rNextDay = applyStage1Output(
+      rSameDay.snapshot,
+      Stage1OutputSchema.parse({
+        story_time: '2018-10-14 09:00',
+        player_location: '旧港区 / 蓝鲸酒吧',
+      }),
+      {
+        chatId: 'c_prof',
+        revId: 'r5',
+        floor: 5,
+        storyTime: '2018-10-14 09:00',
+        storyDay: 41,
+        storyOrder: 5,
+        stanceEnabled: true,
+        physiologyEnabled: false,
+      },
+    );
+    expect(rNextDay.snapshot.weather).toBeUndefined();
+    const wbNextDay = projectWorldbookEntries({
+      ...rev,
+      rev_id: 'r5',
+      story_time: '2018-10-14 09:00',
+      story_day: 41,
+      snapshot: rNextDay.snapshot,
+    });
+    expect(wbNextDay.find((e) => e.id === 'overview')!.content).not.toContain('天时：');
   });
 });

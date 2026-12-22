@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
+import { computeBirthdayReminder, computeDisplayAge } from '@/storage/schema';
 import type {
   AttachmentStyle,
   EntityGender,
@@ -382,6 +383,18 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
               <span v-if="!immersive && selected.attachment_style" class="ew-pill">
                 {{ ATTACHMENT_STYLE_LABEL[selected.attachment_style] }}
               </span>
+              <span v-if="selected.gender" class="ew-pill">
+                {{ GENDER_LABEL[selected.gender] }}
+              </span>
+              <span v-if="computeDisplayAge(selected.birth_date, revision?.story_time, selected.age)" class="ew-pill">
+                {{ computeDisplayAge(selected.birth_date, revision?.story_time, selected.age) }}
+              </span>
+              <span
+                v-if="computeBirthdayReminder(selected.birth_date, revision?.story_time)"
+                class="ew-pill is-accent"
+              >
+                {{ computeBirthdayReminder(selected.birth_date, revision?.story_time) }}
+              </span>
               <span v-if="physioDisplay(selected)" class="ew-pill">{{ physioDisplay(selected) }}</span>
             </div>
           </div>
@@ -429,6 +442,18 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           <template v-if="selected.core_boundary">
             <dt>核心底线</dt>
             <dd>{{ selected.core_boundary }}</dd>
+          </template>
+          <template v-if="selected.appearance">
+            <dt>外貌特征</dt>
+            <dd>{{ selected.appearance }}</dd>
+          </template>
+          <template v-if="selected.personality">
+            <dt>核心性格</dt>
+            <dd>{{ selected.personality }}</dd>
+          </template>
+          <template v-if="selected.background">
+            <dt>公开来历</dt>
+            <dd>{{ selected.background }}</dd>
           </template>
           <template v-if="selected.speech_habit">
             <dt>言行习惯</dt>

@@ -99,11 +99,12 @@ export function buildStage1Messages(input: {
       '{',
       '  "story_time": "字符串（若正文未推进时间则沿用上一轮）",',
       '  "time_span_hours": 0,',
+      '  "weather": "仅正文明确提及天气/天时变化时填10字内短语如阴雨微凉/暴雨，未提务必省略",',
       '  "player_location": "大地区 / 具体细处（用 / 分隔，勿用 ·）",',
       '  "presence_map": [{"name":"","mode":"on_scene|mentioned|remote","interaction_kind":"private|business|romantic_signal|conflict(仅on_scene/remote填：纯公事/点单/汇报填business，普通私聊填private，明确追求/私约/暧昧试探/危机相救填romantic_signal，正面冲突填conflict)"}],',
-      '  "new_entities": [{"name":"","kind":"npc|faction|region","gender":"female|male|other(仅npc填)","attachment_style":"secure|anxious|avoidant|disorganized(仅重要npc选填)","core_boundary":"1句绝对底线(选填)","parent_name":"子地区/子组织所属上级名(选填)","region_name":"常驻地区名(选填)","identity_anchor":"","speech_habit":"","current_goal":"","inner_burden":"","resources":"","location_detail":"","name_provisional":false}],',
+      '  "new_entities": [{"name":"","kind":"npc|faction|region","gender":"female|male|other(仅npc填)","age":"年龄或大致年纪如18岁/三十出头(仅npc，正文提及才填)","birth_date":"YYYY-MM-DD或MM-DD(仅正文明确提生日才填；代码会自动按年龄推导)","appearance":"固定外貌/地区风貌/组织标识风格(正文提及才填)","personality":"核心性格与处事风格(仅npc，正文提及才填)","background":"公开身世来历或地区组织渊源1~2句(正文提及才填)","attachment_style":"secure|anxious|avoidant|disorganized(仅重要npc选填)","core_boundary":"1句绝对底线(选填)","parent_name":"子地区/子组织所属上级名(选填)","region_name":"常驻地区名(选填)","identity_anchor":"","speech_habit":"","current_goal":"","inner_burden":"","resources":"","location_detail":"","situation":"地区局势潜规则(仅region选填)","controller":"地区主事方(仅region选填)","adjacent_names":["邻近地区名(仅region选填)"],"leader_name":"组织负责人(仅faction选填)","faction_goal":"组织诉求(仅faction选填)","doctrine":"组织底线(仅faction选填)","leverage":"组织筹码(仅faction选填)","territory":"组织范围(仅faction选填)","external_relations":"外部关系(region/faction选填)","visibility":"public|secret(region/faction选填)","name_provisional":false}],',
       '  "entity_renames": [{"from_name":"旧暂代名","to_name":"正式真名"}],',
-      '  "on_scene_updates": [{"name":"","doing":"","mood_state":"","next_intent":"","location_detail":"","attire_items":"","injury_stamina":"仅明显伤势或体力异常变化时填，否则省略","afterglow_note":"","current_goal":"仅长期目标新变时填，否则省略","inner_burden":"仅新心结暴露时填，否则省略","anomaly_trace":"仅明显异常时填，否则省略","resources":"仅重大筹码变化时填，否则省略"}],',
+      '  "on_scene_updates": [{"name":"","doing":"","mood_state":"","next_intent":"","location_detail":"","attire_items":"","injury_stamina":"仅明显伤势或体力异常变化时填，否则省略","afterglow_note":"","current_goal":"仅长期目标新变时填，否则省略","inner_burden":"仅新心结暴露时填，否则省略","anomaly_trace":"仅明显异常时填，否则省略","resources":"仅重大筹码变化时填，否则省略","gender":"仅首次明确性别时补填","age":"仅正文新透露年龄时补填","birth_date":"仅正文新透露真实生日时补填","appearance":"仅正文新补充固定外貌/风貌时填","personality":"仅正文新显露核心性格时填","background":"仅正文新透露过往来历/渊源时填","speech_habit":"仅首次明确口癖时补填","situation":"地区局势新变时填","controller":"地区主事方新变时填","leader_name":"组织负责人新揭晓时填","faction_goal":"组织诉求新变时填","doctrine":"组织底线新揭晓时填"}],',
       '  "chronicle_entry": {"location":"","summary":"一句话纪要概要（供时间线目录）","detail":"完整客观事件经过","key_dialogue":"最值得记住的一两句原话台词（选填）","focal_names":[],"entity_names":[],"concepts":[],"open_hooks":[],"salience":"normal"},',
       '  "new_promises": [{"owner_name":"","title":"","content":"","source_quote":"","due_label":"明天/周五/第5天（选填）"}],',
       '  "resolved_promise_ids": [{"thread_id":"T1","status":"completed|cancelled","result":""}],',
@@ -411,7 +412,7 @@ export function buildStage2Turn0Messages(input: {
     .join('\n\n');
 
   const dynamicTurn0 = [
-    `【当前权威时刻】${input.storyTime || '未知'}（剧情日:${input.storyDay ?? '未知'}｜剧情序:${input.storyOrder}｜本轮流逝时长:${spanLabel}）`,
+    `【当前权威时刻】${input.storyTime || '未知'}（剧情日:${input.storyDay ?? '未知'}｜剧情序:${input.storyOrder}｜本轮流逝时长:${spanLabel}${input.snapshot.weather ? `｜天时:${input.snapshot.weather}` : ''}）`,
     pluginPrompt,
     paceBlock,
     crisisBlock,

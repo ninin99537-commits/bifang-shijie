@@ -140,6 +140,14 @@ export const EntityRecordSchema = z.object({
   aliases: z.array(z.string()).default([]),
   avatar_ref: z.string().optional(),
   identity_anchor: z.string().default(''),
+  /** 固定外貌/风貌特征（NPC=发色瞳色体型显著特征；地区=建筑气候标志地标；组织=徽记制服风格） */
+  appearance: z.string().optional(),
+  /** 人物核心性格与处事风格（独立于 identity_anchor 防越聊越 OOC） */
+  personality: z.string().optional(),
+  /** 公开来历与背景渊源（1~2 句，三类实体共用） */
+  background: z.string().optional(),
+  /** 年龄或大致年纪（无公历纪年或模糊年纪如“三十出头”时兜底；有确切数字年纪与公历日时自动推导 birth_date） */
+  age: z.string().optional(),
   speech_habit: z.string().optional(),
   birth_date: z.string().optional(),
   locked_fields: z.array(z.string()).default([]),
@@ -340,6 +348,9 @@ export const WorldSnapshotSchema = z.object({
   last_faction_turn_day: z.number().nullable().default(null),
   /** 上次重大世界变动/推进的剧情日（供 Stage 2 【节奏事实】使用） */
   last_major_change_day: z.number().nullable().optional(),
+  /** 当前天气/天时（带 weather_day 锚点，跨日未重提自动失效防连下七天暴雨） */
+  weather: z.string().optional(),
+  weather_day: z.number().nullable().optional(),
 });
 
 export const RevisionSchema = z.object({
@@ -1051,6 +1062,7 @@ export const ChronicleEntryInputSchema = z.object({
 export const Stage1OutputSchema = z.object({
   story_time: llmStr(),
   time_span_hours: llmOptNum(0),
+  weather: llmOptStr(),
   player_location: llmStr(),
   presence_map: llmSafeArray(
     z.object({
@@ -1073,6 +1085,10 @@ export const Stage1OutputSchema = z.object({
       ),
       core_boundary: llmOptStr(),
       identity_anchor: llmStr(),
+      appearance: llmOptStr(),
+      personality: llmOptStr(),
+      background: llmOptStr(),
+      age: llmOptStr(),
       parent_name: llmOptStr(),
       region_name: llmOptStr(),
       speech_habit: llmOptStr(),
@@ -1088,6 +1104,8 @@ export const Stage1OutputSchema = z.object({
       leverage: llmOptStr(),
       leader_name: llmOptStr(),
       territory: llmOptStr(),
+      external_relations: llmOptStr(),
+      adjacent_names: llmStrArr().optional(),
       visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
       aliases: llmStrArr().optional(),
       name_provisional: llmOptBool(),
@@ -1113,6 +1131,28 @@ export const Stage1OutputSchema = z.object({
       attire_items: llmOptStr(),
       injury_stamina: llmOptStr(),
       afterglow_note: llmOptStr(),
+      // 游玩中随剧情逐步揭晓的静态档案增量补全（正文新透露才填）
+      gender: llmOptEnum(['female', 'male', 'other'] as const, GENDER_ALIASES),
+      age: llmOptStr(),
+      birth_date: llmOptStr(),
+      appearance: llmOptStr(),
+      personality: llmOptStr(),
+      background: llmOptStr(),
+      speech_habit: llmOptStr(),
+      core_boundary: llmOptStr(),
+      attachment_style: llmOptEnum(
+        ['secure', 'anxious', 'avoidant', 'disorganized'] as const,
+        ATTACHMENT_ALIASES,
+      ),
+      situation: llmOptStr(),
+      controller: llmOptStr(),
+      faction_goal: llmOptStr(),
+      doctrine: llmOptStr(),
+      leverage: llmOptStr(),
+      leader_name: llmOptStr(),
+      territory: llmOptStr(),
+      external_relations: llmOptStr(),
+      adjacent_names: llmStrArr().optional(),
     }),
   ),
   /** 本轮正面剧情纪要（无实质进展可留空/省略） */
@@ -1375,6 +1415,8 @@ export const BootstrapBatchOutputSchema = z.object({
       aliases: llmStrArr().optional(),
       parent_name: llmOptStr(),
       identity_anchor: llmStr(),
+      appearance: llmOptStr(),
+      background: llmOptStr(),
       situation: llmOptStr(),
       controller: llmOptStr(),
       external_relations: llmOptStr(),
@@ -1390,6 +1432,8 @@ export const BootstrapBatchOutputSchema = z.object({
       parent_name: llmOptStr(),
       region_name: llmOptStr(),
       identity_anchor: llmStr(),
+      appearance: llmOptStr(),
+      background: llmOptStr(),
       faction_goal: llmOptStr(),
       doing: llmOptStr(),
       mood_state: llmOptStr(),
@@ -1413,6 +1457,10 @@ export const BootstrapBatchOutputSchema = z.object({
       ),
       core_boundary: llmOptStr(),
       identity_anchor: llmStr(),
+      appearance: llmOptStr(),
+      personality: llmOptStr(),
+      background: llmOptStr(),
+      age: llmOptStr(),
       speech_habit: llmOptStr(),
       birth_date: llmOptStr(),
       current_goal: llmOptStr(),
@@ -1567,4 +1615,144 @@ export function hashText(text: string): string {
 export function makeId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 8);
   return `${prefix}_${Date.now().toString(36)}_${rand}`;
+}
+
+const MONTH_DAYS_NON_LEAP = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
+
+function parseGregorianYmd(text?: string): { year: number; month: number; day: number } | null {
+  const s = String(text ?? '').trim();
+  if (!s) return null;
+  const m = s.match(/(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})/);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (year < 100 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return { year, month, day };
+}
+
+function parseMonthDayOnly(text?: string): { month: number; day: number } | null {
+  const s = String(text ?? '').trim();
+  if (!s || /\d{4}/.test(s)) return null;
+  const m = s.match(/(?:^|\D)(\d{1,2})\s*[-/月.]\s*(\d{1,2})(?:\s*日|号|$|\D)/);
+  if (!m) return null;
+  const month = Number(m[1]);
+  const day = Number(m[2]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return { month, day };
+}
+
+function parseExactNumericAge(ageText?: string): number | null {
+  const s = String(ageText ?? '').trim();
+  if (!s) return null;
+  const m = s.match(/^(?:约|大约|年约|现年|age\s*)?(\d{1,3})\s*(?:周岁|岁|years?\s*old|yo|y\/o)?$/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n >= 0 && n <= 150 ? n : null;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+/**
+ * 按年龄与当前公历时刻确定性推导出生日期（YYYY-MM-DD）：
+ * - 已有完整 YYYY-MM-DD 生日直接规范化保留；
+ * - 已有 MM-DD 生日且有确切数字年龄 → 结合 storyTime 自动补全准确出生年份；
+ * - 无生日但有确切数字年龄与公历 storyTime → 用 seedKey 确定性均匀散列到全年 365 天（避免模型扎堆同一天生日）；
+ * - 模糊年纪（如“三十出头”）或无公历纪年世界 → 保持原样不编造假年份。
+ */
+export function deriveBirthDateFromAge(
+  ageText: string | undefined,
+  existingBirthDate: string | undefined,
+  storyTime: string | undefined,
+  seedKey: string,
+): string | undefined {
+  const cleanBirth = String(existingBirthDate ?? '').trim();
+  const fullBirth = parseGregorianYmd(cleanBirth);
+  if (fullBirth) {
+    return `${String(fullBirth.year).padStart(4, '0')}-${pad2(fullBirth.month)}-${pad2(fullBirth.day)}`;
+  }
+
+  const story = parseGregorianYmd(storyTime);
+  const ageNum = parseExactNumericAge(ageText);
+  const mdOnly = parseMonthDayOnly(cleanBirth);
+
+  if (mdOnly) {
+    if (story && ageNum !== null) {
+      const passed =
+        mdOnly.month < story.month || (mdOnly.month === story.month && mdOnly.day <= story.day);
+      const birthYear = story.year - ageNum - (passed ? 0 : 1);
+      if (birthYear >= 100) {
+        return `${String(birthYear).padStart(4, '0')}-${pad2(mdOnly.month)}-${pad2(mdOnly.day)}`;
+      }
+    }
+    return `${pad2(mdOnly.month)}-${pad2(mdOnly.day)}`;
+  }
+
+  if (story && ageNum !== null) {
+    const hashNum = parseInt(hashText(seedKey), 16);
+    let dayOfYear = Math.abs(hashNum) % 365;
+    let month = 1;
+    for (let i = 0; i < MONTH_DAYS_NON_LEAP.length; i++) {
+      if (dayOfYear < MONTH_DAYS_NON_LEAP[i]) {
+        month = i + 1;
+        break;
+      }
+      dayOfYear -= MONTH_DAYS_NON_LEAP[i];
+    }
+    const day = dayOfYear + 1;
+    const passed = month < story.month || (month === story.month && day <= story.day);
+    const birthYear = story.year - ageNum - (passed ? 0 : 1);
+    if (birthYear >= 100) {
+      return `${String(birthYear).padStart(4, '0')}-${pad2(month)}-${pad2(day)}`;
+    }
+  }
+
+  return cleanBirth || undefined;
+}
+
+/** 根据出生日期与当前剧情时刻动态计算精确年龄（跨生日自动长一岁；无公历时回退 age 文本） */
+export function computeDisplayAge(
+  birthDate: string | undefined,
+  storyTime: string | undefined,
+  fallbackAge?: string,
+): string {
+  const b = parseGregorianYmd(birthDate);
+  const s = parseGregorianYmd(storyTime);
+  if (b && s) {
+    let yrs = s.year - b.year;
+    if (s.month < b.month || (s.month === b.month && s.day < b.day)) yrs--;
+    if (yrs >= 0 && yrs <= 200) return `${yrs}岁`;
+  }
+  return String(fallbackAge ?? '').trim();
+}
+
+/** 计算距下次公历生日的临近提醒（0天=今日生日，1~3天=X天后生日，其余返回空串；兼容跨年与闰日） */
+export function computeBirthdayReminder(
+  birthDate: string | undefined,
+  storyTime: string | undefined,
+): string {
+  const s = parseGregorianYmd(storyTime);
+  if (!s) return '';
+  const bFull = parseGregorianYmd(birthDate);
+  const bMd = bFull ? { month: bFull.month, day: bFull.day } : parseMonthDayOnly(birthDate);
+  if (!bMd) return '';
+  const safeDay = (yr: number, mo: number, dy: number): number => {
+    if (mo === 2 && dy === 29) {
+      const leap = (yr % 4 === 0 && yr % 100 !== 0) || yr % 400 === 0;
+      return leap ? 29 : 28;
+    }
+    return dy;
+  };
+  const utcMs = (yr: number, mo: number, dy: number) => Date.UTC(yr, mo - 1, dy);
+  const todayMs = utcMs(s.year, s.month, s.day);
+  let targetMs = utcMs(s.year, bMd.month, safeDay(s.year, bMd.month, bMd.day));
+  if (targetMs < todayMs) {
+    targetMs = utcMs(s.year + 1, bMd.month, safeDay(s.year + 1, bMd.month, bMd.day));
+  }
+  const diffDays = Math.round((targetMs - todayMs) / 86_400_000);
+  if (diffDays === 0) return '今日生日';
+  if (diffDays > 0 && diffDays <= 3) return `${diffDays}天后生日`;
+  return '';
 }

@@ -1,7 +1,10 @@
 import {
+  computeBirthdayReminder,
+  computeDisplayAge,
   hashText,
   type AttachmentStyle,
   type CommSpeed,
+  type EntityGender,
   type EntityRecord,
   type MemoryRecord,
   type RelationEdge,
@@ -23,6 +26,26 @@ export const WORLDBOOK_PREFIX = '【彼方世界】';
 export const CHRONICLE_INDEX_LIMIT = 250;
 export const LOCAL_AMBIENT_RUMOR_LIMIT = 3;
 export const UPCOMING_PUBLIC_THREAD_LIMIT = 3;
+
+const GENDER_ZH: Record<EntityGender, string> = {
+  female: '女',
+  male: '男',
+  other: '其他',
+};
+
+function formatNpcProfileLine(npc: EntityRecord, storyTime: string): string {
+  const ageText = computeDisplayAge(npc.birth_date, storyTime, npc.age);
+  const birthdayTip = computeBirthdayReminder(npc.birth_date, storyTime);
+  const birthPart = npc.birth_date
+    ? `生日:${npc.birth_date}${birthdayTip ? `（${birthdayTip}）` : ''}`
+    : '';
+  const parts = [
+    npc.gender ? GENDER_ZH[npc.gender] : '',
+    ageText,
+    birthPart,
+  ].filter(Boolean);
+  return parts.length > 0 ? `档案：${parts.join('｜')}` : '';
+}
 
 const ATTACHMENT_LABEL: Record<AttachmentStyle, string> = {
   secure: '安全型',
@@ -432,7 +455,18 @@ export function projectWorldbookEntries(
       '以下为当前世界动态与人物近况。所在地局势、本地异象与公开事态构成真实环境制约，叙事须尊重这些现实阻力并自然渗入环境或旁人口风；角色只能通过合理渠道得知，不可凭空全知。',
     );
   }
-  if (rev.story_time) overviewLines.push(`时刻：${rev.story_time}`);
+  const activeWeather =
+    snap.weather &&
+    !(rev.story_day !== null && snap.weather_day != null && rev.story_day > snap.weather_day)
+      ? snap.weather
+      : '';
+  if (rev.story_time || activeWeather) {
+    const timeParts = [
+      rev.story_time ? `时刻：${rev.story_time}` : '',
+      activeWeather ? `天时：${activeWeather}` : '',
+    ].filter(Boolean);
+    overviewLines.push(timeParts.join('｜'));
+  }
   if (playerRegionChain.length > 0) {
     overviewLines.push(`所在：${playerRegionChain.map((r) => r.name).join(' / ')}`);
     if (playerRegion) {
@@ -642,6 +676,10 @@ export function projectWorldbookEntries(
     );
     const lines = [
       `【${npc.name}】${npc.identity_anchor || ''}`,
+      formatNpcProfileLine(npc, rev.story_time),
+      npc.appearance ? `外貌：${npc.appearance}` : '',
+      npc.personality ? `性格：${npc.personality}` : '',
+      npc.background ? `来历：${npc.background}` : '',
       npc.speech_habit ? `言行：${npc.speech_habit}` : '',
       `位置：${npc.state.location_detail || '未知'}`,
       `在做：${npc.state.doing || '未记录'}`,
@@ -714,6 +752,8 @@ export function projectWorldbookEntries(
     const leader = cleanLeaderName(fac.leader_name);
     const lines = [
       `【组织·${fac.name}】${fac.identity_anchor || ''}`,
+      fac.appearance ? `风格标识：${fac.appearance}` : '',
+      fac.background ? `渊源：${fac.background}` : '',
       fac.parent_id && isEntityPublicVisible(fac.parent_id) ? `隶属：${nameOf(fac.parent_id)}` : '',
       leader ? `负责人：${leader}` : '',
       fac.faction_goal ? `诉求：${fac.faction_goal}` : '',
@@ -747,6 +787,8 @@ export function projectWorldbookEntries(
         : '';
     const lines = [
       `【地区·${reg.name}】${reg.identity_anchor || ''}`,
+      reg.appearance ? `风貌：${reg.appearance}` : '',
+      reg.background ? `渊源：${reg.background}` : '',
       reg.parent_id && isEntityPublicVisible(reg.parent_id) ? `所属：${nameOf(reg.parent_id)}` : '',
       regCtrl ? `主事方：${regCtrl}` : '',
       reg.situation ? `当前局势：${reg.situation}` : '',
@@ -778,6 +820,10 @@ export function projectWorldbookEntries(
     const lines = [
       `【人物初档·${npc.name}】（尚未正式照面，以下为已知公开身份与人际，具体当下动作由正文自然展开）`,
       npc.identity_anchor ? `身份：${npc.identity_anchor}` : '',
+      formatNpcProfileLine(npc, rev.story_time),
+      npc.appearance ? `外貌：${npc.appearance}` : '',
+      npc.personality ? `性格：${npc.personality}` : '',
+      npc.background ? `来历：${npc.background}` : '',
       npc.speech_habit ? `言行：${npc.speech_habit}` : '',
       npc.state.current_goal ? `目标：${npc.state.current_goal}` : '',
       npc.state.inner_burden ? `心事：${npc.state.inner_burden}` : '',

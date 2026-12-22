@@ -338,9 +338,23 @@ function clockDots(progress: number | undefined, steps: number): string {
                 </div>
                 <p v-if="row.entity.identity_anchor">{{ row.entity.identity_anchor }}</p>
                 <dl
-                  v-if="row.entity.situation || row.entity.external_relations || adjacentLabels(row.entity)"
+                  v-if="
+                    row.entity.appearance ||
+                    row.entity.background ||
+                    row.entity.situation ||
+                    row.entity.external_relations ||
+                    adjacentLabels(row.entity)
+                  "
                   class="ew-kv"
                 >
+                  <template v-if="row.entity.appearance">
+                    <dt>风貌</dt>
+                    <dd>{{ row.entity.appearance }}</dd>
+                  </template>
+                  <template v-if="row.entity.background">
+                    <dt>渊源</dt>
+                    <dd>{{ row.entity.background }}</dd>
+                  </template>
                   <template v-if="row.entity.situation">
                     <dt>局势</dt>
                     <dd>{{ row.entity.situation }}</dd>
@@ -407,6 +421,8 @@ function clockDots(progress: number | undefined, steps: number): string {
                 <p v-if="row.entity.identity_anchor">{{ row.entity.identity_anchor }}</p>
                 <dl
                   v-if="
+                    row.entity.appearance ||
+                    row.entity.background ||
                     row.entity.faction_goal ||
                     row.entity.state.doing ||
                     row.entity.territory ||
@@ -415,6 +431,14 @@ function clockDots(progress: number | undefined, steps: number): string {
                   "
                   class="ew-kv"
                 >
+                  <template v-if="row.entity.appearance">
+                    <dt>风格标识</dt>
+                    <dd>{{ row.entity.appearance }}</dd>
+                  </template>
+                  <template v-if="row.entity.background">
+                    <dt>渊源</dt>
+                    <dd>{{ row.entity.background }}</dd>
+                  </template>
                   <template v-if="row.entity.faction_goal">
                     <dt>诉求</dt>
                     <dd>{{ row.entity.faction_goal }}</dd>

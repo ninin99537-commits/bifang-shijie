@@ -1,6 +1,7 @@
 import {
   BootstrapBatchOutputSchema,
   createEmptySnapshot,
+  deriveBirthDateFromAge,
   makeId,
   type BootstrapBatchOutput,
   type BootstrapLoreCandidate,
@@ -280,9 +281,9 @@ function buildBootstrapMessages(input: {
       '  "world_baseline_fragment": "本批提炼的固定世界观要点（无新要点可空字符串）",',
       '  "initial_story_time": "初始时刻字符串（如 2018-09-03 07:30，未提可省略）",',
       '  "player_location": "大地区 / 具体细处（用 / 分隔，未提可省略）",',
-      '  "regions": [{"name":"","aliases":[],"parent_name":"所属上级地区名（顶层大区留空）","identity_anchor":"概况","situation":"当地人看得见的处境与潜规则","controller":"主事方","external_relations":"外部关系","adjacent_names":[],"location_detail":"具体方位与内部重要细处（含教室/暗道等）","visibility":"public"}],',
-      '  "factions": [{"name":"","aliases":[],"parent_name":"所属上级组织或所属机构/地区名（独立组织留空）","region_name":"主要驻地地区名","identity_anchor":"组织定位","faction_goal":"核心诉求/目标","doing":"当前动向","mood_state":"现状(活跃/蛰伏/扩张等)","doctrine":"底线/潜规则","leverage":"实力/筹码","territory":"覆盖范围","leader_name":"具名负责人","external_relations":"对外关系","location_detail":"","visibility":"public|secret"}],',
-      '  "npcs": [{"name":"","aliases":[],"gender":"female|male|other","attachment_style":"secure|anxious|avoidant|disorganized(选填)","core_boundary":"1句绝对底线(选填)","identity_anchor":"独立身份、日常作息与一句性格惯性","speech_habit":"腔调口癖","birth_date":"YYYY-MM-DD或MM-DD(选填)","current_goal":"这段时间在推进的目标","inner_burden":"心里的刺/纠结/执念(公开可感知)","secret_scheme":"私下盘算/秘密/隐藏能力(仅幕后可见)","resources":"外人可见的资源/筹码","attire_items":"典型穿着或随身物","region_name":"常驻地区名","location_detail":"常去具体位置","appeared_in_opening":false}],',
+      '  "regions": [{"name":"","aliases":[],"parent_name":"所属上级地区名（顶层大区留空）","identity_anchor":"概况","appearance":"环境风貌与标志建筑/氛围(选填)","background":"地区历史渊源(选填)","situation":"当地人看得见的处境与潜规则","controller":"主事方","external_relations":"外部关系","adjacent_names":[],"location_detail":"具体方位与内部重要细处（含教室/暗道等）","visibility":"public"}],',
+      '  "factions": [{"name":"","aliases":[],"parent_name":"所属上级组织或所属机构/地区名（独立组织留空）","region_name":"主要驻地地区名","identity_anchor":"组织定位","appearance":"徽记/制服/外在风格(选填)","background":"成立渊源与背景(选填)","faction_goal":"核心诉求/目标","doing":"当前动向","mood_state":"现状(活跃/蛰伏/扩张等)","doctrine":"底线/潜规则","leverage":"实力/筹码","territory":"覆盖范围","leader_name":"具名负责人","external_relations":"对外关系","location_detail":"","visibility":"public|secret"}],',
+      '  "npcs": [{"name":"","aliases":[],"gender":"female|male|other","age":"年龄或大致年纪如18岁/三十出头(选填)","birth_date":"YYYY-MM-DD或MM-DD(仅设定明确写时填，未提则省略，代码会按年龄自动推算)","attachment_style":"secure|anxious|avoidant|disorganized(选填)","core_boundary":"1句绝对底线(选填)","identity_anchor":"独立身份与日常作息","appearance":"固定外貌特征如发色瞳色体型印记(选填)","personality":"核心性格与处事风格(选填)","background":"公开身世来历1~2句(选填)","speech_habit":"腔调口癖","current_goal":"这段时间在推进的目标","inner_burden":"心里的刺/纠结/执念(公开可感知)","secret_scheme":"私下盘算/秘密/隐藏能力(仅幕后可见)","resources":"外人可见的资源/筹码","attire_items":"典型穿着或随身物","region_name":"常驻地区名","location_detail":"常去具体位置","appeared_in_opening":false}],',
       '  "initial_relations": [{"from_name":"人物或组织名","to_name":"人物或组织名","relation_type":"隶属/首领/闺蜜/死对头/利用等","summary":"一句话交代关系","bidirectional":false}],',
       '  "initial_threads": [{"kind":"world_plot|schedule|personal_plot","owner_name":"归属人物或组织名(公共可空)","title":"","content":"","visibility":"public|secret","catalyst":"引信/触发条件","due_label":"如9月下旬/每周三晚","external_sign":"保密暗线留下的纯表象反常征兆(选填)","clock_steps":6,"clock_progress":1}],',
       '  "initial_metrics": [{"name":"","kind":"pressure|growth","value":45,"trend":"rising|stable|falling","visibility":"public|secret","rationale":""}],',
@@ -451,6 +452,8 @@ export function mergeBootstrapOutputs(
         if ((!hit.identity_anchor || hit.identity_anchor === hit.name) && r.identity_anchor) {
           hit.identity_anchor = r.identity_anchor;
         }
+        if (!hit.appearance && r.appearance) hit.appearance = r.appearance;
+        if (!hit.background && r.background) hit.background = r.background;
         if (!hit.situation && r.situation) hit.situation = r.situation;
         if (!hit.controller && r.controller) hit.controller = r.controller;
         if (!hit.external_relations && r.external_relations) hit.external_relations = r.external_relations;
@@ -471,6 +474,8 @@ export function mergeBootstrapOutputs(
         name,
         aliases: mergeAliases([], r.aliases, name),
         identity_anchor: r.identity_anchor || name,
+        ...(r.appearance ? { appearance: r.appearance } : {}),
+        ...(r.background ? { background: r.background } : {}),
         ...(r.situation ? { situation: r.situation } : {}),
         ...(r.controller ? { controller: r.controller } : {}),
         ...(r.external_relations ? { external_relations: r.external_relations } : {}),
@@ -503,6 +508,8 @@ export function mergeBootstrapOutputs(
         if ((!hit.identity_anchor || hit.identity_anchor === hit.name) && f.identity_anchor) {
           hit.identity_anchor = f.identity_anchor;
         }
+        if (!hit.appearance && f.appearance) hit.appearance = f.appearance;
+        if (!hit.background && f.background) hit.background = f.background;
         if (!hit.doctrine && f.doctrine) hit.doctrine = f.doctrine;
         if (!hit.leverage && f.leverage) hit.leverage = f.leverage;
         if (!hit.faction_goal && f.faction_goal) hit.faction_goal = f.faction_goal;
@@ -528,6 +535,8 @@ export function mergeBootstrapOutputs(
         name,
         aliases: mergeAliases([], f.aliases, name),
         identity_anchor: f.identity_anchor,
+        ...(f.appearance ? { appearance: f.appearance } : {}),
+        ...(f.background ? { background: f.background } : {}),
         doctrine: f.doctrine,
         leverage: f.leverage,
         ...(f.faction_goal ? { faction_goal: f.faction_goal } : {}),
@@ -564,7 +573,17 @@ export function mergeBootstrapOutputs(
           hit.identity_anchor = n.identity_anchor;
         }
         if (!hit.speech_habit && n.speech_habit) hit.speech_habit = n.speech_habit;
-        if (!hit.birth_date && n.birth_date) hit.birth_date = n.birth_date;
+        if (!hit.appearance && n.appearance) hit.appearance = n.appearance;
+        if (!hit.personality && n.personality) hit.personality = n.personality;
+        if (!hit.background && n.background) hit.background = n.background;
+        if (!hit.age && n.age) hit.age = n.age;
+        const derivedHitBirth = deriveBirthDateFromAge(
+          n.age ?? hit.age,
+          n.birth_date ?? hit.birth_date,
+          storyTime,
+          `boot:${hit.name}`,
+        );
+        if (derivedHitBirth) hit.birth_date = derivedHitBirth;
         if ((!hit.gender || hit.gender === 'other') && n.gender) hit.gender = n.gender;
         if (!hit.attachment_style && n.attachment_style) hit.attachment_style = n.attachment_style;
         if (!hit.core_boundary && n.core_boundary) hit.core_boundary = n.core_boundary;
@@ -583,17 +602,22 @@ export function mergeBootstrapOutputs(
         continue;
       }
       const id = makeId('npc');
+      const derivedBirth = deriveBirthDateFromAge(n.age, n.birth_date, storyTime, `boot:${name}`);
       snap.entities.push({
         entity_id: id,
         kind: 'npc',
         name,
         aliases: mergeAliases([], n.aliases, name),
         identity_anchor: n.identity_anchor,
+        ...(n.appearance ? { appearance: n.appearance } : {}),
+        ...(n.personality ? { personality: n.personality } : {}),
+        ...(n.background ? { background: n.background } : {}),
+        ...(n.age ? { age: n.age } : {}),
         speech_habit: n.speech_habit,
         ...(n.gender ? { gender: n.gender } : {}),
         ...(n.attachment_style ? { attachment_style: n.attachment_style } : {}),
         ...(n.core_boundary ? { core_boundary: n.core_boundary } : {}),
-        ...(n.birth_date ? { birth_date: n.birth_date } : {}),
+        ...(derivedBirth ? { birth_date: derivedBirth } : {}),
         locked_fields: [],
         status: n.appeared_in_opening ? 'active' : 'unintroduced',
         last_mentioned_floor: 0,
