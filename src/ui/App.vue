@@ -267,6 +267,7 @@ async function runUpdate(manual = true): Promise<void> {
       swipeId: latestAi.swipeId,
       latestReply: latestAi.text,
       userInput: prevUser?.text ?? '',
+      playerName: ctx.playerName,
       recentContext: recentContext || undefined,
       bootstrapSource,
       signal: abortCtrl.signal,

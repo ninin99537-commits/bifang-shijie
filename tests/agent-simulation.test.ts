@@ -332,7 +332,11 @@ describe('Agent 级四大世界仿真机制与宏观刻度收口', () => {
               function: {
                 name: 'commit_world_delta',
                 arguments: JSON.stringify({
-                  narrative_note: '罗德里格斯在旧泳池截获铁盒帮一批烟弹',
+                  narrative_note: '1. 罗德里格斯在旧泳池截获铁盒帮一批烟弹\\n2. 铁盒帮被迫收缩',
+                  entity_updates: [{ name: '铁盒帮', visibility: 'secret' }],
+                  social_relation_ops: [
+                    { from_name: '罗德里格斯', to_name: 'Lim', relation_type: '留意', summary: '记住了这个新生' },
+                  ],
                 }),
               },
             },
@@ -346,11 +350,17 @@ describe('Agent 级四大世界仿真机制与宏观刻度收口', () => {
       chatId: 'c_e2e_agent',
       floor: 2,
       swipeId: 0,
+      playerName: 'Lim',
       latestReply: '上午课间，校园里风平浪静。',
     });
     expect(stage2Turn0Text).toContain('【时空碰撞雷达');
     expect(stage2Turn0Text).toContain('旧泳池更衣室');
     expect(res.trace.stage2_turns[0].calls[0].name).toBe('resolve_conflict');
     expect(res.trace.stage2_turns[0].calls[0].summary).toContain('发起方得手');
+    expect(res.revision.snapshot.entities.find((e) => e.name === '铁盒帮')?.visibility).not.toBe('secret');
+    expect(res.revision.snapshot.relations.some((r) => r.to_id === 'PLAYER' && r.relation_type === '留意')).toBe(
+      true,
+    );
+    expect(res.scene?.narrative_markdown).toBe('1. 罗德里格斯在旧泳池截获铁盒帮一批烟弹\n2. 铁盒帮被迫收缩');
   });
 });

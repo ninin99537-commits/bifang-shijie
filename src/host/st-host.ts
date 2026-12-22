@@ -21,6 +21,7 @@ let lastCharPrimaryBook: string | null = null;
 export interface HostChatContext {
   chatId: string;
   title: string;
+  playerName?: string;
   messages: Array<{
     floor: number;
     isUser: boolean;
@@ -56,6 +57,7 @@ export interface HostEvents {
 interface SillyTavernGlobal {
   getContext?: () => {
     chatId?: string;
+    name1?: string;
     name2?: string;
     characterId?: string | number;
     characters?: Record<
@@ -193,6 +195,7 @@ export function readCurrentChatContext(): HostChatContext | null {
   return {
     chatId: ctx.chatId,
     title: ctx.name2 || ctx.chatId,
+    playerName: typeof ctx.name1 === 'string' && ctx.name1.trim() ? ctx.name1.trim() : undefined,
     messages: ctx.chat.map((m, idx) => ({
       floor: idx,
       isUser: Boolean(m.is_user),

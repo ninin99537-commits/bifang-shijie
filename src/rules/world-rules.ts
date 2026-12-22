@@ -678,6 +678,7 @@ export function applyKnowledgePropagations(
     /** 传入旧快照关系边并置 true 时启用幕后跨地传信依据闸 */
     priorRelations?: readonly RelationEdge[];
     enforceRemoteRelationGate?: boolean;
+    playerName?: string;
   },
 ): { mutatedOrAdded: MemoryRecord[]; notes: string[] } {
   const mutatedById = new Map<string, MemoryRecord>();
@@ -692,7 +693,13 @@ export function applyKnowledgePropagations(
   const resolveActor = (ref: string): { id: string; label: string } | null => {
     const clean = ref.trim();
     if (!clean) return null;
-    if (clean === 'PLAYER' || clean === '主角' || clean === '玩家' || clean === '你') {
+    if (
+      clean === 'PLAYER' ||
+      clean === '主角' ||
+      clean === '玩家' ||
+      clean === '你' ||
+      (ctx.playerName?.trim() && clean.toLowerCase() === ctx.playerName.trim().toLowerCase())
+    ) {
       return { id: 'PLAYER', label: '主角' };
     }
     const e = findEntity(entities, clean);
@@ -982,6 +989,7 @@ export interface ApplyContext {
   storyOrder: number;
   stanceEnabled: boolean;
   physiologyEnabled?: boolean;
+  playerName?: string;
   existingMemories?: readonly MemoryRecord[];
   rng?: () => number;
 }
@@ -1412,6 +1420,7 @@ export function applyStage1Output(
     floor: ctx.floor,
     storyTime: ctx.storyTime,
     storyDay: ctx.storyDay,
+    playerName: ctx.playerName,
   };
   if (ctx.stanceEnabled && out.stance_events.length > 0) {
     notes.push(...applyStanceEvents(snap.relations, snap.entities, out.stance_events, relCtx));
@@ -1558,12 +1567,17 @@ export function applyWorldDelta(
       setTop('territory', u.territory);
       setTop('leader_name', u.leader_name);
       setTop('external_relations', u.external_relations);
-      setTop('visibility', u.visibility);
+      // 公开组织/地区只允许 secret -> public 曝光，严禁把已知公开社团误降格成 secret 导致从蓝灯消失
+      if (u.visibility === 'public' && e.visibility === 'secret') {
+        setTop('visibility', 'public');
+      }
     } else if (e.kind === 'region') {
       setTop('situation', u.situation);
       setTop('controller', u.controller);
       setTop('external_relations', u.external_relations);
-      setTop('visibility', u.visibility);
+      if (u.visibility === 'public' && e.visibility === 'secret') {
+        setTop('visibility', 'public');
+      }
     }
 
     if (coreChanged) {
@@ -1899,6 +1913,7 @@ export function applyWorldDelta(
         floor: ctx.floor,
         storyTime: ctx.storyTime,
         storyDay: ctx.storyDay,
+        playerName: ctx.playerName,
       }),
     );
   }

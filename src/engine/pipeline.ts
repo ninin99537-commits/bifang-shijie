@@ -57,6 +57,8 @@ export interface RunRoundRequest {
   swipeId: number;
   latestReply: string;
   userInput?: string;
+  /** 当前玩家角色名（如 Lim），用于关系网与知情传播将其识别为 PLAYER */
+  playerName?: string;
   /** 最近 2~3 楼简短前情（仅供 Stage 1 消解代词指代） */
   recentContext?: string;
   worldLore?: string;
@@ -666,6 +668,7 @@ export class WorldEngine {
         storyOrder,
         stanceEnabled: chat.switches.stance,
         physiologyEnabled: chat.switches.physiology,
+        playerName: req.playerName,
         existingMemories: existingVisibleMemories,
         rng: this.rng,
       };
@@ -1096,9 +1099,13 @@ export class WorldEngine {
               committedDelta.rumor_ops.length > 0 ||
               committedDelta.place_traces.length > 0 ||
               applied2.memories.length > 0;
+            const cleanNote = committedDelta.narrative_note
+              .replace(/\\r\\n/g, '\n')
+              .replace(/\\n/g, '\n')
+              .trim();
             if (
-              (committedDelta.narrative_note.trim() || committedDelta.focal_highlights.length) &&
-              (hasSubstantiveDelta || !committedDelta.narrative_note.includes('无实质变动'))
+              (cleanNote || committedDelta.focal_highlights.length) &&
+              (hasSubstantiveDelta || !cleanNote.includes('无实质变动'))
             ) {
               scene = {
                 scene_id: makeId('scn'),
@@ -1108,13 +1115,13 @@ export class WorldEngine {
                 title: `第 ${req.floor} 楼 · ${clampedTime.storyTime || '幕后纪要'}`,
                 summary:
                   committedDelta.focal_highlights[0] ??
-                  committedDelta.narrative_note.split(/\r?\n/)[0] ??
+                  cleanNote.split(/\r?\n/)[0] ??
                   '幕后状态变动',
                 focal_highlights: committedDelta.focal_highlights.slice(0, 3),
                 participant_ids: offscreenIds.slice(0, 8),
                 location_region_id: s1Applied.playerRegionId,
                 visibility: 'public',
-                narrative_markdown: committedDelta.narrative_note.trim(),
+                narrative_markdown: cleanNote,
                 created_at: Date.now(),
               };
               await this.repo.saveScene(scene);

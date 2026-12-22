@@ -535,7 +535,11 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
                 external_relations: { type: 'string', description: '地区或组织的对外关系' },
                 situation: { type: 'string', description: '地区当前局势/社会氛围' },
                 controller: { type: 'string', description: '地区主事方' },
-                visibility: { type: 'string', enum: ['public', 'secret'] },
+                visibility: {
+                  type: 'string',
+                  enum: ['public', 'secret'],
+                  description: '仅当原保密组织/地区曝光转公开时填 public；严禁把已公开的社团/地区改为 secret（保密计划写进 secret_scheme 或 thread_ops）',
+                },
                 proactive_reach: {
                   type: 'object',
                   properties: {

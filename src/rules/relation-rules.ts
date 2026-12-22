@@ -104,6 +104,7 @@ export interface RelationSettlementContext {
   floor: number;
   storyTime: string;
   storyDay: number | null;
+  playerName?: string;
 }
 
 export function applyStanceEvents(
@@ -447,10 +448,22 @@ export function applyRomanceEvents(
   return notes;
 }
 
-function resolveParticipantId(entities: EntityRecord[], ref: string): string | null {
+function resolveParticipantId(
+  entities: EntityRecord[],
+  ref: string,
+  playerName?: string,
+): string | null {
   const clean = ref.trim();
   if (!clean) return null;
-  if (clean === 'PLAYER' || clean === '主角' || clean === '玩家' || clean === '你') return 'PLAYER';
+  if (
+    clean === 'PLAYER' ||
+    clean === '主角' ||
+    clean === '玩家' ||
+    clean === '你' ||
+    (playerName?.trim() && clean.toLowerCase() === playerName.trim().toLowerCase())
+  ) {
+    return 'PLAYER';
+  }
   const hit = entities.find(
     (e) =>
       e.status !== 'archived' &&
@@ -484,8 +497,8 @@ export function applySocialRelationOps(
   }
 
   for (const op of ops) {
-    const fromId = resolveParticipantId(entities, op.from_name);
-    const toId = resolveParticipantId(entities, op.to_name);
+    const fromId = resolveParticipantId(entities, op.from_name, ctx.playerName);
+    const toId = resolveParticipantId(entities, op.to_name, ctx.playerName);
     if (!fromId || !toId || fromId === toId) {
       notes.push(`关系拦截:${op.from_name}→${op.to_name}`);
       continue;
