@@ -284,7 +284,7 @@ function buildBootstrapMessages(input: {
       '  "factions": [{"name":"","aliases":[],"parent_name":"所属上级组织或所属机构/地区名（独立组织留空）","region_name":"主要驻地地区名","identity_anchor":"组织定位","faction_goal":"核心诉求/目标","doing":"当前动向","mood_state":"现状(活跃/蛰伏/扩张等)","doctrine":"底线/潜规则","leverage":"实力/筹码","territory":"覆盖范围","leader_name":"具名负责人","external_relations":"对外关系","location_detail":"","visibility":"public|secret"}],',
       '  "npcs": [{"name":"","aliases":[],"gender":"female|male|other","attachment_style":"secure|anxious|avoidant|disorganized(选填)","core_boundary":"1句绝对底线(选填)","identity_anchor":"独立身份、日常作息与一句性格惯性","speech_habit":"腔调口癖","birth_date":"YYYY-MM-DD或MM-DD(选填)","current_goal":"这段时间在推进的目标","inner_burden":"心里的刺/纠结/执念(公开可感知)","secret_scheme":"私下盘算/秘密/隐藏能力(仅幕后可见)","resources":"外人可见的资源/筹码","attire_items":"典型穿着或随身物","region_name":"常驻地区名","location_detail":"常去具体位置","appeared_in_opening":false}],',
       '  "initial_relations": [{"from_name":"人物或组织名","to_name":"人物或组织名","relation_type":"隶属/首领/闺蜜/死对头/利用等","summary":"一句话交代关系","bidirectional":false}],',
-      '  "initial_threads": [{"kind":"world_plot|schedule|personal_plot","owner_name":"归属人物或组织名(公共可空)","title":"","content":"","visibility":"public|secret","catalyst":"引信/触发条件","due_label":"如9月下旬/每周三晚","clock_steps":6,"clock_progress":1}],',
+      '  "initial_threads": [{"kind":"world_plot|schedule|personal_plot","owner_name":"归属人物或组织名(公共可空)","title":"","content":"","visibility":"public|secret","catalyst":"引信/触发条件","due_label":"如9月下旬/每周三晚","external_sign":"保密暗线留下的纯表象反常征兆(选填)","clock_steps":6,"clock_progress":1}],',
       '  "initial_metrics": [{"name":"","kind":"pressure|growth","value":45,"trend":"rising|stable|falling","visibility":"public|secret","rationale":""}],',
       '  "initial_rumors": [{"core_fact":"","mutated_text":"","channels":[],"visibility":"public"}]',
       '}',
@@ -307,9 +307,15 @@ function buildBootstrapMessages(input: {
     dynamicBlocks.push(`【本批原生世界书条目（完整未截断）】\n${loreText}`);
   }
 
+  const staticPrefix = fixedBlocks.join('\n\n');
+  const dynamicSuffix = dynamicBlocks.join('\n\n');
   return [
     { role: 'system', content: system },
-    { role: 'user', content: [...fixedBlocks, ...dynamicBlocks].join('\n\n') },
+    {
+      role: 'user',
+      content: dynamicSuffix ? `${staticPrefix}\n\n${dynamicSuffix}` : staticPrefix,
+      cache_prefix_len: staticPrefix.length,
+    },
   ];
 }
 
@@ -559,7 +565,7 @@ export function mergeBootstrapOutputs(
         }
         if (!hit.speech_habit && n.speech_habit) hit.speech_habit = n.speech_habit;
         if (!hit.birth_date && n.birth_date) hit.birth_date = n.birth_date;
-        if (!hit.gender && n.gender) hit.gender = n.gender;
+        if ((!hit.gender || hit.gender === 'other') && n.gender) hit.gender = n.gender;
         if (!hit.attachment_style && n.attachment_style) hit.attachment_style = n.attachment_style;
         if (!hit.core_boundary && n.core_boundary) hit.core_boundary = n.core_boundary;
         if (!hit.state.location_detail && n.location_detail) {
@@ -685,20 +691,24 @@ export function mergeBootstrapOutputs(
         spread_scope: 'regional',
       });
     }
+    const resolveRelEndpoint = (refName: string): string | null => {
+      if (isPlayerSelfName(refName, options?.playerName)) return 'PLAYER';
+      return findEntityLoose(snap.entities, refName)?.entity_id ?? null;
+    };
     for (const rel of b.initial_relations ?? []) {
-      const fromEnt = findEntityLoose(snap.entities, rel.from_name);
-      const toEnt = findEntityLoose(snap.entities, rel.to_name);
-      if (!fromEnt || !toEnt || fromEnt.entity_id === toEnt.entity_id) continue;
-      const upsertEdge = (fromId: string, toId: string) => {
-        const exists = snap.relations.find((r) => r.from_id === fromId && r.to_id === toId);
+      const fromId = resolveRelEndpoint(rel.from_name);
+      const toId = resolveRelEndpoint(rel.to_name);
+      if (!fromId || !toId || fromId === toId) continue;
+      const upsertEdge = (fId: string, tId: string) => {
+        const exists = snap.relations.find((r) => r.from_id === fId && r.to_id === tId);
         if (exists) {
           if (!exists.relation_type && rel.relation_type) exists.relation_type = rel.relation_type;
           if (!exists.summary && rel.summary) exists.summary = rel.summary;
           return;
         }
         snap.relations.push({
-          from_id: fromId,
-          to_id: toId,
+          from_id: fId,
+          to_id: tId,
           relation_type: rel.relation_type || undefined,
           summary: rel.summary,
           tags: [],
@@ -706,8 +716,8 @@ export function mergeBootstrapOutputs(
           history_points: [],
         });
       };
-      upsertEdge(fromEnt.entity_id, toEnt.entity_id);
-      if (rel.bidirectional) upsertEdge(toEnt.entity_id, fromEnt.entity_id);
+      upsertEdge(fromId, toId);
+      if (rel.bidirectional) upsertEdge(toId, fromId);
     }
 
     for (const th of b.initial_threads ?? []) {

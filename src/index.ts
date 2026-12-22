@@ -2,7 +2,7 @@ import { createApp } from 'vue';
 import './ui/styles.css';
 import App from './ui/App.vue';
 import { IndexedDbWorldRepository } from './storage/indexeddb';
-import { WorldEngine } from './engine/pipeline';
+import { WorldEngine, mergedStripTags, stripReplyTags } from './engine/pipeline';
 import { createOpenAiCaller } from './engine/llm-client';
 import { createWorldReadAPI } from './director-bridge/api';
 import { projectWorldbookEntries } from './projection/worldbook';
@@ -40,17 +40,20 @@ function bootstrap(): void {
         const target = loadGlobalSettings().worldbook_target;
         const ctx = readCurrentChatContext();
         if (!ctx || ctx.chatId !== chatId) return;
-        const recentText = ctx.messages
+        const chat = await repo.getChat(chatId);
+        const stripTags = mergedStripTags(chat?.switches.strip_tags);
+        const rawRecent = ctx.messages
           .slice(-4)
-          .map((m) => m.text)
+          .map((m) => stripReplyTags(m.text, stripTags))
+          .filter(Boolean)
           .join('\n');
+        const recentText = rawRecent.length > 4000 ? rawRecent.slice(-4000) : rawRecent;
         if (!rev) {
           if (seq === commitSeq && currentChatId() === chatId) {
             await applyWorldInjection([], target, recentText);
           }
           return;
         }
-        const chat = await repo.getChat(chatId);
         const { chronicleIndex, recalledMemories } = await engine
           .prepareMainAiContext(chatId, recentText)
           .catch(() => ({ chronicleIndex: [], recalledMemories: [] }));

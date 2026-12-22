@@ -1,4 +1,5 @@
 import { MAX_RUN_TRACES_PER_CHAT, type GcResult, type WorldRepository } from './repository';
+import { ChatSwitchesSchema } from './schema';
 import type {
   ChatBackup,
   ChatMeta,
@@ -106,7 +107,11 @@ export class IndexedDbWorldRepository implements WorldRepository {
     const db = await this.open();
     const tx = db.transaction('chats', 'readonly');
     const res = (await reqToPromise(tx.objectStore('chats').get(chatId))) as ChatMeta | undefined;
-    return res ?? null;
+    if (!res) return null;
+    return {
+      ...res,
+      switches: { ...ChatSwitchesSchema.parse({}), ...(res.switches ?? {}) },
+    };
   }
 
   async saveChat(meta: ChatMeta): Promise<void> {
@@ -176,7 +181,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
     )) as MemoryRecord[];
     return all
       .filter((m) => {
-        if (filter?.revIds && !(filter.includePinned && m.pinned) && !filter.revIds.has(m.created_rev_id)) {
+        if (filter?.revIds && m.created_rev_id && !filter.revIds.has(m.created_rev_id)) {
           return false;
         }
         if (filter?.maxRevealOrder !== undefined && m.reveal_order > filter.maxRevealOrder) {
@@ -288,31 +293,34 @@ export class IndexedDbWorldRepository implements WorldRepository {
 
     const memStore = tx.objectStore('memories');
     const mems = (await reqToPromise(memStore.index('chat_id').getAll(chatId))) as MemoryRecord[];
-    const deadMemIds = new Set<string>();
+    const liveMemIds = new Set<string>();
     for (const m of mems) {
-      if (!keepRevIds.has(m.created_rev_id) && !m.pinned) {
+      if (m.created_rev_id && !keepRevIds.has(m.created_rev_id)) {
         memStore.delete(m.memory_id);
-        deadMemIds.add(m.memory_id);
         deletedMemories++;
+      } else {
+        liveMemIds.add(m.memory_id);
+        if (m.invalidated_rev_id && !keepRevIds.has(m.invalidated_rev_id)) {
+          m.invalidated_rev_id = null;
+          memStore.put(structuredClone(m));
+        }
       }
     }
 
-    if (deadMemIds.size > 0) {
-      const vecStore = tx.objectStore('memory_vectors');
-      const req = vecStore.openCursor();
-      await new Promise<void>((resolve, reject) => {
-        req.onsuccess = () => {
-          const cursor = req.result;
-          if (!cursor) return resolve();
-          const v = cursor.value as MemoryVector;
-          if (v.chat_id === chatId && deadMemIds.has(v.memory_id)) {
-            cursor.delete();
-          }
-          cursor.continue();
-        };
-        req.onerror = () => reject(req.error ?? new Error('GC cursor failed'));
-      });
-    }
+    const vecStore = tx.objectStore('memory_vectors');
+    const req = vecStore.openCursor();
+    await new Promise<void>((resolve, reject) => {
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return resolve();
+        const v = cursor.value as MemoryVector;
+        if (v.chat_id === chatId && !liveMemIds.has(v.memory_id)) {
+          cursor.delete();
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error ?? new Error('GC cursor failed'));
+    });
 
     const sceneStore = tx.objectStore('scenes');
     const range = IDBKeyRange.bound([chatId, 0], [chatId, Number.MAX_SAFE_INTEGER]);

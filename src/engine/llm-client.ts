@@ -16,6 +16,8 @@ export interface LlmMessage {
   reasoning_content?: string;
   tool_calls?: LlmToolCall[];
   tool_call_id?: string;
+  /** 可选：标记 content 前 N 字符为跨轮静态前缀（供 Claude 精确放置 ephemeral 缓存断点，发往 API 前自动剥离） */
+  cache_prefix_len?: number;
 }
 
 export interface LlmToolDef {
@@ -125,17 +127,59 @@ export function extractTokenUsage(rawUsage: unknown): TokenUsage {
   };
 }
 
-/** 为 Claude 会话静态前缀（system 与首条 user）附加 ephemeral 缓存断点，其它模型保持纯字符串 */
+/** 为 Claude 静态前缀及多跳 tool 尾精确附加 ephemeral 缓存断点，其它模型保持纯字符串并剥离内部元数据 */
 export function formatMessagesForModel(
   model: string,
   messages: LlmMessage[],
 ): Array<Record<string, unknown>> {
   const needsBreakpoints = /claude/i.test(model) && messages.length >= 2;
-  if (!needsBreakpoints) {
-    return messages as unknown as Array<Record<string, unknown>>;
+  let lastUserIdx = -1;
+  if (needsBreakpoints && messages.length > 2) {
+    for (let i = messages.length - 1; i >= 2; i--) {
+      if (messages[i].role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
   }
-  return messages.map((msg, idx) => {
-    if (idx <= 1 && (msg.role === 'system' || msg.role === 'user') && typeof msg.content === 'string') {
+  return messages.map((rawMsg, idx) => {
+    const { cache_prefix_len: prefixLen, ...msg } = rawMsg;
+    if (!needsBreakpoints || typeof msg.content !== 'string') {
+      return msg as unknown as Record<string, unknown>;
+    }
+    if (idx === 0 && msg.role === 'system') {
+      return {
+        ...msg,
+        content: [{ type: 'text', text: msg.content, cache_control: { type: 'ephemeral' } }],
+      };
+    }
+    if (idx === 1 && msg.role === 'user') {
+      if (typeof prefixLen === 'number' && prefixLen > 0 && prefixLen < msg.content.length) {
+        const staticPart = msg.content.slice(0, prefixLen);
+        const dynamicPart = msg.content.slice(prefixLen);
+        return {
+          ...msg,
+          content: [
+            { type: 'text', text: staticPart, cache_control: { type: 'ephemeral' } },
+            { type: 'text', text: dynamicPart },
+          ],
+        };
+      }
+      if (typeof prefixLen === 'number' && prefixLen >= msg.content.length) {
+        return {
+          ...msg,
+          content: [{ type: 'text', text: msg.content, cache_control: { type: 'ephemeral' } }],
+        };
+      }
+      if (prefixLen === undefined) {
+        return {
+          ...msg,
+          content: [{ type: 'text', text: msg.content, cache_control: { type: 'ephemeral' } }],
+        };
+      }
+      return msg as unknown as Record<string, unknown>;
+    }
+    if (idx === lastUserIdx && msg.content.length > 0) {
       return {
         ...msg,
         content: [{ type: 'text', text: msg.content, cache_control: { type: 'ephemeral' } }],

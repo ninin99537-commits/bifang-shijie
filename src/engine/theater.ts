@@ -96,12 +96,11 @@ export async function runIsolatedBackstageScene(
   for (let r = 0; r < rounds; r++) {
     for (const actor of cast) {
       const otherNames = cast.filter((x) => x.entity_id !== actor.entity_id).map((x) => x.name);
-      // 物理隔离：只取该角色自己拥有（或公开公共传闻）且未被推翻的记忆
+      // 物理隔离：只取该角色自己拥有（或公开公共传闻）的当前分支可见记忆（调用方已按祖先链过滤失效项）
       const ownMems = req.allMemories.filter(
         (m) =>
-          !m.invalidated_rev_id &&
-          (m.owner_ids.includes(actor.entity_id) ||
-            (m.owner_ids.length === 0 && m.source_type === 'rumor' && m.visibility !== 'secret')),
+          m.owner_ids.includes(actor.entity_id) ||
+          (m.owner_ids.length === 0 && m.source_type === 'rumor' && m.visibility !== 'secret'),
       );
       const msgs = buildIsolatedParticipantMessages(
         actor,

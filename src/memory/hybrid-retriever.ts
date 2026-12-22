@@ -438,6 +438,38 @@ async function rerankWithDecisions(
   return results.sort((a, b) => b.score - a.score);
 }
 
+const VIRTUAL_MEM_RE = /^(?:vrum|vthr|vtrc):/;
+const VIRTUAL_VEC_CACHE_MAX = 300;
+const virtualVectorCache = new Map<string, MemoryVector>();
+
+function isVirtualMemoryId(memoryId: string): boolean {
+  return VIRTUAL_MEM_RE.test(memoryId);
+}
+
+function getVirtualVector(
+  chatId: string,
+  model: string,
+  memoryId: string,
+  contentHash: string,
+): MemoryVector | undefined {
+  const key = `${chatId}::${model}::${memoryId}`;
+  const hit = virtualVectorCache.get(key);
+  if (!hit || hit.content_hash !== contentHash) return undefined;
+  virtualVectorCache.delete(key);
+  virtualVectorCache.set(key, hit);
+  return hit;
+}
+
+function setVirtualVector(chatId: string, model: string, memoryId: string, vec: MemoryVector): void {
+  const key = `${chatId}::${model}::${memoryId}`;
+  if (virtualVectorCache.has(key)) virtualVectorCache.delete(key);
+  virtualVectorCache.set(key, vec);
+  if (virtualVectorCache.size > VIRTUAL_VEC_CACHE_MAX) {
+    const oldest = virtualVectorCache.keys().next().value;
+    if (oldest !== undefined) virtualVectorCache.delete(oldest);
+  }
+}
+
 // ── 统一三路满配 + 逐级优雅降级入口 ──────────────────────────
 export interface HybridSearchOptions {
   chatId: string;
@@ -500,6 +532,12 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
       const qVec = new Float32Array(qVecRaw);
       const existing = await opts.repo.getVectorsByModel(opts.chatId, embCfg.model.trim());
       const vecByMemId = new Map(existing.map((v) => [v.memory_id, v]));
+      const modelKey = embCfg.model.trim();
+      for (const m of visibleMems) {
+        if (!isVirtualMemoryId(m.memory_id)) continue;
+        const cached = getVirtualVector(opts.chatId, modelKey, m.memory_id, m.content_hash);
+        if (cached) vecByMemId.set(m.memory_id, cached);
+      }
       const dirty = visibleMems.filter((m) => {
         const prev = vecByMemId.get(m.memory_id);
         return !prev || prev.content_hash !== m.content_hash || prev.dimension !== qVec.length;
@@ -508,17 +546,28 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
         const chunk = dirty.slice(offset, offset + EMBED_BATCH_SIZE);
         const texts = chunk.map((m) => `${m.summary} ${m.full_text ?? ''}`.trim());
         const encoded = await fetchEmbeddings(embCfg, texts, fetchFn, opts.signal);
-        const toSave: MemoryVector[] = chunk.map((m, idx) => ({
-          memory_id: m.memory_id,
-          model: embCfg.model.trim(),
-          chat_id: opts.chatId,
-          dimension: encoded[idx].length,
-          content_hash: m.content_hash,
-          vec_f32b64: encodeF32Base64(encoded[idx]),
-          updated_at: Date.now(),
-        }));
-        await opts.repo.upsertVectors(toSave);
-        for (const v of toSave) vecByMemId.set(v.memory_id, v);
+        const toPersist: MemoryVector[] = [];
+        for (let idx = 0; idx < chunk.length; idx++) {
+          const m = chunk[idx];
+          const vecRec: MemoryVector = {
+            memory_id: m.memory_id,
+            model: modelKey,
+            chat_id: opts.chatId,
+            dimension: encoded[idx].length,
+            content_hash: m.content_hash,
+            vec_f32b64: encodeF32Base64(encoded[idx]),
+            updated_at: Date.now(),
+          };
+          vecByMemId.set(m.memory_id, vecRec);
+          if (isVirtualMemoryId(m.memory_id)) {
+            setVirtualVector(opts.chatId, modelKey, m.memory_id, vecRec);
+          } else {
+            toPersist.push(vecRec);
+          }
+        }
+        if (toPersist.length > 0) {
+          await opts.repo.upsertVectors(toPersist);
+        }
       }
 
       l2Hits = visibleMems

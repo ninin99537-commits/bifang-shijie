@@ -167,7 +167,12 @@ async function refresh(): Promise<void> {
     chat.value = meta;
     revisions.value = [...revs].sort((a, b) => b.floor - a.floor || b.created_at - a.created_at);
     revision.value = head;
-    memories.value = mems;
+    // 分支级双时态视图：仅将指向当前祖先链的失效标记视为失效，防回滚/切 swipe 后界面隐藏已复活记忆
+    memories.value = mems.map((m) =>
+      m.invalidated_rev_id && !ancestors.has(m.invalidated_rev_id)
+        ? { ...m, invalidated_rev_id: null }
+        : m,
+    );
     scenes.value = rawScenes.filter((s) => ancestors.has(s.rev_id)).slice(0, 25);
     traces.value = trs;
   } catch (err) {
@@ -597,10 +602,13 @@ async function onTestLlm(cfg: LlmConfig): Promise<void> {
 
 async function onSaveSwitches(switches: ChatMeta['switches']): Promise<void> {
   if (!chat.value) return;
-  const next = { ...chat.value, switches, updated_at: Date.now() };
-  await props.engine.repo.saveChat(next);
-  chat.value = next;
-  await props.engine.syncWorldbookForChat(next.chat_id);
+  const chatId = chat.value.chat_id;
+  // 乐观更新本地开关，底层串行读最新 ChatMeta 仅合并 switches，绝不覆写推演中的 head_rev_id
+  chat.value = { ...chat.value, switches, updated_at: Date.now() };
+  const saved = await props.engine.updateChatSwitches(chatId, switches);
+  if (saved && chat.value?.chat_id === chatId) {
+    chat.value = saved;
+  }
 }
 
 async function onCheckoutRev(revId: string): Promise<void> {
@@ -708,7 +716,7 @@ async function onUpdateEntity(
     >
   >,
 ): Promise<void> {
-  if (!chat.value) return;
+  if (!chat.value || busy.value) return;
   await props.engine.updateEntityPatch(chat.value.chat_id, entityId, patch);
   await refresh();
 }
@@ -745,7 +753,7 @@ async function onSyncPull(): Promise<void> {
 }
 
 async function onSyncPush(force = false): Promise<void> {
-  if (!chat.value) return;
+  if (!chat.value || busy.value) return;
   try {
     const res = await syncChatPush(props.engine.repo, syncTransport, chat.value.chat_id, { force });
     if (res.status === 'conflict') {
@@ -865,6 +873,9 @@ onMounted(() => {
       if (res.invalidated) {
         invalidateInFlight();
         await refresh();
+      } else if (busy.value && floor >= (revision.value?.floor ?? -1)) {
+        invalidateInFlight();
+        if (chat.value?.switches.auto_update) scheduleAutoRun();
       }
     },
     onBeforeGenerate: async () => {
@@ -1059,6 +1070,7 @@ onUnmounted(() => {
           :memories="memories"
           :immersive="immersive"
           :physiology-enabled="Boolean(chat?.switches.physiology)"
+          :busy="busy"
           @update-entity="onUpdateEntity"
         />
         <WorldPage v-else-if="activeTab === 'world'" :revision="revision" :immersive="immersive" />

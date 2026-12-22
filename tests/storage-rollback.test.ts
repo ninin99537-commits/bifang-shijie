@@ -85,14 +85,15 @@ describe('IndexedDB 6 表存储与指针回滚', () => {
       makeMem(chatId, 'm1', 'r1', '主干记忆'),
       makeMem(chatId, 'm3a', 'r3a', '分支A记忆'),
       makeMem(chatId, 'm3b', 'r3b', '分支B记忆'),
-      makeMem(chatId, 'mpin', 'r3a', '玩家铭刻永不淘汰', true),
+      makeMem(chatId, 'mpin_main', 'r1', '主干里程碑铭刻', true),
+      makeMem(chatId, 'mpin_orphan', 'r3a', '分支A里程碑不可跨分支泄漏', true),
     ]);
 
     const revs = await repo.listRevisions(chatId);
-    // 当前 head 是 r3b，祖先链应只含 r1, r2, r3b
+    // 当前 head 是 r3b，祖先链应只含 r1, r2, r3b（即使 includePinned=true 也不得泄漏分支A里程碑）
     const ancB = collectAncestorRevIds(revs, 'r3b');
-    const memsB = await repo.listMemories(chatId, { revIds: ancB });
-    expect(memsB.map((m) => m.memory_id).sort()).toEqual(['m1', 'm3b']);
+    const memsB = await repo.listMemories(chatId, { revIds: ancB, includePinned: true });
+    expect(memsB.map((m) => m.memory_id).sort()).toEqual(['m1', 'm3b', 'mpin_main']);
 
     // 切回旧 Swipe (floor 6, swipe 0) -> 命中 r3a
     const hitA = await repo.findRevisionByFloorSwipe(chatId, 6, 0);
@@ -107,14 +108,14 @@ describe('IndexedDB 6 表存储与指针回滚', () => {
     expect(editRes.invalidated).toBe(true);
     expect(editRes.target?.rev_id).toBe('r1');
 
-    // GC 仅保留 r1, r2：r3a/r3b 被清理，但 pinned 记忆保留
+    // GC 仅保留 r1, r2：r3a/r3b 及其衍生记忆（含废弃分支自动置顶项）一并清理，主干置顶保留
     const gcRes = await repo.gcOrphans(chatId, new Set(['r1', 'r2']));
     expect(gcRes.deletedRevisions).toBe(2);
-    expect(gcRes.deletedMemories).toBe(2);
+    expect(gcRes.deletedMemories).toBe(3);
     const leftRevs = await repo.listRevisions(chatId);
     expect(leftRevs.map((r) => r.rev_id)).toEqual(['r1', 'r2']);
     const leftMems = await repo.listMemories(chatId);
-    expect(leftMems.map((m) => m.memory_id).sort()).toEqual(['m1', 'mpin']);
+    expect(leftMems.map((m) => m.memory_id).sort()).toEqual(['m1', 'mpin_main']);
 
     // export / reset / import 闭环
     const bundle = await repo.exportChatBundle(chatId);

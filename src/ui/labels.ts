@@ -52,6 +52,16 @@ export const ENTITY_STATUS_CLASS: Record<EntityStatus, string> = {
   archived: '',
 };
 
+/** 统一三态恋爱激活判定（供人物页/关系网共用，避免直读旧 romance_enabled 造成口径分裂） */
+export function isEntityRomanceActive(entity: {
+  romance_mode?: RomanceMode;
+  romance_enabled?: boolean;
+}): boolean {
+  const mode = entity.romance_mode ?? (entity.romance_enabled ? 'on' : 'auto');
+  if (mode === 'blocked') return false;
+  return Boolean(entity.romance_enabled || mode === 'on');
+}
+
 /** 一段关系的人话标签：恋爱轴优先，否则立场轴；沉浸见闻下不露数值。人物页与关系网共用。 */
 export function relationLabel(
   rel: RelationEdge | undefined,

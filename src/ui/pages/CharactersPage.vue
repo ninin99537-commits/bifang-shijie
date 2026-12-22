@@ -33,6 +33,7 @@ const props = defineProps<{
   memories: MemoryRecord[];
   immersive: boolean;
   physiologyEnabled: boolean;
+  busy?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -359,18 +360,24 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
                 {{ relationLabel(relFor(selected), isRomanceOn(selected), immersive) }}
               </span>
               <span
-                v-if="relFor(selected)?.emotion_state && relFor(selected)?.emotion_state !== 'normal'"
-                class="ew-pill"
-                :class="
-                  relFor(selected)?.emotion_state === 'ruptured' || relFor(selected)?.emotion_state === 'crisis'
-                    ? 'is-bad'
-                    : 'is-warn'
+                v-if="
+                  relFor(selected)?.emotion_state &&
+                  relFor(selected)?.emotion_state !== 'normal' &&
+                  relFor(selected)?.emotion_state !== 'ruptured'
                 "
+                class="ew-pill"
+                :class="relFor(selected)?.emotion_state === 'crisis' ? 'is-bad' : 'is-warn'"
               >
                 {{ RELATION_EMOTION_LABEL[relFor(selected)!.emotion_state!] }}
-                <template v-if="relFor(selected)?.emotion_turns_left">
+                <template v-if="!immersive && relFor(selected)?.emotion_turns_left">
                   ({{ relFor(selected)!.emotion_turns_left }}轮)
                 </template>
+              </span>
+              <span
+                v-if="!immersive && romanceModeOf(selected) === 'auto' && selected.romance_enabled"
+                class="ew-pill is-accent"
+              >
+                恋爱线·自主激活
               </span>
               <span v-if="!immersive && selected.attachment_style" class="ew-pill">
                 {{ ATTACHMENT_STYLE_LABEL[selected.attachment_style] }}
@@ -512,6 +519,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           <select
             class="ew-select"
             aria-label="性别"
+            :disabled="busy"
             :value="selected.gender || ''"
             @change="
               emit('update-entity', selected.entity_id, {
@@ -525,6 +533,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           <select
             class="ew-select"
             aria-label="恋爱线控制"
+            :disabled="busy"
             :value="romanceModeOf(selected)"
             @change="
               emit('update-entity', selected.entity_id, {
@@ -540,6 +549,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             v-if="isRomanceOn(selected)"
             class="ew-select"
             aria-label="情感倾向"
+            :disabled="busy"
             :value="selected.romance_temperament || '常规'"
             @change="
               emit('update-entity', selected.entity_id, {
@@ -553,6 +563,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             v-if="isRomanceOn(selected)"
             class="ew-select"
             aria-label="依恋模式"
+            :disabled="busy"
             :value="selected.attachment_style || ''"
             @change="
               emit('update-entity', selected.entity_id, {
@@ -568,6 +579,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           <button
             type="button"
             class="ew-btn ew-btn-sm"
+            :disabled="busy"
             :aria-pressed="selected.locked_fields.includes('doing')"
             @click="toggleLock(selected, 'doing')"
           >
@@ -577,6 +589,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             v-if="selected.status !== 'deceased'"
             type="button"
             class="ew-btn ew-btn-sm"
+            :disabled="busy"
             @click="
               emit('update-entity', selected.entity_id, {
                 status: selected.status === 'active' ? 'sleeping_manual' : 'active',
@@ -589,6 +602,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             v-if="selected.status !== 'deceased'"
             type="button"
             class="ew-btn ew-btn-sm ew-btn-danger"
+            :disabled="busy"
             @click="openDeceasedForm(selected)"
           >
             标记已故
@@ -597,6 +611,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             v-else
             type="button"
             class="ew-btn ew-btn-sm"
+            :disabled="busy"
             @click="emit('update-entity', selected.entity_id, { status: 'active' })"
           >
             恢复在世

@@ -22,6 +22,7 @@ import {
   applySocialRelationOps,
   applyStanceEvents,
   detectAutonomousRelationSignals,
+  effectiveRomanceMode,
   isRomanceActive,
   processAutonomousInteractions,
   type AutonomousRelationSignal,
@@ -436,7 +437,8 @@ export function detectBeliefInflections(
         (m) =>
           m.kind === 'reflection' &&
           !isInvalidated(m) &&
-          (m.owner_ids.includes(npc.entity_id) || m.focal_entity_ids.includes(npc.entity_id)),
+          ((m.owner_ids ?? []).includes(npc.entity_id) ||
+            (m.focal_entity_ids ?? []).includes(npc.entity_id)),
       )
       .slice(-4)
       .map((m) => m.summary);
@@ -856,7 +858,7 @@ export function applyKnowledgePropagations(
     // 优先在 from 自己知情的记忆中按相似度定位源记忆
     let best: { mem: MemoryRecord; score: number } | null = null;
     for (const mem of pool) {
-      const text = `${mem.summary} ${mem.full_text ?? ''} ${mem.open_hooks.join(' ')}`;
+      const text = `${mem.summary} ${mem.full_text ?? ''} ${(mem.open_hooks ?? []).join(' ')}`;
       const baseScore = text.includes(hint) ? 1 : bigramOverlap(hint, text);
       if (baseScore < 0.35) continue;
       const fromKnows = from.id === 'PLAYER' || mem.owner_ids.includes(from.id);
@@ -896,8 +898,8 @@ export function applyKnowledgePropagations(
         owner_ids: to.id === 'PLAYER' ? [] : [to.id],
         entity_ids: [...new Set([...currentSource.entity_ids, ...(to.id === 'PLAYER' ? [] : [to.id])])],
         focal_entity_ids: to.id === 'PLAYER' ? currentSource.focal_entity_ids : [to.id],
-        concepts: [...currentSource.concepts, '走样转述'],
-        open_hooks: [...currentSource.open_hooks],
+        concepts: [...(currentSource.concepts ?? []), '走样转述'],
+        open_hooks: [...(currentSource.open_hooks ?? [])],
         location: currentSource.location,
         summary: distortedText,
         propagation_path: [
@@ -967,7 +969,7 @@ export function classifySimulationLod(
       else if (e.sim_tier === 'background') score -= 100;
       if (threadOwners.has(e.entity_id)) score += 30;
       if (e.state.proactive_reach) score += 25;
-      if (e.romance_enabled) score += 15;
+      if (isRomanceActive(e)) score += 15;
       const floorGap = Math.max(0, currentFloor - e.last_mentioned_floor);
       if (floorGap <= 6) score += 20 - floorGap * 2;
       return { entity: e, score };
@@ -1093,20 +1095,61 @@ function migrateMergedEntityRefs(
   }
   if (!dst.speech_habit && src.speech_habit) dst.speech_habit = src.speech_habit;
   if (!dst.birth_date && src.birth_date) dst.birth_date = src.birth_date;
-  if (!dst.gender && src.gender) dst.gender = src.gender;
+  if (!dst.avatar_ref && src.avatar_ref) dst.avatar_ref = src.avatar_ref;
+  if ((!dst.gender || dst.gender === 'other') && src.gender) dst.gender = src.gender;
   if (!dst.attachment_style && src.attachment_style) dst.attachment_style = src.attachment_style;
   if (!dst.core_boundary && src.core_boundary) dst.core_boundary = src.core_boundary;
-  if (!dst.romance_mode && src.romance_mode) dst.romance_mode = src.romance_mode;
-  if (!dst.romance_enabled && src.romance_enabled) dst.romance_enabled = true;
+  // 按三态语义合并恋爱模式（保护既有 on/blocked，严禁给 blocked 污染 romance_enabled=true）
+  const dstMode = effectiveRomanceMode(dst);
+  const srcMode = effectiveRomanceMode(src);
+  if (dstMode === 'blocked' || srcMode === 'blocked') {
+    if (dstMode === 'blocked') {
+      dst.romance_mode = 'blocked';
+      dst.romance_enabled = false;
+    } else if (dstMode === 'auto' && !dst.romance_enabled) {
+      dst.romance_mode = 'blocked';
+      dst.romance_enabled = false;
+    }
+  } else if (dstMode === 'on' || srcMode === 'on') {
+    dst.romance_mode = 'on';
+    dst.romance_enabled = true;
+  } else if (src.romance_enabled) {
+    dst.romance_enabled = true;
+  }
   if (!dst.romance_temperament && src.romance_temperament) {
     dst.romance_temperament = src.romance_temperament;
   }
   if (!dst.physiology && src.physiology) dst.physiology = structuredClone(src.physiology);
+  for (const fk of [
+    'doctrine',
+    'leverage',
+    'faction_goal',
+    'territory',
+    'leader_name',
+    'external_relations',
+    'controller',
+    'situation',
+  ] as const) {
+    if (!dst[fk] && src[fk]) dst[fk] = src[fk];
+  }
+  if (!dst.ruler_faction_id && src.ruler_faction_id && src.ruler_faction_id !== dstId) {
+    dst.ruler_faction_id = src.ruler_faction_id;
+  }
+  dst.last_mentioned_floor = Math.max(dst.last_mentioned_floor ?? 0, src.last_mentioned_floor ?? 0);
+  if (src.last_mentioned_day != null && (dst.last_mentioned_day == null || src.last_mentioned_day > dst.last_mentioned_day)) {
+    dst.last_mentioned_day = src.last_mentioned_day;
+  }
   if (src.locked_fields.length) {
     dst.locked_fields = [...new Set([...dst.locked_fields, ...src.locked_fields])];
   }
-  if (!dst.state.location_region_id && src.state.location_region_id) {
+  if (!dst.state.location_region_id && src.state.location_region_id && src.state.location_region_id !== dstId) {
     dst.state.location_region_id = src.state.location_region_id;
+  }
+  if (!dst.state.proactive_reach && src.state.proactive_reach) {
+    dst.state.proactive_reach = structuredClone(src.state.proactive_reach);
+  }
+  if (!dst.state.last_voice_snippet && src.state.last_voice_snippet) {
+    dst.state.last_voice_snippet = src.state.last_voice_snippet;
   }
   for (const k of [
     'location_detail',
@@ -1128,8 +1171,11 @@ function migrateMergedEntityRefs(
   }
 
   for (const e of snap.entities) {
-    if (e.parent_id === srcId) e.parent_id = dstId;
-    if (e.state.location_region_id === srcId) e.state.location_region_id = dstId;
+    if (e.parent_id === srcId) e.parent_id = e.entity_id === dstId ? null : dstId;
+    if (e.ruler_faction_id === srcId) e.ruler_faction_id = e.entity_id === dstId ? null : dstId;
+    if (e.state.location_region_id === srcId) {
+      e.state.location_region_id = e.entity_id === dstId ? null : dstId;
+    }
     if (e.adjacent_region_ids?.includes(srcId)) {
       e.adjacent_region_ids = [
         ...new Set(e.adjacent_region_ids.map(swap).filter((id) => id !== e.entity_id)),
@@ -1151,15 +1197,33 @@ function migrateMergedEntityRefs(
     if (r.origin_region_id === srcId) r.origin_region_id = dstId;
     if (r.channels.includes(srcId)) r.channels = [...new Set(r.channels.map(swap))];
   }
-  for (const d of snap.disclosure_edges) {
-    if (d.subject_id === srcId) d.subject_id = dstId;
-    if (d.object_id === srcId) d.object_id = dstId;
-  }
+  const seenDisclosures = new Set<string>();
+  snap.disclosure_edges = snap.disclosure_edges
+    .map((d) => ({
+      ...d,
+      subject_id: swap(d.subject_id),
+      object_id: swap(d.object_id),
+    }))
+    .filter((d) => {
+      if (d.subject_id === d.object_id) return false;
+      const key = `${d.subject_id}|${d.relation}|${d.object_id}`;
+      if (seenDisclosures.has(key)) return false;
+      seenDisclosures.add(key);
+      return true;
+    });
   for (const pt of snap.place_traces) {
     if (pt.source_entity_id === srcId) pt.source_entity_id = dstId;
   }
 
-  // 合并关系边（迁移端点并去重同向边，保留已有印记与历史点）
+  // 合并关系边（迁移端点并去重同向边，无损保留全部自主情感/信任/卡点/情绪状态与历史点）
+  const EMOTION_RANK: Record<NonNullable<RelationEdge['emotion_state']>, number> = {
+    normal: 0,
+    solitude: 1,
+    jealous: 2,
+    cold_war: 3,
+    crisis: 4,
+    ruptured: 5,
+  };
   const dedupedRels: RelationEdge[] = [];
   for (const rel of snap.relations) {
     const fromId = swap(rel.from_id);
@@ -1172,21 +1236,65 @@ function migrateMergedEntityRefs(
       if (existing.stance_value === undefined && rel.stance_value !== undefined) {
         existing.stance_value = rel.stance_value;
         existing.stance_stage = rel.stance_stage;
+        existing.stance_daily_gain = rel.stance_daily_gain;
+        existing.stance_daily_key = rel.stance_daily_key;
+      }
+      if (existing.trust_value === undefined && rel.trust_value !== undefined) {
+        existing.trust_value = rel.trust_value;
+      }
+      if (existing.respect_fear_value === undefined && rel.respect_fear_value !== undefined) {
+        existing.respect_fear_value = rel.respect_fear_value;
       }
       if (existing.affection_value === undefined && rel.affection_value !== undefined) {
         existing.affection_value = rel.affection_value;
         existing.affection_stage = rel.affection_stage;
+        existing.affection_daily_gain = rel.affection_daily_gain;
+        existing.affection_daily_key = rel.affection_daily_key;
       }
       if (existing.desire_value === undefined && rel.desire_value !== undefined) {
         existing.desire_value = rel.desire_value;
         existing.desire_stage = rel.desire_stage;
       }
       if (!existing.formal_title && rel.formal_title) existing.formal_title = rel.formal_title;
-      existing.tags = [...new Set([...existing.tags, ...rel.tags])];
+      if (!existing.former_title && rel.former_title) existing.former_title = rel.former_title;
+      existing.private_interaction_count =
+        (existing.private_interaction_count ?? 0) + (rel.private_interaction_count ?? 0) || undefined;
+      existing.neglect_rounds = Math.max(existing.neglect_rounds ?? 0, rel.neglect_rounds ?? 0) || undefined;
+      const eRank = EMOTION_RANK[existing.emotion_state ?? 'normal'];
+      const rRank = EMOTION_RANK[rel.emotion_state ?? 'normal'];
+      if (rRank > eRank) {
+        existing.emotion_state = rel.emotion_state;
+        existing.emotion_turns_left = rel.emotion_turns_left;
+      }
+      existing.crisis_strikes = Math.max(existing.crisis_strikes ?? 0, rel.crisis_strikes ?? 0) || undefined;
+      if (rel.trust_locked) existing.trust_locked = true;
+      existing.trust_unlock_progress =
+        Math.max(existing.trust_unlock_progress ?? 0, rel.trust_unlock_progress ?? 0) || undefined;
+      if (rel.ever_reached_intimate) existing.ever_reached_intimate = true;
+      const mergedMs = [...new Set([...(existing.unlocked_milestones ?? []), ...(rel.unlocked_milestones ?? [])])];
+      if (mergedMs.length > 0) existing.unlocked_milestones = mergedMs;
+      if (!existing.last_affection_type && rel.last_affection_type) {
+        existing.last_affection_type = rel.last_affection_type;
+        existing.repeat_affection_streak = rel.repeat_affection_streak;
+      }
+      if (
+        rel.last_interaction_day != null &&
+        (existing.last_interaction_day == null || rel.last_interaction_day > existing.last_interaction_day)
+      ) {
+        existing.last_interaction_day = rel.last_interaction_day;
+      }
+      if (
+        rel.last_desire_decay_day != null &&
+        (existing.last_desire_decay_day == null || rel.last_desire_decay_day > existing.last_desire_decay_day)
+      ) {
+        existing.last_desire_decay_day = rel.last_desire_decay_day;
+      }
+      existing.tags = [...new Set([...(existing.tags ?? []), ...(rel.tags ?? [])])];
+      if (!Array.isArray(existing.modifiers)) existing.modifiers = [];
       for (const mod of rel.modifiers ?? []) {
         if (!existing.modifiers.some((x) => x.label === mod.label)) existing.modifiers.push(mod);
       }
-      existing.history_points = [...existing.history_points, ...rel.history_points].slice(-60);
+      existing.history_points = [...(existing.history_points ?? []), ...(rel.history_points ?? [])].slice(-60);
     } else {
       dedupedRels.push({ ...rel, from_id: fromId, to_id: toId });
     }
@@ -1265,7 +1373,7 @@ export function applyStage1Output(
     if (!src || src.status === 'deceased' || src.locked_fields.includes('name')) continue;
     const dupTarget = findEntity(snap.entities, toName);
     if (dupTarget && dupTarget.entity_id !== src.entity_id) {
-      if (dupTarget.status === 'deceased') continue;
+      if (dupTarget.status === 'deceased' || dupTarget.kind !== src.kind) continue;
       if (!dupTarget.aliases.includes(src.name)) dupTarget.aliases.push(src.name);
       for (const a of src.aliases) {
         if (a !== dupTarget.name && !dupTarget.aliases.includes(a)) dupTarget.aliases.push(a);
@@ -1274,6 +1382,7 @@ export function applyStage1Output(
         dupTarget.status = 'active';
       }
       migrateMergedEntityRefs(snap, src, dupTarget);
+      if (playerRegionId === src.entity_id) playerRegionId = dupTarget.entity_id;
       src.status = 'archived';
       notes.push(`实体合并:${fromName}→${toName}`);
     } else {
@@ -1369,7 +1478,11 @@ export function applyStage1Output(
       e.status = 'active';
       notes.push(`登场:${e.name}`);
     }
-    if (p.mode === 'on_scene' && e.state.proactive_reach && !e.locked_fields.includes('proactive_reach')) {
+    if (
+      (p.mode === 'on_scene' || p.mode === 'remote') &&
+      e.state.proactive_reach &&
+      !e.locked_fields.includes('proactive_reach')
+    ) {
       e.state.proactive_reach = null;
     }
   }
@@ -1767,6 +1880,7 @@ export function applyWorldDelta(
 
   // 1. 实体状态更新（防诈尸 / 锁定保护 / 可选白名单 / 实质文本变化判据 / 暗线防意外清空）
   const updatedEntityIds = new Set<string>();
+  const reachTouchedEntityIds = new Set<string>();
   const activeRegions = snap.entities.filter((x) => x.kind === 'region' && x.status !== 'archived');
   for (const u of delta.entity_updates) {
     const e = findEntity(snap.entities, u.entity_id) ?? findEntity(snap.entities, u.name);
@@ -1834,15 +1948,17 @@ export function applyWorldDelta(
 
     if (u.proactive_reach === null) {
       setState('proactive_reach', null);
-    } else if (u.proactive_reach) {
+      reachTouchedEntityIds.add(e.entity_id);
+    } else if (u.proactive_reach && u.proactive_reach.message.trim()) {
       const prev = e.state.proactive_reach;
       const unanswered = prev ? prev.unanswered_rounds + 1 : 0;
       setState('proactive_reach', {
         medium: u.proactive_reach.medium,
-        message: u.proactive_reach.message,
+        message: u.proactive_reach.message.trim(),
         stage: unanswered >= 2 ? 'escalated' : 'delivered',
         unanswered_rounds: unanswered,
       });
+      reachTouchedEntityIds.add(e.entity_id);
     }
 
     const setTop = <K extends keyof EntityRecord>(key: K, val: EntityRecord[K] | undefined) => {
@@ -1887,17 +2003,26 @@ export function applyWorldDelta(
     }
   }
 
-  // 本轮在幕后白名单里却完全没被更新的活跃 NPC 也递增停滞计数（锁定 doing 的不误催）
+  // 本轮在幕后白名单里的活跃 NPC：未更新者递增停滞计数；已有主动来信且未被覆盖/回复者递增未回应轮数
   if (ctx.allowedOffscreenIds) {
     for (const e of snap.entities) {
-      if (
-        e.kind === 'npc' &&
-        e.status === 'active' &&
-        ctx.allowedOffscreenIds.has(e.entity_id) &&
-        !updatedEntityIds.has(e.entity_id) &&
-        !e.locked_fields.includes('doing')
-      ) {
+      if (e.kind !== 'npc' || e.status !== 'active' || !ctx.allowedOffscreenIds.has(e.entity_id)) {
+        continue;
+      }
+      if (!updatedEntityIds.has(e.entity_id) && !e.locked_fields.includes('doing')) {
         e.state.core_stagnant_rounds += 1;
+      }
+      if (
+        e.state.proactive_reach &&
+        !reachTouchedEntityIds.has(e.entity_id) &&
+        !e.locked_fields.includes('proactive_reach')
+      ) {
+        const nextUnanswered = (e.state.proactive_reach.unanswered_rounds ?? 0) + 1;
+        e.state.proactive_reach = {
+          ...e.state.proactive_reach,
+          unanswered_rounds: nextUnanswered,
+          stage: nextUnanswered >= 2 ? 'escalated' : 'delivered',
+        };
       }
     }
   }
@@ -1930,12 +2055,16 @@ export function applyWorldDelta(
         resolvedOwnerId = owner.entity_id;
         ownerRegionId = owner.kind === 'region' ? owner.entity_id : owner.state.location_region_id;
       }
+      const explicitRegionId =
+        op.location_region_id && op.location_region_id !== null
+          ? (findEntity(activeRegions, op.location_region_id)?.entity_id ?? null)
+          : null;
       snap.threads.push({
         thread_id: nextThreadId(snap.threads),
         kind,
         owner_id: resolvedOwnerId,
         counterparty_ids: [],
-        location_region_id: ownerRegionId,
+        location_region_id: explicitRegionId ?? ownerRegionId,
         title: op.title,
         content: op.content,
         frozen: kind === 'promise',
@@ -1982,6 +2111,12 @@ export function applyWorldDelta(
           if (op.risk_level !== undefined) t.risk_level = op.risk_level;
           if (op.visibility === 'public' && t.visibility === 'secret') {
             t.visibility = 'public';
+          }
+          if (op.location_region_id !== undefined) {
+            t.location_region_id =
+              op.location_region_id === null
+                ? null
+                : (findEntity(activeRegions, op.location_region_id)?.entity_id ?? t.location_region_id);
           }
         }
         if (op.external_sign !== undefined) t.external_sign = op.external_sign;
@@ -2105,15 +2240,17 @@ export function applyWorldDelta(
     else snap.metrics.push(updated);
   }
 
-  // 5. 传闻操作（保留发源地区、产生日、传播范围与保密外在征兆，并在结束后刷新生命周期）
+  // 5. 传闻操作（仅允许真实 region 实体作为发源地区，防将保密组织填为 origin_region_id 造成地缘失真与泄名）
+  const regionIdSet = new Set(activeRegions.map((r) => r.entity_id));
   for (const op of delta.rumor_ops) {
     if (op.op === 'add' && op.core_fact) {
       const originEnt = op.origin_region_id
-        ? findEntity(snap.entities, op.origin_region_id)
+        ? findEntity(activeRegions, op.origin_region_id)
         : undefined;
       const channelIds = (op.channels ?? [])
         .map((c) => findEntity(snap.entities, c)?.entity_id ?? c)
         .filter(Boolean);
+      const fallbackRegionId = channelIds.find((c) => regionIdSet.has(c)) ?? null;
       const safeReveal =
         resolveSafeDay(op.earliest_reveal_day, ctx.storyDay) ??
         (ctx.storyDay !== null ? ctx.storyDay + 1 : 0);
@@ -2126,7 +2263,7 @@ export function applyWorldDelta(
         earliest_reveal_day: safeReveal,
         ttl_days: op.ttl_days ?? 7,
         visibility: op.visibility ?? 'public',
-        origin_region_id: originEnt?.entity_id ?? channelIds[0] ?? null,
+        origin_region_id: originEnt?.entity_id ?? fallbackRegionId,
         created_day: ctx.storyDay,
         spread_scope: op.spread_scope ?? 'regional',
         ...(op.external_sign ? { external_sign: op.external_sign } : {}),
@@ -2157,8 +2294,13 @@ export function applyWorldDelta(
         e.object_id === obj.entity_id &&
         e.relation === op.relation,
     );
+    // 缺省或 <=0 的 reveal_order 一律默认 999999（未揭晓），防模型省略字段瞬间剧透马甲真相
+    const safeRevealOrder =
+      op.reveal_order !== undefined && op.reveal_order > 0 ? op.reveal_order : 999999;
     if (exists) {
-      if (!exists.locked && op.reveal_order !== undefined) exists.reveal_order = op.reveal_order;
+      if (!exists.locked && op.reveal_order !== undefined && op.reveal_order > 0) {
+        exists.reveal_order = op.reveal_order;
+      }
       continue;
     }
     const edge: DisclosureEdge = {
@@ -2166,7 +2308,7 @@ export function applyWorldDelta(
       subject_id: subj.entity_id,
       relation: op.relation,
       object_id: obj.entity_id,
-      reveal_order: op.reveal_order ?? ctx.storyOrder,
+      reveal_order: safeRevealOrder,
       locked: false,
     };
     snap.disclosure_edges.push(edge);

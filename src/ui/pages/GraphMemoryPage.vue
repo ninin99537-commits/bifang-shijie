@@ -6,6 +6,7 @@ import {
   ENTITY_STATUS_LABEL,
   MEMORY_KIND_LABEL,
   MEMORY_SOURCE_LABEL,
+  isEntityRomanceActive,
   relationLabel,
 } from '../labels';
 
@@ -360,7 +361,7 @@ watch(centerId, async () => {
 const focusedPlayerRel = computed(() => (focused.value ? relToPlayer(focused.value) : undefined));
 const focusedLabel = computed(() =>
   focused.value
-    ? relationLabel(focusedPlayerRel.value, Boolean(focused.value.romance_enabled), props.immersive)
+    ? relationLabel(focusedPlayerRel.value, isEntityRomanceActive(focused.value), props.immersive)
     : '',
 );
 

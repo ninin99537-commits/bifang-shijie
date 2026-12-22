@@ -91,7 +91,7 @@ export function buildStage1Messages(input: {
           .filter(Boolean)
           .join('\n')
       : '';
-  const user = [
+  const staticUser = [
     input.worldLore ? `【常驻世界观基线】\n${input.worldLore}` : '',
     playerProfile,
     [
@@ -103,7 +103,7 @@ export function buildStage1Messages(input: {
       '  "presence_map": [{"name":"","mode":"on_scene|mentioned|remote","interaction_kind":"private|business|romantic_signal|conflict(仅on_scene/remote填：纯公事/点单/汇报填business，普通私聊填private，明确追求/私约/暧昧试探/危机相救填romantic_signal，正面冲突填conflict)"}],',
       '  "new_entities": [{"name":"","kind":"npc|faction|region","gender":"female|male|other(仅npc填)","attachment_style":"secure|anxious|avoidant|disorganized(仅重要npc选填)","core_boundary":"1句绝对底线(选填)","parent_name":"子地区/子组织所属上级名(选填)","region_name":"常驻地区名(选填)","identity_anchor":"","speech_habit":"","current_goal":"","inner_burden":"","resources":"","location_detail":"","name_provisional":false}],',
       '  "entity_renames": [{"from_name":"旧暂代名","to_name":"正式真名"}],',
-      '  "on_scene_updates": [{"name":"","doing":"","mood_state":"","next_intent":"","location_detail":"","attire_items":"","afterglow_note":"","current_goal":"仅长期目标新变时填，否则省略","inner_burden":"仅新心结暴露时填，否则省略","anomaly_trace":"仅明显异常时填，否则省略","resources":"仅重大筹码变化时填，否则省略"}],',
+      '  "on_scene_updates": [{"name":"","doing":"","mood_state":"","next_intent":"","location_detail":"","attire_items":"","injury_stamina":"仅明显伤势或体力异常变化时填，否则省略","afterglow_note":"","current_goal":"仅长期目标新变时填，否则省略","inner_burden":"仅新心结暴露时填，否则省略","anomaly_trace":"仅明显异常时填，否则省略","resources":"仅重大筹码变化时填，否则省略"}],',
       '  "chronicle_entry": {"location":"","summary":"一句话纪要概要（供时间线目录）","detail":"完整客观事件经过","key_dialogue":"最值得记住的一两句原话台词（选填）","focal_names":[],"entity_names":[],"concepts":[],"open_hooks":[],"salience":"normal"},',
       '  "new_promises": [{"owner_name":"","title":"","content":"","source_quote":"","due_label":"明天/周五/第5天（选填）"}],',
       '  "resolved_promise_ids": [{"thread_id":"T1","status":"completed|cancelled","result":""}],',
@@ -117,6 +117,11 @@ export function buildStage1Messages(input: {
       '  "deceased_reports": [{"name":"","deceased_at":"","reason":""}]',
       '}',
     ].join('\n'),
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const dynamicUser = [
     `【上一轮权威时间】${input.previousStoryTime || '未知'}`,
     `【已活跃实体】${activeNames || '无'}`,
     pendingNames ? `【待登场设定实体（出场直接复用名称，勿重复建档）】\n${pendingNames}` : '',
@@ -130,7 +135,11 @@ export function buildStage1Messages(input: {
 
   return [
     { role: 'system', content: system },
-    { role: 'user', content: user },
+    {
+      role: 'user',
+      content: `${staticUser}\n\n${dynamicUser}`,
+      cache_prefix_len: staticUser.length,
+    },
   ];
 }
 
@@ -265,7 +274,6 @@ export function buildStage2Turn0Messages(input: {
     '6. 幕后纪要定位：commit_world_delta.narrative_note 只写冷峻客观的【幕后变动台账】（3~5 条要点，格式：主体 → 动作/决策 → 客观结果或痕迹），严禁写成散文、心理描写或小说式正文；',
     '7. place_traces.place_key 必须使用中文可读具体地点名（如「学校侧门」「二楼走廊」），严禁使用英文下划线 ID；保密暗线若在主角所在地区有旁人可见的反常表象，可填 external_sign（只写表象，绝不泄底牌）；',
     '8. 严禁复活已故角色，严禁篡改冻结的 promise.content，严禁写主角现场行为；某项状态未实质变化时原样照抄或省略，严禁换词润色；幕后非公开跨地传信须基于已有关系边，无既有关系的异地人物不得凭空瞬移情报；metric_ops 仅维护全图/地区/阵营级宏观刻度，严禁为单个普通人物新建个人私事刻度（个人困境用 personal_plot 时钟）。',
-    pluginPrompt,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -395,10 +403,16 @@ export function buildStage2Turn0Messages(input: {
           .filter(Boolean)
           .join('\n')
       : '';
-  const turn0User = [
+  const staticTurn0 = [
     input.worldLore ? `【常驻世界观基线】\n${input.worldLore}` : '',
     playerProfile,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const dynamicTurn0 = [
     `【当前权威时刻】${input.storyTime || '未知'}（剧情日:${input.storyDay ?? '未知'}｜剧情序:${input.storyOrder}｜本轮流逝时长:${spanLabel}）`,
+    pluginPrompt,
     paceBlock,
     crisisBlock,
     stagnantBlock,
@@ -423,7 +437,11 @@ export function buildStage2Turn0Messages(input: {
 
   return [
     { role: 'system', content: system },
-    { role: 'user', content: turn0User },
+    {
+      role: 'user',
+      content: staticTurn0 ? `${staticTurn0}\n\n${dynamicTurn0}` : dynamicTurn0,
+      ...(staticTurn0 ? { cache_prefix_len: staticTurn0.length } : {}),
+    },
   ];
 }
 
@@ -608,6 +626,7 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
                 thread_id: { type: 'string' },
                 kind: { type: 'string', enum: ['promise', 'personal_plot', 'world_plot', 'schedule'] },
                 owner_id: { type: 'string' },
+                location_region_id: { type: 'string', description: '线索关联地区名或 ID（无归属者的公共/区域世界线建议填）' },
                 title: { type: 'string' },
                 content: { type: 'string' },
                 visibility: { type: 'string', enum: ['public', 'secret'] },
@@ -675,7 +694,10 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
                 subject_id: { type: 'string' },
                 relation: { type: 'string', enum: ['实为', '曝光为', '隶属真相'] },
                 object_id: { type: 'string' },
-                reveal_order: { type: 'integer' },
+                reveal_order: {
+                  type: 'integer',
+                  description: '揭晓剧情序：尚未公开曝光的秘密马甲/隶属填 999999；仅在已公开揭晓时填当前剧情序',
+                },
               },
               required: ['subject_id', 'relation', 'object_id'],
             },
@@ -769,7 +791,7 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
                 entity_name: { type: 'string' },
                 action: {
                   type: 'string',
-                  enum: ['cold_war', 'solitude', 'crisis_warning', 'rupture_leave', 'ease_mood', 'rekindle'],
+                  enum: ['cold_war', 'solitude', 'crisis_warning', 'rupture_leave', 'ease_mood'],
                 },
                 reason: { type: 'string' },
                 attachment_style: {

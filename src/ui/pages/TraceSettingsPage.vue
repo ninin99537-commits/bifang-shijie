@@ -813,8 +813,8 @@ function stage2Class(t: RunTrace): string {
           <p v-if="!chat" class="ew-empty">尚未进入聊天。</p>
           <template v-else>
             <div class="ew-row">
-              <button type="button" class="ew-btn" @click="emit('sync-pull')">从远端拉取</button>
-              <button type="button" class="ew-btn" @click="emit('sync-push', false)">推送到远端</button>
+              <button type="button" class="ew-btn" :disabled="busy" @click="emit('sync-pull')">从远端拉取</button>
+              <button type="button" class="ew-btn" :disabled="busy" @click="emit('sync-push', false)">推送到远端</button>
               <span class="ew-muted">{{ syncStatusText || '尚未同步' }}</span>
             </div>
             <div v-if="syncConflict" class="ew-notice">

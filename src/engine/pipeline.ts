@@ -14,6 +14,7 @@ import {
   hashText,
   makeId,
   type BootstrapLoreCandidate,
+  type ChatMeta,
   type MemoryRecord,
   type Revision,
   type RunTrace,
@@ -104,7 +105,7 @@ const BUILTIN_META_TAGS = [
   'StatusPlaceHolderImpl',
 ] as const;
 
-function mergedStripTags(userTags?: readonly string[]): string[] {
+export function mergedStripTags(userTags?: readonly string[]): string[] {
   return [...new Set([...(userTags ?? ['think', 'thought', 'aftertalk']), ...BUILTIN_META_TAGS])];
 }
 
@@ -238,6 +239,42 @@ export class WorldEngine {
   private onWorldCommitted?: (rev: Revision | null, chatId: string) => Promise<void> | void;
   private rng: () => number;
   private fetchFn?: typeof fetch;
+  /** 按 chatId 串行化写入/开关/实体微调与回合落盘，防后台推演期间并发覆写 */
+  private chatLocks = new Map<string, Promise<unknown>>();
+
+  private enqueueChatMutation<T>(chatId: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.chatLocks.get(chatId) ?? Promise.resolve();
+    const next = prev.then(task, task);
+    const cleanup = next.then(
+      () => {
+        if (this.chatLocks.get(chatId) === cleanup) this.chatLocks.delete(chatId);
+      },
+      () => {
+        if (this.chatLocks.get(chatId) === cleanup) this.chatLocks.delete(chatId);
+      },
+    );
+    this.chatLocks.set(chatId, cleanup);
+    return next;
+  }
+
+  /** 安全更新聊天级规则开关：每次重读最新 ChatMeta 仅合入 switches patch，绝不覆写 head_rev_id */
+  async updateChatSwitches(
+    chatId: string,
+    patch: Partial<ChatMeta['switches']>,
+  ): Promise<ChatMeta | null> {
+    return this.enqueueChatMutation(chatId, async () => {
+      const latest = await this.repo.getChat(chatId);
+      if (!latest) return null;
+      const next: ChatMeta = {
+        ...latest,
+        switches: { ...latest.switches, ...patch },
+        updated_at: Date.now(),
+      };
+      await this.repo.saveChat(next);
+      await this.syncWorldbookForChat(chatId);
+      return next;
+    });
+  }
 
   constructor(opts: WorldEngineOptions) {
     this.repo = opts.repo;
@@ -305,12 +342,7 @@ export class WorldEngine {
   }): Promise<{ revision: Revision; result: BootstrapResult }> {
     const started = Date.now();
     const chat = await this.ensureChat(req.chatId, req.title ?? req.source.charName);
-    const cleanOpening = stripReplyTags(req.source.openingText, [
-      ...chat.switches.strip_tags,
-      'UpdateVariable',
-      'Analysis',
-      'StatusPlaceHolderImpl',
-    ]);
+    const cleanOpening = stripReplyTags(req.source.openingText, mergedStripTags(chat.switches.strip_tags));
     const result = await runWorldBootstrap(
       this.llm,
       { ...req.source, openingText: cleanOpening || req.source.openingText },
@@ -471,7 +503,10 @@ export class WorldEngine {
           !(
             m.created_rev_id === head.rev_id &&
             !m.pinned &&
-            (m.kind === 'chronicle' || m.kind === 'episodic')
+            (m.kind === 'chronicle' ||
+              (m.kind === 'episodic' &&
+                m.source_type === 'witnessed' &&
+                m.source_detail.startsWith('第 ')))
           ),
       ),
       ...virtualSnapshotCandidates,
@@ -581,6 +616,7 @@ export class WorldEngine {
   async runRound(req: RunRoundRequest): Promise<RunRoundResult> {
     const started = Date.now();
     const notes: string[] = [];
+    let baseRevCommitted: Revision | null = null;
     let chat = await this.ensureChat(req.chatId);
 
     // 若该聊天尚未建档且提供了角色卡/世界书源资料，自动先跑一次世界冷启动（不强演幕后）
@@ -708,7 +744,6 @@ export class WorldEngine {
         await this.repo.saveChat(chat);
       }
 
-      // 先落 Stage 1 基准修订版（Stage 2 若挂掉，现场事实也已安全保底）
       const baseRev: Revision = {
         rev_id: revId,
         chat_id: req.chatId,
@@ -726,7 +761,9 @@ export class WorldEngine {
         snapshot: s1Applied.snapshot,
       };
       await this.repo.upsertMemories(s1Applied.memories);
+      if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
       await this.repo.saveRevision(baseRev, true);
+      baseRevCommitted = baseRev;
 
       for (const missedId of s1Applied.missedThreadIds) {
         const t = s1Applied.snapshot.threads.find((x) => x.thread_id === missedId);
@@ -739,13 +776,19 @@ export class WorldEngine {
       }
 
       // ── Stage 2：幕后世界主脑（物理隔离，原生 tools 缓存循环） ─
-      const mentionedNames = new Set(s1Parsed.presence_map.map((p) => p.name));
+      // 仅排除本轮直接照面(on_scene)或远程交互(remote)的人物；嘴上提及(mentioned)仍留在幕后正常演化
+      const interactiveNames = new Set(
+        s1Parsed.presence_map
+          .filter((p) => p.mode === 'on_scene' || p.mode === 'remote')
+          .map((p) => p.name),
+      );
       const offscreenNpcs = s1Applied.snapshot.entities.filter(
         (e) =>
           e.kind === 'npc' &&
           e.status === 'active' &&
-          !mentionedNames.has(e.name) &&
-          !e.aliases.some((a) => mentionedNames.has(a)),
+          !interactiveNames.has(e.entity_id) &&
+          !interactiveNames.has(e.name) &&
+          !e.aliases.some((a) => interactiveNames.has(a)),
       );
       const offscreenIds = offscreenNpcs.map((e) => e.entity_id);
       const offscreenIdSet = new Set(offscreenIds);
@@ -855,6 +898,7 @@ export class WorldEngine {
             messages.map((m) => `[${m.role}]\n${m.content ?? ''}`).join('\n\n---\n\n'),
           );
 
+          let nudgedNoToolCall = false;
           for (let turn = 1; turn <= maxTurns; turn++) {
             if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
             req.onProgress?.(`Stage 2 · 幕后主脑思考 (${turn}/${maxTurns})…`);
@@ -903,6 +947,16 @@ export class WorldEngine {
                 usage: resp.usage,
                 calls: [],
               });
+              if (!committedDelta && !isLast && !nudgedNoToolCall) {
+                nudgedNoToolCall = true;
+                messages.push({ role: 'assistant', content: resp.content || '（未调用工具）' });
+                messages.push({
+                  role: 'user',
+                  content:
+                    '请调用 commit_world_delta 工具提交本轮幕后变更集（若确实无变动，传入 narrative_note 与空数组即可）。',
+                });
+                continue;
+              }
               break;
             }
 
@@ -1105,7 +1159,22 @@ export class WorldEngine {
                   : `拦截:${verdict.error ?? '无效实体'}`;
               } else if (fnName === 'commit_world_delta') {
                 try {
-                  committedDelta = WorldDeltaSchema.parse(parsedArgs);
+                  const unwrapped =
+                    parsedArgs.commit_world_delta && typeof parsedArgs.commit_world_delta === 'object'
+                      ? (parsedArgs.commit_world_delta as Record<string, unknown>)
+                      : parsedArgs.arguments && typeof parsedArgs.arguments === 'object'
+                        ? (parsedArgs.arguments as Record<string, unknown>)
+                        : parsedArgs;
+                  const parsed = WorldDeltaSchema.parse(unwrapped);
+                  const hasBadOp = parsed.autonomous_relation_ops.some(
+                    (op) => !op.action || !op.entity_name.trim(),
+                  );
+                  if (hasBadOp) {
+                    throw new Error(
+                      'autonomous_relation_ops 包含无效 action（仅限 cold_war|solitude|crisis_warning|rupture_leave|ease_mood）或空 entity_name，请修正后重新提交',
+                    );
+                  }
+                  committedDelta = parsed;
                   committedDeltaRaw = rawArgs;
                   resultText = JSON.stringify({ ok: true });
                   summary = '已接收变更集';
@@ -1165,6 +1234,7 @@ export class WorldEngine {
               snapshot: applied2.snapshot,
             };
             await this.repo.upsertMemories(applied2.memories);
+            if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
             await this.repo.saveRevision(finalRev, true);
 
             const hasSubstantiveDelta =
@@ -1255,6 +1325,21 @@ export class WorldEngine {
             ? err.message
             : String(err);
       await this.repo.saveRunTrace(trace);
+      if (baseRevCommitted) {
+        const isAbort =
+          Boolean(req.signal?.aborted) || (err instanceof Error && err.name === 'AbortError');
+        const latestChat = await this.repo.getChat(req.chatId).catch(() => null);
+        if (latestChat && latestChat.head_rev_id === baseRevCommitted.rev_id) {
+          if (isAbort) {
+            // 中断时将 head_rev_id 退回本轮前指针，保持 IDB 与世界书一致且不触发半成品提交回调
+            latestChat.head_rev_id = prevRev?.rev_id ?? null;
+            latestChat.updated_at = Date.now();
+            await this.repo.saveChat(latestChat).catch(() => undefined);
+          } else {
+            await this.onWorldCommitted?.(baseRevCommitted, req.chatId);
+          }
+        }
+      }
       throw err instanceof z.ZodError ? new Error(trace.error) : err;
     }
   }
@@ -1290,13 +1375,15 @@ export class WorldEngine {
     const revs = await this.repo.listRevisions(chatId);
     const head = chat.head_rev_id ? (revs.find((r) => r.rev_id === chat.head_rev_id) ?? null) : null;
     const headChain = head ? collectAncestorRevIds(revs, head.rev_id) : new Set<string>();
-    const sameFloorSwipe = revs.filter((r) => r.floor === floor && r.swipe_id === swipeId);
-    // 同楼同 swipe 多分支并存时，优先命中当前分支祖先链下的修订版
+    const sameFloorSwipe = revs
+      .filter((r) => r.floor === floor && r.swipe_id === swipeId)
+      .sort((a, b) => b.created_at - a.created_at);
+    // 同楼同 swipe 多分支并存时，按最新重算优先命中当前分支祖先链下的修订版
     const target =
       sameFloorSwipe.find(
         (r) => headChain.has(r.rev_id) || (r.parent_rev_id !== null && headChain.has(r.parent_rev_id)),
       ) ??
-      sameFloorSwipe.sort((a, b) => b.created_at - a.created_at)[0] ??
+      sameFloorSwipe[0] ??
       null;
     if (target) {
       chat.head_rev_id = target.rev_id;
@@ -1469,67 +1556,71 @@ export class WorldEngine {
       >
     >,
   ): Promise<Revision | null> {
-    const chat = await this.repo.getChat(chatId);
-    if (!chat?.head_rev_id) return null;
-    const head = await this.repo.getRevision(chat.head_rev_id);
-    if (!head) return null;
-    const nextEntities = head.snapshot.entities.map((e) => {
-      if (e.entity_id !== entityId) return e;
-      const merged = { ...e, ...patch };
-      if (patch.romance_mode === 'on') merged.romance_enabled = true;
-      else if (patch.romance_mode === 'blocked') merged.romance_enabled = false;
-      else if (patch.romance_mode === 'auto' && patch.romance_enabled === undefined) {
-        merged.romance_enabled = false;
-      }
-      if (patch.status === 'deceased') {
-        merged.deceased_at = patch.deceased_at?.trim() || head.story_time || merged.deceased_at;
-        merged.state = { ...merged.state, proactive_reach: null };
-      } else if (patch.status === 'active' && e.status === 'deceased') {
-        delete merged.deceased_at;
-        delete merged.deceased_reason;
-      }
-      return merged;
+    return this.enqueueChatMutation(chatId, async () => {
+      const chat = await this.repo.getChat(chatId);
+      if (!chat?.head_rev_id) return null;
+      const head = await this.repo.getRevision(chat.head_rev_id);
+      if (!head) return null;
+      const nextEntities = head.snapshot.entities.map((e) => {
+        if (e.entity_id !== entityId) return e;
+        const merged = { ...e, ...patch };
+        if (patch.romance_mode === 'on') merged.romance_enabled = true;
+        else if (patch.romance_mode === 'blocked') merged.romance_enabled = false;
+        else if (patch.romance_mode === 'auto' && patch.romance_enabled === undefined) {
+          merged.romance_enabled = false;
+        }
+        if (patch.status === 'deceased') {
+          merged.deceased_at = patch.deceased_at?.trim() || head.story_time || merged.deceased_at;
+          merged.state = { ...merged.state, proactive_reach: null };
+        } else if (patch.status === 'active' && e.status === 'deceased') {
+          delete merged.deceased_at;
+          delete merged.deceased_reason;
+        }
+        return merged;
+      });
+      const nextThreads =
+        patch.status === 'deceased'
+          ? head.snapshot.threads.map((t) =>
+              t.owner_id === entityId &&
+              t.kind !== 'promise' &&
+              (t.status === 'active' || t.status === 'incubating' || t.status === 'converging')
+                ? {
+                    ...t,
+                    status: 'cancelled' as const,
+                    result: '因角色已故中止',
+                    ended_day: head.story_day,
+                    last_progress_time: head.story_time,
+                  }
+                : t,
+            )
+          : head.snapshot.threads;
+      const nextRev: Revision = {
+        ...head,
+        snapshot: { ...head.snapshot, entities: nextEntities, threads: nextThreads },
+      };
+      await this.repo.saveRevision(nextRev, false);
+      await this.onWorldCommitted?.(nextRev, chatId);
+      return nextRev;
     });
-    const nextThreads =
-      patch.status === 'deceased'
-        ? head.snapshot.threads.map((t) =>
-            t.owner_id === entityId &&
-            t.kind !== 'promise' &&
-            (t.status === 'active' || t.status === 'incubating' || t.status === 'converging')
-              ? {
-                  ...t,
-                  status: 'cancelled' as const,
-                  result: '因角色已故中止',
-                  ended_day: head.story_day,
-                  last_progress_time: head.story_time,
-                }
-              : t,
-          )
-        : head.snapshot.threads;
-    const nextRev: Revision = {
-      ...head,
-      snapshot: { ...head.snapshot, entities: nextEntities, threads: nextThreads },
-    };
-    await this.repo.saveRevision(nextRev, false);
-    await this.onWorldCommitted?.(nextRev, chatId);
-    return nextRev;
   }
 
   async clearProactiveReach(chatId: string, entityId: string): Promise<Revision | null> {
-    const chat = await this.repo.getChat(chatId);
-    if (!chat?.head_rev_id) return null;
-    const head = await this.repo.getRevision(chat.head_rev_id);
-    if (!head) return null;
-    const nextEntities = head.snapshot.entities.map((e) =>
-      e.entity_id === entityId ? { ...e, state: { ...e.state, proactive_reach: null } } : e,
-    );
-    const nextRev: Revision = {
-      ...head,
-      snapshot: { ...head.snapshot, entities: nextEntities },
-    };
-    await this.repo.saveRevision(nextRev, false);
-    await this.onWorldCommitted?.(nextRev, chatId);
-    return nextRev;
+    return this.enqueueChatMutation(chatId, async () => {
+      const chat = await this.repo.getChat(chatId);
+      if (!chat?.head_rev_id) return null;
+      const head = await this.repo.getRevision(chat.head_rev_id);
+      if (!head) return null;
+      const nextEntities = head.snapshot.entities.map((e) =>
+        e.entity_id === entityId ? { ...e, state: { ...e.state, proactive_reach: null } } : e,
+      );
+      const nextRev: Revision = {
+        ...head,
+        snapshot: { ...head.snapshot, entities: nextEntities },
+      };
+      await this.repo.saveRevision(nextRev, false);
+      await this.onWorldCommitted?.(nextRev, chatId);
+      return nextRev;
+    });
   }
 
   async toggleMemoryFlag(

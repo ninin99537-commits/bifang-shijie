@@ -69,7 +69,7 @@ export function filterVisibleMemories(
   kinds?: readonly MemoryKind[],
 ): MemoryRecord[] {
   return allMemories.filter((m) => {
-    if (!m.pinned && !ancestorRevIds.has(m.created_rev_id)) return false;
+    if (m.created_rev_id && !ancestorRevIds.has(m.created_rev_id)) return false;
     if (m.invalidated_rev_id && ancestorRevIds.has(m.invalidated_rev_id)) return false;
     if (m.reveal_order > maxOrder) return false;
     if (kinds?.length && !kinds.includes(m.kind)) return false;

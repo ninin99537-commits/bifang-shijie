@@ -15,9 +15,12 @@ import {
 } from '@/rules/world-rules';
 import {
   applyRomanceEvents,
+  inferEntityGender,
   inferPlayerGender,
   matchesRomanceGenderGate,
 } from '@/rules/relation-rules';
+import { formatMessagesForModel } from '@/engine/llm-client';
+import { buildStage2Turn0Messages } from '@/engine/prompts';
 import {
   LOCAL_AMBIENT_RUMOR_LIMIT,
   UPCOMING_PUBLIC_THREAD_LIMIT,
@@ -450,6 +453,278 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     const recalledText = ctx.recalledMemories.map((m) => m.summary).join('\n');
     expect(recalledText).toContain('旧天文台地下室藏着失踪校刊胶卷');
     expect(recalledText).toContain('秋季露天音乐节筹备');
-    expect(recalledText).toContain('铁门锁扣留有新鲜撬痕');
+    // 场所痕迹走专属绿灯条目（按地名触发），不重复塞入常驻召回、防跨地远程剧透
+    expect(recalledText).not.toContain('铁门锁扣留有新鲜撬痕');
+    const traceEntry = wb.find((e) => e.id === 'trace:旧天文台楼梯间');
+    expect(traceEntry?.content).toContain('铁门锁扣留有新鲜撬痕');
+  });
+
+  it('5. 隐性漏洞回归：性别抗干扰、破局防绕过、情绪态防当轮误减与静默死锁、Stage2屏蔽护栏与来信未读自增', () => {
+    // 5a. 性别推断不被关系词/穿着词穿透，且识别中英文常见人设写法
+    expect(inferPlayerGender('Gender: Male, 18yo student')).toBe('male');
+    expect(inferPlayerGender('男，18岁，高三学生，正在追女生')).toBe('male');
+    expect(inferPlayerGender('20岁女性，不是男生，有个男友')).toBe('female');
+    const maleChasingCheerleader = makeNpc('npc_chase', '杰克', {
+      identity_anchor: '高三生，正在追求拉拉队队长',
+      state: {
+        location_region_id: null,
+        location_detail: '',
+        doing: '',
+        mood_state: '',
+        next_intent: '',
+        attire_items: '宽松男士衬衫',
+        core_changed_at_time: '',
+        core_stagnant_rounds: 0,
+        changed_fields: [],
+      },
+    });
+    expect(inferEntityGender(maleChasingCheerleader)).toBeNull();
+    const girlInBoyfriendHoodie = makeNpc('npc_hoodie', '艾米', {
+      identity_anchor: '艺术社社员，爱穿男友风卫衣',
+      state: {
+        location_region_id: null,
+        location_detail: '',
+        doing: '',
+        mood_state: '',
+        next_intent: '',
+        attire_items: '宽松男友风卫衣与男士牛仔外套',
+        core_changed_at_time: '',
+        core_stagnant_rounds: 0,
+        changed_fields: [],
+      },
+    });
+    expect(inferEntityGender(girlInBoyfriendHoodie)).toBeNull();
+
+    // 5b. 破局冻结态不可被同轮正向/情绪或跨轮 boundary 覆写；情绪态触发当轮不缩水、静默轮次自然期满
+    const snap = createEmptySnapshot();
+    const npcA = makeNpc('npc_a', '林薇', { gender: 'female', romance_mode: 'on', romance_enabled: true });
+    const npcBlocked = makeNpc('npc_blk', '老王', { gender: 'male', romance_mode: 'blocked', romance_enabled: false });
+    snap.entities.push(npcA, npcBlocked);
+    snap.relations.push({
+      from_id: 'npc_a',
+      to_id: 'PLAYER',
+      summary: '恋人',
+      affection_value: 80,
+      affection_stage: '暧昧',
+      trust_value: 75,
+      formal_title: '恋人',
+      tags: [],
+      modifiers: [],
+      history_points: [],
+    });
+    snap.relations.push({
+      from_id: 'npc_blk',
+      to_id: 'PLAYER',
+      summary: '死党',
+      stance_value: 85,
+      stance_stage: '亲近',
+      tags: [],
+      modifiers: [],
+      history_points: [],
+    });
+
+    // 触发独处缓冲(3轮)：当轮必须保持 3 轮不缩水；后续 3 轮无事件自然归零防死锁
+    applyRomanceEvents(
+      snap.relations,
+      snap.entities,
+      [{ entity_name: '林薇', axis: 'mood', type: '独处', evidence: '需要静一静' }],
+      { revId: 'r1', floor: 1, storyTime: '第1天', storyDay: 1 },
+    );
+    const relA = snap.relations.find((r) => r.from_id === 'npc_a')!;
+    expect(relA.emotion_state).toBe('solitude');
+    expect(relA.emotion_turns_left).toBe(3);
+
+    for (let i = 0; i < 3; i++) {
+      applyRomanceEvents(snap.relations, snap.entities, [], {
+        revId: `r_wait_${i}`,
+        floor: 2 + i,
+        storyTime: `第${2 + i}天`,
+        storyDay: 2 + i,
+      });
+    }
+    expect(relA.emotion_state).toBe('normal');
+    expect(relA.emotion_turns_left).toBe(0);
+
+    // 同轮 rupture + 正向 affection + mood 不可洗白；跨轮 boundary 不可把 ruptured 覆盖成 cold_war
+    applyRomanceEvents(
+      snap.relations,
+      snap.entities,
+      [
+        { entity_name: '林薇', axis: 'rupture', type: '分手', evidence: '她摘下戒指说我们结束了' },
+        { entity_name: '林薇', axis: 'affection', type: '哄她', strength: '大', evidence: '试图挽留' },
+        { entity_name: '林薇', axis: 'mood', type: '冷战', evidence: '沉默' },
+      ],
+      { revId: 'r_rup', floor: 6, storyTime: '第6天', storyDay: 6 },
+    );
+    expect(relA.emotion_state).toBe('ruptured');
+    const affAfterRup = relA.affection_value!;
+    applyRomanceEvents(
+      snap.relations,
+      snap.entities,
+      [{ entity_name: '林薇', axis: 'boundary', type: '纠缠越界', strength: '中', evidence: '强行拉住她手腕' }],
+      { revId: 'r_bnd', floor: 7, storyTime: '第7天', storyDay: 7 },
+    );
+    expect(relA.emotion_state).toBe('ruptured');
+    expect(relA.affection_value!).toBeLessThan(affAfterRup);
+
+    // 5c. Stage 2 对 romance_mode='blocked' 提交 cold_war 必须被拦截，且未知 action 不再静默转 ease_mood
+    const badDelta = WorldDeltaSchema.parse({
+      narrative_note: '测试',
+      autonomous_relation_ops: [
+        { entity_name: '老王', action: 'cold_war', reason: '误操作' },
+        { entity_name: '林薇', action: 'unknown_action_typo', reason: '拼错动作' },
+      ],
+    });
+    expect(badDelta.autonomous_relation_ops[1].action).toBeUndefined();
+    const afterS2 = applyWorldDelta(snap, badDelta, {
+      chatId: 'c_guard',
+      revId: 'r_s2',
+      floor: 8,
+      storyTime: '第8天',
+      storyDay: 8,
+      storyOrder: 8,
+      stanceEnabled: true,
+      physiologyEnabled: false,
+      allowedOffscreenIds: new Set(['npc_a', 'npc_blk']),
+    });
+    const relBlk = afterS2.snapshot.relations.find((r) => r.from_id === 'npc_blk')!;
+    expect(relBlk.emotion_state).toBeUndefined();
+
+    // 5d. proactive_reach 未回应轮数自动递增 + disclosure_ops 缺省 reveal_order=999999 防剧透
+    const snapReach = createEmptySnapshot();
+    const npcR = makeNpc('npc_r', '苏晴', {
+      gender: 'female',
+      romance_mode: 'on',
+      romance_enabled: true,
+      state: {
+        location_region_id: null,
+        location_detail: '宿舍',
+        doing: '等消息',
+        mood_state: '失落',
+        next_intent: '',
+        proactive_reach: { medium: '短信', message: '你最近怎么不理我', stage: 'delivered', unanswered_rounds: 0 },
+        core_changed_at_time: '第1天',
+        core_stagnant_rounds: 0,
+        changed_fields: [],
+      },
+    });
+    const npcMask = makeNpc('npc_mask', '黑衣人', { gender: 'male' });
+    snapReach.entities.push(npcR, npcMask);
+    const afterReachTick = applyWorldDelta(
+      snapReach,
+      WorldDeltaSchema.parse({
+        narrative_note: '过了一轮',
+        disclosure_ops: [{ subject_id: '黑衣人', relation: '实为', object_id: '苏晴' }],
+      }),
+      {
+        chatId: 'c_reach',
+        revId: 'r_tick',
+        floor: 9,
+        storyTime: '第9天',
+        storyDay: 9,
+        storyOrder: 9,
+        stanceEnabled: true,
+        physiologyEnabled: false,
+        allowedOffscreenIds: new Set(['npc_r', 'npc_mask']),
+      },
+    );
+    const tickedR = afterReachTick.snapshot.entities.find((e) => e.entity_id === 'npc_r')!;
+    expect(tickedR.state.proactive_reach?.unanswered_rounds).toBe(1);
+    expect(afterReachTick.snapshot.disclosure_edges[0]?.reveal_order).toBe(999999);
+    expect(afterReachTick.revealedEdges).toHaveLength(0);
+  });
+
+  it('6. 隐性漏洞回归：远方空 channels 本地传闻不击穿地缘、updateChatSwitches 不覆写 head_rev_id、Claude 静动分离缓存断点', async () => {
+    // 6a. 远方 local 传闻即使 channels 为空也绝不击穿进入玩家本地风声
+    const snap = createEmptySnapshot();
+    const regWest: EntityRecord = {
+      entity_id: 'reg_west',
+      kind: 'region',
+      name: '西城学院',
+      aliases: [],
+      identity_anchor: '学院区',
+      locked_fields: [],
+      status: 'active',
+      last_mentioned_floor: 1,
+      last_mentioned_day: 1,
+      state: {
+        location_region_id: null,
+        location_detail: '西城学院',
+        doing: '',
+        mood_state: '',
+        next_intent: '',
+        core_changed_at_time: '',
+        core_stagnant_rounds: 0,
+        changed_fields: [],
+      },
+    };
+    const regEast: EntityRecord = { ...regWest, entity_id: 'reg_east', name: '东城码头', identity_anchor: '码头' };
+    snap.entities.push(regWest, regEast);
+    snap.rumors.push({
+      rumor_id: 'rum_far_local',
+      status: 'ripe',
+      core_fact: '码头私货失窃',
+      mutated_text: '东城码头昨夜丢了一批私货',
+      channels: [],
+      earliest_reveal_day: 1,
+      ttl_days: 7,
+      visibility: 'public',
+      origin_region_id: 'reg_east',
+      created_day: 1,
+      spread_scope: 'local',
+    });
+    const rev: Revision = {
+      rev_id: 'rev_geo',
+      chat_id: 'c_geo',
+      floor: 1,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '第2天',
+      story_day: 2,
+      story_order: 1,
+      floor_content_hash: 'h',
+      player_region_id: 'reg_west',
+      stage1_ok: true,
+      stage2_status: 'ok',
+      created_at: Date.now(),
+      snapshot: snap,
+    };
+    const wb = projectWorldbookEntries(rev, { commSpeed: 'ancient' });
+    const overview = wb.find((e) => e.id === 'overview')!.content;
+    expect(overview).not.toContain('东城码头昨夜丢了一批私货');
+
+    // 6b. updateChatSwitches 仅合入 switches patch，绝不把 IDB 已被后台推演推进的 head_rev_id 覆写回旧值
+    const repo = new MemoryWorldRepository();
+    const chat = createDefaultChatMeta('c_sw', '测试');
+    chat.head_rev_id = 'rev_latest';
+    await repo.saveChat(chat);
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => ({ content: '{}', tool_calls: [], usage: { prompt: 0, completion: 0, cached: 0 } }),
+    });
+    const saved = await engine.updateChatSwitches('c_sw', { romance_auto: false });
+    expect(saved?.head_rev_id).toBe('rev_latest');
+    expect(saved?.switches.romance_auto).toBe(false);
+
+    // 6c. Stage 2 system prompt 不含动态势力博弈列表，且 Claude 精确在静态前缀末尾落 cache_control 断点
+    const s2Msgs = buildStage2Turn0Messages({
+      chat,
+      snapshot: snap,
+      storyTime: '第2天',
+      storyDay: 2,
+      storyOrder: 1,
+      timeSpanHours: 1,
+      focusNpcIds: [],
+      hotMemories: [],
+      worldLore: '固定世界观基线文本',
+    });
+    const formatted = formatMessagesForModel('claude-sonnet-4-5', s2Msgs);
+    expect(Array.isArray(formatted[1].content)).toBe(true);
+    const blocks = formatted[1].content as Array<{ text: string; cache_control?: unknown }>;
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0].text).toContain('固定世界观基线文本');
+    expect(blocks[0].cache_control).toEqual({ type: 'ephemeral' });
+    expect(blocks[1].cache_control).toBeUndefined();
+    expect(formatted[1]).not.toHaveProperty('cache_prefix_len');
   });
 });

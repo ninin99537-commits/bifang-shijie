@@ -241,6 +241,7 @@ export const RelationModifierSchema = z.object({
   source_story_time: z.string().default(''),
   expires_day: z.number().nullable().optional(),
   unresolved: z.boolean().default(true),
+  visibility: VisibilitySchema.optional(),
 });
 
 export const RelationEdgeSchema = z.object({
@@ -287,6 +288,7 @@ export const RelationEdgeSchema = z.object({
   last_affection_type: z.string().optional(),
   repeat_affection_streak: z.number().int().min(0).optional(),
   last_interaction_day: z.number().nullable().optional(),
+  last_desire_decay_day: z.number().nullable().optional(),
   history_points: z.array(RelationPointSchema).default([]),
 });
 
@@ -828,12 +830,28 @@ const TREND_ALIASES: Record<string, 'rising' | 'stable' | 'falling'> = {
   跌: 'falling',
 };
 
+const STRENGTH_ALIASES: Record<string, '微' | '小' | '中' | '大'> = {
+  轻微: '微',
+  极微: '微',
+  轻: '微',
+  tiny: '微',
+  较小: '小',
+  small: '小',
+  中等: '中',
+  适中: '中',
+  medium: '中',
+  强烈: '大',
+  强: '大',
+  重大: '大',
+  large: '大',
+};
+
 // ── Stage 1 输出契约（唯一看见本轮正文） ─────────────────────
 export const StanceEventInputSchema = z.object({
   entity_name: llmStr(),
   kind: llmEnum(['init', 'shift'] as const, 'shift', { 开局: 'init', 变动: 'shift' }),
   direction: llmOptEnum(['拉近', '疏远'] as const, { 涨: '拉近', 亲近: '拉近', 落: '疏远', 降温: '疏远' }),
-  strength: llmOptEnum(['微', '小', '中', '大'] as const),
+  strength: llmOptEnum(['微', '小', '中', '大'] as const, STRENGTH_ALIASES),
   init_stage: llmOptEnum(['对立', '提防', '路人', '相熟', '交好', '亲近'] as const),
   evidence: llmStr(),
 });
@@ -843,11 +861,15 @@ const GENDER_ALIASES: Record<string, z.infer<typeof EntityGenderSchema>> = {
   女性: 'female',
   女生: 'female',
   少女: 'female',
+  woman: 'female',
+  girl: 'female',
   f: 'female',
   男: 'male',
   男性: 'male',
   男生: 'male',
   少年: 'male',
+  man: 'male',
+  boy: 'male',
   m: 'male',
   其他: 'other',
   非二元: 'other',
@@ -871,11 +893,16 @@ const ATTACHMENT_ALIASES: Record<string, z.infer<typeof AttachmentStyleSchema>> 
 const INTERACTION_KIND_ALIASES: Record<string, 'private' | 'business' | 'romantic_signal' | 'conflict'> = {
   私人: 'private',
   私聊: 'private',
+  普通私聊: 'private',
   日常: 'private',
   公事: 'business',
   事务: 'business',
   公务: 'business',
+  点单: 'business',
+  汇报: 'business',
   暧昧: 'romantic_signal',
+  暧昧试探: 'romantic_signal',
+  私约: 'romantic_signal',
   追求: 'romantic_signal',
   表白: 'romantic_signal',
   约会: 'romantic_signal',
@@ -886,9 +913,8 @@ const INTERACTION_KIND_ALIASES: Record<string, 'private' | 'business' | 'romanti
 
 export const RomanceEventInputSchema = z.object({
   entity_name: llmStr(),
-  axis: llmEnum(
+  axis: llmOptEnum(
     ['init', 'affection', 'desire', 'title', 'tags', 'boundary', 'mood', 'rupture', 'reconcile'] as const,
-    'affection',
     {
       开局: 'init',
       好感: 'affection',
@@ -904,12 +930,14 @@ export const RomanceEventInputSchema = z.object({
       破局: 'rupture',
       分手: 'rupture',
       决裂: 'rupture',
+      断联: 'rupture',
+      breakup: 'rupture',
       和解: 'reconcile',
       弥补: 'reconcile',
     },
   ),
   type: llmStr(),
-  strength: llmOptEnum(['微', '小', '中', '大'] as const),
+  strength: llmOptEnum(['微', '小', '中', '大'] as const, STRENGTH_ALIASES),
   init_affection_stage: llmOptStr(),
   init_desire_stage: llmOptStr(),
   init_title: llmOptStr(),
@@ -922,19 +950,20 @@ export const RomanceEventInputSchema = z.object({
 
 export const AutonomousRelationOpInputSchema = z.object({
   entity_name: llmStr(),
-  action: llmEnum(
-    ['cold_war', 'solitude', 'crisis_warning', 'rupture_leave', 'ease_mood', 'rekindle'] as const,
-    'ease_mood',
+  action: llmOptEnum(
+    ['cold_war', 'solitude', 'crisis_warning', 'rupture_leave', 'ease_mood'] as const,
     {
       冷战: 'cold_war',
       独处: 'solitude',
       裂痕预警: 'crisis_warning',
       摊牌预警: 'crisis_warning',
+      crisis: 'crisis_warning',
       主动离开: 'rupture_leave',
       主动分手: 'rupture_leave',
+      breakup: 'rupture_leave',
+      rupture: 'rupture_leave',
       缓和: 'ease_mood',
       平复: 'ease_mood',
-      重燃试探: 'rekindle',
     },
   ),
   reason: llmStr(),
@@ -1157,7 +1186,18 @@ const ThreadOpInputSchema = z.preprocess(
     }),
     thread_id: llmOptStr(),
     kind: llmOptEnum(['promise', 'personal_plot', 'world_plot', 'schedule'] as const, THREAD_KIND_ALIASES),
-    owner_id: z.preprocess((v) => (typeof v === 'string' && v.trim() ? v.trim() : null), z.string().nullable()).optional(),
+    owner_id: z
+      .preprocess(
+        (v) => (v === null ? null : typeof v === 'string' && v.trim() ? v.trim() : undefined),
+        z.string().nullable().optional(),
+      )
+      .optional(),
+    location_region_id: z
+      .preprocess(
+        (v) => (v === null ? null : typeof v === 'string' && v.trim() ? v.trim() : undefined),
+        z.string().nullable().optional(),
+      )
+      .optional(),
     title: llmOptStr(),
     content: llmOptStr(),
     visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
@@ -1193,7 +1233,10 @@ export const WorldDeltaSchema = z.object({
       resources: llmOptStr(),
       location_detail: llmOptStr(),
       location_region_id: z
-        .preprocess((v) => (typeof v === 'string' && v.trim() ? v.trim() : null), z.string().nullable())
+        .preprocess(
+          (v) => (v === null ? null : typeof v === 'string' && v.trim() ? v.trim() : undefined),
+          z.string().nullable().optional(),
+        )
         .optional(),
       afterglow_note: llmOptStr(),
       doctrine: llmOptStr(),
@@ -1207,9 +1250,14 @@ export const WorldDeltaSchema = z.object({
       visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
       proactive_reach: z.preprocess(
         (v) => {
-          if (v === undefined) return undefined;
-          if (v === null || v === false || v === '') return null;
-          return typeof v === 'object' && !Array.isArray(v) ? v : undefined;
+          if (v === undefined || v === '') return undefined;
+          if (v === null || v === false) return null;
+          if (typeof v === 'object' && !Array.isArray(v)) {
+            const msg = String((v as Record<string, unknown>).message ?? '').trim();
+            if (!msg) return undefined;
+            return v;
+          }
+          return undefined;
         },
         z.object({ medium: llmStr(), message: llmStr() }).nullable().optional(),
       ),
@@ -1225,10 +1273,16 @@ export const WorldDeltaSchema = z.object({
       value: llmOptNum(0, 100),
       trend: llmOptEnum(['rising', 'stable', 'falling'] as const, TREND_ALIASES),
       region_id: z
-        .preprocess((v) => (typeof v === 'string' && v.trim() ? v.trim() : null), z.string().nullable())
+        .preprocess(
+          (v) => (v === null ? null : typeof v === 'string' && v.trim() ? v.trim() : undefined),
+          z.string().nullable().optional(),
+        )
         .optional(),
       faction_id: z
-        .preprocess((v) => (typeof v === 'string' && v.trim() ? v.trim() : null), z.string().nullable())
+        .preprocess(
+          (v) => (v === null ? null : typeof v === 'string' && v.trim() ? v.trim() : undefined),
+          z.string().nullable().optional(),
+        )
         .optional(),
       visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
       rationale: llmStr(),
@@ -1245,7 +1299,10 @@ export const WorldDeltaSchema = z.object({
       ttl_days: llmOptNum(1),
       visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
       origin_region_id: z
-        .preprocess((v) => (typeof v === 'string' && v.trim() ? v.trim() : null), z.string().nullable())
+        .preprocess(
+          (v) => (v === null ? null : typeof v === 'string' && v.trim() ? v.trim() : undefined),
+          z.string().nullable().optional(),
+        )
         .optional(),
       spread_scope: llmOptEnum(['local', 'regional', 'global'] as const, {
         本地: 'local',

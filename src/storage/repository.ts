@@ -1,3 +1,4 @@
+import { ChatSwitchesSchema } from './schema';
 import type {
   ChatBackup,
   ChatMeta,
@@ -124,7 +125,10 @@ export class MemoryWorldRepository implements WorldRepository {
 
   async getChat(chatId: string): Promise<ChatMeta | null> {
     const c = this.chats.get(chatId);
-    return c ? structuredClone(c) : null;
+    if (!c) return null;
+    const cloned = structuredClone(c);
+    cloned.switches = { ...ChatSwitchesSchema.parse({}), ...(cloned.switches ?? {}) };
+    return cloned;
   }
 
   async saveChat(meta: ChatMeta): Promise<void> {
@@ -175,7 +179,7 @@ export class MemoryWorldRepository implements WorldRepository {
     return [...this.memories.values()]
       .filter((m) => {
         if (m.chat_id !== chatId) return false;
-        if (filter?.revIds && !(filter.includePinned && m.pinned) && !filter.revIds.has(m.created_rev_id)) {
+        if (filter?.revIds && m.created_rev_id && !filter.revIds.has(m.created_rev_id)) {
           return false;
         }
         if (filter?.maxRevealOrder !== undefined && m.reveal_order > filter.maxRevealOrder) {
@@ -250,16 +254,21 @@ export class MemoryWorldRepository implements WorldRepository {
         deletedRevisions++;
       }
     }
-    const deadMemIds = new Set<string>();
+    const liveMemIds = new Set<string>();
     for (const [id, m] of this.memories) {
-      if (m.chat_id === chatId && !keepRevIds.has(m.created_rev_id) && !m.pinned) {
+      if (m.chat_id !== chatId) continue;
+      if (m.created_rev_id && !keepRevIds.has(m.created_rev_id)) {
         this.memories.delete(id);
-        deadMemIds.add(id);
         deletedMemories++;
+      } else {
+        liveMemIds.add(id);
+        if (m.invalidated_rev_id && !keepRevIds.has(m.invalidated_rev_id)) {
+          m.invalidated_rev_id = null;
+        }
       }
     }
     for (const [key, v] of this.vectors) {
-      if (v.chat_id === chatId && deadMemIds.has(v.memory_id)) this.vectors.delete(key);
+      if (v.chat_id === chatId && !liveMemIds.has(v.memory_id)) this.vectors.delete(key);
     }
     for (const [id, s] of this.scenes) {
       if (s.chat_id === chatId && !keepRevIds.has(s.rev_id)) {
