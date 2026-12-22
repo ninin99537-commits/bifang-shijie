@@ -50,7 +50,14 @@ export function projectWorldbookEntries(
       r.visibility === 'public' &&
       r.status === 'ripe' &&
       (r.channels.length === 0 ||
-        (rev.player_region_id !== null && r.channels.includes(rev.player_region_id))),
+        (rev.player_region_id !== null && r.channels.includes(rev.player_region_id)) ||
+        (playerRegion !== undefined &&
+          r.channels.some(
+            (c) =>
+              c === playerRegion.name ||
+              playerRegion.state.location_detail.includes(c) ||
+              c.includes(playerRegion.name),
+          ))),
   );
   const publicMetrics = snap.metrics.filter((m) => m.visibility === 'public');
   const overviewLines: string[] = [];

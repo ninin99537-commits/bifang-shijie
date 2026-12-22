@@ -356,7 +356,8 @@ export class WorldEngine {
 
             messages.push({
               role: 'assistant',
-              content: resp.content || null,
+              content: resp.content ?? '',
+              ...(resp.reasoning_content ? { reasoning_content: resp.reasoning_content } : {}),
               tool_calls: resp.tool_calls,
             });
 

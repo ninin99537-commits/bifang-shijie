@@ -4,11 +4,15 @@ import { WorldEngine } from '@/engine/pipeline';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 import { createWorldReadAPI } from '@/director-bridge/api';
 import {
+  createOpenAiCaller,
   extractTokenUsage,
   formatMessagesForModel,
   type LlmRequest,
   type LlmResponse,
 } from '@/engine/llm-client';
+import { buildStage2Tools } from '@/engine/prompts';
+import { syncWorldbookEntries } from '@/host/st-host';
+import { createEmptySnapshot } from '@/storage/schema';
 
 describe('双阶段缓存 Agent 管线与防全知投影', () => {
   it('验证物理隔离、前缀缓存一致、tool_calls 循环、cached_tokens 统计与世界书防剧透', async () => {
@@ -277,5 +281,191 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     expect((await engine.shouldAutoRun({ chatId, floor: 1, swipeId: 0, text: longText })).ok).toBe(false);
     // 更高新楼层放行
     expect((await engine.shouldAutoRun({ chatId, floor: 4, swipeId: 0, text: longText })).ok).toBe(true);
+  });
+
+  it('buildStage2Tools 为 commit_world_delta 全部 7 个子数组提供完整 properties schema', () => {
+    const tools = buildStage2Tools();
+    const commit = tools.find((t) => t.function.name === 'commit_world_delta')!;
+    const props = commit.function.parameters.properties as Record<
+      string,
+      { items?: { type?: string; properties?: Record<string, unknown> } }
+    >;
+    const requiredArrays = [
+      'entity_updates',
+      'thread_ops',
+      'metric_ops',
+      'rumor_ops',
+      'disclosure_ops',
+      'place_traces',
+      'memory_appends',
+    ];
+    for (const key of requiredArrays) {
+      expect(props[key]?.items?.type).toBe('object');
+      expect(Object.keys(props[key]?.items?.properties ?? {}).length).toBeGreaterThan(0);
+    }
+  });
+
+  it('syncWorldbookEntries 传 current 并在未绑定聊天世界书时自动调用 getOrCreateChatWorldbook', async () => {
+    const calls: string[] = [];
+    const replaced: Array<{ name: string; entries: Array<Record<string, unknown>> }> = [];
+    const prev = (globalThis as Record<string, unknown>).TavernHelper;
+    (globalThis as Record<string, unknown>).TavernHelper = {
+      getChatWorldbookName: (chatName: string) => {
+        calls.push(`getChatWorldbookName:${chatName}`);
+        return null;
+      },
+      getOrCreateChatWorldbook: async (chatName: string) => {
+        calls.push(`getOrCreateChatWorldbook:${chatName}`);
+        return 'chat_wb_auto';
+      },
+      getWorldbook: async () => [{ name: '保留条目', extra: {} }],
+      replaceWorldbook: async (name: string, entries: Array<Record<string, unknown>>) => {
+        replaced.push({ name, entries });
+      },
+    };
+    try {
+      const ok = await syncWorldbookEntries([
+        {
+          id: 'overview',
+          comment: '【彼方世界】世界与众人概览',
+          keys: [],
+          constant: true,
+          content: '测试内容',
+          role: 'overview',
+        },
+      ]);
+      expect(ok).toBe(true);
+      expect(calls).toEqual(['getChatWorldbookName:current', 'getOrCreateChatWorldbook:current']);
+      expect(replaced).toHaveLength(1);
+      expect(replaced[0].name).toBe('chat_wb_auto');
+      expect(replaced[0].entries).toHaveLength(2);
+    } finally {
+      (globalThis as Record<string, unknown>).TavernHelper = prev;
+    }
+  });
+
+  it('projectWorldbookEntries 传闻 channels 支持按地区名或 location_detail 匹配', () => {
+    const snap = createEmptySnapshot();
+    snap.entities.push({
+      entity_id: 'reg_hs',
+      kind: 'region',
+      name: '罗伯特·E·李公立高中',
+      aliases: [],
+      identity_anchor: '',
+      locked_fields: [],
+      status: 'active',
+      last_mentioned_floor: 2,
+      last_mentioned_day: 17777,
+      state: {
+        location_region_id: null,
+        location_detail: '罗伯特·E·李公立高中 / 二楼英语教室',
+        doing: '',
+        mood_state: '',
+        next_intent: '',
+        core_changed_at_time: '',
+        core_stagnant_rounds: 0,
+        changed_fields: [],
+      },
+    });
+    snap.rumors.push({
+      rumor_id: 'r_room',
+      status: 'ripe',
+      core_fact: '点名规则',
+      mutated_text: '哈里斯不按字母顺序点名',
+      channels: ['二楼英语教室'],
+      earliest_reveal_day: 17777,
+      ttl_days: 7,
+      visibility: 'public',
+    });
+    const wb = projectWorldbookEntries({
+      rev_id: 'rev_1',
+      chat_id: 'c1',
+      floor: 2,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '2018-09-03 08:23',
+      story_day: 17777,
+      story_order: 2,
+      floor_content_hash: 'abc',
+      player_region_id: 'reg_hs',
+      stage1_ok: true,
+      stage2_status: 'ok',
+      created_at: 0,
+      snapshot: snap,
+    });
+    expect(wb[0].content).toContain('哈里斯不按字母顺序点名');
+  });
+
+  it('createOpenAiCaller 提取 reasoning_content 且 Stage 2 多轮原样透传', async () => {
+    const caller = createOpenAiCaller(
+      { baseUrl: 'https://example.com/v1', apiKey: 'k', model: 'deepseek-v4.1-flash' },
+      async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: '',
+                  reasoning_content: '先查一下旧账再提交',
+                  tool_calls: [
+                    { id: 'c1', type: 'function', function: { name: 'query_memory', arguments: '{}' } },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 100, completion_tokens: 20 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    );
+    const resp = await caller({ messages: [{ role: 'user', content: 'hi' }] });
+    expect(resp.reasoning_content).toBe('先查一下旧账再提交');
+
+    const repo = new MemoryWorldRepository();
+    const seenMessages: LlmRequest['messages'][] = [];
+    let turn = 0;
+    const engine = new WorldEngine({
+      repo,
+      llm: async (req) => {
+        seenMessages.push(structuredClone(req.messages));
+        turn++;
+        if (turn === 1) {
+          return {
+            content: JSON.stringify({
+              story_time: '第1天',
+              new_entities: [{ name: '林薇', kind: 'npc', identity_anchor: '医女' }],
+              presence_map: [],
+            }),
+            tool_calls: [],
+            usage: { prompt: 10, completion: 10, cached: 0 },
+          };
+        }
+        if (turn === 2) {
+          return {
+            content: '',
+            reasoning_content: '推理轨迹_KEEP_ME',
+            tool_calls: [
+              { id: 'tc_r', type: 'function', function: { name: 'query_memory', arguments: '{"query":"x"}' } },
+            ],
+            usage: { prompt: 50, completion: 10, cached: 0 },
+          };
+        }
+        return {
+          content: '',
+          tool_calls: [
+            {
+              id: 'tc_c',
+              type: 'function',
+              function: { name: 'commit_world_delta', arguments: '{"narrative_note":"完成"}' },
+            },
+          ],
+          usage: { prompt: 60, completion: 10, cached: 0 },
+        };
+      },
+    });
+    await engine.runRound({ chatId: 'c_reason', floor: 1, swipeId: 0, latestReply: '正文' });
+    const turn2Assistant = seenMessages[2].find((m) => m.role === 'assistant');
+    expect(turn2Assistant?.reasoning_content).toBe('推理轨迹_KEEP_ME');
+    expect(turn2Assistant?.content).toBe('');
   });
 });

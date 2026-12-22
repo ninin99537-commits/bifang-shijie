@@ -42,7 +42,9 @@ interface SillyTavernGlobal {
 
 interface TavernHelperGlobal {
   getCurrentCharPrimaryLorebook?: () => string | null;
-  getChatWorldbookName?: () => string | null;
+  getCharWorldbookNames?: (charName: 'current') => { primary: string | null; additional: string[] };
+  getChatWorldbookName?: (chatName: 'current') => string | null;
+  getOrCreateChatWorldbook?: (chatName: 'current', worldbookName?: string) => Promise<string>;
   getWorldbook?: (name: string) => Promise<Array<Record<string, unknown>>>;
   replaceWorldbook?: (name: string, entries: Array<Record<string, unknown>>) => Promise<void>;
 }
@@ -128,8 +130,16 @@ export function fillChatInput(text: string): boolean {
 export async function syncWorldbookEntries(entries: WorldbookEntrySpec[]): Promise<boolean> {
   const th = getTh();
   if (!th?.getWorldbook || !th?.replaceWorldbook) return false;
-  const bookName =
-    th.getChatWorldbookName?.() || th.getCurrentCharPrimaryLorebook?.() || null;
+  let bookName = th.getChatWorldbookName?.('current') ?? null;
+  if (!bookName && entries.length > 0 && th.getOrCreateChatWorldbook) {
+    bookName = await th.getOrCreateChatWorldbook('current');
+  }
+  if (!bookName) {
+    bookName =
+      th.getCharWorldbookNames?.('current')?.primary ??
+      th.getCurrentCharPrimaryLorebook?.() ??
+      null;
+  }
   if (!bookName) return false;
 
   const existing = await th.getWorldbook(bookName);

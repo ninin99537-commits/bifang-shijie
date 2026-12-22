@@ -716,6 +716,7 @@ const ThreadOpInputSchema = z.preprocess(
   normalizeDueObject,
   z.object({
     op: llmEnum(['add', 'update', 'complete', 'cancel'] as const, 'update', {
+      create: 'add',
       新增: 'add',
       更新: 'update',
       完成: 'complete',

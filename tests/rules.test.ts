@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyStage1Output,
   applyWorldDelta,
   refreshRumors,
   rollResistance,
@@ -278,5 +279,109 @@ describe('确定性规则引擎', () => {
     expect(delta.metric_ops[0].visibility).toBe('secret');
     expect(delta.memory_appends[0].source_type).toBe('rumor');
     expect(delta.memory_appends[0].salience).toBe('normal');
+  });
+
+  it('西式译名地区按 / 切分不截断 ·；拒绝空名 metric 与空 ID disclosure；op=create 别名生效', () => {
+    const snap = createEmptySnapshot();
+    const s1 = Stage1OutputSchema.parse({
+      story_time: '2018-09-03 08:23',
+      player_location: '罗伯特·E·李公立高中 / 二楼走廊',
+      presence_map: [],
+      new_entities: [{ name: '玛丽亚·布伦南', kind: 'npc', identity_anchor: '九年级学生' }],
+    });
+
+    const applied1 = applyStage1Output(snap, s1, {
+      chatId: 'c1',
+      revId: 'r1',
+      floor: 2,
+      storyTime: '2018-09-03 08:23',
+      storyDay: 17777,
+      storyOrder: 1,
+      stanceEnabled: true,
+    });
+    const region = applied1.snapshot.entities.find((e) => e.kind === 'region');
+    expect(region?.name).toBe('罗伯特·E·李公立高中');
+    expect(region?.state.location_detail).toBe('罗伯特·E·李公立高中 / 二楼走廊');
+
+    const delta = WorldDeltaSchema.parse({
+      narrative_note: '测试脏数据守卫',
+      metric_ops: [
+        { name: '', kind: 'pressure', value: 55 },
+        { name: '校园紧张度', kind: 'pressure', value: 55 },
+      ],
+      disclosure_ops: [
+        { subject_id: '', relation: '实为', object_id: 'npc_x' },
+        { subject_id: 'npc_a', relation: '实为', object_id: '' },
+      ],
+      thread_ops: [
+        { op: 'create', owner_id: '玛丽亚·布伦南', title: '遗落的笔记本', content: '线索' },
+      ],
+      rumor_ops: [
+        { op: 'add', core_fact: '走廊风声', channels: ['罗伯特·E·李公立高中'] },
+      ],
+    });
+    const applied2 = applyWorldDelta(applied1.snapshot, delta, {
+      chatId: 'c1',
+      revId: 'r2',
+      floor: 2,
+      storyTime: '2018-09-03 08:23',
+      storyDay: 17777,
+      storyOrder: 2,
+      stanceEnabled: true,
+    });
+    expect(applied2.snapshot.metrics).toHaveLength(1);
+    expect(applied2.snapshot.metrics[0].name).toBe('校园紧张度');
+    expect(applied2.snapshot.disclosure_edges).toHaveLength(0);
+    const maria = applied2.snapshot.entities.find((e) => e.name === '玛丽亚·布伦南')!;
+    expect(applied2.snapshot.threads[0].owner_id).toBe(maria.entity_id);
+    expect(applied2.snapshot.rumors[0].channels).toEqual([region!.entity_id]);
+
+    // 按 metric_id 更新且未带 name 时保留原名
+    const deltaUpdate = WorldDeltaSchema.parse({
+      narrative_note: '更新指标',
+      metric_ops: [{ metric_id: applied2.snapshot.metrics[0].metric_id, name: '', delta: 5 }],
+    });
+    const applied3 = applyWorldDelta(applied2.snapshot, deltaUpdate, {
+      chatId: 'c1',
+      revId: 'r3',
+      floor: 3,
+      storyTime: '2018-09-03 09:00',
+      storyDay: 17777,
+      storyOrder: 3,
+      stanceEnabled: true,
+    });
+    expect(applied3.snapshot.metrics[0].name).toBe('校园紧张度');
+    expect(applied3.snapshot.metrics[0].value).toBe(60);
+  });
+
+  it('applyStanceEvents 对无 init_stage 的 init 落值且不创建空关系边', () => {
+    const entities = [makeNpc('n_maria', '玛丽亚·布伦南'), makeNpc('n_empty', '路人甲')];
+    const relations: RelationEdge[] = [];
+
+    applyStanceEvents(
+      relations,
+      entities,
+      [
+        {
+          entity_name: '玛丽亚·布伦南',
+          kind: 'init',
+          direction: '拉近',
+          strength: '微',
+          evidence: '轻轻道了谢',
+        },
+        {
+          entity_name: '路人甲',
+          kind: 'init',
+          evidence: '仅出现',
+        },
+      ],
+      { revId: 'r1', floor: 2, storyTime: '2018-09-03 08:23', storyDay: 17777 },
+    );
+
+    const mariaEdge = relations.find((r) => r.from_id === 'n_maria');
+    expect(mariaEdge?.stance_value).toBe(44); // 路人中点 42 + 微(2)
+    expect(mariaEdge?.stance_stage).toBe('路人');
+    expect(mariaEdge?.history_points).toHaveLength(1);
+    expect(relations.find((r) => r.from_id === 'n_empty')).toBeUndefined();
   });
 });

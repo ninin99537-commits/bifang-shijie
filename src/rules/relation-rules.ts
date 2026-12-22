@@ -123,8 +123,10 @@ export function applyStanceEvents(
     if (!entity || entity.kind !== 'npc' || entity.status === 'deceased' || entity.romance_enabled) {
       continue;
     }
-    const edge = getOrCreateRelation(relations, entity.entity_id, 'PLAYER');
-    let value = edge.stance_value;
+    const existingEdge = relations.find(
+      (r) => r.from_id === entity.entity_id && r.to_id === 'PLAYER',
+    );
+    let value = existingEdge?.stance_value;
     let changed = false;
     const reasons: string[] = [];
 
@@ -139,20 +141,25 @@ export function applyStanceEvents(
       }
     }
 
-    // 2. 增量结算（先分桶、仅夹涨桶）
+    // 2. 增量结算（先分桶、仅夹涨桶；兼容未填 init_stage 但带 direction+strength 的 init 事件）
     let gain = 0;
     let drop = 0;
+    let hasInitDelta = false;
     for (const ev of list) {
-      if (ev.kind !== 'shift' || !ev.direction || !ev.strength) continue;
+      const isInitWithDelta = ev.kind === 'init' && !initEv && Boolean(ev.direction && ev.strength);
+      if ((ev.kind !== 'shift' && !isInitWithDelta) || !ev.direction || !ev.strength) continue;
       const pts = Object.hasOwn(STANCE_STRENGTH, ev.strength) ? STANCE_STRENGTH[ev.strength] : 0;
       if (!pts) continue;
+      if (isInitWithDelta) hasInitDelta = true;
       if (ev.direction === '拉近') gain += pts;
       else drop += pts;
       if (ev.evidence.trim()) reasons.push(ev.evidence.trim().slice(0, 36));
     }
 
+    let edge = existingEdge;
     if (gain > 0 || drop > 0) {
-      const cur = value ?? 50;
+      edge = existingEdge ?? getOrCreateRelation(relations, entity.entity_id, 'PLAYER');
+      const cur = value ?? (hasInitDelta ? (stageMidpoint('路人', STANCE_STAGES) ?? 42) : 50);
       const dayKey = ctx.storyDay !== null ? String(ctx.storyDay) : ctx.storyTime.slice(0, 10);
       const usedDaily = edge.stance_daily_key === dayKey ? (edge.stance_daily_gain ?? 0) : 0;
       const cappedGain = Math.min(
@@ -168,6 +175,7 @@ export function applyStanceEvents(
     }
 
     if (changed && value !== undefined) {
+      edge = edge ?? getOrCreateRelation(relations, entity.entity_id, 'PLAYER');
       edge.stance_value = value;
       edge.stance_stage = stageWithHysteresis(value, edge.stance_stage, STANCE_STAGES, true);
       const reason = reasons.join('；') || '互动变化';

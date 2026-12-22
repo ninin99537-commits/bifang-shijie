@@ -21,6 +21,7 @@ export interface LlmToolCall {
 export interface LlmMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string | null;
+  reasoning_content?: string;
   tool_calls?: LlmToolCall[];
   tool_call_id?: string;
 }
@@ -45,6 +46,7 @@ export interface LlmRequest {
 
 export interface LlmResponse {
   content: string;
+  reasoning_content?: string;
   tool_calls: LlmToolCall[];
   usage: TokenUsage;
   raw?: unknown;
@@ -172,13 +174,20 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
       }
       const data = (await res.json()) as {
         choices?: Array<{
-          message?: { content?: string | null; tool_calls?: LlmToolCall[] };
+          message?: {
+            content?: string | null;
+            reasoning_content?: string | null;
+            tool_calls?: LlmToolCall[];
+          };
         }>;
         usage?: unknown;
       };
       const msg = data.choices?.[0]?.message;
       return {
         content: typeof msg?.content === 'string' ? msg.content : '',
+        ...(typeof msg?.reasoning_content === 'string' && msg.reasoning_content
+          ? { reasoning_content: msg.reasoning_content }
+          : {}),
         tool_calls: Array.isArray(msg?.tool_calls) ? msg.tool_calls : [],
         usage: extractTokenUsage(data.usage),
         raw: data,

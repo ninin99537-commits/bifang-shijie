@@ -16,7 +16,7 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
     stage1Prompt: () =>
       [
         '【立场事件（仅非恋爱在场 NPC）】',
-        '只报事实：stance_events 每项含 entity_name、kind("init"|"shift")、direction("拉近"|"疏远")、strength("微"|"小"|"中"|"大")、evidence(正文原文依据)。严禁输出数字。',
+        '只报事实：stance_events 每项含 entity_name、kind("init"|"shift")、init_stage("对立"|"提防"|"路人"|"相熟"|"交好"|"亲近"，kind="init"时填)、direction("拉近"|"疏远")、strength("微"|"小"|"中"|"大")、evidence(正文原文依据)。严禁输出数字。',
       ].join('\n'),
   },
   {
@@ -26,7 +26,7 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
     stage1Prompt: () =>
       [
         '【恋爱事件（仅已标记恋爱对象的 NPC）】',
-        '只报事实：romance_events 每项含 entity_name、axis("init"|"affection"|"desire"|"title"|"tags")、type、strength("微"|"小"|"中"|"大")、evidence(名分变更必填原文依据)。严禁输出数字。',
+        '只报事实：romance_events 每项含 entity_name、axis("init"|"affection"|"desire"|"title"|"tags")、type、strength("微"|"小"|"中"|"大")、init_affection_stage/init_desire_stage/init_title(axis="init"时选填)、evidence(名分变更必填原文依据)。严禁输出数字。',
       ].join('\n'),
   },
   {

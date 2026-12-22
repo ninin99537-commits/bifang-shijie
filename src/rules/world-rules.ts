@@ -201,7 +201,7 @@ function applyMetricChange(existing: WorldMetric | undefined, op: WorldDelta['me
       : 'stable');
   return {
     metric_id: existing?.metric_id ?? op.metric_id ?? makeId('met'),
-    name: op.name,
+    name: op.name.trim() || existing?.name || '',
     kind,
     value: Math.round(value),
     trend,
@@ -243,7 +243,7 @@ export function applyStage1Output(
   // 1. 解析/创建主角所在地区
   let playerRegionId: string | null = null;
   if (out.player_location.trim()) {
-    const regionName = out.player_location.split('·')[0].trim();
+    const regionName = out.player_location.split(/\s*[/｜|]\s*/)[0].trim();
     let region = snap.entities.find((e) => e.kind === 'region' && e.name === regionName);
     if (!region) {
       region = {
@@ -268,6 +268,8 @@ export function applyStage1Output(
         },
       };
       snap.entities.push(region);
+    } else {
+      region.state.location_detail = out.player_location;
     }
     playerRegionId = region.entity_id;
   }
@@ -574,7 +576,7 @@ export function applyWorldDelta(
       snap.threads.push({
         thread_id: nextThreadId(snap.threads),
         kind,
-        owner_id: op.owner_id ?? null,
+        owner_id: findEntity(snap.entities, op.owner_id)?.entity_id ?? op.owner_id ?? null,
         counterparty_ids: [],
         location_region_id: null,
         title: op.title,
@@ -623,6 +625,7 @@ export function applyWorldDelta(
     const idx = snap.metrics.findIndex(
       (m) => (op.metric_id && m.metric_id === op.metric_id) || m.name === op.name,
     );
+    if (idx < 0 && !op.name.trim()) continue;
     const updated = applyMetricChange(idx >= 0 ? snap.metrics[idx] : undefined, op);
     if (idx >= 0) snap.metrics[idx] = updated;
     else snap.metrics.push(updated);
@@ -636,7 +639,9 @@ export function applyWorldDelta(
         status: 'latent',
         core_fact: op.core_fact,
         mutated_text: op.mutated_text ?? op.core_fact,
-        channels: op.channels ?? [],
+        channels: (op.channels ?? [])
+          .map((c) => findEntity(snap.entities, c)?.entity_id ?? c)
+          .filter(Boolean),
         earliest_reveal_day: op.earliest_reveal_day ?? (ctx.storyDay ?? 0) + 1,
         ttl_days: op.ttl_days ?? 7,
         visibility: op.visibility ?? 'public',
@@ -651,6 +656,7 @@ export function applyWorldDelta(
 
   // 6. 延迟揭晓边（避免覆盖已锁定条目）
   for (const op of delta.disclosure_ops) {
+    if (!op.subject_id.trim() || !op.object_id.trim()) continue;
     const exists = snap.disclosure_edges.find(
       (e) =>
         e.subject_id === op.subject_id &&
