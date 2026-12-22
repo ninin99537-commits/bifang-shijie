@@ -48,6 +48,7 @@ function makeMem(chatId: string, id: string, revId: string, summary: string, pin
     concepts: [],
     open_hooks: [],
     summary,
+    propagation_path: [],
     source_type: 'witnessed',
     source_detail: '正文',
     salience: 'normal',

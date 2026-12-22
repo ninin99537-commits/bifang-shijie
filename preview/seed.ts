@@ -26,7 +26,7 @@ function relation(
   to: string,
   extra: Record<string, unknown> = {},
 ): WorldSnapshot['relations'][number] {
-  return { from_id: from, to_id: to, summary: '', tags: [], history_points: [], ...extra } as WorldSnapshot['relations'][number];
+  return { from_id: from, to_id: to, summary: '', tags: [], modifiers: [], history_points: [], ...extra } as WorldSnapshot['relations'][number];
 }
 
 function points(

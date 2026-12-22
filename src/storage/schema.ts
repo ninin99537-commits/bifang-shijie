@@ -10,7 +10,8 @@ export const EntityStatusSchema = z.enum([
   'deceased',
   'archived',
 ]);
-export const MemoryKindSchema = z.enum(['episodic', 'rumor', 'reflection', 'pinned']);
+export const MemoryKindSchema = z.enum(['chronicle', 'episodic', 'rumor', 'reflection', 'pinned']);
+export const SimTierSchema = z.enum(['focus', 'peripheral', 'background']);
 export const MemorySourceTypeSchema = z.enum(['witnessed', 'told', 'inferred', 'rumor', 'system']);
 export const ThreadKindSchema = z.enum(['promise', 'personal_plot', 'world_plot', 'schedule']);
 export const ThreadStatusSchema = z.enum([
@@ -112,6 +113,8 @@ export const EntityRecordSchema = z.object({
   birth_date: z.string().optional(),
   locked_fields: z.array(z.string()).default([]),
   status: EntityStatusSchema.default('active'),
+  /** 三层 LOD 仿真层级（可选手动/系统标定：focus=焦点细演, peripheral=外围时钟, background=静态挂机） */
+  sim_tier: SimTierSchema.optional(),
   deceased_at: z.string().optional(),
   deceased_reason: z.string().optional(),
   // 组织专属（仅 faction_turn 开启时参与推演）
@@ -158,6 +161,9 @@ export const ThreadRecordSchema = z.object({
   due_label: z.string().optional(),
   missed_outcome: z.string().optional(),
   risk_level: RiskLevelSchema.optional(),
+  /** Blades in the Dark 风格进度时钟（总格数 2~12 与当前推进格数） */
+  clock_steps: z.number().int().min(2).max(12).optional(),
+  clock_progress: z.number().int().min(0).max(12).optional(),
   result: z.string().optional(),
   resolved_mode: z.enum(['on_scene', 'offscreen', 'auto_missed', 'manual']).optional(),
   last_progress_time: z.string().default(''),
@@ -174,14 +180,29 @@ export const RelationPointSchema = z.object({
   reason: z.string(),
 });
 
+export const RelationModifierSchema = z.object({
+  modifier_id: z.string(),
+  label: z.string(),
+  polarity: z.enum(['positive', 'negative', 'complex']).default('complex'),
+  intensity: z.enum(['微', '小', '中', '大']).default('小'),
+  source_story_time: z.string().default(''),
+  expires_day: z.number().nullable().optional(),
+  unresolved: z.boolean().default(true),
+});
+
 export const RelationEdgeSchema = z.object({
   from_id: z.string(),
   to_id: z.string(),
+  /** 有向关系定位（如 闺蜜 / 死对头 / 隶属 / 首领 / 同班 / 暗恋 / 敌对势力） */
+  relation_type: z.string().optional(),
   summary: z.string().default(''),
   stance_value: z.number().min(0).max(100).optional(),
   stance_stage: z.string().optional(),
   stance_daily_gain: z.number().optional(),
   stance_daily_key: z.string().optional(),
+  /** 正交社会维度：信任度与敬畏/忌惮（非对称，from 对 to 的主观感知） */
+  trust_value: z.number().min(0).max(100).optional(),
+  respect_fear_value: z.number().min(0).max(100).optional(),
   affection_value: z.number().min(0).max(100).optional(),
   affection_stage: z.string().optional(),
   affection_daily_gain: z.number().optional(),
@@ -190,6 +211,8 @@ export const RelationEdgeSchema = z.object({
   desire_stage: z.string().optional(),
   formal_title: z.string().optional(),
   tags: z.array(z.string()).default([]),
+  /** 具名心结/恩情印记（Crusader Kings 风格可解释修正项） */
+  modifiers: z.array(RelationModifierSchema).default([]),
   last_interaction_day: z.number().nullable().optional(),
   history_points: z.array(RelationPointSchema).default([]),
 });
@@ -254,6 +277,14 @@ export const RevisionSchema = z.object({
 });
 
 // ── 3. memories ──────────────────────────────────────────────
+export const PropagationHopSchema = z.object({
+  from_id: z.string(),
+  to_id: z.string(),
+  medium: z.string().default('口头转述'),
+  story_time: z.string().default(''),
+  distorted: z.boolean().default(false),
+});
+
 export const MemoryRecordSchema = z.object({
   memory_id: z.string(),
   chat_id: z.string(),
@@ -265,8 +296,14 @@ export const MemoryRecordSchema = z.object({
   concepts: z.array(z.string()).default([]),
   /** 未结伏笔/线索短语（用于 BM25F 高权域召回） */
   open_hooks: z.array(z.string()).default([]),
+  /** 事发地点（主要用于正面剧情纪要目录索引与检索） */
+  location: z.string().optional(),
   summary: z.string(),
   full_text: z.string().optional(),
+  /** 重要原话台词（保留原文语感，绝不截断） */
+  key_dialogue: z.string().optional(),
+  /** 知情传播链（谁 → 经什么渠道 → 告诉了谁） */
+  propagation_path: z.array(PropagationHopSchema).default([]),
   source_type: MemorySourceTypeSchema,
   source_detail: z.string().default(''),
   is_fallible: z.boolean().optional(),
@@ -699,6 +736,51 @@ const PromiseInputSchema = z.preprocess(
   }),
 );
 
+export const SocialRelationOpInputSchema = z.object({
+  from_name: llmStr(),
+  to_name: llmStr(),
+  relation_type: llmOptStr(),
+  summary: llmOptStr(),
+  trust_delta: llmOptNum(-30, 30),
+  respect_delta: llmOptNum(-30, 30),
+  bidirectional: z.boolean().optional(),
+  add_modifier: z
+    .object({
+      label: llmStr(),
+      polarity: llmEnum(['positive', 'negative', 'complex'] as const, 'complex', {
+        正面: 'positive',
+        恩情: 'positive',
+        负面: 'negative',
+        心结: 'negative',
+        复杂: 'complex',
+      }),
+      intensity: llmEnum(['微', '小', '中', '大'] as const, '小'),
+      ttl_days: llmOptInt(1, 365),
+    })
+    .optional(),
+  resolve_modifier_label: llmOptStr(),
+});
+
+export const KnowledgePropagationInputSchema = z.object({
+  memory_hint: llmStr(),
+  from_name: llmStr(),
+  to_name: llmStr(),
+  medium: llmStr('口头转述'),
+  distorted_summary: llmOptStr(),
+});
+
+export const ChronicleEntryInputSchema = z.object({
+  location: llmOptStr(),
+  summary: llmStr(),
+  detail: llmOptStr(),
+  key_dialogue: llmOptStr(),
+  focal_names: llmStrArr().optional(),
+  entity_names: llmStrArr().optional(),
+  concepts: llmStrArr().optional(),
+  open_hooks: llmStrArr().optional(),
+  salience: llmEnum(['milestone', 'high', 'normal', 'low'] as const, 'normal', SALIENCE_ALIASES),
+});
+
 export const Stage1OutputSchema = z.object({
   story_time: llmStr(),
   time_span_hours: llmOptNum(0),
@@ -738,6 +820,11 @@ export const Stage1OutputSchema = z.object({
       afterglow_note: llmOptStr(),
     }),
   ),
+  /** 本轮正面剧情纪要（无实质进展可留空/省略） */
+  chronicle_entry: z.preprocess(
+    (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : undefined),
+    ChronicleEntryInputSchema.optional(),
+  ),
   new_promises: llmSafeArray(PromiseInputSchema),
   resolved_promise_ids: llmSafeArray(
     z.object({
@@ -752,6 +839,8 @@ export const Stage1OutputSchema = z.object({
   ),
   stance_events: llmSafeArray(StanceEventInputSchema),
   romance_events: llmSafeArray(RomanceEventInputSchema),
+  social_relation_ops: llmSafeArray(SocialRelationOpInputSchema),
+  knowledge_propagations: llmSafeArray(KnowledgePropagationInputSchema),
   physiology_events: llmSafeArray(PhysiologyEventInputSchema),
   memory_events: llmSafeArray(
     z.object({
@@ -811,6 +900,8 @@ const ThreadOpInputSchema = z.preprocess(
     due_label: llmOptStr(),
     missed_outcome: llmOptStr(),
     risk_level: llmOptEnum(['low', 'mid', 'high'] as const, RISK_ALIASES),
+    clock_steps: llmOptInt(2, 12),
+    clock_delta: llmOptInt(-4, 4),
     result: llmOptStr(),
   }),
 );
@@ -917,6 +1008,8 @@ export const WorldDeltaSchema = z.object({
       insight: llmStr(),
     }),
   ),
+  social_relation_ops: llmSafeArray(SocialRelationOpInputSchema),
+  knowledge_propagations: llmSafeArray(KnowledgePropagationInputSchema),
   faction_turn_ran: z.boolean().optional(),
 });
 
@@ -953,6 +1046,15 @@ export const BootstrapBatchOutputSchema = z.object({
       appeared_in_opening: z.boolean().optional(),
     }),
   ),
+  initial_relations: llmSafeArray(
+    z.object({
+      from_name: llmStr(),
+      to_name: llmStr(),
+      relation_type: llmStr(),
+      summary: llmStr(),
+      bidirectional: z.boolean().optional(),
+    }),
+  ),
   initial_rumors: llmSafeArray(
     z.object({
       core_fact: llmStr(),
@@ -965,6 +1067,7 @@ export const BootstrapBatchOutputSchema = z.object({
 // ── 类型全部由 Zod 推导 ──────────────────────────────────────
 export type EntityKind = z.infer<typeof EntityKindSchema>;
 export type EntityStatus = z.infer<typeof EntityStatusSchema>;
+export type SimTier = z.infer<typeof SimTierSchema>;
 export type MemoryKind = z.infer<typeof MemoryKindSchema>;
 export type MemorySourceType = z.infer<typeof MemorySourceTypeSchema>;
 export type ThreadKind = z.infer<typeof ThreadKindSchema>;
@@ -982,12 +1085,14 @@ export type EntityRecord = z.infer<typeof EntityRecordSchema>;
 export type WorldMetric = z.infer<typeof WorldMetricSchema>;
 export type ThreadRecord = z.infer<typeof ThreadRecordSchema>;
 export type RelationPoint = z.infer<typeof RelationPointSchema>;
+export type RelationModifier = z.infer<typeof RelationModifierSchema>;
 export type RelationEdge = z.infer<typeof RelationEdgeSchema>;
 export type RumorRecord = z.infer<typeof RumorRecordSchema>;
 export type DisclosureEdge = z.infer<typeof DisclosureEdgeSchema>;
 export type PlaceTrace = z.infer<typeof PlaceTraceSchema>;
 export type WorldSnapshot = z.infer<typeof WorldSnapshotSchema>;
 export type Revision = z.infer<typeof RevisionSchema>;
+export type PropagationHop = z.infer<typeof PropagationHopSchema>;
 export type MemoryRecord = z.infer<typeof MemoryRecordSchema>;
 export type MemoryVector = z.infer<typeof MemoryVectorSchema>;
 export type SceneRecord = z.infer<typeof SceneRecordSchema>;
@@ -1007,6 +1112,9 @@ export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 export type ChatBackup = z.infer<typeof ChatBackupSchema>;
 export type StanceEventInput = z.infer<typeof StanceEventInputSchema>;
 export type RomanceEventInput = z.infer<typeof RomanceEventInputSchema>;
+export type SocialRelationOpInput = z.infer<typeof SocialRelationOpInputSchema>;
+export type KnowledgePropagationInput = z.infer<typeof KnowledgePropagationInputSchema>;
+export type ChronicleEntryInput = z.infer<typeof ChronicleEntryInputSchema>;
 export type PhysiologyEventInput = z.infer<typeof PhysiologyEventInputSchema>;
 export type Stage1Output = z.infer<typeof Stage1OutputSchema>;
 export type WorldDelta = z.infer<typeof WorldDeltaSchema>;

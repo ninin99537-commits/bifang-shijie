@@ -88,6 +88,9 @@ const worldbookPreview = computed(() =>
   revision.value
     ? projectWorldbookEntries(revision.value, {
         physiologyEnabled: Boolean(chat.value?.switches.physiology),
+        chronicleIndex: memories.value
+          .filter((m) => m.kind === 'chronicle' && !m.invalidated_rev_id)
+          .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at),
       })
     : [],
 );

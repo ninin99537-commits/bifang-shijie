@@ -11,6 +11,7 @@ import type {
   RumorStatus,
   RunTrace,
   SceneRecord,
+  SimTier,
   ThreadKind,
   ThreadStatus,
   WorldMetric,
@@ -58,10 +59,17 @@ export function relationLabel(
 }
 
 export const MEMORY_KIND_LABEL: Record<MemoryKind, string> = {
+  chronicle: '剧情纪要',
   episodic: '亲历',
   rumor: '传闻',
   reflection: '信念结晶',
   pinned: '铭刻',
+};
+
+export const SIM_TIER_LABEL: Record<SimTier, string> = {
+  focus: '焦点细演',
+  peripheral: '外围时钟',
+  background: '静默背景',
 };
 
 export const MEMORY_SOURCE_LABEL: Record<MemorySourceType, string> = {
@@ -107,7 +115,7 @@ export const TREND_LABEL: Record<WorldMetric['trend'], string> = {
 };
 
 export const SCENE_KIND_LABEL: Record<SceneRecord['kind'], string> = {
-  round_note: '纪要',
+  round_note: '幕后台账',
   backstage_theater: '自动小剧场',
   on_demand_theater: '按需小剧场',
 };

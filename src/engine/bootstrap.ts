@@ -115,6 +115,7 @@ function buildBootstrapMessages(input: {
       '  "regions": [{"name":"","aliases":[],"identity_anchor":"","location_detail":""}],',
       '  "factions": [{"name":"","aliases":[],"identity_anchor":"","doctrine":"","leverage":"","location_detail":""}],',
       '  "npcs": [{"name":"","aliases":[],"identity_anchor":"","speech_habit":"","location_detail":"","appeared_in_opening":false}],',
+      '  "initial_relations": [{"from_name":"人物或组织名","to_name":"人物或组织名","relation_type":"隶属/首领/闺蜜/死对头/敌对势力等","summary":"一句话交代关系","bidirectional":false}],',
       '  "initial_rumors": [{"core_fact":"","mutated_text":"","channels":[]}]',
       '}',
     ].join('\n'),
@@ -292,6 +293,34 @@ export function mergeBootstrapOutputs(
     }
   }
 
+  // 所有批次实体聚合完毕后再统一落盘初始关系边（支持跨批引用的人物/组织）
+  for (const b of batches) {
+    for (const rel of b.initial_relations ?? []) {
+      const fromEnt = findEntityLoose(snap.entities, rel.from_name);
+      const toEnt = findEntityLoose(snap.entities, rel.to_name);
+      if (!fromEnt || !toEnt || fromEnt.entity_id === toEnt.entity_id) continue;
+      const upsertEdge = (fromId: string, toId: string) => {
+        const exists = snap.relations.find((r) => r.from_id === fromId && r.to_id === toId);
+        if (exists) {
+          if (!exists.relation_type && rel.relation_type) exists.relation_type = rel.relation_type;
+          if (!exists.summary && rel.summary) exists.summary = rel.summary;
+          return;
+        }
+        snap.relations.push({
+          from_id: fromId,
+          to_id: toId,
+          relation_type: rel.relation_type || undefined,
+          summary: rel.summary,
+          tags: [],
+          modifiers: [],
+          history_points: [],
+        });
+      };
+      upsertEdge(fromEnt.entity_id, toEnt.entity_id);
+      if (rel.bidirectional) upsertEdge(toEnt.entity_id, fromEnt.entity_id);
+    }
+  }
+
   const storyDay = parseStoryDay(storyTime, null);
   let playerRegionId: string | null = null;
   if (playerLocation) {
@@ -340,7 +369,7 @@ export function mergeBootstrapOutputs(
   const npcActive = snap.entities.filter((e) => e.kind === 'npc' && e.status === 'active').length;
   const npcPending = snap.entities.filter((e) => e.kind === 'npc' && e.status === 'unintroduced').length;
   notes.push(
-    `冷启动建档：地区 ${regCount}、组织 ${facCount}、出场人物 ${npcActive}、待登场人物 ${npcPending}`,
+    `冷启动建档：地区 ${regCount}、组织 ${facCount}、出场人物 ${npcActive}、待登场人物 ${npcPending}、初始关系边 ${snap.relations.length}`,
   );
 
   return {

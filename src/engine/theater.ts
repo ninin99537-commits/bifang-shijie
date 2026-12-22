@@ -173,6 +173,7 @@ export async function runIsolatedBackstageScene(
       concepts: ['幕间对手戏'],
       open_hooks: [],
       summary,
+      propagation_path: [],
       source_type: 'witnessed',
       source_detail: `${req.location}幕间对话（${scene.scene_id}）`,
       is_fallible: true,

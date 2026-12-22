@@ -65,6 +65,7 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
           { name: '哈里斯先生', identity_anchor: '英语老师', appeared_in_opening: true },
           { name: '凯特琳', identity_anchor: '拉拉队长', appeared_in_opening: false },
         ],
+        initial_relations: [],
         initial_rumors: [],
       },
     ]);
@@ -218,6 +219,7 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
       concepts: ['工作变动'],
       open_hooks: [],
       summary: '林婉在东城茶馆当账房',
+      propagation_path: [],
       source_type: 'witnessed',
       source_detail: '第1楼',
       salience: 'normal',
@@ -327,6 +329,7 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
       concepts: ['旧约'],
       open_hooks: [],
       summary: '昨晚在桥头约定归还青铜钥匙',
+      propagation_path: [],
       source_type: 'witnessed',
       source_detail: '正文',
       salience: 'high',

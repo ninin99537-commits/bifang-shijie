@@ -55,6 +55,11 @@ function threadClass(status: string): string {
   if (status === 'converging') return 'is-warn';
   return '';
 }
+
+function clockDots(progress: number | undefined, steps: number): string {
+  const filled = Math.max(0, Math.min(steps, progress ?? 0));
+  return `${'●'.repeat(filled)}${'○'.repeat(steps - filled)} ${filled}/${steps}`;
+}
 </script>
 
 <template>
@@ -141,6 +146,13 @@ function threadClass(status: string): string {
           <div class="ew-row">
             <span class="ew-pill">{{ THREAD_KIND_LABEL[t.kind] }}</span>
             <span class="ew-pill" :class="threadClass(t.status)">{{ THREAD_STATUS_LABEL[t.status] }}</span>
+            <span
+              v-if="t.clock_steps"
+              class="ew-pill"
+              :class="(t.clock_progress ?? 0) >= t.clock_steps ? 'is-warn' : ''"
+            >
+              时钟 {{ clockDots(t.clock_progress, t.clock_steps) }}
+            </span>
             <span v-if="t.due_label" class="ew-pill">限 {{ t.due_label }}</span>
             <b>{{ t.title }}</b>
           </div>

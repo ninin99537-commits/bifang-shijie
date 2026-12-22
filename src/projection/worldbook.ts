@@ -6,10 +6,11 @@ export interface WorldbookEntrySpec {
   keys: string[];
   constant: boolean;
   content: string;
-  role: 'overview' | 'detail' | 'trace' | 'archive' | 'reunion' | 'memory';
+  role: 'overview' | 'detail' | 'trace' | 'archive' | 'reunion' | 'chronicle_index' | 'memory';
 }
 
 export const WORLDBOOK_PREFIX = '【彼方世界】';
+export const CHRONICLE_INDEX_LIMIT = 250;
 
 function visibleAliasesForEntity(entity: EntityRecord, rev: Revision): string[] {
   const names = new Set([entity.name, ...entity.aliases]);
@@ -31,7 +32,9 @@ export interface WorldbookOptions {
   physiologyEnabled?: boolean;
   reunionFloorGap?: number;
   reunionDayGap?: number;
-  /** 混合召回后回流给主 AI 的相关历史记忆（自动过滤隐藏反思与未揭晓内容） */
+  /** 宏观时间线目录（<=250 条全量注入，>250 条由混合召回精选 250 条按序注入） */
+  chronicleIndex?: readonly MemoryRecord[];
+  /** 混合召回后回流给主 AI 的相关历史记忆完整详情（自动过滤隐藏反思与未揭晓内容） */
   recalledMemories?: readonly MemoryRecord[];
 }
 
@@ -97,9 +100,22 @@ export function projectWorldbookEntries(
     });
   }
 
+  const nameById = new Map(snap.entities.map((e) => [e.entity_id, e.name]));
+  const nameOf = (id: string) => (id === 'PLAYER' ? '你' : (nameById.get(id) ?? id));
+
   // 2. 绿灯人物明细（严格屏蔽 secret 暗线与内部数值）
   for (const npc of activeNpcs) {
     const rel = snap.relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
+    const peerRels = snap.relations.filter(
+      (r) => r.from_id === npc.entity_id && r.to_id !== 'PLAYER' && (r.relation_type || r.summary),
+    );
+    const unresolvedMods = snap.relations
+      .filter((r) => r.from_id === npc.entity_id)
+      .flatMap((r) =>
+        (r.modifiers ?? [])
+          .filter((m) => m.unresolved)
+          .map((m) => `对${nameOf(r.to_id)}：${m.label}`),
+      );
     const publicPromises = snap.threads.filter(
       (t) =>
         t.kind === 'promise' &&
@@ -121,6 +137,10 @@ export function projectWorldbookEntries(
         : rel?.stance_stage
           ? `立场：${rel.stance_stage}`
           : '',
+      peerRels.length > 0
+        ? `人际：${peerRels.slice(0, 4).map((r) => `${nameOf(r.to_id)}(${r.relation_type || r.summary})`).join('；')}`
+        : '',
+      unresolvedMods.length > 0 ? `心结与印记：${unresolvedMods.slice(0, 4).join('；')}` : '',
       // 生理监测防全知：未确认孕期绝不透出给主 AI
       opts?.physiologyEnabled && npc.physiology?.applicable && npc.physiology.phase
         ? npc.physiology.conception_day != null && npc.physiology.awareness !== '已确认'
@@ -218,15 +238,36 @@ export function projectWorldbookEntries(
     }
   }
 
-  // 5. 相关历史记忆回流（混合召回结果，零剧透过滤隐藏反思与超前揭晓序）
+  // 5. 宏观时间线目录索引（<=250 全量 / >250 混合精选，零二次压缩）
+  const chronicleRows = (opts?.chronicleIndex ?? [])
+    .filter((m) => m.kind === 'chronicle' && m.reveal_order <= rev.story_order)
+    .slice(0, CHRONICLE_INDEX_LIMIT);
+  if (chronicleRows.length > 0) {
+    const indexLines = chronicleRows.map((m) => {
+      const meta = [m.story_time || `序${m.reveal_order}`, m.location].filter(Boolean).join('｜');
+      return `- [${meta}] ${m.summary}`;
+    });
+    entries.push({
+      id: 'chronicle_index',
+      comment: `${WORLDBOOK_PREFIX}剧情纪要目录`,
+      keys: [],
+      constant: true,
+      content: indexLines.join('\n'),
+      role: 'chronicle_index',
+    });
+  }
+
+  // 6. 相关历史记忆完整详情回流（含重要原话台词，零剧透过滤隐藏反思与超前揭晓序）
   const recalled = (opts?.recalledMemories ?? []).filter(
     (m) => m.kind !== 'reflection' && m.reveal_order <= rev.story_order,
   );
   if (recalled.length > 0) {
     const memLines = recalled.map((m) => {
-      const timeTag = m.story_time ? `[${m.story_time}] ` : '';
+      const timeTag = m.story_time ? `[${m.story_time}${m.location ? `｜${m.location}` : ''}] ` : '';
+      const body = m.full_text?.trim() ? `${m.summary} — ${m.full_text.trim()}` : m.summary;
+      const quoteTag = m.key_dialogue?.trim() ? `\n  重要原话：「${m.key_dialogue.trim()}」` : '';
       const srcTag = m.source_detail.trim() ? `（依据：${m.source_detail.trim()}）` : '';
-      return `- ${timeTag}${m.summary}${srcTag}`;
+      return `- ${timeTag}${body}${srcTag}${quoteTag}`;
     });
     entries.push({
       id: 'recalled_memories',

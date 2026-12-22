@@ -19,6 +19,7 @@ function m(
     concepts: [],
     open_hooks: [],
     summary,
+    propagation_path: [],
     source_type: 'witnessed',
     source_detail: '正文',
     salience: 'normal',

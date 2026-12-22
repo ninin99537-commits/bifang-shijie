@@ -26,10 +26,13 @@ import {
   applyStage1Output,
   applyWorldDelta,
   clampStoryTime,
+  classifySimulationLod,
   parseStoryDay,
   rollResistance,
 } from '@/rules/world-rules';
+import { filterVisibleMemories } from '@/memory/retrieval';
 import { searchMemoriesHybrid } from '@/memory/hybrid-retriever';
+import { CHRONICLE_INDEX_LIMIT } from '@/projection/worldbook';
 import type { MemoryRuntimeConfig } from '@/storage/schema';
 import { extractJsonObject, type LlmCaller, type LlmMessage } from './llm-client';
 import { buildStage1Messages, buildStage2Tools, buildStage2Turn0Messages } from './prompts';
@@ -216,6 +219,93 @@ export class WorldEngine {
     return { revision: rev, result };
   }
 
+  /**
+   * 为主 AI 装配双轨记忆上下文（零二次压缩）：
+   * - 轨道 A（宏观时间线目录）：正面剧情纪要 <=250 条全量按序返回；>250 条走混合召回精选 250 条再按序排好；
+   * - 轨道 B（详情原貌回溯）：按近期对话混合召回 Top-K 完整记忆（含重要原话台词，纯寒暄自动 0 命中）。
+   */
+  async prepareMainAiContext(
+    chatId: string,
+    recentText: string,
+    options?: { detailLimit?: number; indexLimit?: number; signal?: AbortSignal },
+  ): Promise<{ chronicleIndex: MemoryRecord[]; recalledMemories: MemoryRecord[] }> {
+    const chat = await this.repo.getChat(chatId);
+    if (!chat?.head_rev_id) return { chronicleIndex: [], recalledMemories: [] };
+    const allRevs = await this.repo.listRevisions(chatId);
+    const head = allRevs.find((r) => r.rev_id === chat.head_rev_id);
+    if (!head) return { chronicleIndex: [], recalledMemories: [] };
+
+    const ancestorIds = collectAncestorRevIds(allRevs, head.rev_id);
+    const allMemories = await this.repo.listMemories(chatId, {
+      revIds: ancestorIds,
+      maxRevealOrder: head.story_order,
+    });
+    if (allMemories.length === 0) return { chronicleIndex: [], recalledMemories: [] };
+
+    const indexLimit = Math.max(1, options?.indexLimit ?? CHRONICLE_INDEX_LIMIT);
+    const detailLimit = Math.max(1, options?.detailLimit ?? 6);
+    const query = recentText.trim();
+
+    // 轨道 A：正面剧情纪要目录索引
+    const visibleChronicles = filterVisibleMemories(allMemories, ancestorIds, head.story_order, ['chronicle']).sort(
+      (a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at,
+    );
+    let chronicleIndex: MemoryRecord[];
+    if (visibleChronicles.length <= indexLimit) {
+      chronicleIndex = visibleChronicles;
+    } else if (query) {
+      const picked = await searchMemoriesHybrid({
+        chatId,
+        repo: this.repo,
+        allMemories: visibleChronicles,
+        disclosureEdges: head.snapshot.disclosure_edges,
+        request: {
+          query,
+          entities: head.snapshot.entities,
+          kinds: ['chronicle'],
+          limit: indexLimit,
+          max_order: head.story_order,
+          ancestor_rev_ids: ancestorIds,
+        },
+        config: this.memoryConfig,
+        minDecisionScore: 0,
+        fetchFn: this.fetchFn,
+        signal: options?.signal,
+      });
+      chronicleIndex = picked.hits
+        .map((h) => h.memory)
+        .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
+    } else {
+      chronicleIndex = visibleChronicles.slice(-indexLimit);
+    }
+
+    // 轨道 B：按近期正文召回 Top-K 完整记忆详情（含原话台词）
+    let recalledMemories: MemoryRecord[] = [];
+    if (query) {
+      const detailRes = await searchMemoriesHybrid({
+        chatId,
+        repo: this.repo,
+        allMemories,
+        disclosureEdges: head.snapshot.disclosure_edges,
+        request: {
+          query,
+          entities: head.snapshot.entities,
+          kinds: ['chronicle', 'episodic', 'rumor', 'pinned'],
+          limit: detailLimit,
+          max_order: head.story_order,
+          ancestor_rev_ids: ancestorIds,
+        },
+        config: this.memoryConfig,
+        minDecisionScore: this.memoryConfig?.decisions?.minScore ?? 1.8,
+        fetchFn: this.fetchFn,
+        signal: options?.signal,
+      });
+      recalledMemories = detailRes.hits.map((h) => h.memory);
+    }
+
+    return { chronicleIndex, recalledMemories };
+  }
+
   /** 为主 AI 注入动态召回相关历史记忆（受分支祖先链、防剧透、失效门禁与纯寒暄 0 分闸保护） */
   async recallMemoriesForMainAI(
     chatId: string,
@@ -223,38 +313,11 @@ export class WorldEngine {
     limit = 6,
     signal?: AbortSignal,
   ): Promise<MemoryRecord[]> {
-    const query = recentText.trim();
-    if (!query) return [];
-    const chat = await this.repo.getChat(chatId);
-    if (!chat?.head_rev_id) return [];
-    const allRevs = await this.repo.listRevisions(chatId);
-    const head = allRevs.find((r) => r.rev_id === chat.head_rev_id);
-    if (!head) return [];
-    const ancestorIds = collectAncestorRevIds(allRevs, head.rev_id);
-    const allMemories = await this.repo.listMemories(chatId, {
-      revIds: ancestorIds,
-      maxRevealOrder: head.story_order,
-    });
-    if (allMemories.length === 0) return [];
-    const res = await searchMemoriesHybrid({
-      chatId,
-      repo: this.repo,
-      allMemories,
-      disclosureEdges: head.snapshot.disclosure_edges,
-      request: {
-        query,
-        entities: head.snapshot.entities,
-        kinds: ['episodic', 'rumor', 'pinned'],
-        limit,
-        max_order: head.story_order,
-        ancestor_rev_ids: ancestorIds,
-      },
-      config: this.memoryConfig,
-      minDecisionScore: this.memoryConfig?.decisions?.minScore ?? 1.8,
-      fetchFn: this.fetchFn,
+    const { recalledMemories } = await this.prepareMainAiContext(chatId, recentText, {
+      detailLimit: limit,
       signal,
     });
-    return res.hits.map((h) => h.memory);
+    return recalledMemories;
   }
 
   /**
@@ -492,14 +555,19 @@ export class WorldEngine {
             revIds: ancestorIds,
             maxRevealOrder: storyOrder,
           });
+          // 三层 LOD 调度：Tier 1 焦点细推演（≤6 人），Tier 2 外围按时钟低频推进
+          const lod = classifySimulationLod(s1Applied.snapshot, req.floor, offscreenIds);
+          const focusSet = new Set(lod.focusNpcIds);
+          const focusNpcs = offscreenNpcs.filter((e) => focusSet.has(e.entity_id));
+
           const hotSearch = await searchMemoriesHybrid({
             chatId: req.chatId,
             repo: this.repo,
             allMemories,
             disclosureEdges: s1Applied.snapshot.disclosure_edges,
             request: {
-              query: offscreenNpcs.map((e) => `${e.name} ${e.state.next_intent}`).join(' '),
-              entity_ids: offscreenIds,
+              query: focusNpcs.map((e) => `${e.name} ${e.state.next_intent}`).join(' '),
+              entity_ids: lod.focusNpcIds,
               entities: s1Applied.snapshot.entities,
               limit: 10,
               max_order: storyOrder,
@@ -520,7 +588,8 @@ export class WorldEngine {
             storyDay,
             storyOrder,
             timeSpanHours,
-            offscreenNpcIds: offscreenIds,
+            focusNpcIds: lod.focusNpcIds,
+            peripheralNpcIds: lod.peripheralNpcIds,
             hotMemories: hotSearch.hits.map((h) => h.memory),
             worldLore: effectiveWorldLore,
           });

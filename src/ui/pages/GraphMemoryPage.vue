@@ -57,6 +57,14 @@ watch(focusedId, async () => {
 const npcs = computed(() =>
   (props.revision?.snapshot.entities ?? []).filter((e): e is EntityRecord => e.kind === 'npc'),
 );
+/** 关系网节点同时包含人物与活跃组织，形成真正的全实体社交/阵营网络 */
+const graphEntities = computed(() =>
+  (props.revision?.snapshot.entities ?? []).filter(
+    (e): e is EntityRecord =>
+      (e.kind === 'npc' && e.status !== 'archived') ||
+      (e.kind === 'faction' && e.status === 'active'),
+  ),
+);
 const relations = computed(() => props.revision?.snapshot.relations ?? []);
 
 /** 与主角的那条关系：关系网的排序、连线与人物面板都用它 */
@@ -134,7 +142,7 @@ function closeness(npc: EntityRecord): number {
 }
 
 const ringed = computed(() =>
-  [...npcs.value].sort(
+  [...graphEntities.value].sort(
     (a, b) => closeness(b) - closeness(a) || a.name.localeCompare(b.name, 'zh-Hans-CN'),
   ),
 );
@@ -206,17 +214,20 @@ const edges = computed<NetEdge[]>(() => {
   for (const rel of relations.value) {
     const fromMe = rel.from_id === 'PLAYER';
     const toMe = rel.to_id === 'PLAYER';
+    const label = [rel.relation_type ? `[${rel.relation_type}]` : '', rel.summary]
+      .filter(Boolean)
+      .join(' ');
     if (fromMe || toMe) {
       const other = nodeById.value.get(fromMe ? rel.to_id : rel.from_id);
       if (!other) continue;
-      if (fromMe) link(me.x, me.y, other.x, other.y, rel.from_id, rel.to_id, rel.summary);
-      else link(other.x, other.y, me.x, me.y, rel.from_id, rel.to_id, rel.summary);
+      if (fromMe) link(me.x, me.y, other.x, other.y, rel.from_id, rel.to_id, label);
+      else link(other.x, other.y, me.x, me.y, rel.from_id, rel.to_id, label);
       continue;
     }
     const a = nodeById.value.get(rel.from_id);
     const b = nodeById.value.get(rel.to_id);
     if (!a || !b) continue;
-    link(a.x, a.y, b.x, b.y, rel.from_id, rel.to_id, rel.summary);
+    link(a.x, a.y, b.x, b.y, rel.from_id, rel.to_id, label);
   }
   return out;
 });
@@ -231,7 +242,9 @@ const relationRows = computed(() =>
   edges.value.map((e) => ({ key: e.key, from: nameOf(e.a), to: nameOf(e.b), summary: e.label })),
 );
 
-const focused = computed(() => npcs.value.find((n) => n.entity_id === focusedId.value) ?? null);
+const focused = computed(
+  () => graphEntities.value.find((n) => n.entity_id === focusedId.value) ?? null,
+);
 
 /** 聚焦某个人时，与他有往来的人保持醒目，其余退后 */
 const linkedIds = computed(() => {
@@ -280,14 +293,23 @@ const focusedPeers = computed(() => {
         (r.to_id === me.entity_id && r.from_id !== 'PLAYER'),
     )
     .map((r) => {
-      const otherId = r.from_id === me.entity_id ? r.to_id : r.from_id;
+      const outgoing = r.from_id === me.entity_id;
+      const otherId = outgoing ? r.to_id : r.from_id;
+      const mods = (r.modifiers ?? []).filter((m) => m.unresolved);
       return {
         key: `${r.from_id}->${r.to_id}`,
-        name: npcs.value.find((n) => n.entity_id === otherId)?.name ?? otherId,
+        direction: outgoing ? `→ ${nameOf(otherId)}` : `← ${nameOf(otherId)}`,
+        relationType: r.relation_type ?? '',
         summary: r.summary,
+        trust: !props.immersive && r.trust_value !== undefined ? r.trust_value : null,
+        modifiers: mods,
       };
     });
 });
+
+const focusedPlayerModifiers = computed(() =>
+  (focusedPlayerRel.value?.modifiers ?? []).filter((m) => m.unresolved),
+);
 
 const focusedOwned = computed(() => {
   const me = focused.value;
@@ -440,12 +462,36 @@ function sourceText(m: MemoryRecord): string {
               <dt>与你</dt>
               <dd>{{ focusedPlayerRel?.summary || '暂无往来记录' }}</dd>
             </dl>
+            <div v-if="focusedPlayerModifiers.length > 0" class="ew-row">
+              <span
+                v-for="mod in focusedPlayerModifiers"
+                :key="mod.modifier_id"
+                class="ew-pill"
+                :class="mod.polarity === 'negative' ? 'is-warn' : mod.polarity === 'positive' ? 'is-ok' : ''"
+              >
+                {{ mod.label }}
+              </span>
+            </div>
 
             <div v-if="focusedPeers.length > 0">
-              <h4 class="ew-block-title">与其他人的往来</h4>
+              <h4 class="ew-block-title">非对称人际与阵营网</h4>
               <div v-for="p in focusedPeers" :key="p.key" class="ew-thread">
-                <b>{{ p.name }}</b>
+                <div class="ew-row">
+                  <b>{{ p.direction }}</b>
+                  <span v-if="p.relationType" class="ew-pill">{{ p.relationType }}</span>
+                  <span v-if="p.trust !== null" class="ew-muted">信任 {{ p.trust }}</span>
+                </div>
                 <p>{{ p.summary || '—' }}</p>
+                <div v-if="p.modifiers.length > 0" class="ew-row">
+                  <span
+                    v-for="mod in p.modifiers"
+                    :key="mod.modifier_id"
+                    class="ew-pill"
+                    :class="mod.polarity === 'negative' ? 'is-warn' : mod.polarity === 'positive' ? 'is-ok' : ''"
+                  >
+                    {{ mod.label }}
+                  </span>
+                </div>
               </div>
             </div>
 
@@ -505,14 +551,24 @@ function sourceText(m: MemoryRecord): string {
       <h2 class="ew-h">谁知道这条记忆</h2>
       <template v-if="activeMemory">
         <p class="ew-lead">{{ activeMemory.summary }}</p>
+        <p v-if="activeMemory.full_text" class="ew-note">{{ activeMemory.full_text }}</p>
+        <p v-if="activeMemory.key_dialogue" class="ew-voice">原话：“{{ activeMemory.key_dialogue }}”</p>
         <div class="ew-row ew-net-meta">
           <span class="ew-pill" :class="activeMemory.pinned ? 'is-accent' : ''">
             {{ MEMORY_KIND_LABEL[activeMemory.kind] }}
           </span>
           <span class="ew-pill">{{ MEMORY_SOURCE_LABEL[activeMemory.source_type] }}</span>
+          <span v-if="activeMemory.location" class="ew-pill">{{ activeMemory.location }}</span>
           <span v-if="activeMemory.is_fallible" class="ew-pill is-warn">可能带偏见</span>
           <span class="ew-muted">{{ activeMemory.story_time }}</span>
           <span v-if="sourceText(activeMemory)" class="ew-muted">{{ sourceText(activeMemory) }}</span>
+        </div>
+        <div v-if="activeMemory.propagation_path?.length" class="ew-thread">
+          <b>知情传播链</b>
+          <p v-for="(hop, idx) in activeMemory.propagation_path" :key="idx">
+            {{ nameOf(hop.from_id) }} —[{{ hop.medium }}]→ {{ nameOf(hop.to_id)
+            }}{{ hop.distorted ? '（已走样）' : '' }}{{ hop.story_time ? ` · ${hop.story_time}` : '' }}
+          </p>
         </div>
         <div class="ew-lanes">
           <div v-for="lane in lanes" :key="lane.key" class="ew-lane">
@@ -659,6 +715,7 @@ function sourceText(m: MemoryRecord): string {
             @click="selectedMemoryId = m.memory_id"
           >
             {{ m.summary }}
+            <span v-if="m.key_dialogue" class="ew-mem-source">原话：“{{ m.key_dialogue }}”</span>
             <span v-if="sourceText(m)" class="ew-mem-source">来源：{{ sourceText(m) }}</span>
           </button>
         </article>

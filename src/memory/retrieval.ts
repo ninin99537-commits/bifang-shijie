@@ -276,7 +276,7 @@ export function searchMemoriesL1(
   disclosureEdges: DisclosureEdge[],
   req: MemorySearchRequest,
 ): MemorySearchResult {
-  const limit = Math.max(1, Math.min(req.limit ?? 8, 30));
+  const limit = Math.max(1, Math.min(req.limit ?? 8, 300));
   const sortBy = req.sort_by ?? 'hybrid';
 
   // 1. 硬门禁过滤：分支祖先链 + 失效门禁 + reveal_order 防剧透 + 类型过滤
@@ -300,9 +300,9 @@ export function searchMemoriesL1(
   // 3. 构建 BM25F 三域索引 + 概念 IDF
   const N = visible.length;
   const docTagTokens = visible.map((m) =>
-    tokenize(`${m.concepts.join(' ')} ${(m.open_hooks ?? []).join(' ')}`),
+    tokenize(`${m.location ?? ''} ${m.concepts.join(' ')} ${(m.open_hooks ?? []).join(' ')}`),
   );
-  const docSummaryTokens = visible.map((m) => tokenize(m.summary));
+  const docSummaryTokens = visible.map((m) => tokenize(`${m.summary} ${m.key_dialogue ?? ''}`));
   const docDetailTokens = visible.map((m) => tokenize(`${m.full_text ?? ''} ${m.source_detail}`));
 
   const docAllSets = visible.map(

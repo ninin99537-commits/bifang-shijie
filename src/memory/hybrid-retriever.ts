@@ -204,8 +204,10 @@ function sanitizeErrorSnippet(text: string, secret: string): string {
 function formatFullMemoryForFine(m: MemoryRecord): string {
   const parts = [`[${m.kind}/${m.source_type}]`];
   if (m.story_time) parts.push(`时间:${m.story_time}`);
+  if (m.location) parts.push(`地点:${m.location}`);
   parts.push(`概要:${m.summary}`);
   if (m.full_text?.trim()) parts.push(`原文:${m.full_text.trim()}`);
+  if (m.key_dialogue?.trim()) parts.push(`重要原话:${m.key_dialogue.trim()}`);
   if (m.source_detail.trim()) parts.push(`来源:${m.source_detail.trim()}`);
   return parts.join(' | ');
 }
@@ -440,13 +442,13 @@ export interface HybridSearchOptions {
 export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<MemorySearchResult> {
   const fetchFn = opts.fetchFn ?? fetch;
   const keyPool = opts.keyPool ?? defaultKeyPool;
-  const limit = Math.max(1, Math.min(opts.request.limit ?? 8, 30));
+  const limit = Math.max(1, Math.min(opts.request.limit ?? 8, 300));
   const degradeReasons: string[] = [];
 
   // L1 永远先跑，作为保底与粗排候选
   const l1 = searchMemoriesL1(opts.allMemories, opts.disclosureEdges, {
     ...opts.request,
-    limit: Math.max(limit * 3, 24),
+    limit: Math.min(300, Math.max(limit * 2, 24)),
   });
   const visibleMems = filterVisibleMemories(
     opts.allMemories,
@@ -498,7 +500,7 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
         })
         .filter((x): x is MemorySearchHit => Boolean(x))
         .sort((a, b) => b.score - a.score)
-        .slice(0, Math.max(limit * 3, 24));
+        .slice(0, Math.min(300, Math.max(limit * 2, 24)));
       l2Ok = true;
     } catch (err) {
       degradeReasons.push(`L2降级: ${err instanceof Error ? err.message : String(err)}`);

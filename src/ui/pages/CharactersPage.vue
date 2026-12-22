@@ -12,6 +12,7 @@ import {
   ENTITY_STATUS_CLASS,
   ENTITY_STATUS_LABEL,
   ROMANCE_TEMPERAMENT_OPTIONS,
+  SIM_TIER_LABEL,
   THREAD_KIND_LABEL,
   THREAD_STATUS_LABEL,
   relationLabel,
@@ -243,6 +244,9 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
               <span class="ew-pill" :class="ENTITY_STATUS_CLASS[selected.status]">
                 {{ ENTITY_STATUS_LABEL[selected.status] }}
               </span>
+              <span v-if="!immersive && selected.sim_tier" class="ew-pill">
+                {{ SIM_TIER_LABEL[selected.sim_tier] }}
+              </span>
               <span
                 v-if="relationLabel(relFor(selected), Boolean(selected.romance_enabled), immersive)"
                 class="ew-pill is-accent"
@@ -306,6 +310,9 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             <div class="ew-row">
               <b>{{ THREAD_KIND_LABEL[t.kind] }} · {{ t.title }}</b>
               <span class="ew-pill">{{ THREAD_STATUS_LABEL[t.status] }}</span>
+              <span v-if="t.clock_steps" class="ew-pill">
+                时钟 {{ t.clock_progress ?? 0 }}/{{ t.clock_steps }}
+              </span>
               <span v-if="t.due_label" class="ew-pill">限 {{ t.due_label }}</span>
             </div>
             <p>{{ t.content }}</p>

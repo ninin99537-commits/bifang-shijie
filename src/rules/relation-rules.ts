@@ -1,9 +1,11 @@
-import type {
-  EntityRecord,
-  RelationEdge,
-  RomanceEventInput,
-  RomanceTemperament,
-  StanceEventInput,
+import {
+  makeId,
+  type EntityRecord,
+  type RelationEdge,
+  type RomanceEventInput,
+  type RomanceTemperament,
+  type SocialRelationOpInput,
+  type StanceEventInput,
 } from '@/storage/schema';
 
 // ── 立场单轴（非恋爱 NPC 对主角的距离） ────────────────────
@@ -68,9 +70,10 @@ export function getOrCreateRelation(
 ): RelationEdge {
   let edge = relations.find((r) => r.from_id === fromId && r.to_id === toId);
   if (!edge) {
-    edge = { from_id: fromId, to_id: toId, summary: '', tags: [], history_points: [] };
+    edge = { from_id: fromId, to_id: toId, summary: '', tags: [], modifiers: [], history_points: [] };
     relations.push(edge);
   }
+  if (!Array.isArray(edge.modifiers)) edge.modifiers = [];
   return edge;
 }
 
@@ -439,6 +442,117 @@ export function applyRomanceEvents(
     }
     // 防止未使用的 Map 变量 warning
     void byName;
+  }
+
+  return notes;
+}
+
+function resolveParticipantId(entities: EntityRecord[], ref: string): string | null {
+  const clean = ref.trim();
+  if (!clean) return null;
+  if (clean === 'PLAYER' || clean === '主角' || clean === '玩家' || clean === '你') return 'PLAYER';
+  const hit = entities.find(
+    (e) =>
+      e.status !== 'archived' &&
+      (e.entity_id === clean || e.name === clean || e.aliases.includes(clean)),
+  );
+  return hit ? hit.entity_id : null;
+}
+
+/**
+ * 非对称全实体关系网结算（NPC↔NPC / NPC↔组织 / 组织↔组织 / NPC↔玩家）：
+ * 支持有向关系类型、正交信任/敬畏维度、以及带来源与期限的具名心结/恩情印记（Modifiers）。
+ * 严禁为不存在的幽灵实体创建关系边。
+ */
+export function applySocialRelationOps(
+  relations: RelationEdge[],
+  entities: EntityRecord[],
+  ops: readonly SocialRelationOpInput[],
+  ctx: RelationSettlementContext,
+): string[] {
+  const notes: string[] = [];
+
+  // 先清理全部已过期的具名印记
+  if (ctx.storyDay !== null) {
+    for (const rel of relations) {
+      if (rel.modifiers?.length) {
+        rel.modifiers = rel.modifiers.filter(
+          (m) => m.expires_day == null || m.expires_day >= ctx.storyDay!,
+        );
+      }
+    }
+  }
+
+  for (const op of ops) {
+    const fromId = resolveParticipantId(entities, op.from_name);
+    const toId = resolveParticipantId(entities, op.to_name);
+    if (!fromId || !toId || fromId === toId) {
+      notes.push(`关系拦截:${op.from_name}→${op.to_name}`);
+      continue;
+    }
+
+    const edge = getOrCreateRelation(relations, fromId, toId);
+    if (op.relation_type?.trim()) edge.relation_type = op.relation_type.trim();
+    if (op.summary?.trim()) edge.summary = op.summary.trim();
+    if (typeof op.trust_delta === 'number' && Number.isFinite(op.trust_delta) && op.trust_delta !== 0) {
+      const cur = edge.trust_value ?? 50;
+      edge.trust_value = clamp100(cur + Math.max(-25, Math.min(25, op.trust_delta)));
+    }
+    if (
+      typeof op.respect_delta === 'number' &&
+      Number.isFinite(op.respect_delta) &&
+      op.respect_delta !== 0
+    ) {
+      const cur = edge.respect_fear_value ?? 40;
+      edge.respect_fear_value = clamp100(cur + Math.max(-25, Math.min(25, op.respect_delta)));
+    }
+
+    if (op.add_modifier?.label.trim()) {
+      const label = op.add_modifier.label.trim();
+      const expiresDay =
+        op.add_modifier.ttl_days && ctx.storyDay !== null
+          ? ctx.storyDay + op.add_modifier.ttl_days
+          : null;
+      const existing = edge.modifiers.find((m) => m.label === label);
+      if (existing) {
+        existing.polarity = op.add_modifier.polarity;
+        existing.intensity = op.add_modifier.intensity;
+        existing.source_story_time = ctx.storyTime;
+        existing.expires_day = expiresDay;
+        existing.unresolved = true;
+      } else {
+        edge.modifiers.push({
+          modifier_id: makeId('mod'),
+          label,
+          polarity: op.add_modifier.polarity,
+          intensity: op.add_modifier.intensity,
+          source_story_time: ctx.storyTime,
+          expires_day: expiresDay,
+          unresolved: true,
+        });
+      }
+      notes.push(`关系印记:${op.from_name}→${op.to_name}(${label})`);
+    }
+
+    if (op.resolve_modifier_label?.trim()) {
+      const targetLabel = op.resolve_modifier_label.trim();
+      const hit = edge.modifiers.find(
+        (m) => m.unresolved && (m.label === targetLabel || m.label.includes(targetLabel)),
+      );
+      if (hit) {
+        hit.unresolved = false;
+        notes.push(`化解心结:${op.from_name}→${op.to_name}(${hit.label})`);
+      }
+    }
+
+    edge.last_interaction_day = ctx.storyDay ?? edge.last_interaction_day;
+
+    if (op.bidirectional) {
+      const rev = getOrCreateRelation(relations, toId, fromId);
+      if (op.relation_type?.trim() && !rev.relation_type) rev.relation_type = op.relation_type.trim();
+      if (op.summary?.trim() && !rev.summary) rev.summary = op.summary.trim();
+      rev.last_interaction_day = ctx.storyDay ?? rev.last_interaction_day;
+    }
   }
 
   return notes;

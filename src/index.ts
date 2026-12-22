@@ -37,12 +37,13 @@ function bootstrap(): void {
           return;
         }
         const chat = await repo.getChat(chatId);
-        const recalledMemories = recentText.trim()
-          ? await engine.recallMemoriesForMainAI(chatId, recentText, 6).catch(() => [])
-          : [];
+        const { chronicleIndex, recalledMemories } = await engine
+          .prepareMainAiContext(chatId, recentText)
+          .catch(() => ({ chronicleIndex: [], recalledMemories: [] }));
         await applyWorldInjection(
           projectWorldbookEntries(rev, {
             physiologyEnabled: chat?.switches.physiology ?? false,
+            chronicleIndex,
             recalledMemories,
           }),
           target,

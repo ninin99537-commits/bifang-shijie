@@ -59,8 +59,10 @@ export function buildStage1Messages(input: {
     '   - 若先前以暂代名建档的角色在本轮揭晓真名，必须写入 entity_renames，绝不另建重复档案；',
     '   - 若「待登场设定实体」中的人物/组织在本轮正文出现，直接在 presence_map 用其正式名登记即可自动激活，不要重复建档；',
     '4. 新承诺（new_promises）写入后即冻结，必须保留具体物品名/地点/时间，严禁泛化；',
-    '5. memory_events 中 source_type 为 witnessed/told 时必须写明 source_detail；同时尽量填 focal_names（核心主体）、concepts（主题概念）与 open_hooks（未结伏笔）；若某条事实明确推翻/更新旧事，填 supersedes_hint 指出被取代的旧事关键词；',
-    '6. 立场与恋爱只报方向/类型/强度/依据，严禁输出数字。',
+    '5. 若本轮正文有实质剧情推进，请填 chronicle_entry（正面剧情纪要）：忠实记录事件经过，并将最关键的台词原话/金句/誓言完整放进 key_dialogue（勿改写、勿截断）；纯过渡/无进展可省略；',
+    '6. memory_events 中 source_type 为 witnessed/told 时必须写明 source_detail；若某条事实明确推翻/更新旧事，填 supersedes_hint 指出被取代的旧事关键词；',
+    '7. 角色间的非对称关系（NPC↔NPC、NPC↔组织、或对主角的具名心结/恩情印记）写进 social_relation_ops；若本轮发生了某人把已知消息转述给另一人（无论如实或传歪），写进 knowledge_propagations；',
+    '8. 立场与恋爱只报方向/类型/强度/依据，严禁输出数字。',
     pluginPrompts,
   ]
     .filter(Boolean)
@@ -85,10 +87,13 @@ export function buildStage1Messages(input: {
       '  "new_entities": [{"name":"","kind":"npc|faction|region","identity_anchor":"","speech_habit":"","location_detail":"","name_provisional":false}],',
       '  "entity_renames": [{"from_name":"旧暂代名","to_name":"正式真名"}],',
       '  "on_scene_updates": [{"name":"","doing":"","mood_state":"","next_intent":"","location_detail":"","afterglow_note":""}],',
+      '  "chronicle_entry": {"location":"","summary":"一句话纪要概要（供时间线目录）","detail":"完整客观事件经过","key_dialogue":"最值得记住的一两句原话台词（选填）","focal_names":[],"entity_names":[],"concepts":[],"open_hooks":[],"salience":"normal"},',
       '  "new_promises": [{"owner_name":"","title":"","content":"","source_quote":"","due_label":"明天/周五/第5天（选填）"}],',
       '  "resolved_promise_ids": [{"thread_id":"T1","status":"completed|cancelled","result":""}],',
       '  "stance_events": [],',
       '  "romance_events": [],',
+      '  "social_relation_ops": [{"from_name":"","to_name":"","relation_type":"","summary":"","trust_delta":0,"respect_delta":0,"add_modifier":{"label":"具名心结或恩情","polarity":"positive|negative|complex","intensity":"微|小|中|大","ttl_days":30},"resolve_modifier_label":""}],',
+      '  "knowledge_propagations": [{"memory_hint":"源事件关键词","from_name":"转述者","to_name":"听者","medium":"当面/短信/传闻","distorted_summary":"若传歪则填走样版本，如实转述省略"}],',
       '  "memory_events": [{"owner_names":[],"entity_names":[],"focal_names":[],"concepts":[],"open_hooks":[],"summary":"","source_type":"witnessed|told|inferred|rumor","source_detail":"","salience":"normal","supersedes_hint":""}],',
       '  "world_ripples": [{"title":"","content":"","visibility":"public|secret","channels":[],"mutated_text":""}],',
       '  "deceased_reports": [{"name":"","deceased_at":"","reason":""}]',
@@ -112,18 +117,26 @@ export function buildStage2Turn0Messages(input: {
   storyDay: number | null;
   storyOrder: number;
   timeSpanHours: number | null;
-  offscreenNpcIds: string[];
+  focusNpcIds: string[];
+  peripheralNpcIds?: string[];
   hotMemories: MemoryRecord[];
   worldLore?: string;
 }): LlmMessage[] {
-  const offscreenSet = new Set(input.offscreenNpcIds);
-  const offscreenNpcs = input.snapshot.entities.filter(
-    (e) => e.kind === 'npc' && e.status === 'active' && offscreenSet.has(e.entity_id),
+  const focusSet = new Set(input.focusNpcIds);
+  const peripheralSet = new Set(input.peripheralNpcIds ?? []);
+  const focusNpcs = input.snapshot.entities.filter(
+    (e) => e.kind === 'npc' && e.status === 'active' && focusSet.has(e.entity_id),
+  );
+  const peripheralNpcs = input.snapshot.entities.filter(
+    (e) => e.kind === 'npc' && e.status === 'active' && peripheralSet.has(e.entity_id),
   );
   const activeFactions = input.snapshot.entities.filter(
     (e) => e.kind === 'faction' && e.status === 'active',
   );
   const regions = input.snapshot.entities.filter((e) => e.kind === 'region' && e.status === 'active');
+
+  const nameById = new Map(input.snapshot.entities.map((e) => [e.entity_id, e.name]));
+  const nameOf = (id: string) => (id === 'PLAYER' ? '主角' : (nameById.get(id) ?? id));
 
   const metricsText = input.snapshot.metrics
     .map((m) => `- ${m.name}[${m.kind}] ${m.value}/100 (${m.trend}) ${m.rationale}`)
@@ -132,18 +145,23 @@ export function buildStage2Turn0Messages(input: {
     .filter((t) => t.status === 'active' || t.status === 'incubating' || t.status === 'converging')
     .map(
       (t) =>
-        `- ${t.thread_id}[${t.kind}/${t.visibility}] ${t.title}：${t.content}` +
+        `- ${t.thread_id}[${t.kind}/${t.visibility}/${t.status}]` +
+        (t.clock_steps ? `[时钟 ${t.clock_progress ?? 0}/${t.clock_steps}]` : '') +
+        ` ${t.title}：${t.content}` +
         (t.due_day !== null ? `（截止日:${t.due_day}）` : '') +
         (t.catalyst ? ` 引信:${t.catalyst}` : ''),
     )
     .join('\n');
-  const npcText = offscreenNpcs
+  const focusNpcText = focusNpcs
     .map(
       (e) =>
         `- ${e.name}(id=${e.entity_id})｜${e.identity_anchor}` +
         (e.speech_habit ? `｜腔调:${e.speech_habit}` : '') +
         `｜位置:${e.state.location_detail || '未知'}｜在做:${e.state.doing || '未知'}｜意图:${e.state.next_intent || '无'}`,
     )
+    .join('\n');
+  const peripheralNpcText = peripheralNpcs
+    .map((e) => `- ${e.name}(id=${e.entity_id})｜位置:${e.state.location_detail || '未知'}｜在做:${e.state.doing || '静处'}`)
     .join('\n');
   const factionText = activeFactions
     .map(
@@ -152,6 +170,17 @@ export function buildStage2Turn0Messages(input: {
         (e.doctrine ? `｜纲领:${e.doctrine}` : '') +
         (e.leverage ? `｜筹码:${e.leverage}` : ''),
     )
+    .join('\n');
+  const socialRelText = input.snapshot.relations
+    .filter((r) => r.from_id !== 'PLAYER' && (r.to_id !== 'PLAYER' || (r.modifiers?.some((m) => m.unresolved) ?? false)))
+    .slice(0, 16)
+    .map((r) => {
+      const mods = (r.modifiers ?? [])
+        .filter((m) => m.unresolved)
+        .map((m) => `${m.label}(${m.polarity}/${m.intensity})`)
+        .join('、');
+      return `- ${nameOf(r.from_id)} → ${nameOf(r.to_id)}${r.relation_type ? `[${r.relation_type}]` : ''}：${r.summary || '—'}${mods ? `｜印记:${mods}` : ''}`;
+    })
     .join('\n');
   const regionText = regions.map((r) => `${r.name}(id=${r.entity_id})`).join('、');
   const memText = input.hotMemories
@@ -177,12 +206,14 @@ export function buildStage2Turn0Messages(input: {
     '物理隔离铁律：你看不见本轮主角的现场正文与玩家输入；你只负责推演镜头之外已建档人物与势力的合理演化。',
     AUTONOMY_RULE[input.chat.switches.autonomy],
     '硬性工作准则：',
-    '1. 零幽灵实体铁律：严禁凭空捏造实体名单之外的新人物或虚构 entity_id！所有 entity_updates、thread_ops.owner_id、memory_appends.owner_ids、place_traces.source_entity_id 必须严格使用下方已建档的真实实体 ID 或名称；',
-    '2. 时间尺度铁律：严格匹配【本轮流逝时长】推演——若仅过去几分钟至半小时，绝不编造跨越半天的事件链；无实质变化时保持克制，不要硬凑戏；',
-    '3. 高/中风险暗线推进前必须先调用 roll_resistance 掷阻力签，并尊重骰子结果；',
-    '4. 幕后纪要定位：commit_world_delta.narrative_note 只写冷峻客观的【幕后变动台账】（3~5 条要点，格式：主体 → 动作/决策 → 客观结果或痕迹），严禁写成散文、心理描写或小说式正文；',
-    '5. place_traces.place_key 必须使用中文可读具体地点名（如「学校侧门」「二楼走廊」），严禁使用英文下划线 ID；',
-    '6. 严禁复活已故角色，严禁篡改冻结的 promise.content，严禁写主角现场行为。',
+    '1. 零幽灵实体铁律：严禁凭空捏造实体名单之外的新人物或虚构 entity_id！所有 entity_updates、thread_ops.owner_id、memory_appends.owner_ids、place_traces.source_entity_id、social_relation_ops、knowledge_propagations 必须严格使用下方已建档的真实实体 ID 或名称；',
+    '2. 三层 LOD 分层推演：Tier 1 焦点人物可细致推演其行动与意图；Tier 2 外围人物与组织仅在时间充分流逝时通过 thread_ops.clock_delta 推进 1 格进度时钟（或微调状态），切勿每轮让全图角色同时抢戏；',
+    '3. 时间尺度铁律：严格匹配【本轮流逝时长】推演——若仅过去几分钟至半小时，绝不编造跨越半天的事件链；无实质变化时保持克制，不要硬凑戏；',
+    '4. 高/中风险暗线推进前必须先调用 roll_resistance 掷阻力签，并尊重骰子结果；',
+    '5. 关系与知情联动：角色间态度变化、心结产生/化解写进 social_relation_ops；幕后消息沿关系边转述或传歪写进 knowledge_propagations；',
+    '6. 幕后纪要定位：commit_world_delta.narrative_note 只写冷峻客观的【幕后变动台账】（3~5 条要点，格式：主体 → 动作/决策 → 客观结果或痕迹），严禁写成散文、心理描写或小说式正文；',
+    '7. place_traces.place_key 必须使用中文可读具体地点名（如「学校侧门」「二楼走廊」），严禁使用英文下划线 ID；',
+    '8. 严禁复活已故角色，严禁篡改冻结的 promise.content，严禁写主角现场行为。',
     pluginPrompt,
   ]
     .filter(Boolean)
@@ -191,11 +222,13 @@ export function buildStage2Turn0Messages(input: {
   const turn0User = [
     `【当前权威时刻】${input.storyTime || '未知'}（剧情日:${input.storyDay ?? '未知'}｜剧情序:${input.storyOrder}｜本轮流逝时长:${spanLabel}）`,
     input.worldLore ? `【常驻世界观基线】\n${input.worldLore}` : '',
-    `【纯幕后活跃 NPC（${offscreenNpcs.length} 人）】\n${npcText || '无'}`,
-    factionText ? `【已知活跃组织/势力（${activeFactions.length} 个）】\n${factionText}` : '',
+    `【Tier 1 · 焦点幕后 NPC（细推演，${focusNpcs.length} 人）】\n${focusNpcText || '无'}`,
+    peripheralNpcText ? `【Tier 2 · 外围幕后 NPC（按时钟低频推进，${peripheralNpcs.length} 人）】\n${peripheralNpcText}` : '',
+    factionText ? `【Tier 2 · 已知活跃组织/势力（${activeFactions.length} 个）】\n${factionText}` : '',
+    socialRelText ? `【当前关键关系网与未解印记】\n${socialRelText}` : '',
     regionText ? `【已知地区】${regionText}` : '',
     metricsText ? `【宏观局势刻度】\n${metricsText}` : '',
-    threadsText ? `【活跃推进项（承诺/暗线/日程）】\n${threadsText}` : '',
+    threadsText ? `【活跃推进项与进度时钟】\n${threadsText}` : '',
     rumorText ? `【活跃传闻】\n${rumorText}` : '',
     memText ? `【预筛热记忆】\n${memText}` : '',
     '请开始推演：如已掌握全部信息，可直接调用 commit_world_delta 提交本轮实质变化；否则先调用查询或阻力工具。若本轮确实没有值得发生的幕后变化，可直接提交空的变更集并在 narrative_note 中写明「本轮镜头外无实质变动」。',
@@ -224,7 +257,7 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
             entity_ids: { type: 'array', items: { type: 'string' }, description: '限定实体 ID' },
             kinds: {
               type: 'array',
-              items: { type: 'string', enum: ['episodic', 'rumor', 'reflection', 'pinned'] },
+              items: { type: 'string', enum: ['chronicle', 'episodic', 'rumor', 'reflection', 'pinned'] },
             },
             sort_by: { type: 'string', enum: ['hybrid', 'rarity', 'diversity'] },
             limit: { type: 'integer', minimum: 1, maximum: 15 },
@@ -359,6 +392,8 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
                 due_label: { type: 'string' },
                 missed_outcome: { type: 'string' },
                 risk_level: { type: 'string', enum: ['low', 'mid', 'high'] },
+                clock_steps: { type: 'integer', minimum: 2, maximum: 12, description: '进度时钟总格数（如 4/6/8）' },
+                clock_delta: { type: 'integer', minimum: -4, maximum: 4, description: '本轮时钟推进/回退格数' },
                 result: { type: 'string' },
               },
               required: ['op'],
@@ -457,6 +492,49 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
                 insight: { type: 'string' },
               },
               required: ['entity_id', 'insight'],
+            },
+          },
+          social_relation_ops: {
+            type: 'array',
+            description: '非对称全实体关系变动与具名心结/恩情印记（仅限已建档真实实体）',
+            items: {
+              type: 'object',
+              properties: {
+                from_name: { type: 'string' },
+                to_name: { type: 'string' },
+                relation_type: { type: 'string' },
+                summary: { type: 'string' },
+                trust_delta: { type: 'number' },
+                respect_delta: { type: 'number' },
+                bidirectional: { type: 'boolean' },
+                add_modifier: {
+                  type: 'object',
+                  properties: {
+                    label: { type: 'string' },
+                    polarity: { type: 'string', enum: ['positive', 'negative', 'complex'] },
+                    intensity: { type: 'string', enum: ['微', '小', '中', '大'] },
+                    ttl_days: { type: 'integer' },
+                  },
+                  required: ['label'],
+                },
+                resolve_modifier_label: { type: 'string' },
+              },
+              required: ['from_name', 'to_name'],
+            },
+          },
+          knowledge_propagations: {
+            type: 'array',
+            description: '信息沿关系边传播（如实转述或走样传话）',
+            items: {
+              type: 'object',
+              properties: {
+                memory_hint: { type: 'string' },
+                from_name: { type: 'string' },
+                to_name: { type: 'string' },
+                medium: { type: 'string' },
+                distorted_summary: { type: 'string' },
+              },
+              required: ['memory_hint', 'from_name', 'to_name'],
             },
           },
           faction_turn_ran: { type: 'boolean' },
