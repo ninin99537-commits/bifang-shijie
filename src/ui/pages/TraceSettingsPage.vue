@@ -25,11 +25,14 @@ const props = defineProps<{
   traces: RunTrace[];
   globalSettings: GlobalSettings;
   llmConfig: LlmConfig;
+  backstageLlmConfig?: LlmConfig;
   memoryConfig: MemoryRuntimeConfig;
   worldbookPreview: WorldbookEntrySpec[];
   lastSkip: { time: number; floor?: number; reason: string } | null;
   modelCandidates: string[];
+  backstageModelCandidates: string[];
   fetchingModels: boolean;
+  fetchingBackstageModels: boolean;
   syncStatusText: string;
   syncConflict: { local_head: string | null; remote_head: string | null } | null;
   busy: boolean;
@@ -37,12 +40,14 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'save-llm', cfg: LlmConfig): void;
+  (e: 'save-backstage-llm', cfg: LlmConfig | null): void;
   (e: 'save-memory-cfg', cfg: MemoryRuntimeConfig): void;
   (e: 'save-worldbook-target', target: WorldbookTarget): void;
   (e: 'save-preset', name: string, cfg: LlmConfig): void;
   (e: 'load-preset', name: string): void;
   (e: 'delete-preset', name: string): void;
   (e: 'fetch-models', cfg: LlmConfig): void;
+  (e: 'fetch-backstage-models', cfg: LlmConfig): void;
   (e: 'save-switches', switches: ChatMeta['switches']): void;
   (e: 'checkout-rev', revId: string): void;
   (e: 'gc-orphans'): void;
@@ -73,9 +78,24 @@ const form = reactive<LlmConfig>({
 });
 const timeoutSeconds = ref(Math.round((form.timeoutMs ?? 120_000) / 1000));
 const showLlmKey = ref(false);
+const showBackstageKey = ref(false);
 const showEmbKey = ref(false);
 const presetName = ref('');
 const selectedPreset = ref('');
+const selectedBackstagePreset = ref('');
+
+const backstageEnabled = ref(
+  Boolean(props.backstageLlmConfig?.baseUrl?.trim() && props.backstageLlmConfig?.model?.trim()),
+);
+const backstageForm = reactive<LlmConfig>({
+  baseUrl: props.backstageLlmConfig?.baseUrl ?? props.llmConfig.baseUrl ?? '',
+  apiKey: props.backstageLlmConfig?.apiKey ?? props.llmConfig.apiKey ?? '',
+  model: props.backstageLlmConfig?.model ?? '',
+  temperature: props.backstageLlmConfig?.temperature ?? 0.45,
+  maxTokens: props.backstageLlmConfig?.maxTokens ?? 4096,
+  timeoutMs: props.backstageLlmConfig?.timeoutMs ?? 120_000,
+});
+const backstageTimeoutSec = ref(Math.round((backstageForm.timeoutMs ?? 120_000) / 1000));
 
 const memForm = reactive({
   embBaseUrl: props.memoryConfig.embedding?.baseUrl ?? '',
@@ -143,6 +163,24 @@ watch(
 );
 
 watch(
+  () => props.backstageLlmConfig,
+  (v) => {
+    const active = Boolean(v?.baseUrl?.trim() && v?.model?.trim());
+    backstageEnabled.value = active;
+    if (v) {
+      Object.assign(backstageForm, {
+        ...v,
+        temperature: v.temperature ?? 0.45,
+        maxTokens: v.maxTokens ?? 4096,
+        timeoutMs: v.timeoutMs ?? 120_000,
+      });
+      backstageTimeoutSec.value = Math.round((v.timeoutMs ?? 120_000) / 1000);
+    }
+  },
+  { deep: true },
+);
+
+watch(
   () => props.memoryConfig,
   (v) => {
     memForm.embBaseUrl = v.embedding?.baseUrl ?? '';
@@ -165,6 +203,40 @@ function currentLlmPayload(): LlmConfig {
     maxTokens: Math.max(256, Math.min(32768, Math.round(Number(form.maxTokens ?? 4096)))),
     timeoutMs: sec * 1000,
   };
+}
+
+function currentBackstagePayload(): LlmConfig {
+  const sec = Math.max(5, Math.min(300, Math.round(Number(backstageTimeoutSec.value) || 120)));
+  return {
+    baseUrl: backstageForm.baseUrl.trim(),
+    apiKey: backstageForm.apiKey,
+    model: backstageForm.model.trim(),
+    temperature: Math.max(0, Math.min(2, Number(backstageForm.temperature ?? 0.45))),
+    maxTokens: Math.max(256, Math.min(32768, Math.round(Number(backstageForm.maxTokens ?? 4096)))),
+    timeoutMs: sec * 1000,
+  };
+}
+
+function toggleBackstageEnabled(on: boolean): void {
+  backstageEnabled.value = on;
+  if (!on) {
+    emit('save-backstage-llm', null);
+  } else if (!backstageForm.baseUrl.trim() && form.baseUrl.trim()) {
+    backstageForm.baseUrl = form.baseUrl.trim();
+    backstageForm.apiKey = form.apiKey;
+  }
+}
+
+function applyPresetToBackstage(name: string): void {
+  const preset = props.globalSettings.presets[name];
+  if (!preset) return;
+  Object.assign(backstageForm, {
+    ...preset,
+    temperature: preset.temperature ?? 0.45,
+    maxTokens: preset.maxTokens ?? 4096,
+    timeoutMs: preset.timeoutMs ?? 120_000,
+  });
+  backstageTimeoutSec.value = Math.round((preset.timeoutMs ?? 120_000) / 1000);
 }
 
 function saveMem(): void {
@@ -276,8 +348,8 @@ function stage2Class(t: RunTrace): string {
     <template v-if="activeArea === 'api'">
       <section class="ew-set">
         <div class="ew-set-head">
-          <h2>主接口</h2>
-          <p>推演用的对话模型。预设可以存多套，随时切换。</p>
+          <h2>主接口（填记忆 / 纪要 / 冷启动）</h2>
+          <p>Stage 1 现场书记员与世界冷启动用模型。若未启用下方独立幕后模型，Stage 2 也会共用此接口。</p>
         </div>
         <div class="ew-set-body">
           <div class="ew-row">
@@ -444,6 +516,175 @@ function stage2Class(t: RunTrace): string {
             </button>
             <button type="button" class="ew-btn" @click="emit('test-llm', currentLlmPayload())">测试连接</button>
           </div>
+        </div>
+      </section>
+
+      <section class="ew-set">
+        <div class="ew-set-head">
+          <h2>幕后推演模型（Stage 2 &amp; 小剧场）</h2>
+          <p>可选单独指定更强推理/叙事模型做幕后推演；关闭时自动沿用主接口。</p>
+        </div>
+        <div class="ew-set-body">
+          <label class="ew-check">
+            <input
+              type="checkbox"
+              :checked="backstageEnabled"
+              @change="toggleBackstageEnabled(($event.target as HTMLInputElement).checked)"
+            />
+            <span>为幕后推演单独指定模型</span>
+          </label>
+
+          <template v-if="backstageEnabled">
+            <div v-if="presetNames.length" class="ew-row">
+              <select
+                v-model="selectedBackstagePreset"
+                class="ew-select ew-narrow"
+                aria-label="从预设填充幕后模型"
+              >
+                <option value="">从已有预设填充…</option>
+                <option v-for="name in presetNames" :key="name" :value="name">{{ name }}</option>
+              </select>
+              <button
+                type="button"
+                class="ew-btn ew-btn-ghost"
+                :disabled="!selectedBackstagePreset"
+                @click="applyPresetToBackstage(selectedBackstagePreset)"
+              >
+                填入
+              </button>
+            </div>
+
+            <div class="ew-fields">
+              <div class="ew-field">
+                <label for="ew-bs-base">接口地址</label>
+                <input
+                  id="ew-bs-base"
+                  v-model="backstageForm.baseUrl"
+                  class="ew-input"
+                  type="url"
+                  inputmode="url"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="可同主接口，或填另一家代理"
+                />
+              </div>
+              <div class="ew-field">
+                <label for="ew-bs-key">密钥</label>
+                <div class="ew-secret">
+                  <input
+                    id="ew-bs-key"
+                    v-model="backstageForm.apiKey"
+                    :type="showBackstageKey ? 'text' : 'password'"
+                    class="ew-input"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="sk-…"
+                  />
+                  <button
+                    type="button"
+                    class="ew-infield"
+                    :class="{ 'is-revealed': showBackstageKey }"
+                    :aria-label="showBackstageKey ? '隐藏幕后密钥' : '显示幕后密钥'"
+                    @click="showBackstageKey = !showBackstageKey"
+                  >
+                    <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true">
+                      <path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z" />
+                      <circle cx="8" cy="8" r="2" />
+                      <path class="ew-eye-slash" d="M2.5 13.5 13.5 2.5" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+              <div class="ew-field">
+                <label for="ew-bs-model">模型名</label>
+                <div class="ew-inline">
+                  <input
+                    id="ew-bs-model"
+                    v-model="backstageForm.model"
+                    class="ew-input"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="如 claude-sonnet / deepseek-reasoner"
+                  />
+                  <button
+                    type="button"
+                    class="ew-btn"
+                    :disabled="fetchingBackstageModels"
+                    @click="emit('fetch-backstage-models', currentBackstagePayload())"
+                  >
+                    {{ fetchingBackstageModels ? '拉取中…' : '拉取列表' }}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="backstageModelCandidates.length" class="ew-field">
+              <label for="ew-bs-candidates">候选模型</label>
+              <select
+                id="ew-bs-candidates"
+                class="ew-select ew-mid"
+                :value="backstageForm.model"
+                @change="backstageForm.model = ($event.target as HTMLSelectElement).value"
+              >
+                <option v-for="m in backstageModelCandidates" :key="m" :value="m">{{ m }}</option>
+              </select>
+            </div>
+
+            <div class="ew-fields">
+              <div class="ew-field">
+                <label for="ew-bs-temp">温度（0 到 2）</label>
+                <input
+                  id="ew-bs-temp"
+                  v-model.number="backstageForm.temperature"
+                  type="number"
+                  step="0.05"
+                  min="0"
+                  max="2"
+                  class="ew-input"
+                />
+              </div>
+              <div class="ew-field">
+                <label for="ew-bs-max">最大输出 token</label>
+                <input
+                  id="ew-bs-max"
+                  v-model.number="backstageForm.maxTokens"
+                  type="number"
+                  step="256"
+                  min="256"
+                  max="32768"
+                  class="ew-input"
+                />
+              </div>
+              <div class="ew-field">
+                <label for="ew-bs-timeout">超时（秒）</label>
+                <input
+                  id="ew-bs-timeout"
+                  v-model.number="backstageTimeoutSec"
+                  type="number"
+                  min="5"
+                  max="300"
+                  class="ew-input"
+                />
+              </div>
+            </div>
+
+            <div class="ew-row">
+              <button
+                type="button"
+                class="ew-btn ew-btn-primary"
+                @click="emit('save-backstage-llm', currentBackstagePayload())"
+              >
+                保存幕后模型
+              </button>
+              <button
+                type="button"
+                class="ew-btn"
+                @click="emit('test-llm', currentBackstagePayload())"
+              >
+                测试连接
+              </button>
+            </div>
+          </template>
         </div>
       </section>
 
@@ -936,6 +1177,11 @@ function stage2Class(t: RunTrace): string {
               <span class="ew-muted">缓存命中 {{ cacheRate(t) }}</span>
             </summary>
             <div class="ew-trace-body">
+              <p v-if="t.model || t.stage2_model" class="ew-note">
+                模型：书记员 {{ t.model || '—'
+                }}<template v-if="t.stage2_model && t.stage2_model !== t.model">
+                  ｜幕后主脑 {{ t.stage2_model }}</template>
+              </p>
               <div class="ew-turn-log">
                 <b>现场书记员</b>
                 输入 {{ t.stage1_usage.prompt }} · 输出 {{ t.stage1_usage.completion }} · 命中缓存

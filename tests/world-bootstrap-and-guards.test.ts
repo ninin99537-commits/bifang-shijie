@@ -409,4 +409,88 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
     expect(calls).toBe(1); // 仅跑 Stage 1，直接跳过 Stage 2
     expect(res.revision.stage2_status).toBe('skipped');
   });
+
+  it('Stage 1 与 Stage 2 支持配置不同模型并独立分流调用', async () => {
+    const repo = new MemoryWorldRepository();
+    let s1Calls = 0;
+    let s2Calls = 0;
+
+    const stage1Llm: LlmCaller = async () => {
+      s1Calls++;
+      if (s1Calls === 1) {
+        return {
+          content: JSON.stringify({
+            story_time: '第1天 08:00',
+            time_span_hours: 1,
+            player_location: '青石镇 / 茶馆',
+            presence_map: [{ name: '阿青', mode: 'on_scene' }],
+            new_entities: [
+              { name: '阿青', kind: 'npc', identity_anchor: '茶馆伙计' },
+              { name: '林婉', kind: 'npc', identity_anchor: '药铺掌柜' },
+            ],
+          }),
+          tool_calls: [],
+          usage: { prompt: 100, completion: 40, cached: 0 },
+        };
+      }
+      return {
+        content: JSON.stringify({
+          story_time: '第1天 11:00',
+          time_span_hours: 3,
+          player_location: '青石镇 / 茶馆',
+          presence_map: [{ name: '阿青', mode: 'on_scene' }],
+        }),
+        tool_calls: [],
+        usage: { prompt: 120, completion: 45, cached: 0 },
+      };
+    };
+
+    const stage2Llm: LlmCaller = async () => {
+      s2Calls++;
+      return {
+        content: '',
+        tool_calls: [
+          {
+            id: 'tc_1',
+            type: 'function',
+            function: {
+              name: 'commit_world_delta',
+              arguments: JSON.stringify({
+                narrative_note: '- 林婉 → 清点药材 → 发现当归断货',
+                entity_updates: [{ name: '林婉', doing: '盘点仓库药材' }],
+              }),
+            },
+          },
+        ],
+        usage: { prompt: 200, completion: 60, cached: 0 },
+      };
+    };
+
+    const engine = new WorldEngine({
+      repo,
+      llm: stage1Llm,
+      backstageLlm: stage2Llm,
+      modelName: 'deepseek-flash',
+      stage2ModelName: 'claude-sonnet',
+    });
+
+    await engine.runRound({
+      chatId: 'c_dual_model',
+      floor: 1,
+      swipeId: 0,
+      latestReply: '上午在茶馆坐下，阿青过来倒茶，聊起林婉开了家药铺。'.repeat(4),
+    });
+    const r2 = await engine.runRound({
+      chatId: 'c_dual_model',
+      floor: 2,
+      swipeId: 0,
+      latestReply: '三个小时后你仍在茶馆与阿青对弈，并未出门。'.repeat(4),
+    });
+
+    expect(s1Calls).toBe(2);
+    expect(s2Calls).toBeGreaterThanOrEqual(1);
+    expect(r2.trace.model).toBe('deepseek-flash');
+    expect(r2.trace.stage2_model).toBe('claude-sonnet');
+    expect(r2.revision.stage2_status).toBe('ok');
+  });
 });

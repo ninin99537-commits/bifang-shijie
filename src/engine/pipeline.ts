@@ -64,7 +64,10 @@ export interface RunRoundResult {
 export interface WorldEngineOptions {
   repo: WorldRepository;
   llm: LlmCaller;
+  /** 可选独立幕后推演模型调用器（Stage 2 主脑与小剧场）；不传则与 Stage 1 共用 llm */
+  backstageLlm?: LlmCaller;
   modelName?: string;
+  stage2ModelName?: string;
   memoryConfig?: MemoryRuntimeConfig;
   eventBus?: WorldEventBus;
   onWorldCommitted?: (rev: Revision | null, chatId: string) => Promise<void> | void;
@@ -115,7 +118,9 @@ export class WorldEngine {
   readonly repo: WorldRepository;
   readonly events: WorldEventBus;
   private llm: LlmCaller;
+  private backstageLlm?: LlmCaller;
   private modelName = '';
+  private stage2ModelName = '';
   private memoryConfig?: MemoryRuntimeConfig;
   private onWorldCommitted?: (rev: Revision | null, chatId: string) => Promise<void> | void;
   private rng: () => number;
@@ -124,7 +129,9 @@ export class WorldEngine {
   constructor(opts: WorldEngineOptions) {
     this.repo = opts.repo;
     this.llm = opts.llm;
+    this.backstageLlm = opts.backstageLlm;
     this.modelName = opts.modelName ?? '';
+    this.stage2ModelName = opts.stage2ModelName ?? '';
     this.memoryConfig = opts.memoryConfig;
     this.events = opts.eventBus ?? new WorldEventBus();
     this.onWorldCommitted = opts.onWorldCommitted;
@@ -136,8 +143,20 @@ export class WorldEngine {
     this.llm = caller;
   }
 
+  setBackstageLlmCaller(caller?: LlmCaller): void {
+    this.backstageLlm = caller;
+  }
+
   setModelName(name: string): void {
     this.modelName = name.trim();
+  }
+
+  setStage2ModelName(name?: string): void {
+    this.stage2ModelName = (name ?? '').trim();
+  }
+
+  private getBackstageLlm(): LlmCaller {
+    return this.backstageLlm ?? this.llm;
   }
 
   setMemoryConfig(cfg?: MemoryRuntimeConfig): void {
@@ -454,6 +473,7 @@ export class WorldEngine {
       floor: req.floor,
       swipe_id: req.swipeId,
       ...(this.modelName ? { model: this.modelName } : {}),
+      ...(this.stage2ModelName ? { stage2_model: this.stage2ModelName } : {}),
       created_at: Date.now(),
       duration_ms: 0,
       stage1_usage: { ...EMPTY_USAGE },
@@ -645,7 +665,7 @@ export class WorldEngine {
               });
             }
             const tReq = Date.now();
-            const resp = await this.llm({
+            const resp = await this.getBackstageLlm()({
               messages,
               tools,
               tool_choice: isLast ? 'none' : 'auto',
@@ -761,7 +781,7 @@ export class WorldEngine {
                     summary = '人数不足';
                   } else {
                     theaterUsed = true;
-                    const tr = await runIsolatedBackstageScene(this.llm, {
+                    const tr = await runIsolatedBackstageScene(this.getBackstageLlm(), {
                       chatId: req.chatId,
                       revId,
                       storyTime: clampedTime.storyTime,
@@ -1109,7 +1129,7 @@ export class WorldEngine {
       revIds: anc,
       maxRevealOrder: head.story_order,
     });
-    const result = await runIsolatedBackstageScene(this.llm, {
+    const result = await runIsolatedBackstageScene(this.getBackstageLlm(), {
       chatId: req.chatId,
       revId: head.rev_id,
       storyTime: head.story_time,

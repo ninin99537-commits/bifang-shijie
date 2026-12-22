@@ -57,9 +57,12 @@ const busy = ref(false);
 const progressText = ref('');
 const globalSettings = ref<GlobalSettings>(loadGlobalSettings());
 const llmConfig = computed<LlmConfig>(() => globalSettings.value.llm);
+const backstageLlmConfig = computed<LlmConfig | undefined>(() => globalSettings.value.backstage_llm);
 const memoryConfig = computed<MemoryRuntimeConfig>(() => globalSettings.value.memory);
 const modelCandidates = ref<string[]>([]);
+const backstageModelCandidates = ref<string[]>([]);
 const fetchingModels = ref(false);
+const fetchingBackstageModels = ref(false);
 const lastSkip = ref<{ time: number; floor?: number; reason: string } | null>(null);
 const syncStatusText = ref('');
 const syncConflict = ref<{ local_head: string | null; remote_head: string | null } | null>(null);
@@ -105,12 +108,24 @@ function invalidateInFlight(): void {
   abortCtrl?.abort();
 }
 
+function syncEngineLlmCallers(settings: GlobalSettings): void {
+  props.engine.setLlmCaller(createOpenAiCaller(settings.llm));
+  props.engine.setModelName(settings.llm.model);
+  const bs = settings.backstage_llm;
+  if (bs?.baseUrl?.trim() && bs?.model?.trim()) {
+    props.engine.setBackstageLlmCaller(createOpenAiCaller(bs));
+    props.engine.setStage2ModelName(bs.model);
+  } else {
+    props.engine.setBackstageLlmCaller(undefined);
+    props.engine.setStage2ModelName('');
+  }
+  props.engine.setMemoryConfig(settings.memory);
+}
+
 function persistSettings(next: GlobalSettings): void {
   globalSettings.value = next;
   saveGlobalSettings(next);
-  props.engine.setLlmCaller(createOpenAiCaller(next.llm));
-  props.engine.setModelName(next.llm.model);
-  props.engine.setMemoryConfig(next.memory);
+  syncEngineLlmCallers(next);
 }
 
 async function refresh(): Promise<void> {
@@ -197,9 +212,7 @@ async function runUpdate(manual = true): Promise<void> {
   busy.value = true;
   progressText.value = '正在准备推演…';
   abortCtrl = new AbortController();
-  props.engine.setLlmCaller(createOpenAiCaller(llmConfig.value));
-  props.engine.setModelName(llmConfig.value.model);
-  props.engine.setMemoryConfig(memoryConfig.value);
+  syncEngineLlmCallers(globalSettings.value);
 
   try {
     await props.engine.runRound({
@@ -256,9 +269,7 @@ async function runBootstrap(): Promise<void> {
   busy.value = true;
   progressText.value = '正在读取角色卡与世界书初始化世界…';
   abortCtrl = new AbortController();
-  props.engine.setLlmCaller(createOpenAiCaller(llmConfig.value));
-  props.engine.setModelName(llmConfig.value.model);
-  props.engine.setMemoryConfig(memoryConfig.value);
+  syncEngineLlmCallers(globalSettings.value);
   try {
     const { result } = await props.engine.bootstrapWorld({
       chatId: startedChatId,
@@ -290,7 +301,7 @@ async function onExpandScene(payload: {
   if (!chat.value || busy.value) return;
   busy.value = true;
   progressText.value = '正在实演隔离幕间小剧场…';
-  props.engine.setLlmCaller(createOpenAiCaller(llmConfig.value));
+  syncEngineLlmCallers(globalSettings.value);
   try {
     await props.engine.expandSceneOnDemand({
       chatId: chat.value.chat_id,
@@ -320,6 +331,28 @@ function onSaveLlm(cfg: LlmConfig): void {
     },
   });
   progressText.value = '主接口配置已保存';
+}
+
+function onSaveBackstageLlm(cfg: LlmConfig | null): void {
+  if (!cfg || !cfg.baseUrl.trim() || !cfg.model.trim()) {
+    const next = { ...globalSettings.value };
+    delete next.backstage_llm;
+    persistSettings(next);
+    progressText.value = '已关闭独立幕后模型（与主接口共用）';
+    return;
+  }
+  persistSettings({
+    ...globalSettings.value,
+    backstage_llm: {
+      baseUrl: cfg.baseUrl,
+      apiKey: cfg.apiKey,
+      model: cfg.model,
+      temperature: cfg.temperature ?? 0.45,
+      maxTokens: cfg.maxTokens ?? 4096,
+      ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
+    },
+  });
+  progressText.value = '幕后推演独立模型已保存';
 }
 
 function onSaveMemoryCfg(cfg: MemoryRuntimeConfig): void {
@@ -380,6 +413,20 @@ async function onFetchModels(cfg: LlmConfig): Promise<void> {
     progressText.value = `拉取模型失败：${err instanceof Error ? err.message : String(err)}`;
   } finally {
     fetchingModels.value = false;
+  }
+}
+
+async function onFetchBackstageModels(cfg: LlmConfig): Promise<void> {
+  if (fetchingBackstageModels.value) return;
+  fetchingBackstageModels.value = true;
+  try {
+    const list = await fetchModelList({ baseUrl: cfg.baseUrl, apiKey: cfg.apiKey });
+    backstageModelCandidates.value = list;
+    progressText.value = list.length ? `获取到 ${list.length} 个幕后候选模型` : '接口未返回模型列表';
+  } catch (err) {
+    progressText.value = `拉取幕后模型失败：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    fetchingBackstageModels.value = false;
   }
 }
 
@@ -809,21 +856,26 @@ onUnmounted(() => {
           :traces="traces"
           :global-settings="globalSettings"
           :llm-config="llmConfig"
+          :backstage-llm-config="backstageLlmConfig"
           :memory-config="memoryConfig"
           :worldbook-preview="worldbookPreview"
           :last-skip="lastSkip"
           :model-candidates="modelCandidates"
+          :backstage-model-candidates="backstageModelCandidates"
           :fetching-models="fetchingModels"
+          :fetching-backstage-models="fetchingBackstageModels"
           :sync-status-text="syncStatusText"
           :sync-conflict="syncConflict"
           :busy="busy"
           @save-llm="onSaveLlm"
+          @save-backstage-llm="onSaveBackstageLlm"
           @save-memory-cfg="onSaveMemoryCfg"
           @save-worldbook-target="onSaveWorldbookTarget"
           @save-preset="onSavePreset"
           @load-preset="onLoadPreset"
           @delete-preset="onDeletePreset"
           @fetch-models="onFetchModels"
+          @fetch-backstage-models="onFetchBackstageModels"
           @save-switches="onSaveSwitches"
           @checkout-rev="onCheckoutRev"
           @gc-orphans="onGcOrphans"

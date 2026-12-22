@@ -16,11 +16,19 @@ function bootstrap(): void {
   if (document.getElementById('elsewhere-world-root')) return;
 
   const initialSettings = loadGlobalSettings();
+  const hasBackstage = Boolean(
+    initialSettings.backstage_llm?.baseUrl?.trim() && initialSettings.backstage_llm?.model?.trim(),
+  );
   const repo = new IndexedDbWorldRepository();
   const engine = new WorldEngine({
     repo,
     llm: createOpenAiCaller(initialSettings.llm),
+    backstageLlm:
+      hasBackstage && initialSettings.backstage_llm
+        ? createOpenAiCaller(initialSettings.backstage_llm)
+        : undefined,
     modelName: initialSettings.llm.model,
+    stage2ModelName: hasBackstage ? initialSettings.backstage_llm?.model : undefined,
     memoryConfig: initialSettings.memory,
     onWorldCommitted: async (rev, chatId) => {
       try {

@@ -386,6 +386,7 @@ export const RunTraceSchema = z.object({
   floor: z.number().int(),
   swipe_id: z.number().int().optional(),
   model: z.string().optional(),
+  stage2_model: z.string().optional(),
   created_at: z.number(),
   duration_ms: z.number(),
   stage1_usage: TokenUsageSchema,
@@ -434,6 +435,8 @@ export const MemoryConfigSchema = z.object({
 
 export const GlobalSettingsSchema = z.object({
   llm: LlmPresetSchema.default(() => LlmPresetSchema.parse({})),
+  /** 可选独立幕后推演模型（Stage 2 主脑与小剧场）；未配置时自动沿用主接口 llm */
+  backstage_llm: LlmPresetSchema.optional(),
   presets: z.record(z.string(), LlmPresetSchema).default({}),
   worldbook_target: WorldbookTargetSchema.default('memory'),
   memory: MemoryConfigSchema.default({}),
