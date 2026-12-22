@@ -1,4 +1,4 @@
-import type { EntityRecord, Revision } from '@/storage/schema';
+import type { EntityRecord, MemoryRecord, Revision } from '@/storage/schema';
 
 export interface WorldbookEntrySpec {
   id: string;
@@ -6,7 +6,7 @@ export interface WorldbookEntrySpec {
   keys: string[];
   constant: boolean;
   content: string;
-  role: 'overview' | 'detail' | 'trace' | 'archive' | 'reunion';
+  role: 'overview' | 'detail' | 'trace' | 'archive' | 'reunion' | 'memory';
 }
 
 export const WORLDBOOK_PREFIX = '【彼方世界】';
@@ -31,6 +31,8 @@ export interface WorldbookOptions {
   physiologyEnabled?: boolean;
   reunionFloorGap?: number;
   reunionDayGap?: number;
+  /** 混合召回后回流给主 AI 的相关历史记忆（自动过滤隐藏反思与未揭晓内容） */
+  recalledMemories?: readonly MemoryRecord[];
 }
 
 /** 纯函数：从不可变 Revision 快照投影出零剧透的世界书条目 */
@@ -214,6 +216,26 @@ export function projectWorldbookEntries(
         role: 'archive',
       });
     }
+  }
+
+  // 5. 相关历史记忆回流（混合召回结果，零剧透过滤隐藏反思与超前揭晓序）
+  const recalled = (opts?.recalledMemories ?? []).filter(
+    (m) => m.kind !== 'reflection' && m.reveal_order <= rev.story_order,
+  );
+  if (recalled.length > 0) {
+    const memLines = recalled.map((m) => {
+      const timeTag = m.story_time ? `[${m.story_time}] ` : '';
+      const srcTag = m.source_detail.trim() ? `（依据：${m.source_detail.trim()}）` : '';
+      return `- ${timeTag}${m.summary}${srcTag}`;
+    });
+    entries.push({
+      id: 'recalled_memories',
+      comment: `${WORLDBOOK_PREFIX}相关历史记忆回溯`,
+      keys: [],
+      constant: true,
+      content: memLines.join('\n'),
+      role: 'memory',
+    });
   }
 
   return entries;

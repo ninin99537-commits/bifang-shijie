@@ -1,8 +1,10 @@
-import type { DisclosureEdge, MemoryKind, MemoryRecord } from '@/storage/schema';
+import type { DisclosureEdge, EntityRecord, MemoryKind, MemoryRecord } from '@/storage/schema';
 
 export interface MemorySearchRequest {
   query: string;
   entity_ids?: string[];
+  /** 可选当前快照实体表：用于自动把人名/别名解析为 entity_id，并从 query 文本里识别提及实体 */
+  entities?: readonly EntityRecord[];
   kinds?: MemoryKind[];
   sort_by?: 'hybrid' | 'rarity' | 'diversity';
   limit?: number;
@@ -29,7 +31,53 @@ const STOP_WORDS = new Set([
   '及', '为', '之', '上', '下', '中', '里', '后', '前', '去', '来',
 ]);
 
-/** 中英文轻量分词（英文按词、中文按 2-gram + 整词短语） */
+// 四路混合权重（对齐 shujuku 混合算法）
+const WEIGHTS = {
+  entity: 0.35,
+  bm25f: 0.3,
+  concept: 0.2,
+  graph: 0.15,
+} as const;
+
+const BM25F_K1 = 1.5;
+const BM25F_FIELDS = {
+  tags: { weight: 3.0, b: 0.45 },
+  summary: { weight: 2.2, b: 0.6 },
+  detail: { weight: 1.0, b: 0.65 },
+} as const;
+
+const FOCAL_ENTITY_BOOST = 1.07;
+const CONCEPT_SMOOTH_SQ = 0.05;
+const BM25_SAT_TAU = 4.5;
+const GRAPH_SAT_TAU = 0.65;
+const PPR_DAMPING = 0.72;
+const RESONANCE_THRESHOLD = 0.25;
+const RESONANCE_BOOST = 1.1;
+
+const SALIENCE_PRIOR: Record<MemoryRecord['salience'], number> = {
+  milestone: 0.22,
+  high: 0.14,
+  normal: 0.05,
+  low: 0,
+};
+
+/** 过滤当前分支可见且未失效的记忆（防剧透 + 双时态失效门禁） */
+export function filterVisibleMemories(
+  allMemories: readonly MemoryRecord[],
+  ancestorRevIds: Set<string>,
+  maxOrder: number,
+  kinds?: readonly MemoryKind[],
+): MemoryRecord[] {
+  return allMemories.filter((m) => {
+    if (!m.pinned && !ancestorRevIds.has(m.created_rev_id)) return false;
+    if (m.invalidated_rev_id && ancestorRevIds.has(m.invalidated_rev_id)) return false;
+    if (m.reveal_order > maxOrder) return false;
+    if (kinds?.length && !kinds.includes(m.kind)) return false;
+    return true;
+  });
+}
+
+/** 中英文轻量分词（英文按词、中文按 2-gram + 短整词） */
 export function tokenize(text: string): string[] {
   const s = String(text ?? '').toLowerCase();
   const tokens: string[] = [];
@@ -51,6 +99,12 @@ export function tokenize(text: string): string[] {
     }
   }
   return tokens;
+}
+
+function buildTf(tokens: readonly string[]): Map<string, number> {
+  const m = new Map<string, number>();
+  for (const t of tokens) m.set(t, (m.get(t) ?? 0) + 1);
+  return m;
 }
 
 /** 仅按已达 max_order 的延迟揭晓边做双向实体等价类扩展 */
@@ -77,6 +131,44 @@ export function expandEntitiesWithDisclosures(
   return visited;
 }
 
+/** 将传入的 entity_ids（可能混入人名/别名）与 query 中提及的实体表面词统一解析为 entity_id */
+export function resolveQueryEntityIds(
+  rawRefs: readonly string[] | undefined,
+  query: string,
+  entities: readonly EntityRecord[] | undefined,
+): string[] {
+  const resolved = new Set<string>();
+  const qLower = String(query ?? '').toLowerCase();
+
+  for (const raw of rawRefs ?? []) {
+    const clean = raw.trim();
+    if (!clean) continue;
+    if (entities?.length) {
+      const hit = entities.find(
+        (e) =>
+          e.entity_id === clean ||
+          e.name === clean ||
+          e.aliases.includes(clean),
+      );
+      resolved.add(hit ? hit.entity_id : clean);
+    } else {
+      resolved.add(clean);
+    }
+  }
+
+  if (entities?.length && qLower) {
+    for (const e of entities) {
+      if (e.status === 'archived') continue;
+      const surfaces = [e.name, ...e.aliases].filter((s) => s.trim().length >= 2);
+      if (surfaces.some((s) => qLower.includes(s.trim().toLowerCase()))) {
+        resolved.add(e.entity_id);
+      }
+    }
+  }
+
+  return [...resolved];
+}
+
 function jaccard(a: Set<string>, b: Set<string>): number {
   if (a.size === 0 || b.size === 0) return 0;
   let inter = 0;
@@ -84,14 +176,101 @@ function jaccard(a: Set<string>, b: Set<string>): number {
   return inter / (a.size + b.size - inter);
 }
 
-const SALIENCE_PRIOR: Record<MemoryRecord['salience'], number> = {
-  milestone: 2.0,
-  high: 1.2,
-  normal: 0.4,
-  low: 0,
-};
+/**
+ * 异构图 2-hop PPR 扩散（Memory ↔ Entity / Concept 二部图）：
+ * 从查询命中的种子实体与概念出发做 2 步随机游走，自动捞出未直呼其名的强关联旧账。
+ */
+function runHeteroGraphPpr(
+  visible: readonly MemoryRecord[],
+  seedEntities: Set<string>,
+  seedConcepts: Set<string>,
+): Float64Array {
+  const n = visible.length;
+  const scores = new Float64Array(n);
+  if (n === 0 || (seedEntities.size === 0 && seedConcepts.size === 0)) return scores;
 
-/** L1 本地混合检索（BM25 + 实体揭晓打通 + 稀有度 + 时间桶均衡 + MMR + 盲区雷达） */
+  // 统计节点度以抑制高频泛化 hub（仅当记忆数 >= 6 时启用 DF 门控）
+  const entDocs = new Map<string, number[]>();
+  const conDocs = new Map<string, number[]>();
+  for (let i = 0; i < n; i++) {
+    const m = visible[i];
+    const ents = new Set([...m.owner_ids, ...m.entity_ids]);
+    for (const eid of ents) {
+      const arr = entDocs.get(eid) ?? [];
+      arr.push(i);
+      entDocs.set(eid, arr);
+    }
+    const cons = new Set([...m.concepts, ...m.open_hooks].map((c) => c.trim().toLowerCase()).filter(Boolean));
+    for (const cid of cons) {
+      const arr = conDocs.get(cid) ?? [];
+      arr.push(i);
+      conDocs.set(cid, arr);
+    }
+  }
+
+  const maxEntDf = n >= 6 ? Math.max(3, Math.floor(n * 0.45)) : n;
+  const maxConDf = n >= 6 ? Math.max(3, Math.floor(n * 0.45)) : n;
+
+  // Hop 1：种子实体/概念 → 记忆节点
+  const docMass = new Float64Array(n);
+  const seedTotal = seedEntities.size + seedConcepts.size;
+  const initWeight = 1 / Math.max(1, seedTotal);
+
+  for (const eid of seedEntities) {
+    const docs = entDocs.get(eid);
+    if (!docs?.length) continue;
+    const w = initWeight / Math.sqrt(docs.length);
+    for (const di of docs) docMass[di] += w;
+  }
+  for (const cid of seedConcepts) {
+    const docs = conDocs.get(cid);
+    if (!docs?.length) continue;
+    const w = (initWeight * 0.85) / Math.sqrt(docs.length);
+    for (const di of docs) docMass[di] += w;
+  }
+
+  // Hop 2：记忆节点 → 共享非 hub 实体/概念 → 邻接记忆节点
+  const entMass = new Map<string, number>();
+  const conMass = new Map<string, number>();
+  for (let i = 0; i < n; i++) {
+    const dm = docMass[i];
+    if (dm <= 0) continue;
+    scores[i] += (1 - PPR_DAMPING) * dm;
+    const m = visible[i];
+    const ents = [...new Set([...m.owner_ids, ...m.entity_ids])].filter(
+      (id) => (entDocs.get(id)?.length ?? 0) <= maxEntDf,
+    );
+    const cons = [...new Set([...m.concepts, ...m.open_hooks].map((c) => c.trim().toLowerCase()))].filter(
+      (c) => c && (conDocs.get(c)?.length ?? 0) <= maxConDf,
+    );
+    const deg = ents.length + cons.length;
+    if (deg === 0) continue;
+    const share = (PPR_DAMPING * dm) / deg;
+    for (const eid of ents) entMass.set(eid, (entMass.get(eid) ?? 0) + share);
+    for (const cid of cons) conMass.set(cid, (conMass.get(cid) ?? 0) + share);
+  }
+
+  for (const [eid, em] of entMass) {
+    const docs = entDocs.get(eid);
+    if (!docs?.length) continue;
+    const share = em / docs.length;
+    for (const di of docs) scores[di] += share;
+  }
+  for (const [cid, cm] of conMass) {
+    const docs = conDocs.get(cid);
+    if (!docs?.length) continue;
+    const share = cm / docs.length;
+    for (const di of docs) scores[di] += share;
+  }
+
+  return scores;
+}
+
+/**
+ * L1 本地四路混合检索（对齐 shujuku）：
+ * 实体主次权重 (0.35) + BM25F 分域 (0.30) + 概念余弦 (0.20) + 异构图 2-hop PPR (0.15)
+ * + 延迟揭晓打通 + 双时态失效门禁 + 稀有度 + 时间桶均衡 + MMR + 盲区雷达
+ */
 export function searchMemoriesL1(
   allMemories: MemoryRecord[],
   disclosureEdges: DisclosureEdge[],
@@ -100,13 +279,8 @@ export function searchMemoriesL1(
   const limit = Math.max(1, Math.min(req.limit ?? 8, 30));
   const sortBy = req.sort_by ?? 'hybrid';
 
-  // 1. 硬门禁过滤：分支祖先链 + reveal_order 防剧透 + 类型过滤
-  const visible = allMemories.filter((m) => {
-    if (!m.pinned && !req.ancestor_rev_ids.has(m.created_rev_id)) return false;
-    if (m.reveal_order > req.max_order) return false;
-    if (req.kinds?.length && !req.kinds.includes(m.kind)) return false;
-    return true;
-  });
+  // 1. 硬门禁过滤：分支祖先链 + 失效门禁 + reveal_order 防剧透 + 类型过滤
+  const visible = filterVisibleMemories(allMemories, req.ancestor_rev_ids, req.max_order, req.kinds);
 
   if (visible.length === 0) {
     return {
@@ -117,77 +291,165 @@ export function searchMemoriesL1(
     };
   }
 
-  // 2. 延迟揭晓实体扩展
-  const expandedEntities = req.entity_ids?.length
-    ? expandEntitiesWithDisclosures(req.entity_ids, disclosureEdges, req.max_order)
+  // 2. 实体解析（ID + 名称 + 别名 + query 自动抽取）与延迟揭晓等价类扩展
+  const resolvedSeeds = resolveQueryEntityIds(req.entity_ids, req.query, req.entities);
+  const expandedEntities = resolvedSeeds.length
+    ? expandEntitiesWithDisclosures(resolvedSeeds, disclosureEdges, req.max_order)
     : new Set<string>();
 
-  // 3. 构建 BM25 统计
-  const docTokens = visible.map((m) =>
-    tokenize(`${m.summary} ${m.full_text ?? ''} ${m.concepts.join(' ')} ${m.source_detail}`),
+  // 3. 构建 BM25F 三域索引 + 概念 IDF
+  const N = visible.length;
+  const docTagTokens = visible.map((m) =>
+    tokenize(`${m.concepts.join(' ')} ${(m.open_hooks ?? []).join(' ')}`),
   );
-  const docTokenSets = docTokens.map((ts) => new Set(ts));
-  const avgDl = docTokens.reduce((s, ts) => s + ts.length, 0) / Math.max(1, visible.length);
+  const docSummaryTokens = visible.map((m) => tokenize(m.summary));
+  const docDetailTokens = visible.map((m) => tokenize(`${m.full_text ?? ''} ${m.source_detail}`));
+
+  const docAllSets = visible.map(
+    (_, i) => new Set([...docTagTokens[i], ...docSummaryTokens[i], ...docDetailTokens[i]]),
+  );
+  const avgTagLen = docTagTokens.reduce((s, t) => s + t.length, 0) / Math.max(1, N);
+  const avgSumLen = docSummaryTokens.reduce((s, t) => s + t.length, 0) / Math.max(1, N);
+  const avgDetLen = docDetailTokens.reduce((s, t) => s + t.length, 0) / Math.max(1, N);
+
   const df = new Map<string, number>();
-  for (const set of docTokenSets) {
+  const conceptDf = new Map<string, number>();
+  const docConcepts = visible.map((m) => {
+    const set = new Set(
+      [...m.concepts, ...(m.open_hooks ?? [])]
+        .map((c) => c.trim().toLowerCase())
+        .filter((c) => c.length >= 2),
+    );
+    for (const c of set) conceptDf.set(c, (conceptDf.get(c) ?? 0) + 1);
+    return set;
+  });
+  for (const set of docAllSets) {
     for (const t of set) df.set(t, (df.get(t) ?? 0) + 1);
   }
+
   const queryTokens = [...new Set(tokenize(req.query))];
-  const N = visible.length;
-  const k1 = 1.2;
-  const b = 0.75;
+  const queryLower = String(req.query ?? '').toLowerCase();
+  const queryConcepts = new Set<string>();
+  for (const c of conceptDf.keys()) {
+    if (queryLower.includes(c) || queryTokens.includes(c)) queryConcepts.add(c);
+  }
 
-  // 4. 逐条打分
+  // 4. 异构图 2-hop PPR
+  const pprScores = runHeteroGraphPpr(visible, expandedEntities, queryConcepts);
+
+  // 5. 逐条四路打分
   const scored: MemorySearchHit[] = [];
-  for (let i = 0; i < visible.length; i++) {
+  for (let i = 0; i < N; i++) {
     const m = visible[i];
-    const ts = docTokens[i];
-    const tf = new Map<string, number>();
-    for (const t of ts) tf.set(t, (tf.get(t) ?? 0) + 1);
+    const tagTf = buildTf(docTagTokens[i]);
+    const sumTf = buildTf(docSummaryTokens[i]);
+    const detTf = buildTf(docDetailTokens[i]);
 
-    let bm25 = 0;
+    // (A) BM25F 分域打分
+    let bm25Raw = 0;
     let rarityBoost = 0;
     for (const qt of queryTokens) {
-      const f = tf.get(qt) ?? 0;
-      if (!f) continue;
+      const fTag = tagTf.get(qt) ?? 0;
+      const fSum = sumTf.get(qt) ?? 0;
+      const fDet = detTf.get(qt) ?? 0;
+      if (fTag === 0 && fSum === 0 && fDet === 0) continue;
+
+      const normTag =
+        fTag /
+        (1 - BM25F_FIELDS.tags.b + (BM25F_FIELDS.tags.b * docTagTokens[i].length) / Math.max(1, avgTagLen));
+      const normSum =
+        fSum /
+        (1 - BM25F_FIELDS.summary.b + (BM25F_FIELDS.summary.b * docSummaryTokens[i].length) / Math.max(1, avgSumLen));
+      const normDet =
+        fDet /
+        (1 - BM25F_FIELDS.detail.b + (BM25F_FIELDS.detail.b * docDetailTokens[i].length) / Math.max(1, avgDetLen));
+      const pseudoTf =
+        normTag * BM25F_FIELDS.tags.weight +
+        normSum * BM25F_FIELDS.summary.weight +
+        normDet * BM25F_FIELDS.detail.weight;
+
       const docFreq = df.get(qt) ?? 0;
       const idf = Math.log(1 + (N - docFreq + 0.5) / (docFreq + 0.5));
-      bm25 += (idf * (f * (k1 + 1))) / (f + k1 * (1 - b + (b * ts.length) / Math.max(1, avgDl)));
-      if (docFreq <= 2) rarityBoost += 1.5;
+      bm25Raw += idf * ((pseudoTf * (BM25F_K1 + 1)) / (pseudoTf + BM25F_K1));
+      if (docFreq <= 2) rarityBoost += 0.35;
     }
+    const bm25Score = bm25Raw > 0 ? bm25Raw / (bm25Raw + BM25_SAT_TAU) : 0;
 
-    const reasons: string[] = [];
-    if (bm25 > 0) reasons.push(`BM25:${bm25.toFixed(2)}`);
-
-    let entityScore = 0;
+    // (B) 实体信号（主/次焦点加权）
+    let entityRaw = 0;
     if (expandedEntities.size > 0) {
-      const matchCount = [...new Set([...m.owner_ids, ...m.entity_ids])].filter((id) =>
-        expandedEntities.has(id),
-      ).length;
-      if (matchCount > 0) {
-        entityScore = 2.2 * matchCount;
-        reasons.push(`实体命中:${matchCount}`);
+      const focalSet = new Set(m.focal_entity_ids ?? []);
+      const allEnts = [...new Set([...m.owner_ids, ...m.entity_ids])];
+      for (const eid of allEnts) {
+        if (!expandedEntities.has(eid)) continue;
+        entityRaw += focalSet.has(eid) ? FOCAL_ENTITY_BOOST : 1.0;
       }
     }
+    const entityScore = entityRaw > 0 ? 1 - Math.exp(-0.7 * entityRaw) : 0;
 
-    const prior = SALIENCE_PRIOR[m.salience] + (m.pinned ? 1.5 : 0);
+    // (C) 概念余弦信号（含平滑项）
+    let conceptScore = 0;
+    if (queryConcepts.size > 0 && docConcepts[i].size > 0) {
+      let dot = 0;
+      let qNormSq = CONCEPT_SMOOTH_SQ;
+      let dNormSq = CONCEPT_SMOOTH_SQ;
+      for (const c of queryConcepts) {
+        const idf = Math.log(1 + (N - (conceptDf.get(c) ?? 0) + 0.5) / ((conceptDf.get(c) ?? 0) + 0.5));
+        qNormSq += idf * idf;
+        if (docConcepts[i].has(c)) dot += idf * idf;
+      }
+      for (const c of docConcepts[i]) {
+        const idf = Math.log(1 + (N - (conceptDf.get(c) ?? 0) + 0.5) / ((conceptDf.get(c) ?? 0) + 0.5));
+        dNormSq += idf * idf;
+      }
+      if (dot > 0) conceptScore = dot / Math.sqrt(qNormSq * dNormSq);
+    }
+
+    // (D) 异构图 2-hop PPR 信号
+    const graphRaw = pprScores[i];
+    const graphScore = graphRaw > 0 ? graphRaw / (graphRaw + GRAPH_SAT_TAU) : 0;
+
+    const reasons: string[] = [];
+    if (entityScore > 0) reasons.push(`实体:${entityScore.toFixed(2)}`);
+    if (bm25Score > 0) reasons.push(`BM25F:${bm25Score.toFixed(2)}`);
+    if (conceptScore > 0) reasons.push(`概念:${conceptScore.toFixed(2)}`);
+    if (graphScore > 0.05) reasons.push(`图扩散:${graphScore.toFixed(2)}`);
     if (m.pinned) reasons.push('铭刻');
+
+    const activeChannels = [entityScore, bm25Score, conceptScore, graphScore].filter(
+      (s) => s >= RESONANCE_THRESHOLD,
+    ).length;
+    const resonance = activeChannels >= 2 ? RESONANCE_BOOST : 1.0;
+    const prior = SALIENCE_PRIOR[m.salience] + (m.pinned ? 0.25 : 0);
+
+    const core =
+      (entityScore * WEIGHTS.entity +
+        bm25Score * WEIGHTS.bm25f +
+        conceptScore * WEIGHTS.concept +
+        graphScore * WEIGHTS.graph) *
+      resonance;
 
     const total =
       sortBy === 'rarity'
-        ? rarityBoost * 2.5 + bm25 * 0.8 + entityScore
-        : bm25 + entityScore + prior + rarityBoost * 0.25;
+        ? rarityBoost * 1.4 + bm25Score * 0.4 + entityScore * 0.4 + graphScore * 0.2
+        : core + prior + rarityBoost * 0.1;
 
-    if (queryTokens.length === 0 && expandedEntities.size === 0) {
-      scored.push({ memory: m, score: prior + m.reveal_order * 0.01, reasons: ['近况先验'] });
-    } else if (bm25 > 0 || entityScore > 0 || (m.pinned && sortBy !== 'rarity')) {
+    if (queryTokens.length === 0 && expandedEntities.size === 0 && queryConcepts.size === 0) {
+      scored.push({ memory: m, score: prior + m.reveal_order * 0.002, reasons: ['近况先验'] });
+    } else if (
+      bm25Score > 0 ||
+      entityScore > 0 ||
+      conceptScore > 0 ||
+      graphScore > 0.08 ||
+      (m.pinned && sortBy !== 'rarity')
+    ) {
       scored.push({ memory: m, score: total, reasons });
     }
   }
 
   scored.sort((a, b) => b.score - a.score || b.memory.reveal_order - a.memory.reveal_order);
 
-  // 5. 时间桶均衡（diversity 模式或命中跨度大）+ MMR 去重
+  // 6. 时间桶均衡（diversity 模式）+ MMR 去重
   let picked: MemorySearchHit[] = [];
   if (sortBy === 'diversity' && scored.length > limit) {
     const minOrder = Math.min(...scored.map((s) => s.memory.reveal_order));
@@ -212,19 +474,19 @@ export function searchMemoriesL1(
       round++;
     }
   } else {
-    const idxById = new Map(visible.map((m, i) => [m.memory_id, i]));
+    const idxById = new Map(visible.map((m, idx) => [m.memory_id, idx]));
     const selectedSets: Set<string>[] = [];
     for (const cand of scored) {
       if (picked.length >= limit) break;
-      const tset = docTokenSets[idxById.get(cand.memory.memory_id)!];
-      const dup = selectedSets.some((s) => jaccard(s, tset) > 0.72);
+      const tset = docAllSets[idxById.get(cand.memory.memory_id)!];
+      const dup = selectedSets.some((s) => jaccard(s, tset) > 0.65);
       if (dup && picked.length >= Math.floor(limit / 2)) continue;
       picked.push(cand);
       selectedSets.push(tset);
     }
   }
 
-  // 6. lorecodex 风格盲区雷达
+  // 7. 盲区雷达
   const bucketDist = new Map<string, number>();
   for (const s of scored) {
     const label = s.memory.story_time ? s.memory.story_time.slice(0, 10) : `序${s.memory.reveal_order}`;

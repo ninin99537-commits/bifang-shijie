@@ -1,6 +1,6 @@
 # 彼方世界 · 工程宪法（最小「完美」实现）
 
-> 本项目不追求堆砌抽象与防御性补丁，只追求**根因干净、结构极简、接口少而深、每行代码都有存在理由**。所有后续 Phase 的设计、编码与评审，必须逐条核对以下 6 条纪律。
+> 本项目不追求堆砌抽象与防御性补丁，只追求**根因干净、结构极简、接口少而深、每行代码都有存在理由**。任何新会话进入本项目，编码与评审前必须先核对本文件。
 
 ---
 
@@ -12,7 +12,7 @@
 
 ## 2. 单一事实源（SSOT）
 
-- 每个领域对象只用**一份 Zod Schema** 定义，并通过 `z.infer<>` 推导 TypeScript 类型。
+- 每个领域对象与运行配置（含 `LlmConfig`、`MemoryRuntimeConfig`、`GlobalSettings`）只用**一份 Zod Schema** 定义在 `src/storage/schema.ts`，并通过 `z.infer<>` 推导 TypeScript 类型。
 - 严禁手写与 Schema 重复的 `interface`，严禁把字段名、枚举值、表头散落复制到多个文件。
 - 提示词里的字段说明与解析校验尽量同源生成，杜绝“提示词改了、解析器忘了”。
 
@@ -20,11 +20,11 @@
 
 - 单聊热世界状态整包（`WorldSnapshot`）随 `Revision` **不可变落盘**。
 - 删楼、重 roll、切回旧 Swipe、编辑回退的本质都是**移动 `chats.head_rev_id` 指针**。
-- 禁止为“局部回滚 / 逐表逆操作”编写任何反向 diff 补丁；长期记忆凭祖先 `rev_id` 集合自动过滤可见性，孤儿冷数据统一交给异步 GC。
+- 记忆演化使用 `invalidated_rev_id` 双时态失效锚点而非物理删除，回滚楼层时旧事实自动复活；长期孤儿数据统一交给异步 GC。
 
 ## 4. 深模块、少文件
 
-- 把复杂度收进**少量接口极简、内部不变量严格**的纯函数模块（参考 `DiffApplier`、`MemoryEngine`、`WorldRepository`）。
+- 把复杂度收进**少量接口极简、内部不变量严格**的纯函数模块（如 `world-rules`、`retrieval`、`hybrid-retriever`、`worldbook`）。
 - 禁止为了“看起来分层”把 20 行逻辑拆成互相透传参数的薄壳文件，禁止无意义的一层包一层 adapter。
 - 一个文件如果只有一个调用方且只是透传，直接内联回去。
 
@@ -41,8 +41,36 @@
 
 ---
 
+## 7. 五层严格单向依赖架构（测试强制守门）
+
+本仓库通过 `tests/architecture-deps.test.ts` 对 `src/**/*.{ts,vue}` 做静态依赖断言。**严禁跨层反向引入或循环依赖**，违反即 `pnpm test` 失败：
+
+| 层级 | 目录 | 职责边界 | 允许依赖的内部层 |
+|---|---|---|---|
+| **Layer 0** | `src/storage/` | 契约 SSOT（`schema.ts`）、事件总线（`events.ts`）、仓储接口与实现（`repository.ts`/`indexeddb.ts`/`sync.ts`） | 仅限 `storage/` 内部 |
+| **Layer 1** | `src/rules/`<br>`src/memory/`<br>`src/projection/` | 纯领域逻辑（零 DOM、零宿主）：世界结算规则 / 混合召回与去重演化 / 世界书与主 AI 记忆投影 | `storage/`；`projection/` 仅可读取 `memory/` 的检索类型，三者之间严禁循环依赖 |
+| **Layer 2** | `src/engine/` | 推演编排：LLM 客户端、提示词、世界冷启动（`bootstrap.ts`）、小剧场（`theater.ts`）、`WorldEngine`（`pipeline.ts`） | `storage/`、`rules/`、`memory/`、`projection/`（严禁碰 `host/`、`ui/`、`director-bridge/`） |
+| **Layer 3** | `src/host/`<br>`src/director-bridge/` | 外部适配器边界：`host/` 是唯一允许碰 `SillyTavern`/`TavernHelper`/`localStorage`/DOM 注入的模块；`director-bridge/` 专供未来「剧情导演」只读查询与事件订阅 | `host/` → `storage/`、`projection/`<br>`director-bridge/` → `storage/`、`memory/`<br>两者互不依赖，且均严禁依赖 `engine/` 或 `ui/` |
+| **Layer 4** | `src/ui/`<br>`src/index.ts` | Vue 工作台与唯一组合根：`ui/pages/*` 为纯展示子页（仅收 props / 发 emit，严禁直接 import `host/`、`engine/`、`memory/`、`storage/indexeddb`、`storage/sync`）；`index.ts` 负责总装配 | `index.ts` 与 `App.vue` 协调各层 |
+
+> 扩展新能力（例如未来接入「剧情导演」或替换检索模型）时，只能沿上述单向边界接插槽，不得破坏下层纯粹性。
+
+---
+
+## 8. 核心业务不变量
+
+1. **绝不拦腰截断自然语言**：落盘记忆、心声、反思以及冷启动读取原世界书条目时，禁止用 `.slice(0, N)` 硬切半句话改变原意；超预算时只允许按**完整条目/完整批次**切分或取舍。
+2. **实体建档准入与零幽灵实体**：
+   - Stage 1 严禁给一次性功能路人（群演、司机、店员、无戏份背景板）建档；重要但尚未报真名的角色允许以稳定特征暂代建档（`name_provisional: true`），后续揭名通过 `entity_renames` 合并改名、原代称转入 `aliases`，绝不分裂双档。
+   - Stage 2 严禁私造实体表之外的幽灵角色；`threads` / `memories` / `place_traces` 引用的实体必须真实存在（代码级校验），`place_key` 必须为可读自然地名（禁止英文 slug）。
+3. **冷启动预载与活跃分离**：从角色卡与原世界书预载但尚未在正文出场的人物默认标记 `status: 'unintroduced'`（待登场），不塞进主 AI 概览，也不在 Stage 2 幕后乱演，待正文提及或出现时自动激活。
+4. **幕后节制与纪要定位**：Stage 2 必须感知本轮 `time_span_hours`，仅有地区节点或无实质幕后对象/时间推进时直接跳过不硬演；`narrative_note`（幕后纪要）定位为冷峻客观的**幕后状态变动台账**，严禁写成散文/小说式正文。
+5. **记忆必须闭环回流主 AI**：每次主 AI 生成前，通过混合召回引擎按近期上下文动态检索相关历史记忆（受分支祖先链、`reveal_order` 防剧透与 `invalidated_rev_id` 失效门禁约束），与世界状态一并注入主 AI 上下文。
+
+---
+
 ## 变更自检三问（每次提交前必问）
 
 1. 这个改动是在**修根**，还是在给旧假设**贴补丁**？
 2. 能不能用**更少的表、更少的工具、更少的参数、更少的文件**表达出完全相同的能力？
-3. 如果删掉这段代码里的每一个“兼容/兜底”，系统会不会反而更清晰、更诚实？
+3. 是否遵守 5 层单向依赖与上述 5 条业务不变量？

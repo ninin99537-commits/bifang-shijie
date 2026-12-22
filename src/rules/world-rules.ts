@@ -117,7 +117,9 @@ export function sweepExpiredThreads(
       kind: 'episodic',
       owner_ids: t.owner_id ? [t.owner_id] : [],
       entity_ids: t.owner_id ? [t.owner_id, ...t.counterparty_ids] : [...t.counterparty_ids],
+      focal_entity_ids: t.owner_id ? [t.owner_id] : [],
       concepts: ['错过', '过期结算'],
+      open_hooks: [],
       summary,
       source_type: 'system',
       source_detail: `线程 ${t.thread_id} 到期自动结算`,
@@ -126,6 +128,7 @@ export function sweepExpiredThreads(
       locked: false,
       reveal_order: storyOrder,
       created_rev_id: revId,
+      invalidated_rev_id: null,
       content_hash: hashText(summary),
       story_time: storyTime,
       story_day: currentDay,
@@ -159,14 +162,119 @@ export function refreshRumors(rumors: RumorRecord[], currentDay: number | null):
   });
 }
 
-// ── 辅助：实体查找与编号分配 ─────────────────────────────────
-function findEntity(entities: EntityRecord[], idOrName?: string | null): EntityRecord | undefined {
+// ── 辅助：实体查找、地名合规与编号分配 ───────────────────────
+export function findEntity(entities: EntityRecord[], idOrName?: string | null): EntityRecord | undefined {
   if (!idOrName) return undefined;
+  const q = idOrName.trim();
+  if (!q) return undefined;
   return (
-    entities.find((e) => e.entity_id === idOrName) ??
-    entities.find((e) => e.name === idOrName) ??
-    entities.find((e) => e.aliases.includes(idOrName))
+    entities.find((e) => e.entity_id === q) ??
+    entities.find((e) => e.name === q) ??
+    entities.find((e) => e.aliases.includes(q))
   );
+}
+
+/** 拦截模型生成的英文下划线 slug（如 school_side_gate_civic），中文聊天里永远无法触发 */
+export function isAsciiSlugKey(key: string): boolean {
+  const s = key.trim();
+  return /^[a-z0-9_-]+$/i.test(s) && s.includes('_');
+}
+
+function resolveEntityIdsStrict(entities: EntityRecord[], rawRefs: string[]): {
+  ids: string[];
+  ghosts: string[];
+} {
+  const ids: string[] = [];
+  const ghosts: string[] = [];
+  for (const raw of rawRefs) {
+    const clean = raw.trim();
+    if (!clean) continue;
+    if (clean === 'PLAYER') {
+      ids.push('PLAYER');
+      continue;
+    }
+    const found = findEntity(entities, clean);
+    if (found) ids.push(found.entity_id);
+    else ghosts.push(clean);
+  }
+  return { ids: [...new Set(ids)], ghosts };
+}
+
+function normalizeCharSet(text: string): Set<string> {
+  const clean = text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+  const set = new Set<string>();
+  for (let i = 0; i < clean.length - 1; i++) {
+    set.add(clean.slice(i, i + 2));
+  }
+  if (set.size === 0 && clean) set.add(clean);
+  return set;
+}
+
+function bigramOverlap(a: string, b: string): number {
+  const sa = normalizeCharSet(a);
+  const sb = normalizeCharSet(b);
+  if (sa.size === 0 || sb.size === 0) return 0;
+  let inter = 0;
+  for (const x of sa) if (sb.has(x)) inter++;
+  return inter / Math.min(sa.size, sb.size);
+}
+
+/**
+ * 记忆写入演化（对齐 Mem0 去重/覆写 + Graphiti 双时态失效边）：
+ * - 与当前有效历史记忆高度重复（完全同 hash 或重叠 >= 0.85）的新记录直接跳过（NOOP）；
+ * - 若新记录携带 supersedes_hint，命中匹配旧记忆时将其标为 invalidated_rev_id = revId（不硬删，回滚自动恢复）。
+ */
+export function reconcileIncomingMemories(
+  existingVisible: readonly MemoryRecord[],
+  incoming: readonly { record: MemoryRecord; supersedesHint?: string }[],
+  revId: string,
+): { toUpsert: MemoryRecord[]; notes: string[] } {
+  const toUpsert: MemoryRecord[] = [];
+  const notes: string[] = [];
+  const mutatedById = new Map<string, MemoryRecord>();
+  const activePool: MemoryRecord[] = existingVisible.filter((m) => !m.invalidated_rev_id);
+
+  for (const item of incoming) {
+    const rec = item.record;
+    const isDup = activePool.some(
+      (old) =>
+        old.content_hash === rec.content_hash ||
+        (old.kind === rec.kind && bigramOverlap(old.summary, rec.summary) >= 0.86),
+    );
+    if (isDup) {
+      notes.push(`记忆去重跳过:${rec.summary.slice(0, 24)}`);
+      continue;
+    }
+
+    if (item.supersedesHint?.trim()) {
+      const hint = item.supersedesHint.trim();
+      for (const old of activePool) {
+        if (old.locked || old.pinned) continue;
+        const shareEntity =
+          rec.entity_ids.length === 0 ||
+          old.entity_ids.length === 0 ||
+          old.entity_ids.some((id) => rec.entity_ids.includes(id));
+        if (!shareEntity) continue;
+        const score = Math.max(
+          bigramOverlap(hint, old.summary),
+          old.summary.includes(hint) ? 1 : 0,
+        );
+        if (score >= 0.45) {
+          const updated: MemoryRecord = { ...old, invalidated_rev_id: revId };
+          mutatedById.set(updated.memory_id, updated);
+          notes.push(`旧记忆标失效:${old.summary.slice(0, 24)}`);
+        }
+      }
+    }
+
+    toUpsert.push(rec);
+    activePool.push(rec);
+  }
+
+  return {
+    toUpsert: [...mutatedById.values(), ...toUpsert],
+    notes,
+  };
 }
 
 function nextThreadId(threads: ThreadRecord[]): string {
@@ -222,6 +330,7 @@ export interface ApplyContext {
   storyOrder: number;
   stanceEnabled: boolean;
   physiologyEnabled?: boolean;
+  existingMemories?: readonly MemoryRecord[];
   rng?: () => number;
 }
 
@@ -274,6 +383,36 @@ export function applyStage1Output(
     playerRegionId = region.entity_id;
   }
 
+  // 1.5 暂代名揭晓真名自动合并（防止「黑衣女子」与「沈清」分裂双档）
+  for (const ren of out.entity_renames ?? []) {
+    const fromName = ren.from_name.trim();
+    const toName = ren.to_name.trim();
+    if (!fromName || !toName || fromName === toName) continue;
+    const src = findEntity(snap.entities, fromName);
+    if (!src) continue;
+    const dupTarget = findEntity(snap.entities, toName);
+    if (dupTarget && dupTarget.entity_id !== src.entity_id) {
+      // 目标真名实体已存在（如冷启动预载的 unintroduced 档）：把暂代名并入目标别名并激活
+      if (!dupTarget.aliases.includes(src.name)) dupTarget.aliases.push(src.name);
+      for (const a of src.aliases) {
+        if (a !== dupTarget.name && !dupTarget.aliases.includes(a)) dupTarget.aliases.push(a);
+      }
+      if (dupTarget.status === 'unintroduced' || dupTarget.status === 'sleeping_auto') {
+        dupTarget.status = 'active';
+      }
+      src.status = 'archived';
+      notes.push(`实体合并:${fromName}→${toName}`);
+    } else {
+      const oldName = src.name;
+      src.name = toName;
+      src.name_provisional = false;
+      if (oldName !== toName && !src.aliases.includes(oldName)) {
+        src.aliases.push(oldName);
+      }
+      notes.push(`揭名转正:${oldName}→${toName}`);
+    }
+  }
+
   // 2. 新实体建档
   for (const ne of out.new_entities) {
     if (!ne.name.trim() || findEntity(snap.entities, ne.name)) continue;
@@ -281,6 +420,7 @@ export function applyStage1Output(
       entity_id: makeId(ne.kind),
       kind: ne.kind,
       name: ne.name.trim(),
+      ...(ne.name_provisional ? { name_provisional: true } : {}),
       aliases: ne.aliases ?? [],
       identity_anchor: ne.identity_anchor,
       speech_habit: ne.speech_habit,
@@ -302,18 +442,20 @@ export function applyStage1Output(
     notes.push(`建档:${ne.name}`);
   }
 
-  // 3. 在场/提及标记 + 自动唤醒休眠角色
-  const presenceMap = new Map(out.presence_map.map((p) => [p.name, p.mode]));
-  for (const e of snap.entities) {
-    const mode = presenceMap.get(e.name);
-    if (!mode) continue;
+  // 3. 在场/提及标记 + 自动唤醒休眠/待登场角色（支持别名命中）
+  for (const p of out.presence_map) {
+    const e = findEntity(snap.entities, p.name);
+    if (!e || e.status === 'deceased' || e.status === 'archived') continue;
     e.last_mentioned_floor = ctx.floor;
     e.last_mentioned_day = ctx.storyDay ?? e.last_mentioned_day;
     if (e.status === 'sleeping_auto') {
       e.status = 'active';
       notes.push(`唤醒:${e.name}`);
+    } else if (e.status === 'unintroduced') {
+      e.status = 'active';
+      notes.push(`登场:${e.name}`);
     }
-    if (mode === 'on_scene' && e.state.proactive_reach) {
+    if (p.mode === 'on_scene' && e.state.proactive_reach) {
       e.state.proactive_reach = null;
     }
   }
@@ -387,11 +529,13 @@ export function applyStage1Output(
     notes.push(`已故:${e.name}`);
   }
 
-  // 7. 记忆入库（来源合法校验）
+  // 7. 记忆入库（来源合法校验 + 绝不硬截断 + 去重与旧事实失效标记）
+  const incomingMemories: Array<{ record: MemoryRecord; supersedesHint?: string }> = [];
   for (const m of out.memory_events) {
-    if (!m.summary.trim()) continue;
+    const cleanSummary = m.summary.trim();
+    if (!cleanSummary) continue;
     if ((m.source_type === 'witnessed' || m.source_type === 'told') && !m.source_detail.trim()) {
-      notes.push(`丢弃无来源记忆:${m.summary.slice(0, 16)}`);
+      notes.push(`丢弃无来源记忆:${cleanSummary.slice(0, 16)}`);
       continue;
     }
     const ownerIds = m.owner_names
@@ -400,27 +544,39 @@ export function applyStage1Output(
     const entityIds = m.entity_names
       .map((n) => findEntity(snap.entities, n)?.entity_id)
       .filter((x): x is string => Boolean(x));
-    memories.push({
-      memory_id: makeId('mem'),
-      chat_id: ctx.chatId,
-      kind: m.source_type === 'rumor' ? 'rumor' : 'episodic',
-      owner_ids: ownerIds,
-      entity_ids: [...new Set([...ownerIds, ...entityIds])],
-      concepts: [],
-      summary: m.summary.trim().slice(0, 200),
-      source_type: m.source_type,
-      source_detail: m.source_detail,
-      salience: m.salience,
-      pinned: false,
-      locked: false,
-      reveal_order: ctx.storyOrder,
-      created_rev_id: ctx.revId,
-      content_hash: hashText(m.summary.trim()),
-      story_time: ctx.storyTime,
-      story_day: ctx.storyDay,
-      created_at: Date.now(),
+    const focalIds = (m.focal_names ?? [])
+      .map((n) => findEntity(snap.entities, n)?.entity_id)
+      .filter((x): x is string => Boolean(x));
+    incomingMemories.push({
+      supersedesHint: m.supersedes_hint,
+      record: {
+        memory_id: makeId('mem'),
+        chat_id: ctx.chatId,
+        kind: m.source_type === 'rumor' ? 'rumor' : 'episodic',
+        owner_ids: ownerIds,
+        entity_ids: [...new Set([...ownerIds, ...entityIds, ...focalIds])],
+        focal_entity_ids: focalIds.length > 0 ? focalIds : ownerIds.slice(0, 2),
+        concepts: m.concepts ?? [],
+        open_hooks: m.open_hooks ?? [],
+        summary: cleanSummary,
+        source_type: m.source_type,
+        source_detail: m.source_detail,
+        salience: m.salience,
+        pinned: false,
+        locked: false,
+        reveal_order: ctx.storyOrder,
+        created_rev_id: ctx.revId,
+        invalidated_rev_id: null,
+        content_hash: hashText(cleanSummary),
+        story_time: ctx.storyTime,
+        story_day: ctx.storyDay,
+        created_at: Date.now(),
+      },
     });
   }
+  const reconciled1 = reconcileIncomingMemories(ctx.existingMemories ?? [], incomingMemories, ctx.revId);
+  memories.push(...reconciled1.toUpsert);
+  notes.push(...reconciled1.notes);
 
   // 8. 世界涟漪 → 传闻种子
   for (const w of out.world_ripples) {
@@ -562,21 +718,31 @@ export function applyWorldDelta(
     }
   }
 
-  // 2. 一句第一人称心声
+  // 2. 一句第一人称心声（不硬截断语义）
   for (const v of delta.voice_snippets) {
     const e = findEntity(snap.entities, v.entity_name);
     if (!e || e.status === 'deceased') continue;
-    e.state.last_voice_snippet = v.text.trim().slice(0, 120);
+    const text = v.text.trim();
+    if (text) e.state.last_voice_snippet = text;
   }
 
-  // 3. 推进表四合一操作（严格保护冻结 promise 的 content）
+  // 3. 推进表四合一操作（严格保护冻结 promise + 封杀幽灵实体引用）
   for (const op of delta.thread_ops) {
     if (op.op === 'add' && op.title && op.content) {
       const kind = op.kind ?? 'personal_plot';
+      let resolvedOwnerId: string | null = null;
+      if (op.owner_id?.trim()) {
+        const owner = findEntity(snap.entities, op.owner_id);
+        if (!owner) {
+          notes.push(`幽灵实体拦截:线程「${op.title}」引用了不存在的 ${op.owner_id}`);
+          continue;
+        }
+        resolvedOwnerId = owner.entity_id;
+      }
       snap.threads.push({
         thread_id: nextThreadId(snap.threads),
         kind,
-        owner_id: findEntity(snap.entities, op.owner_id)?.entity_id ?? op.owner_id ?? null,
+        owner_id: resolvedOwnerId,
         counterparty_ids: [],
         location_region_id: null,
         title: op.title,
@@ -679,78 +845,114 @@ export function applyWorldDelta(
     if (edge.reveal_order <= ctx.storyOrder) revealedEdges.push(edge);
   }
 
-  // 7. 场所 0-token 痕迹（自动清过期）
+  // 7. 场所 0-token 痕迹（自动清过期 + 拦截英文 slug + 实体校验）
   if (ctx.storyDay !== null) {
     snap.place_traces = snap.place_traces.filter(
       (p) => p.expires_day === null || p.expires_day >= ctx.storyDay!,
     );
   }
   for (const pt of delta.place_traces) {
-    if (!pt.place_key.trim() || !pt.description.trim()) continue;
+    const rawKey = pt.place_key.trim();
+    const desc = pt.description.trim();
+    if (!rawKey || !desc) continue;
+    if (isAsciiSlugKey(rawKey)) {
+      notes.push(`拦截英文地点键:${rawKey}`);
+      continue;
+    }
+    const srcEntity = pt.source_entity_id ? findEntity(snap.entities, pt.source_entity_id) : undefined;
+    if (pt.source_entity_id?.trim() && !srcEntity) {
+      notes.push(`幽灵实体拦截:场所痕迹(${rawKey})引用了不存在的 ${pt.source_entity_id}`);
+      continue;
+    }
     snap.place_traces.push({
       trace_id: makeId('trc'),
-      place_key: pt.place_key.trim(),
-      source_entity_id: pt.source_entity_id ?? null,
-      description: pt.description.trim(),
+      place_key: rawKey,
+      source_entity_id: srcEntity?.entity_id ?? null,
+      description: desc,
       expires_day: pt.expires_day ?? null,
     });
   }
 
-  // 8. 记忆追加（带来源合规校验）与反思信念结晶
+  // 8. 记忆追加（来源校验 + 封杀幽灵实体 + 绝不截断 + 去重与失效标记）与反思信念结晶
+  const incoming2: Array<{ record: MemoryRecord; supersedesHint?: string }> = [];
   for (const m of delta.memory_appends) {
-    if (!m.summary.trim()) continue;
+    const cleanSummary = m.summary.trim();
+    if (!cleanSummary) continue;
     if ((m.source_type === 'witnessed' || m.source_type === 'told') && !m.source_detail.trim()) {
-      notes.push(`丢弃无来源幕后记忆:${m.summary.slice(0, 16)}`);
+      notes.push(`丢弃无来源幕后记忆:${cleanSummary.slice(0, 16)}`);
       continue;
     }
-    memories.push({
-      memory_id: makeId('mem'),
-      chat_id: ctx.chatId,
-      kind: m.source_type === 'rumor' ? 'rumor' : 'episodic',
-      owner_ids: m.owner_ids,
-      entity_ids: [...new Set([...m.owner_ids, ...m.entity_ids])],
-      concepts: m.concepts,
-      summary: m.summary.trim().slice(0, 200),
-      full_text: m.full_text,
-      source_type: m.source_type,
-      source_detail: m.source_detail,
-      is_fallible: m.is_fallible,
-      salience: m.salience,
-      pinned: false,
-      locked: false,
-      reveal_order: ctx.storyOrder,
-      created_rev_id: ctx.revId,
-      content_hash: hashText(`${m.summary}${m.full_text ?? ''}`),
-      story_time: ctx.storyTime,
-      story_day: ctx.storyDay,
-      created_at: Date.now(),
+    const ownerRes = resolveEntityIdsStrict(snap.entities, m.owner_ids);
+    const entRes = resolveEntityIdsStrict(snap.entities, m.entity_ids);
+    const focalRes = resolveEntityIdsStrict(snap.entities, m.focal_entity_ids ?? []);
+    if (m.owner_ids.length > 0 && ownerRes.ids.length === 0) {
+      notes.push(`幽灵实体拦截:幕后记忆引用了不存在的 ${ownerRes.ghosts.join('、')}`);
+      continue;
+    }
+    incoming2.push({
+      supersedesHint: m.supersedes_hint,
+      record: {
+        memory_id: makeId('mem'),
+        chat_id: ctx.chatId,
+        kind: m.source_type === 'rumor' ? 'rumor' : 'episodic',
+        owner_ids: ownerRes.ids,
+        entity_ids: [...new Set([...ownerRes.ids, ...entRes.ids, ...focalRes.ids])],
+        focal_entity_ids: focalRes.ids.length > 0 ? focalRes.ids : ownerRes.ids.slice(0, 2),
+        concepts: m.concepts,
+        open_hooks: m.open_hooks ?? [],
+        summary: cleanSummary,
+        full_text: m.full_text,
+        source_type: m.source_type,
+        source_detail: m.source_detail,
+        is_fallible: m.is_fallible,
+        salience: m.salience,
+        pinned: false,
+        locked: false,
+        reveal_order: ctx.storyOrder,
+        created_rev_id: ctx.revId,
+        invalidated_rev_id: null,
+        content_hash: hashText(`${cleanSummary}${m.full_text ?? ''}`),
+        story_time: ctx.storyTime,
+        story_day: ctx.storyDay,
+        created_at: Date.now(),
+      },
     });
   }
 
   for (const ref of delta.reflections) {
     const e = findEntity(snap.entities, ref.entity_id);
-    if (!e || !ref.insight.trim()) continue;
-    memories.push({
-      memory_id: makeId('ref'),
-      chat_id: ctx.chatId,
-      kind: 'reflection',
-      owner_ids: [e.entity_id],
-      entity_ids: [e.entity_id],
-      concepts: ['信念结晶', '反思'],
-      summary: ref.insight.trim().slice(0, 200),
-      source_type: 'inferred',
-      source_detail: ref.trigger || '幕后反思沉淀',
-      salience: 'high',
-      pinned: false,
-      locked: false,
-      reveal_order: ctx.storyOrder,
-      created_rev_id: ctx.revId,
-      content_hash: hashText(ref.insight.trim()),
-      story_time: ctx.storyTime,
-      story_day: ctx.storyDay,
-      created_at: Date.now(),
+    const insight = ref.insight.trim();
+    if (!e || !insight) continue;
+    incoming2.push({
+      record: {
+        memory_id: makeId('ref'),
+        chat_id: ctx.chatId,
+        kind: 'reflection',
+        owner_ids: [e.entity_id],
+        entity_ids: [e.entity_id],
+        focal_entity_ids: [e.entity_id],
+        concepts: ['信念结晶', '反思'],
+        open_hooks: [],
+        summary: insight,
+        source_type: 'inferred',
+        source_detail: ref.trigger || '幕后反思沉淀',
+        salience: 'high',
+        pinned: false,
+        locked: false,
+        reveal_order: ctx.storyOrder,
+        created_rev_id: ctx.revId,
+        invalidated_rev_id: null,
+        content_hash: hashText(insight),
+        story_time: ctx.storyTime,
+        story_day: ctx.storyDay,
+        created_at: Date.now(),
+      },
     });
   }
+
+  const reconciled2 = reconcileIncomingMemories(ctx.existingMemories ?? [], incoming2, ctx.revId);
+  memories.push(...reconciled2.toUpsert);
+  notes.push(...reconciled2.notes);
 
   if (delta.focal_highlights.length > 0) {
     snap.last_round_highlights = delta.focal_highlights.slice(0, 3);

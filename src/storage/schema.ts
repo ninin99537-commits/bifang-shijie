@@ -4,6 +4,7 @@ import { z } from 'zod';
 export const EntityKindSchema = z.enum(['npc', 'faction', 'region']);
 export const EntityStatusSchema = z.enum([
   'active',
+  'unintroduced',
   'sleeping_auto',
   'sleeping_manual',
   'deceased',
@@ -48,6 +49,9 @@ export const ChatMetaSchema = z.object({
   title: z.string(),
   head_rev_id: z.string().nullable().default(null),
   cleared_after_floor: z.number().int().nullable().default(null),
+  /** 冷启动提炼的固定常驻世界观基线（后续每轮稳定复用以命中前缀缓存） */
+  world_baseline: z.string().default(''),
+  bootstrapped_at: z.number().nullable().default(null),
   switches: ChatSwitchesSchema.default(() => ChatSwitchesSchema.parse({})),
   sync_cursor: z
     .object({
@@ -100,6 +104,7 @@ export const EntityRecordSchema = z.object({
   entity_id: z.string(),
   kind: EntityKindSchema,
   name: z.string(),
+  name_provisional: z.boolean().optional(),
   aliases: z.array(z.string()).default([]),
   avatar_ref: z.string().optional(),
   identity_anchor: z.string().default(''),
@@ -255,7 +260,11 @@ export const MemoryRecordSchema = z.object({
   kind: MemoryKindSchema.default('episodic'),
   owner_ids: z.array(z.string()).default([]),
   entity_ids: z.array(z.string()).default([]),
+  /** 核心焦点实体 ID（用于混合召回主/次权重加权） */
+  focal_entity_ids: z.array(z.string()).default([]),
   concepts: z.array(z.string()).default([]),
+  /** 未结伏笔/线索短语（用于 BM25F 高权域召回） */
+  open_hooks: z.array(z.string()).default([]),
   summary: z.string(),
   full_text: z.string().optional(),
   source_type: MemorySourceTypeSchema,
@@ -267,6 +276,8 @@ export const MemoryRecordSchema = z.object({
   locked: z.boolean().default(false),
   reveal_order: z.number().int().min(0).default(0),
   created_rev_id: z.string(),
+  /** 双时态失效锚点：在当前分支祖先链包含此 rev_id 时视为已被新事实取代（回滚自动复活） */
+  invalidated_rev_id: z.string().nullable().default(null),
   content_hash: z.string(),
   story_time: z.string().default(''),
   story_day: z.number().nullable().default(null),
@@ -364,21 +375,24 @@ export const LlmPresetSchema = z.object({
   timeoutMs: z.number().int().min(5000).max(300000).optional(),
 });
 
+export const EmbeddingConfigSchema = z.object({
+  baseUrl: z.string(),
+  apiKey: z.string(),
+  model: z.string(),
+  timeoutMs: z.number().int().min(2000).max(120000).optional(),
+});
+
+export const DecisionsConfigSchema = z.object({
+  baseUrl: z.string(),
+  keysRaw: z.string(),
+  model: z.string(),
+  timeoutMs: z.number().int().min(2000).max(120000).optional(),
+  minScore: z.number().min(0).max(3).optional(),
+});
+
 export const MemoryConfigSchema = z.object({
-  embedding: z
-    .object({
-      baseUrl: z.string(),
-      apiKey: z.string(),
-      model: z.string(),
-    })
-    .optional(),
-  decisions: z
-    .object({
-      baseUrl: z.string(),
-      keysRaw: z.string(),
-      model: z.string(),
-    })
-    .optional(),
+  embedding: EmbeddingConfigSchema.optional(),
+  decisions: DecisionsConfigSchema.optional(),
 });
 
 export const GlobalSettingsSchema = z.object({
@@ -703,6 +717,13 @@ export const Stage1OutputSchema = z.object({
       speech_habit: llmOptStr(),
       location_detail: llmOptStr(),
       aliases: llmStrArr().optional(),
+      name_provisional: z.boolean().optional(),
+    }),
+  ),
+  entity_renames: llmSafeArray(
+    z.object({
+      from_name: llmStr(),
+      to_name: llmStr(),
     }),
   ),
   on_scene_updates: llmSafeArray(
@@ -736,6 +757,9 @@ export const Stage1OutputSchema = z.object({
     z.object({
       owner_names: llmStrArr(),
       entity_names: llmStrArr(),
+      focal_names: llmStrArr().optional(),
+      concepts: llmStrArr().optional(),
+      open_hooks: llmStrArr().optional(),
       summary: llmStr(),
       source_type: llmEnum(
         ['witnessed', 'told', 'inferred', 'rumor', 'system'] as const,
@@ -744,6 +768,7 @@ export const Stage1OutputSchema = z.object({
       ),
       source_detail: llmStr(),
       salience: llmEnum(['milestone', 'high', 'normal', 'low'] as const, 'normal', SALIENCE_ALIASES),
+      supersedes_hint: llmOptStr(),
     }),
   ),
   world_ripples: llmSafeArray(
@@ -869,7 +894,9 @@ export const WorldDeltaSchema = z.object({
     z.object({
       owner_ids: llmStrArr(),
       entity_ids: llmStrArr(),
+      focal_entity_ids: llmStrArr().optional(),
       concepts: llmStrArr(),
+      open_hooks: llmStrArr().optional(),
       summary: llmStr(),
       full_text: llmOptStr(),
       source_type: llmEnum(
@@ -880,6 +907,7 @@ export const WorldDeltaSchema = z.object({
       source_detail: llmStr(),
       is_fallible: z.boolean().optional(),
       salience: llmEnum(['milestone', 'high', 'normal', 'low'] as const, 'normal', SALIENCE_ALIASES),
+      supersedes_hint: llmOptStr(),
     }),
   ),
   reflections: llmSafeArray(
@@ -890,6 +918,48 @@ export const WorldDeltaSchema = z.object({
     }),
   ),
   faction_turn_ran: z.boolean().optional(),
+});
+
+// ── 世界冷启动（Bootstrap）输出契约 ───────────────────────────
+export const BootstrapBatchOutputSchema = z.object({
+  world_baseline_fragment: llmStr(),
+  initial_story_time: llmOptStr(),
+  player_location: llmOptStr(),
+  regions: llmSafeArray(
+    z.object({
+      name: llmStr(),
+      aliases: llmStrArr().optional(),
+      identity_anchor: llmStr(),
+      location_detail: llmOptStr(),
+    }),
+  ),
+  factions: llmSafeArray(
+    z.object({
+      name: llmStr(),
+      aliases: llmStrArr().optional(),
+      identity_anchor: llmStr(),
+      doctrine: llmOptStr(),
+      leverage: llmOptStr(),
+      location_detail: llmOptStr(),
+    }),
+  ),
+  npcs: llmSafeArray(
+    z.object({
+      name: llmStr(),
+      aliases: llmStrArr().optional(),
+      identity_anchor: llmStr(),
+      speech_habit: llmOptStr(),
+      location_detail: llmOptStr(),
+      appeared_in_opening: z.boolean().optional(),
+    }),
+  ),
+  initial_rumors: llmSafeArray(
+    z.object({
+      core_fact: llmStr(),
+      mutated_text: llmOptStr(),
+      channels: llmStrArr().optional(),
+    }),
+  ),
 });
 
 // ── 类型全部由 Zod 推导 ──────────────────────────────────────
@@ -926,6 +996,13 @@ export type TokenUsage = z.infer<typeof TokenUsageSchema>;
 export type RunTrace = z.infer<typeof RunTraceSchema>;
 export type WorldbookTarget = z.infer<typeof WorldbookTargetSchema>;
 export type LlmPreset = z.infer<typeof LlmPresetSchema>;
+export type LlmConfig = Omit<LlmPreset, 'temperature' | 'maxTokens'> & {
+  temperature?: number;
+  maxTokens?: number;
+};
+export type EmbeddingConfig = z.infer<typeof EmbeddingConfigSchema>;
+export type DecisionsConfig = z.infer<typeof DecisionsConfigSchema>;
+export type MemoryRuntimeConfig = z.infer<typeof MemoryConfigSchema>;
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 export type ChatBackup = z.infer<typeof ChatBackupSchema>;
 export type StanceEventInput = z.infer<typeof StanceEventInputSchema>;
@@ -933,6 +1010,7 @@ export type RomanceEventInput = z.infer<typeof RomanceEventInputSchema>;
 export type PhysiologyEventInput = z.infer<typeof PhysiologyEventInputSchema>;
 export type Stage1Output = z.infer<typeof Stage1OutputSchema>;
 export type WorldDelta = z.infer<typeof WorldDeltaSchema>;
+export type BootstrapBatchOutput = z.infer<typeof BootstrapBatchOutputSchema>;
 
 // ── 工厂与轻量确定性指纹 ─────────────────────────────────────
 export function createDefaultChatMeta(chatId: string, title = chatId): ChatMeta {

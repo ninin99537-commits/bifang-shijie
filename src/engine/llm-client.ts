@@ -1,13 +1,5 @@
-import type { TokenUsage } from '@/storage/schema';
-
-export interface LlmConfig {
-  baseUrl: string;
-  apiKey: string;
-  model: string;
-  temperature?: number;
-  maxTokens?: number;
-  timeoutMs?: number;
-}
+import type { LlmConfig, TokenUsage } from '@/storage/schema';
+export type { LlmConfig };
 
 export interface LlmToolCall {
   id: string;

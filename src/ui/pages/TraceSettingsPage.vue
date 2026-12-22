@@ -4,12 +4,12 @@ import type {
   AutonomyMode,
   ChatMeta,
   GlobalSettings,
+  LlmConfig,
+  MemoryRuntimeConfig,
   Revision,
   RunTrace,
   WorldbookTarget,
 } from '@/storage/schema';
-import type { LlmConfig } from '@/engine/llm-client';
-import type { MemoryRuntimeConfig } from '@/memory/hybrid-retriever';
 import type { WorldbookEntrySpec } from '@/projection/worldbook';
 import {
   AUTONOMY_LABEL,

@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { WorldEngine } from '@/engine/pipeline';
-import { createOpenAiCaller, fetchModelList, type LlmConfig } from '@/engine/llm-client';
-import type { MemoryRuntimeConfig } from '@/memory/hybrid-retriever';
+import { createOpenAiCaller, fetchModelList } from '@/engine/llm-client';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 import { collectAncestorRevIds } from '@/storage/repository';
 import { createStFilesTransport, syncChatPull, syncChatPush } from '@/storage/sync';
@@ -12,7 +11,9 @@ import {
   type ChatMeta,
   type EntityRecord,
   type GlobalSettings,
+  type LlmConfig,
   type MemoryRecord,
+  type MemoryRuntimeConfig,
   type Revision,
   type RunTrace,
   type SceneRecord,
@@ -22,6 +23,7 @@ import {
   fillChatInput,
   loadGlobalSettings,
   readCurrentChatContext,
+  readWorldLoreSource,
   saveGlobalSettings,
   subscribeHostEvents,
   syncWorldbookEntries,
@@ -178,6 +180,14 @@ async function runUpdate(manual = true): Promise<void> {
   }
 
   const prevUser = [...ctx.messages].reverse().find((m) => m.isUser && m.floor < latestAi.floor);
+  // 提取前 2~3 楼简短前情供 Stage 1 消解代词指代（跳过当前最新回复本身）
+  const recentContext = ctx.messages
+    .filter((m) => m.floor < latestAi.floor && m.floor !== prevUser?.floor)
+    .slice(-3)
+    .map((m) => `${m.isUser ? '玩家' : '正文'}（第 ${m.floor} 楼）：${m.text}`)
+    .join('\n\n');
+  const needBootstrap = !meta.head_rev_id && !meta.bootstrapped_at;
+  const bootstrapSource = needBootstrap ? ((await readWorldLoreSource()) ?? undefined) : undefined;
   const ticket = epoch;
   const startedChatId = ctx.chatId;
 
@@ -195,6 +205,8 @@ async function runUpdate(manual = true): Promise<void> {
       swipeId: latestAi.swipeId,
       latestReply: latestAi.text,
       userInput: prevUser?.text ?? '',
+      recentContext: recentContext || undefined,
+      bootstrapSource,
       signal: abortCtrl.signal,
       onProgress: (stage) => {
         if (ticket === epoch) progressText.value = stage;
@@ -219,6 +231,51 @@ async function runUpdate(manual = true): Promise<void> {
       busy.value = false;
       abortCtrl = null;
     }
+  }
+}
+
+async function runBootstrap(): Promise<void> {
+  if (busy.value) return;
+  const ctx = readCurrentChatContext();
+  if (!ctx) return;
+  if (!llmConfig.value.baseUrl.trim() || !llmConfig.value.model.trim()) {
+    progressText.value = '请先在「轨迹与设置」填写主接口地址与模型名';
+    activeTab.value = 'trace';
+    return;
+  }
+  const source = await readWorldLoreSource();
+  if (!source) {
+    progressText.value = '未检测到当前聊天上下文';
+    return;
+  }
+  const ticket = epoch;
+  const startedChatId = ctx.chatId;
+  busy.value = true;
+  progressText.value = '正在读取角色卡与世界书初始化世界…';
+  abortCtrl = new AbortController();
+  props.engine.setLlmCaller(createOpenAiCaller(llmConfig.value));
+  props.engine.setModelName(llmConfig.value.model);
+  props.engine.setMemoryConfig(memoryConfig.value);
+  try {
+    const { result } = await props.engine.bootstrapWorld({
+      chatId: startedChatId,
+      title: ctx.title,
+      source,
+      signal: abortCtrl.signal,
+      onProgress: (stage) => {
+        if (ticket === epoch) progressText.value = stage;
+      },
+    });
+    if (ticket !== epoch || readCurrentChatContext()?.chatId !== startedChatId) return;
+    progressText.value = result.notes[0] ?? '世界冷启动初始化已完成';
+    await refresh();
+  } catch (err) {
+    if (ticket !== epoch) return;
+    progressText.value = `初始化失败：${err instanceof Error ? err.message : String(err)}`;
+    await refresh();
+  } finally {
+    busy.value = false;
+    abortCtrl = null;
   }
 }
 
@@ -717,6 +774,7 @@ onUnmounted(() => {
           :busy="busy"
           :theater-enabled="Boolean(chat?.switches.backstage_theater)"
           @run-update="runUpdate(true)"
+          @run-bootstrap="runBootstrap"
           @abort="abortCtrl?.abort()"
           @fill-input="fillChatInput"
           @clear-reach="onClearReach"

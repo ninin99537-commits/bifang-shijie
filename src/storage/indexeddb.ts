@@ -358,6 +358,8 @@ export class IndexedDbWorldRepository implements WorldRepository {
     if (existing) {
       existing.head_rev_id = null;
       existing.cleared_after_floor = clearedAfterFloor;
+      existing.world_baseline = '';
+      existing.bootstrapped_at = null;
       existing.updated_at = Date.now();
       chatStore.put(existing);
     }

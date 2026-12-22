@@ -18,6 +18,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'run-update'): void;
+  (e: 'run-bootstrap'): void;
   (e: 'abort'): void;
   (e: 'fill-input', text: string): void;
   (e: 'clear-reach', entityId: string): void;
@@ -124,6 +125,9 @@ function submitExpand(): void {
         <li>回到「此刻」，点「立即推演本楼」，或等下一条回复自动触发。</li>
       </ol>
       <div class="ew-row">
+        <button type="button" class="ew-btn ew-btn-primary" :disabled="busy" @click="emit('run-bootstrap')">
+          {{ busy ? '初始化中…' : '读取世界书初始化世界' }}
+        </button>
         <button type="button" class="ew-btn" @click="emit('go-settings')">去配置接口</button>
       </div>
     </section>

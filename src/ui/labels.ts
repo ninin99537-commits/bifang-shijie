@@ -22,16 +22,18 @@ import type {
  * 存储层新增枚举值而这里没跟上时，TypeScript 直接报错。
  */
 export const ENTITY_STATUS_LABEL: Record<EntityStatus, string> = {
-  active: '在场',
+  active: '活跃',
+  unintroduced: '待登场',
   sleeping_auto: '自动休眠',
   sleeping_manual: '手动休眠',
   deceased: '已故',
   archived: '已归档',
 };
 
-/** 状态标签的配色档：只有在场与已故需要被看见，其余保持中性 */
+/** 状态标签的配色档：只有活跃与已故需要被看见，其余保持中性 */
 export const ENTITY_STATUS_CLASS: Record<EntityStatus, string> = {
   active: 'is-ok',
+  unintroduced: '',
   sleeping_auto: '',
   sleeping_manual: '',
   deceased: 'is-bad',

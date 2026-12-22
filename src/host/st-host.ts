@@ -1,9 +1,9 @@
-import type { LlmConfig } from '@/engine/llm-client';
-import type { MemoryRuntimeConfig } from '@/memory/hybrid-retriever';
 import { renderMemoryPrompt, type WorldbookEntrySpec } from '@/projection/worldbook';
 import {
   GlobalSettingsSchema,
   type GlobalSettings,
+  type LlmConfig,
+  type MemoryRuntimeConfig,
   type WorldbookTarget,
 } from '@/storage/schema';
 
@@ -26,6 +26,21 @@ export interface HostChatContext {
   }>;
 }
 
+export interface WorldLoreEntry {
+  name: string;
+  content: string;
+  keys: string[];
+  constant: boolean;
+}
+
+export interface WorldLoreSource {
+  charName: string;
+  description: string;
+  scenario: string;
+  openingText: string;
+  entries: WorldLoreEntry[];
+}
+
 export interface HostEvents {
   onMessageReceived?: (floor: number) => void;
   onMessageDeleted?: (maxFloor: number) => void;
@@ -39,6 +54,15 @@ interface SillyTavernGlobal {
   getContext?: () => {
     chatId?: string;
     name2?: string;
+    characterId?: string | number;
+    characters?: Record<
+      string | number,
+      {
+        name?: string;
+        description?: string;
+        scenario?: string;
+      }
+    >;
     chat?: Array<{
       is_user?: boolean;
       mes?: string;
@@ -168,6 +192,84 @@ export function readCurrentChatContext(): HostChatContext | null {
       text: String(m.mes ?? ''),
     })),
   };
+}
+
+const NON_WORLD_ENTRY_NAME_RE =
+  /(\[mvu|mvu_|状态栏|提示词|格式规范|写作指导|写作规则|文风|nsfw|性爱|高潮|快感|伤病常识|系统指令|变量更新|初始化变量|cot|思维链|破限)/i;
+
+function isNonWorldLoreEntry(name: string, content: string): boolean {
+  const cleanName = name.trim();
+  const cleanContent = content.trim();
+  if (!cleanContent) return true;
+  if (NON_WORLD_ENTRY_NAME_RE.test(cleanName)) return true;
+  // EJS / MVU 脚本逻辑条目（非世界观叙事）
+  if (/<%[_=-]?[\s\S]*?%>/.test(cleanContent) && /\b(getvar|setvar|stat_data)\b/i.test(cleanContent)) {
+    return true;
+  }
+  // 纯 XML 写作约束块
+  if (/^<(?:SexualReaction|WritingCore|SystemPrompt|FormatRule)/i.test(cleanContent)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 读取当前角色卡设定与绑定的原生世界书条目（供首次世界冷启动使用）：
+ * - 自动排除本扩展写入的条目、停用条目与纯脚本/写作约束条目；
+ * - 严格保留每条完整原文，绝不做字符截断。
+ */
+export async function readWorldLoreSource(): Promise<WorldLoreSource | null> {
+  const ctx = getSt()?.getContext?.();
+  if (!ctx?.chatId) return null;
+
+  const charObj =
+    ctx.characterId !== undefined && ctx.characters ? ctx.characters[ctx.characterId] : undefined;
+  const charName = String(charObj?.name ?? ctx.name2 ?? '').trim();
+  const description = String(charObj?.description ?? '').trim();
+  const scenario = String(charObj?.scenario ?? '').trim();
+  const firstMsg = Array.isArray(ctx.chat) ? ctx.chat[0] : undefined;
+  const openingText = firstMsg && !firstMsg.is_user ? String(firstMsg.mes ?? '').trim() : '';
+
+  const entries: WorldLoreEntry[] = [];
+  const th = getTh();
+  if (th?.getWorldbook) {
+    const names = new Set<string>();
+    const bound = th.getCharWorldbookNames?.('current');
+    if (bound?.primary) names.add(bound.primary);
+    for (const extra of bound?.additional ?? []) {
+      if (extra) names.add(extra);
+    }
+    const fallbackPrimary = th.getCurrentCharPrimaryLorebook?.();
+    if (fallbackPrimary) names.add(fallbackPrimary);
+
+    for (const bookName of names) {
+      try {
+        const rawList = await th.getWorldbook(bookName);
+        for (const item of rawList) {
+          if (item.enabled === false) continue;
+          const extra = item.extra as Record<string, unknown> | undefined;
+          if (extra && extra[WORLDBOOK_TAG] === true) continue;
+          const name = String(item.name ?? item.comment ?? '').trim();
+          const content = String(item.content ?? '').trim();
+          if (isNonWorldLoreEntry(name, content)) continue;
+          const strategy = item.strategy as { type?: string; keys?: unknown[] } | undefined;
+          const keys = Array.isArray(strategy?.keys)
+            ? strategy.keys.map((k) => String(k ?? '').trim()).filter(Boolean)
+            : [];
+          entries.push({
+            name: name || '未命名条目',
+            content,
+            keys,
+            constant: strategy?.type === 'constant',
+          });
+        }
+      } catch {
+        // 单本世界书读取失败不影响其它书
+      }
+    }
+  }
+
+  return { charName, description, scenario, openingText, entries };
 }
 
 export function fillChatInput(text: string): boolean {

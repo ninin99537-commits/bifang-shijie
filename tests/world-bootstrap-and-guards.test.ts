@@ -1,0 +1,409 @@
+import { describe, expect, it } from 'vitest';
+import { MemoryWorldRepository } from '@/storage/repository';
+import {
+  Stage1OutputSchema,
+  WorldDeltaSchema,
+  createEmptySnapshot,
+  hashText,
+  type EntityRecord,
+  type MemoryRecord,
+} from '@/storage/schema';
+import { applyStage1Output, applyWorldDelta } from '@/rules/world-rules';
+import { partitionLoreEntries, mergeBootstrapOutputs } from '@/engine/bootstrap';
+import { WorldEngine } from '@/engine/pipeline';
+import { searchMemoriesL1 } from '@/memory/retrieval';
+import { clearDecisionScoreCache, searchMemoriesHybrid } from '@/memory/hybrid-retriever';
+import { projectWorldbookEntries } from '@/projection/worldbook';
+import type { LlmCaller } from '@/engine/llm-client';
+
+function mkNpc(id: string, name: string, status: EntityRecord['status'] = 'active'): EntityRecord {
+  return {
+    entity_id: id,
+    kind: 'npc',
+    name,
+    aliases: [],
+    identity_anchor: '测试人物',
+    locked_fields: [],
+    status,
+    last_mentioned_floor: 0,
+    last_mentioned_day: 1,
+    state: {
+      location_region_id: null,
+      location_detail: '',
+      doing: '',
+      mood_state: '',
+      next_intent: '',
+      core_changed_at_time: '',
+      core_stagnant_rounds: 0,
+      changed_fields: [],
+    },
+  };
+}
+
+describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与主 AI 回流', () => {
+  it('世界书分批永不拦腰截断单条内容；冷启动预载人物默认 unintroduced 不污染主 AI 概览', () => {
+    const longEntry = '这是一条超长设定，绝不能在句子中间被截断。'.repeat(200);
+    const batches = partitionLoreEntries(
+      [
+        { name: '短条目', content: '校园地图', keys: ['校园'], constant: true },
+        { name: '超长条目', content: longEntry, keys: ['长设定'], constant: false },
+        { name: '尾条目', content: '社团派系', keys: ['社团'], constant: false },
+      ],
+      1000,
+    );
+    expect(batches).toHaveLength(3);
+    expect(batches[1][0].content).toBe(longEntry);
+
+    const merged = mergeBootstrapOutputs([
+      {
+        world_baseline_fragment: '2018 年美式公立高中，社团等级森严。',
+        initial_story_time: '2018-09-03 07:30',
+        player_location: '罗伯特·E·李公立高中 / 二楼英语教室',
+        regions: [{ name: '罗伯特·E·李公立高中', identity_anchor: '公立高中' }],
+        factions: [{ name: '叛者橄榄球队', identity_anchor: '校队核心派系', doctrine: '荣誉至上' }],
+        npcs: [
+          { name: '哈里斯先生', identity_anchor: '英语老师', appeared_in_opening: true },
+          { name: '凯特琳', identity_anchor: '拉拉队长', appeared_in_opening: false },
+        ],
+        initial_rumors: [],
+      },
+    ]);
+
+    const harris = merged.snapshot.entities.find((e) => e.name === '哈里斯先生');
+    const kaitlyn = merged.snapshot.entities.find((e) => e.name === '凯特琳');
+    expect(harris?.status).toBe('active');
+    expect(kaitlyn?.status).toBe('unintroduced');
+
+    const wb = projectWorldbookEntries({
+      rev_id: 'rev0',
+      chat_id: 'c1',
+      floor: 0,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: merged.storyTime,
+      story_day: merged.storyDay,
+      story_order: 0,
+      floor_content_hash: 'h0',
+      player_region_id: merged.playerRegionId,
+      stage1_ok: true,
+      stage2_status: 'skipped',
+      created_at: 1,
+      snapshot: merged.snapshot,
+    });
+    const overview = wb.find((e) => e.role === 'overview')?.content ?? '';
+    expect(overview).toContain('哈里斯先生');
+    expect(overview).not.toContain('凯特琳');
+  });
+
+  it('暂代名揭晓真名自动合并 + 待登场角色首次出场自动激活', () => {
+    const base = createEmptySnapshot();
+    const masked = mkNpc('npc_mask', '黑衣女子', 'active');
+    masked.name_provisional = true;
+    const pending = mkNpc('npc_pending', '凯特琳', 'unintroduced');
+    base.entities.push(masked, pending);
+
+    const out = Stage1OutputSchema.parse({
+      story_time: '第2天 上午',
+      player_location: '图书馆 / 二楼阅览区',
+      presence_map: [
+        { name: '沈清', mode: 'on_scene' },
+        { name: '凯特琳', mode: 'on_scene' },
+      ],
+      entity_renames: [{ from_name: '黑衣女子', to_name: '沈清' }],
+      memory_events: [
+        {
+          owner_names: ['沈清'],
+          entity_names: ['沈清', '凯特琳'],
+          focal_names: ['沈清'],
+          concepts: ['身世揭晓'],
+          open_hooks: ['旧钥匙去向'],
+          summary:
+            '这是一条超过两百字的完整测试记忆，用于验证系统落盘时绝对不会从句子中间硬生生拦腰截断，确保每个关键细节与因果转折都被完整保留下来。'.repeat(
+              4,
+            ),
+          source_type: 'witnessed',
+          source_detail: '图书馆二楼对话',
+          salience: 'high',
+        },
+      ],
+    });
+
+    const applied = applyStage1Output(base, out, {
+      chatId: 'c1',
+      revId: 'rev2',
+      floor: 2,
+      storyTime: '第2天 上午',
+      storyDay: 2,
+      storyOrder: 2,
+      stanceEnabled: true,
+    });
+
+    const renamed = applied.snapshot.entities.find((e) => e.entity_id === 'npc_mask');
+    expect(renamed?.name).toBe('沈清');
+    expect(renamed?.name_provisional).toBe(false);
+    expect(renamed?.aliases).toContain('黑衣女子');
+    expect(applied.snapshot.entities.find((e) => e.entity_id === 'npc_pending')?.status).toBe('active');
+    // 绝不截断超过 200 字的完整句子
+    expect(applied.memories[0].summary.length).toBeGreaterThan(240);
+  });
+
+  it('Stage 2 代码级封杀幽灵实体与英文 slug 地点键', () => {
+    const base = createEmptySnapshot();
+    base.entities.push(mkNpc('npc_real', '林婉'));
+
+    const delta = WorldDeltaSchema.parse({
+      narrative_note: '- 林婉 → 核对账册 → 发现缺页',
+      thread_ops: [
+        {
+          op: 'add',
+          kind: 'personal_plot',
+          owner_id: 'npc_tate_morrison',
+          title: '幽灵人物暗线',
+          content: '不存在的人在行动',
+        },
+        {
+          op: 'add',
+          kind: 'personal_plot',
+          owner_id: 'npc_real',
+          title: '真实暗线',
+          content: '林婉追查账册缺页',
+        },
+      ],
+      place_traces: [
+        { place_key: 'school_side_gate_civic', description: '英文键应被拦' },
+        { place_key: '学校侧门', source_entity_id: 'npc_ghost', description: '幽灵来源应被拦' },
+        { place_key: '学校侧门', source_entity_id: 'npc_real', description: '门口留下一张借书条' },
+      ],
+      memory_appends: [
+        {
+          owner_ids: ['npc_tate_morrison'],
+          entity_ids: ['npc_tate_morrison'],
+          concepts: ['幽灵'],
+          summary: '幽灵人物的记忆应被拦',
+          source_type: 'witnessed',
+          source_detail: '侧门',
+        },
+      ],
+    });
+
+    const applied = applyWorldDelta(base, delta, {
+      chatId: 'c1',
+      revId: 'rev3',
+      floor: 3,
+      storyTime: '第3天',
+      storyDay: 3,
+      storyOrder: 3,
+      stanceEnabled: true,
+    });
+
+    expect(applied.snapshot.threads).toHaveLength(1);
+    expect(applied.snapshot.threads[0].title).toBe('真实暗线');
+    expect(applied.snapshot.place_traces).toHaveLength(1);
+    expect(applied.snapshot.place_traces[0].place_key).toBe('学校侧门');
+    expect(applied.memories).toHaveLength(0);
+    expect(applied.notes.some((n) => n.includes('幽灵实体拦截'))).toBe(true);
+    expect(applied.notes.some((n) => n.includes('拦截英文地点键'))).toBe(true);
+  });
+
+  it('双时态失效门禁（回滚复活）+ L1 传人名解析与 2-hop 图扩散 + 主 AI 记忆回流防剧透', async () => {
+    const npcA = mkNpc('npc_a', '林婉');
+    const npcB = mkNpc('npc_b', '周珩');
+    const oldMem: MemoryRecord = {
+      memory_id: 'm_old',
+      chat_id: 'c1',
+      kind: 'episodic',
+      owner_ids: ['npc_a'],
+      entity_ids: ['npc_a'],
+      focal_entity_ids: ['npc_a'],
+      concepts: ['工作变动'],
+      open_hooks: [],
+      summary: '林婉在东城茶馆当账房',
+      source_type: 'witnessed',
+      source_detail: '第1楼',
+      salience: 'normal',
+      pinned: false,
+      locked: false,
+      reveal_order: 1,
+      created_rev_id: 'r1',
+      invalidated_rev_id: 'r2',
+      content_hash: hashText('林婉在东城茶馆当账房'),
+      story_time: '第1天',
+      story_day: 1,
+      created_at: 1,
+    };
+    const newMem: MemoryRecord = {
+      ...oldMem,
+      memory_id: 'm_new',
+      summary: '林婉已经辞掉茶馆账房，转去城北药铺管货',
+      created_rev_id: 'r2',
+      invalidated_rev_id: null,
+      reveal_order: 2,
+      content_hash: hashText('林婉已经辞掉茶馆账房，转去城北药铺管货'),
+      open_hooks: ['药铺密账'],
+      created_at: 2,
+    };
+    const bridgeMem: MemoryRecord = {
+      ...newMem,
+      memory_id: 'm_bridge',
+      owner_ids: ['npc_b'],
+      entity_ids: ['npc_b'],
+      focal_entity_ids: ['npc_b'],
+      concepts: ['药铺密账'],
+      open_hooks: ['药铺密账'],
+      summary: '周珩深夜把一捆账本藏进城北仓库地窖',
+      created_rev_id: 'r2',
+      content_hash: hashText('周珩深夜把一捆账本藏进城北仓库地窖'),
+      created_at: 3,
+    };
+    const secretReflection: MemoryRecord = {
+      ...newMem,
+      memory_id: 'm_ref',
+      kind: 'reflection',
+      summary: '【隐藏反思】林婉决定暗中调查主角',
+      created_rev_id: 'r2',
+      content_hash: hashText('ref'),
+    };
+
+    // 当前分支包含 r2 → 旧记忆 m_old 自动失效隐藏
+    const resNow = searchMemoriesL1([oldMem, newMem, bridgeMem], [], {
+      query: '林婉 药铺密账',
+      entity_ids: ['林婉'], // 直接传中文人名也必须解析成功
+      entities: [npcA, npcB],
+      max_order: 2,
+      ancestor_rev_ids: new Set(['r1', 'r2']),
+    });
+    expect(resNow.hits.some((h) => h.memory.memory_id === 'm_old')).toBe(false);
+    expect(resNow.hits.some((h) => h.memory.memory_id === 'm_new')).toBe(true);
+    // 2-hop 图扩散捞出未直呼林婉名字但共享「药铺密账」的周珩旧账
+    expect(resNow.hits.some((h) => h.memory.memory_id === 'm_bridge')).toBe(true);
+
+    // 删楼回滚到 r1 → m_old 自动复活
+    const resRollback = searchMemoriesL1([oldMem, newMem], [], {
+      query: '林婉 茶馆',
+      entities: [npcA],
+      max_order: 1,
+      ancestor_rev_ids: new Set(['r1']),
+    });
+    expect(resRollback.hits.map((h) => h.memory.memory_id)).toEqual(['m_old']);
+
+    // 主 AI 记忆回流投影：包含正常回忆，严防泄漏隐藏 reflection
+    const snap = createEmptySnapshot();
+    snap.entities.push(npcA);
+    const entries = projectWorldbookEntries(
+      {
+        rev_id: 'r2',
+        chat_id: 'c1',
+        floor: 2,
+        swipe_id: 0,
+        parent_rev_id: 'r1',
+        story_time: '第2天',
+        story_day: 2,
+        story_order: 2,
+        floor_content_hash: 'h2',
+        player_region_id: null,
+        stage1_ok: true,
+        stage2_status: 'ok',
+        created_at: 2,
+        snapshot: snap,
+      },
+      { recalledMemories: [newMem, secretReflection] },
+    );
+    const memEntry = entries.find((e) => e.role === 'memory');
+    expect(memEntry).toBeDefined();
+    expect(memEntry?.content).toContain('转去城北药铺管货');
+    expect(memEntry?.content).not.toContain('隐藏反思');
+  });
+
+  it('L3 Decisions 支持纯寒暄 0 分零命中门控与指纹 LRU 缓存', async () => {
+    clearDecisionScoreCache();
+    const repo = new MemoryWorldRepository();
+    const m1: MemoryRecord = {
+      memory_id: 'm1',
+      chat_id: 'c1',
+      kind: 'episodic',
+      owner_ids: [],
+      entity_ids: [],
+      focal_entity_ids: [],
+      concepts: ['旧约'],
+      open_hooks: [],
+      summary: '昨晚在桥头约定归还青铜钥匙',
+      source_type: 'witnessed',
+      source_detail: '正文',
+      salience: 'high',
+      pinned: false,
+      locked: false,
+      reveal_order: 1,
+      created_rev_id: 'r1',
+      invalidated_rev_id: null,
+      content_hash: hashText('昨晚在桥头约定归还青铜钥匙'),
+      story_time: '第1天',
+      story_day: 1,
+      created_at: 1,
+    };
+    await repo.upsertMemories([m1]);
+
+    let decCalls = 0;
+    const mockFetch: typeof fetch = async () => {
+      decCalls++;
+      return new Response(
+        JSON.stringify({ answers: { q0: { score: 0, confidence: 0.95 } } }),
+        { status: 200 },
+      );
+    };
+
+    const run = () =>
+      searchMemoriesHybrid({
+        chatId: 'c1',
+        repo,
+        allMemories: [m1],
+        disclosureEdges: [],
+        request: { query: '你好呀，早上好', max_order: 1, ancestor_rev_ids: new Set(['r1']) },
+        config: {
+          decisions: {
+            baseUrl: 'https://generativelanguage.googleapis.com/v1beta/decisions',
+            keysRaw: 'k_cache_test',
+            model: 'gemini-decision-1',
+          },
+        },
+        minDecisionScore: 1.8,
+        fetchFn: mockFetch,
+      });
+
+    const r1 = await run();
+    const r2 = await run();
+    expect(r1.hits).toHaveLength(0);
+    expect(r2.hits).toHaveLength(0);
+    // 第二次同输入直接命中指纹缓存，不重复发请求
+    expect(decCalls).toBe(1);
+  });
+
+  it('Stage 2 闸门：仅有 region 或仅流逝 5 分钟时自动跳过，不硬演幕后', async () => {
+    const repo = new MemoryWorldRepository();
+    let calls = 0;
+    const mockLlm: LlmCaller = async () => {
+      calls++;
+      return {
+        content: JSON.stringify({
+          story_time: '2018-09-03 07:35',
+          time_span_hours: 0.08,
+          player_location: '罗伯特·E·李公立高中 / 二楼英语教室',
+          presence_map: [{ name: '哈里斯先生', mode: 'on_scene' }],
+          new_entities: [{ name: '哈里斯先生', kind: 'npc', identity_anchor: '英语教师' }],
+        }),
+        tool_calls: [],
+        usage: { prompt: 100, completion: 50, cached: 0 },
+      };
+    };
+
+    const engine = new WorldEngine({ repo, llm: mockLlm });
+    const res = await engine.runRound({
+      chatId: 'c_gate',
+      floor: 1,
+      swipeId: 0,
+      latestReply: '哈里斯先生点完名，让你坐回座位。'.repeat(6),
+    });
+
+    expect(calls).toBe(1); // 仅跑 Stage 1，直接跳过 Stage 2
+    expect(res.revision.stage2_status).toBe('skipped');
+  });
+});

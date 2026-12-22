@@ -1,4 +1,5 @@
 import { collectAncestorRevIds, type WorldRepository } from '@/storage/repository';
+import { WorldEventBus, type WorldEventMap } from '@/storage/events';
 import { searchMemoriesL1, type MemorySearchResult } from '@/memory/retrieval';
 import type {
   EntityKind,
@@ -11,51 +12,7 @@ import type {
   ThreadRecord,
 } from '@/storage/schema';
 
-export interface WorldEventMap {
-  'round:committed': {
-    chatId: string;
-    revId: string;
-    floor: number;
-    storyTime: string;
-    highlights: string[];
-  };
-  'thread:missed': { chatId: string; revId: string; threadId: string; outcome: string };
-  'secret:revealed': {
-    chatId: string;
-    revId: string;
-    edgeId: string;
-    subject: string;
-    object: string;
-  };
-  'relation:shifted': {
-    chatId: string;
-    revId: string;
-    fromId: string;
-    toId: string;
-    axis: string;
-    delta: number;
-  };
-}
-
-export class WorldEventBus {
-  private listeners = new Map<string, Set<(payload: unknown) => void>>();
-
-  on<K extends keyof WorldEventMap>(
-    event: K,
-    handler: (payload: WorldEventMap[K]) => void,
-  ): () => void {
-    const set = this.listeners.get(event) ?? new Set();
-    set.add(handler as (payload: unknown) => void);
-    this.listeners.set(event, set);
-    return () => set.delete(handler as (payload: unknown) => void);
-  }
-
-  emit<K extends keyof WorldEventMap>(event: K, payload: WorldEventMap[K]): void {
-    const set = this.listeners.get(event);
-    if (!set) return;
-    for (const fn of set) fn(payload);
-  }
-}
+export { WorldEventBus, type WorldEventMap };
 
 export interface WorldReadAPI {
   getCurrentRevision(chatId: string): Promise<Revision | null>;

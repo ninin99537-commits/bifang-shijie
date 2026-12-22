@@ -16,12 +16,24 @@ export function buildStage1Messages(input: {
   previousStoryDay: number | null;
   latestReply: string;
   userInput: string;
+  recentContext?: string;
   worldLore?: string;
 }): LlmMessage[] {
   const activeNames = input.baseSnapshot.entities
-    .filter((e) => e.status !== 'archived')
-    .map((e) => `${e.name}(${e.kind}${e.status === 'deceased' ? ',已故' : ''})`)
+    .filter((e) => e.status !== 'archived' && e.status !== 'unintroduced')
+    .map((e) => {
+      const tags: string[] = [e.kind];
+      if (e.status === 'deceased') tags.push('已故');
+      if (e.name_provisional) tags.push('暂代名');
+      if (e.aliases.length) tags.push(`别名:${e.aliases.join('/')}`);
+      return `${e.name}(${tags.join(',')})`;
+    })
     .join('、');
+
+  const pendingNames = input.baseSnapshot.entities
+    .filter((e) => e.status === 'unintroduced')
+    .map((e) => `${e.name}(${e.kind}${e.identity_anchor ? `:${e.identity_anchor}` : ''})`)
+    .join('；');
 
   const activePromises = input.baseSnapshot.threads
     .filter((t) => t.kind === 'promise' && t.status === 'active')
@@ -40,10 +52,15 @@ export function buildStage1Messages(input: {
     '铁律：',
     '1. 只输出一个合法 JSON 对象，字段名严格遵循下方契约；',
     '2. 已故角色绝不复活；锁定字段不要改写；',
-    '3. 新承诺（new_promises）写入后即冻结，必须保留具体物品名/地点/时间，严禁泛化；',
-    '4. memory_events 中 source_type 为 witnessed/told 时必须写明 source_detail；',
-    '5. 立场与恋爱只报方向/类型/强度/依据，严禁输出数字；',
-    '6. new_entities 只登记 NPC、组织与地区，不要把玩家主角本人建档为 NPC。',
+    '3. 建档准入门槛（严守）：',
+    '   - 严禁给一次性功能路人/群演/纯背景板（如未互动的前排女生、路过学生、出租车司机、店员）建档；',
+    '   - 不要把玩家主角本人建档为 NPC；',
+    '   - 仅当角色有明确姓名或持续剧情价值/实质互动时才建档；若重要角色尚未报真名，可用稳定特征作暂代名并置 name_provisional: true；',
+    '   - 若先前以暂代名建档的角色在本轮揭晓真名，必须写入 entity_renames，绝不另建重复档案；',
+    '   - 若「待登场设定实体」中的人物/组织在本轮正文出现，直接在 presence_map 用其正式名登记即可自动激活，不要重复建档；',
+    '4. 新承诺（new_promises）写入后即冻结，必须保留具体物品名/地点/时间，严禁泛化；',
+    '5. memory_events 中 source_type 为 witnessed/told 时必须写明 source_detail；同时尽量填 focal_names（核心主体）、concepts（主题概念）与 open_hooks（未结伏笔）；若某条事实明确推翻/更新旧事，填 supersedes_hint 指出被取代的旧事关键词；',
+    '6. 立场与恋爱只报方向/类型/强度/依据，严禁输出数字。',
     pluginPrompts,
   ]
     .filter(Boolean)
@@ -51,9 +68,11 @@ export function buildStage1Messages(input: {
 
   const user = [
     `【上一轮权威时间】${input.previousStoryTime || '未知'}`,
-    `【已知实体】${activeNames || '无'}`,
+    `【已活跃实体】${activeNames || '无'}`,
+    pendingNames ? `【待登场设定实体（出场直接复用名称，勿重复建档）】\n${pendingNames}` : '',
     activePromises ? `【进行中承诺】\n${activePromises}` : '',
-    input.worldLore ? `【相关常驻设定】\n${input.worldLore}` : '',
+    input.worldLore ? `【常驻世界观基线】\n${input.worldLore}` : '',
+    input.recentContext ? `【前情提要（仅供代词指代参考，勿重复提取旧事）】\n${input.recentContext}` : '',
     input.userInput ? `【本轮玩家输入】\n${input.userInput}` : '',
     `【本轮最新正文】\n${input.latestReply}`,
     [
@@ -63,13 +82,14 @@ export function buildStage1Messages(input: {
       '  "time_span_hours": 0,',
       '  "player_location": "大地区 / 具体细处（用 / 分隔，勿用 ·）",',
       '  "presence_map": [{"name":"","mode":"on_scene|mentioned|remote"}],',
-      '  "new_entities": [{"name":"","kind":"npc|faction|region","identity_anchor":"","speech_habit":"","location_detail":""}],',
+      '  "new_entities": [{"name":"","kind":"npc|faction|region","identity_anchor":"","speech_habit":"","location_detail":"","name_provisional":false}],',
+      '  "entity_renames": [{"from_name":"旧暂代名","to_name":"正式真名"}],',
       '  "on_scene_updates": [{"name":"","doing":"","mood_state":"","next_intent":"","location_detail":"","afterglow_note":""}],',
       '  "new_promises": [{"owner_name":"","title":"","content":"","source_quote":"","due_label":"明天/周五/第5天（选填）"}],',
       '  "resolved_promise_ids": [{"thread_id":"T1","status":"completed|cancelled","result":""}],',
       '  "stance_events": [],',
       '  "romance_events": [],',
-      '  "memory_events": [{"owner_names":[],"entity_names":[],"summary":"","source_type":"witnessed|told|inferred|rumor","source_detail":"","salience":"normal"}],',
+      '  "memory_events": [{"owner_names":[],"entity_names":[],"focal_names":[],"concepts":[],"open_hooks":[],"summary":"","source_type":"witnessed|told|inferred|rumor","source_detail":"","salience":"normal","supersedes_hint":""}],',
       '  "world_ripples": [{"title":"","content":"","visibility":"public|secret","channels":[],"mutated_text":""}],',
       '  "deceased_reports": [{"name":"","deceased_at":"","reason":""}]',
       '}',
@@ -91,6 +111,7 @@ export function buildStage2Turn0Messages(input: {
   storyTime: string;
   storyDay: number | null;
   storyOrder: number;
+  timeSpanHours: number | null;
   offscreenNpcIds: string[];
   hotMemories: MemoryRecord[];
   worldLore?: string;
@@ -99,6 +120,11 @@ export function buildStage2Turn0Messages(input: {
   const offscreenNpcs = input.snapshot.entities.filter(
     (e) => e.kind === 'npc' && e.status === 'active' && offscreenSet.has(e.entity_id),
   );
+  const activeFactions = input.snapshot.entities.filter(
+    (e) => e.kind === 'faction' && e.status === 'active',
+  );
+  const regions = input.snapshot.entities.filter((e) => e.kind === 'region' && e.status === 'active');
+
   const metricsText = input.snapshot.metrics
     .map((m) => `- ${m.name}[${m.kind}] ${m.value}/100 (${m.trend}) ${m.rationale}`)
     .join('\n');
@@ -119,6 +145,15 @@ export function buildStage2Turn0Messages(input: {
         `｜位置:${e.state.location_detail || '未知'}｜在做:${e.state.doing || '未知'}｜意图:${e.state.next_intent || '无'}`,
     )
     .join('\n');
+  const factionText = activeFactions
+    .map(
+      (e) =>
+        `- ${e.name}(id=${e.entity_id})｜${e.identity_anchor}` +
+        (e.doctrine ? `｜纲领:${e.doctrine}` : '') +
+        (e.leverage ? `｜筹码:${e.leverage}` : ''),
+    )
+    .join('\n');
+  const regionText = regions.map((r) => `${r.name}(id=${r.entity_id})`).join('、');
   const memText = input.hotMemories
     .slice(0, 12)
     .map(
@@ -132,31 +167,38 @@ export function buildStage2Turn0Messages(input: {
     .join('\n');
 
   const pluginPrompt = collectStage2PluginPrompts(input.chat, input.snapshot, input.storyDay);
+  const spanLabel =
+    input.timeSpanHours !== null && Number.isFinite(input.timeSpanHours)
+      ? `${input.timeSpanHours} 小时`
+      : '未明（按极短间隔克制推演）';
 
   const system = [
     '你是「彼方世界」的 Stage 2 幕后世界主脑。',
-    '物理隔离铁律：你看不见本轮主角的现场正文与玩家输入；你只负责推演镜头之外的世界与未出场人物。',
+    '物理隔离铁律：你看不见本轮主角的现场正文与玩家输入；你只负责推演镜头之外已建档人物与势力的合理演化。',
     AUTONOMY_RULE[input.chat.switches.autonomy],
-    '工作方式：',
-    '1. 先在脑中或通过工具（query_memory / inspect_entity / roll_resistance）核查旧账与风险，不要凭空捏造；',
-    '2. 高/中风险暗线推进前必须先调用 roll_resistance 掷阻力签，并尊重骰子结果；',
-    '3. 允许角色因信息不全而误解、传歪流言，但 witnessed/told 记忆必须带明确来源；',
-    '4. 思考完后直接调用 commit_world_delta 一次性提交本轮实质变化（低频信念结晶放进 reflections 字段）；未变化的角色不要无意义改词；',
-    '5. 严禁复活已故角色，严禁篡改冻结的 promise.content，严禁写主角现场行为。',
+    '硬性工作准则：',
+    '1. 零幽灵实体铁律：严禁凭空捏造实体名单之外的新人物或虚构 entity_id！所有 entity_updates、thread_ops.owner_id、memory_appends.owner_ids、place_traces.source_entity_id 必须严格使用下方已建档的真实实体 ID 或名称；',
+    '2. 时间尺度铁律：严格匹配【本轮流逝时长】推演——若仅过去几分钟至半小时，绝不编造跨越半天的事件链；无实质变化时保持克制，不要硬凑戏；',
+    '3. 高/中风险暗线推进前必须先调用 roll_resistance 掷阻力签，并尊重骰子结果；',
+    '4. 幕后纪要定位：commit_world_delta.narrative_note 只写冷峻客观的【幕后变动台账】（3~5 条要点，格式：主体 → 动作/决策 → 客观结果或痕迹），严禁写成散文、心理描写或小说式正文；',
+    '5. place_traces.place_key 必须使用中文可读具体地点名（如「学校侧门」「二楼走廊」），严禁使用英文下划线 ID；',
+    '6. 严禁复活已故角色，严禁篡改冻结的 promise.content，严禁写主角现场行为。',
     pluginPrompt,
   ]
     .filter(Boolean)
     .join('\n\n');
 
   const turn0User = [
-    `【当前权威时刻】${input.storyTime || '未知'}（剧情日:${input.storyDay ?? '未知'}｜剧情序:${input.storyOrder}）`,
-    input.worldLore ? `【常驻世界观】\n${input.worldLore}` : '',
+    `【当前权威时刻】${input.storyTime || '未知'}（剧情日:${input.storyDay ?? '未知'}｜剧情序:${input.storyOrder}｜本轮流逝时长:${spanLabel}）`,
+    input.worldLore ? `【常驻世界观基线】\n${input.worldLore}` : '',
     `【纯幕后活跃 NPC（${offscreenNpcs.length} 人）】\n${npcText || '无'}`,
+    factionText ? `【已知活跃组织/势力（${activeFactions.length} 个）】\n${factionText}` : '',
+    regionText ? `【已知地区】${regionText}` : '',
     metricsText ? `【宏观局势刻度】\n${metricsText}` : '',
     threadsText ? `【活跃推进项（承诺/暗线/日程）】\n${threadsText}` : '',
     rumorText ? `【活跃传闻】\n${rumorText}` : '',
     memText ? `【预筛热记忆】\n${memText}` : '',
-    '请开始推演：如已掌握全部信息，可直接调用 commit_world_delta 提交本轮变更；否则先调用查询或阻力工具。',
+    '请开始推演：如已掌握全部信息，可直接调用 commit_world_delta 提交本轮实质变化；否则先调用查询或阻力工具。若本轮确实没有值得发生的幕后变化，可直接提交空的变更集并在 narrative_note 中写明「本轮镜头外无实质变动」。',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -258,7 +300,7 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
         properties: {
           narrative_note: {
             type: 'string',
-            description: '简明《幕后纪要》（3~6 句客观要点，交代镜头外实质变化，不写长篇散文）',
+            description: '客观《幕后变动台账》（3~5 条简明事实要点：主体 → 动作/决策 → 客观结果或痕迹；禁止写成散文或小说正文）',
           },
           focal_highlights: {
             type: 'array',
@@ -376,7 +418,7 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
             items: {
               type: 'object',
               properties: {
-                place_key: { type: 'string' },
+                place_key: { type: 'string', description: '中文可读具体地点名（如“学校侧门”“图书馆”，严禁英文下划线 slug）' },
                 source_entity_id: { type: 'string' },
                 description: { type: 'string' },
                 expires_day: { type: 'number' },
@@ -391,13 +433,16 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
               properties: {
                 owner_ids: { type: 'array', items: { type: 'string' } },
                 entity_ids: { type: 'array', items: { type: 'string' } },
+                focal_entity_ids: { type: 'array', items: { type: 'string' } },
                 concepts: { type: 'array', items: { type: 'string' } },
+                open_hooks: { type: 'array', items: { type: 'string' } },
                 summary: { type: 'string' },
                 full_text: { type: 'string' },
                 source_type: { type: 'string', enum: ['witnessed', 'told', 'inferred', 'rumor'] },
                 source_detail: { type: 'string' },
                 is_fallible: { type: 'boolean' },
                 salience: { type: 'string', enum: ['milestone', 'high', 'normal', 'low'] },
+                supersedes_hint: { type: 'string' },
               },
               required: ['summary', 'source_type', 'source_detail'],
             },
