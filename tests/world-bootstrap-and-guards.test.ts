@@ -16,7 +16,7 @@ import {
   runWorldBootstrap,
   selectWorldLoreEntriesWithAi,
 } from '@/engine/bootstrap';
-import { buildWorldLoreSourceFromCatalog } from '@/host/st-host';
+import { buildWorldLoreSourceFromCatalog, planWorldbookDiff } from '@/host/st-host';
 import { WorldEngine } from '@/engine/pipeline';
 import { searchMemoriesL1 } from '@/memory/retrieval';
 import { clearDecisionScoreCache, searchMemoriesHybrid } from '@/memory/hybrid-retriever';
@@ -874,5 +874,69 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
 
     expect(wb.some((e) => e.comment.includes('超自然结界议会'))).toBe(false);
     expect(wb.some((e) => e.comment.includes('组织动态·逆者拉拉队'))).toBe(true);
+  });
+
+  it('世界书增量 Diff：无变化 0 写入跳过，单条更新原地保留 uid 且绝不触碰原世界书条目', () => {
+    const userNativeEntry = { uid: 1, name: '学校概览', content: '原生设定', enabled: true };
+    const specA = {
+      id: 'overview',
+      comment: '【彼方世界】世界与众人概览',
+      keys: [],
+      constant: true,
+      content: '时刻：第1天',
+      role: 'overview' as const,
+    };
+    const specB = {
+      id: 'detail:npc_1',
+      comment: '【彼方世界】人物明细·林婉',
+      keys: ['林婉'],
+      constant: false,
+      content: '位置：茶馆',
+      role: 'detail' as const,
+    };
+
+    // 首次创建：保留原生条目 + 新增 2 条
+    const first = planWorldbookDiff([userNativeEntry], [specA, specB]);
+    expect(first.changed).toBe(true);
+    expect(first.created).toBe(2);
+    expect(first.nextEntries).toHaveLength(3);
+    expect(first.nextEntries[0]).toBe(userNativeEntry);
+
+    // 模拟宿主分配了 uid
+    const persisted = first.nextEntries.map((e, i) => ({ ...e, uid: i + 1 }));
+
+    // 第二次完全无变化 → changed=false，0 写入跳过
+    const noop = planWorldbookDiff(persisted, [specA, specB]);
+    expect(noop.changed).toBe(false);
+    expect(noop.unchanged).toBe(2);
+    expect(noop.created + noop.updated + noop.deleted).toBe(0);
+
+    // 仅改动 specB 内容 → 原地保留 specA 对象与 specB 的 uid=3
+    const specBUpdated = { ...specB, content: '位置：药铺' };
+    const partial = planWorldbookDiff(persisted, [specA, specBUpdated]);
+    expect(partial.changed).toBe(true);
+    expect(partial.unchanged).toBe(1);
+    expect(partial.updated).toBe(1);
+    expect(partial.created).toBe(0);
+    expect(partial.deleted).toBe(0);
+    expect(partial.nextEntries[1]).toBe(persisted[1]);
+    expect(partial.nextEntries[2].uid).toBe(3);
+    expect(partial.nextEntries[2].content).toBe('位置：药铺');
+
+    // 删除 specB、新增 specC
+    const specC = {
+      id: 'detail:fac_1',
+      comment: '【彼方世界】组织动态·学生会',
+      keys: ['学生会'],
+      constant: false,
+      content: '现状：活跃',
+      role: 'detail' as const,
+    };
+    const addDel = planWorldbookDiff(persisted, [specA, specC]);
+    expect(addDel.changed).toBe(true);
+    expect(addDel.unchanged).toBe(1);
+    expect(addDel.deleted).toBe(1);
+    expect(addDel.created).toBe(1);
+    expect(addDel.nextEntries[0]).toBe(persisted[0]);
   });
 });

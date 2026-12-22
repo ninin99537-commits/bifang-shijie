@@ -95,7 +95,11 @@ interface TavernHelperGlobal {
   getGlobalWorldbookNames?: () => string[];
   getOrCreateChatWorldbook?: (chatName: 'current', worldbookName?: string) => Promise<string>;
   getWorldbook?: (name: string) => Promise<Array<Record<string, unknown>>>;
-  replaceWorldbook?: (name: string, entries: Array<Record<string, unknown>>) => Promise<void>;
+  replaceWorldbook?: (
+    name: string,
+    entries: Array<Record<string, unknown>>,
+    options?: { render?: 'debounced' | 'immediate' },
+  ) => Promise<void>;
 }
 
 function getSt(): SillyTavernGlobal | undefined {
@@ -369,22 +373,169 @@ export function syncMemoryPrompt(text: string): boolean {
   return true;
 }
 
+const worldbookLocks = new Map<string, Promise<unknown>>();
+
+function withWorldbookLock<T>(bookName: string, fn: () => Promise<T>): Promise<T> {
+  const prev = worldbookLocks.get(bookName) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const tracked = next.finally(() => {
+    if (worldbookLocks.get(bookName) === tracked) {
+      worldbookLocks.delete(bookName);
+    }
+  });
+  worldbookLocks.set(bookName, tracked);
+  return next;
+}
+
+function sameStringKeys(a: unknown, b: readonly string[]): boolean {
+  if (!Array.isArray(a) || a.length !== b.length) return false;
+  for (let i = 0; i < b.length; i++) {
+    if (String(a[i] ?? '') !== b[i]) return false;
+  }
+  return true;
+}
+
+function isTaggedWorldbookEntry(entry: Record<string, unknown>): boolean {
+  const extra = entry.extra as Record<string, unknown> | undefined;
+  return Boolean(extra && extra[WORLDBOOK_TAG] === true);
+}
+
+function buildWorldbookEntryPayload(
+  spec: WorldbookEntrySpec,
+  order: number,
+  existing?: Record<string, unknown>,
+): Record<string, unknown> {
+  const prevStrategy = (existing?.strategy as Record<string, unknown> | undefined) ?? {};
+  const prevPosition = (existing?.position as Record<string, unknown> | undefined) ?? {};
+  const prevExtra = (existing?.extra as Record<string, unknown> | undefined) ?? {};
+  return {
+    ...(existing ?? {}),
+    name: spec.comment,
+    enabled: true,
+    strategy: {
+      ...prevStrategy,
+      type: spec.constant ? 'constant' : 'selective',
+      keys: spec.constant ? [] : [...spec.keys],
+    },
+    position: existing?.position
+      ? prevPosition
+      : { type: 'after_character_definition', order },
+    content: spec.content,
+    recursion: { prevent_incoming: true, prevent_outgoing: true, delay_until: null },
+    extra: { ...prevExtra, [WORLDBOOK_TAG]: true, role: spec.role, specId: spec.id },
+  };
+}
+
+function isWorldbookEntryInSync(
+  entry: Record<string, unknown>,
+  spec: WorldbookEntrySpec,
+): boolean {
+  const strategy = (entry.strategy as { type?: unknown; keys?: unknown } | undefined) ?? {};
+  const recursion =
+    (entry.recursion as
+      | { prevent_incoming?: unknown; prevent_outgoing?: unknown; delay_until?: unknown }
+      | undefined) ?? {};
+  const extra = (entry.extra as Record<string, unknown> | undefined) ?? {};
+  const wantType = spec.constant ? 'constant' : 'selective';
+  const wantKeys = spec.constant ? [] : spec.keys;
+  return (
+    entry.name === spec.comment &&
+    entry.enabled === true &&
+    entry.content === spec.content &&
+    strategy.type === wantType &&
+    sameStringKeys(strategy.keys, wantKeys) &&
+    recursion.prevent_incoming === true &&
+    recursion.prevent_outgoing === true &&
+    (recursion.delay_until ?? null) === null &&
+    extra[WORLDBOOK_TAG] === true &&
+    extra.role === spec.role &&
+    extra.specId === spec.id
+  );
+}
+
+export interface WorldbookDiffPlan {
+  changed: boolean;
+  created: number;
+  updated: number;
+  deleted: number;
+  unchanged: number;
+  nextEntries: Array<Record<string, unknown>>;
+}
+
+/**
+ * 纯函数：对本扩展管理的世界书条目执行精确增量 Diff：
+ * - 非本扩展条目原样不动；
+ * - 未变化的本扩展条目原对象保留（含原始 uid 与顺序）；
+ * - 有变动的条目原地保留 uid 覆盖字段；
+ * - 零变更时 changed=false，调用方直接 0 次落盘跳过。
+ */
+export function planWorldbookDiff(
+  existing: ReadonlyArray<Record<string, unknown>>,
+  specs: readonly WorldbookEntrySpec[],
+): WorldbookDiffPlan {
+  const specById = new Map<string, { spec: WorldbookEntrySpec; idx: number }>();
+  specs.forEach((spec, idx) => specById.set(spec.id, { spec, idx }));
+
+  const seenSpecIds = new Set<string>();
+  const nextEntries: Array<Record<string, unknown>> = [];
+  let updated = 0;
+  let deleted = 0;
+  let unchanged = 0;
+
+  for (const item of existing) {
+    if (!isTaggedWorldbookEntry(item)) {
+      nextEntries.push(item);
+      continue;
+    }
+    const extra = item.extra as Record<string, unknown> | undefined;
+    const specId = typeof extra?.specId === 'string' ? extra.specId : '';
+    const match = specId ? specById.get(specId) : undefined;
+    if (!match || seenSpecIds.has(specId)) {
+      deleted++;
+      continue;
+    }
+    seenSpecIds.add(specId);
+    if (isWorldbookEntryInSync(item, match.spec)) {
+      unchanged++;
+      nextEntries.push(item);
+    } else {
+      updated++;
+      nextEntries.push(buildWorldbookEntryPayload(match.spec, 900 + match.idx, item));
+    }
+  }
+
+  let created = 0;
+  specs.forEach((spec, idx) => {
+    if (seenSpecIds.has(spec.id)) return;
+    created++;
+    nextEntries.push(buildWorldbookEntryPayload(spec, 900 + idx));
+  });
+
+  return {
+    changed: created > 0 || updated > 0 || deleted > 0,
+    created,
+    updated,
+    deleted,
+    unchanged,
+    nextEntries,
+  };
+}
+
 async function clearTaggedEntriesInBook(
   th: TavernHelperGlobal,
   bookName: string,
 ): Promise<void> {
   if (!th.getWorldbook || !th.replaceWorldbook) return;
-  const existing = await th.getWorldbook(bookName);
-  const kept = existing.filter((e) => {
-    const extra = e.extra as Record<string, unknown> | undefined;
-    return !(extra && extra[WORLDBOOK_TAG] === true);
+  await withWorldbookLock(bookName, async () => {
+    const existing = await th.getWorldbook!(bookName);
+    const plan = planWorldbookDiff(existing, []);
+    if (plan.changed) {
+      await th.replaceWorldbook!(bookName, plan.nextEntries, { render: 'debounced' });
+    }
   });
-  if (kept.length !== existing.length) {
-    await th.replaceWorldbook(bookName, kept);
-  }
 }
 
-/** 将世界书投影写入指定目标世界书；仅替换本扩展专属标记条目；entries 为空时只清理不新建 */
+/** 将世界书投影增量同步到指定目标世界书（精确 Diff、原地保留 uid、无变化 0 写入、防抖渲染） */
 export async function syncWorldbookEntries(
   entries: WorldbookEntrySpec[],
   target: WorldbookTarget = 'chat',
@@ -413,29 +564,22 @@ export async function syncWorldbookEntries(
   }
   if (!bookName) return false;
 
-  const existing = await th.getWorldbook(bookName);
-  const kept = existing.filter((e) => {
-    const extra = e.extra as Record<string, unknown> | undefined;
-    return !(extra && extra[WORLDBOOK_TAG] === true);
+  return withWorldbookLock(bookName, async () => {
+    const existing = await th.getWorldbook!(bookName!);
+    const plan = planWorldbookDiff(existing, entries);
+    if (!plan.changed) return true;
+    await th.replaceWorldbook!(bookName!, plan.nextEntries, { render: 'debounced' });
+    return true;
   });
-
-  const mapped = entries.map((spec, idx) => ({
-    name: spec.comment,
-    enabled: true,
-    strategy: spec.constant
-      ? { type: 'constant', keys: [] }
-      : { type: 'selective', keys: spec.keys },
-    position: { type: 'after_character_definition', order: 900 + idx },
-    content: spec.content,
-    recursion: { prevent_incoming: true, prevent_outgoing: true, delay_until: null },
-    extra: { [WORLDBOOK_TAG]: true, role: spec.role, specId: spec.id },
-  }));
-
-  await th.replaceWorldbook(bookName, [...kept, ...mapped]);
-  return true;
 }
 
-/** 统一注入入口：原生内存注入 / 聊天世界书 / 角色卡主世界书 / 关闭（互斥防双重注入） */
+/**
+ * 统一注入入口（互斥防双重注入 + 零无谓磁盘刷写）：
+ * - memory 模式：全部条目直接走 setExtensionPrompt 内存注入（0 世界书 I/O）；
+ * - chat / char_primary 模式：每轮瞬变的「相关历史记忆回溯」(role==='memory') 直接走内存注入主 AI，
+ *   其余稳定的世界/人物/组织/地区/纪要目录按精确 Diff 增量同步世界书（无变化直接 0 写入跳过）；
+ * - off 模式：清空内存注入。
+ */
 export async function applyWorldInjection(
   entries: WorldbookEntrySpec[],
   target: WorldbookTarget,
@@ -444,12 +588,16 @@ export async function applyWorldInjection(
   if (target === 'memory') {
     return syncMemoryPrompt(renderMemoryPrompt(entries, recentText));
   }
-  // 非内存模式一律先清空内存注入，避免双重注入
-  syncMemoryPrompt('');
   if (target === 'off') {
+    syncMemoryPrompt('');
     return false;
   }
-  return syncWorldbookEntries(entries, target);
+  const transientMemories = entries.filter((e) => e.role === 'memory');
+  const persistentEntries = entries.filter((e) => e.role !== 'memory');
+  syncMemoryPrompt(
+    transientMemories.length > 0 ? renderMemoryPrompt(transientMemories, recentText) : '',
+  );
+  return syncWorldbookEntries(persistentEntries, target);
 }
 
 export function subscribeHostEvents(handlers: HostEvents): () => void {
