@@ -1,4 +1,14 @@
-import type { CommSpeed, EntityRecord, MemoryRecord, Revision, RumorRecord } from '@/storage/schema';
+import {
+  hashText,
+  type AttachmentStyle,
+  type CommSpeed,
+  type EntityRecord,
+  type MemoryRecord,
+  type RelationEdge,
+  type Revision,
+  type RumorRecord,
+  type ThreadRecord,
+} from '@/storage/schema';
 
 export interface WorldbookEntrySpec {
   id: string;
@@ -11,6 +21,262 @@ export interface WorldbookEntrySpec {
 
 export const WORLDBOOK_PREFIX = '【彼方世界】';
 export const CHRONICLE_INDEX_LIMIT = 250;
+export const LOCAL_AMBIENT_RUMOR_LIMIT = 3;
+export const UPCOMING_PUBLIC_THREAD_LIMIT = 3;
+
+const ATTACHMENT_LABEL: Record<AttachmentStyle, string> = {
+  secure: '安全型',
+  anxious: '焦虑型',
+  avoidant: '回避型',
+  disorganized: '混乱型',
+};
+
+function formatRelationAnchorLine(npc: EntityRecord, rel: RelationEdge | undefined): string {
+  const romanceOn =
+    npc.romance_mode === 'blocked'
+      ? false
+      : Boolean(npc.romance_enabled || npc.romance_mode === 'on');
+  if (!rel && !npc.core_boundary) return '';
+  const attach = npc.attachment_style ? `（${ATTACHMENT_LABEL[npc.attachment_style]}）` : '';
+  const parts: string[] = [];
+
+  if (rel?.emotion_state === 'ruptured') {
+    parts.push(
+      `关系：已破局${rel.former_title ? `（原为${rel.former_title}）` : ''}｜需实质弥补才可能重开，严禁无因复好`,
+    );
+  } else if (romanceOn && rel?.affection_stage) {
+    const title = rel.formal_title && rel.formal_title !== '无' ? `${rel.formal_title}·` : '';
+    parts.push(`关系：${title}${rel.affection_stage}${attach}`);
+  } else if (rel?.stance_stage) {
+    parts.push(`立场：${rel.stance_stage}${attach}`);
+  }
+
+  if (rel && rel.emotion_state && rel.emotion_state !== 'normal' && rel.emotion_state !== 'ruptured') {
+    const left = rel.emotion_turns_left ? `(剩${rel.emotion_turns_left}轮)` : '';
+    if (rel.emotion_state === 'cold_war') {
+      parts.push(`当前态：冷战中${left}，心存芥蒂不会主动先低头`);
+    } else if (rel.emotion_state === 'jealous') {
+      parts.push(`当前态：醋意未消${left}，对偏心行为敏感`);
+    } else if (rel.emotion_state === 'solitude') {
+      parts.push(`当前态：独处缓冲${left}，暂需空间静一静`);
+    } else if (rel.emotion_state === 'crisis') {
+      parts.push('当前态：关系裂痕濒临摊牌，若继续敷衍或踩底线将面临决裂');
+    }
+  }
+  if (rel?.trust_locked) {
+    parts.push('戒备：因轻浮或失信暂不轻信甜言蜜语');
+  }
+  if (npc.core_boundary?.trim()) {
+    parts.push(`底线：${npc.core_boundary.trim()}`);
+  }
+  return parts.join('｜');
+}
+
+export interface EvaluatedPublicRumor {
+  rumor: RumorRecord;
+  prop: { reachable: boolean; delayDays: number; relation: 'local' | 'adjacent' | 'far' };
+}
+
+/** 统一计算当前修订版相对于玩家所在地的可达公开成熟传闻（供蓝灯与混合召回共用单一事实源） */
+export function collectReachablePublicRumors(
+  rev: Revision,
+  commSpeed?: CommSpeed,
+): {
+  playerRegionChain: EntityRecord[];
+  reachable: EvaluatedPublicRumor[];
+  ambientBlueLight: EvaluatedPublicRumor[];
+  recallable: EvaluatedPublicRumor[];
+} {
+  const snap = rev.snapshot;
+  const entityById = new Map(snap.entities.map((e) => [e.entity_id, e]));
+  const playerRegion = rev.player_region_id ? entityById.get(rev.player_region_id) : undefined;
+  const playerRegionChain: EntityRecord[] = [];
+  let cur: EntityRecord | undefined = playerRegion;
+  const seen = new Set<string>();
+  while (cur && !seen.has(cur.entity_id)) {
+    seen.add(cur.entity_id);
+    playerRegionChain.unshift(cur);
+    cur = cur.parent_id ? entityById.get(cur.parent_id) : undefined;
+  }
+
+  const reachable = snap.rumors
+    .filter((r) => r.visibility === 'public' && r.status === 'ripe')
+    .map((r) => ({
+      rumor: r,
+      prop: evaluateRumorPropagation(r, playerRegionChain, entityById, rev.story_day, commSpeed),
+    }))
+    .filter((x) => x.prop.reachable);
+
+  // 蓝灯仅保底本地最新 3 条当街头环境底噪（无本地传闻且总数 <=3 时兜底显示），其余全部交给混合召回
+  const localOnly = reachable.filter((x) => x.prop.relation === 'local');
+  const ambientBlueLight =
+    localOnly.length > 0
+      ? localOnly.slice(-LOCAL_AMBIENT_RUMOR_LIMIT)
+      : reachable.length <= LOCAL_AMBIENT_RUMOR_LIMIT
+        ? reachable
+        : [];
+  const ambientIds = new Set(ambientBlueLight.map((x) => x.rumor.rumor_id));
+  const recallable = reachable.filter((x) => !ambientIds.has(x.rumor.rumor_id));
+
+  return { playerRegionChain, reachable, ambientBlueLight, recallable };
+}
+
+/** 统一划分公开世界日程/事件线：最紧迫的 3 条进蓝灯，其余进入混合召回池 */
+export function partitionPublicWorldThreads(
+  rev: Revision,
+  playerRegionIdSet: ReadonlySet<string>,
+): { ambientBlueLight: ThreadRecord[]; recallable: ThreadRecord[] } {
+  const candidates = rev.snapshot.threads.filter(
+    (t) =>
+      t.visibility === 'public' &&
+      (t.kind === 'schedule' || t.kind === 'world_plot') &&
+      (t.status === 'active' || t.status === 'incubating' || t.status === 'converging'),
+  );
+  const scored = candidates
+    .map((t) => {
+      let score = 0;
+      if (t.status === 'converging') score += 50;
+      if (t.location_region_id && playerRegionIdSet.has(t.location_region_id)) score += 20;
+      if (t.due_day !== null && rev.story_day !== null) {
+        const diff = t.due_day - rev.story_day;
+        if (diff >= 0 && diff <= 5) score += 30 - diff * 4;
+      }
+      if (t.kind === 'schedule') score += 10;
+      return { t, score };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  const ambientBlueLight = scored.slice(0, UPCOMING_PUBLIC_THREAD_LIMIT).map((x) => x.t);
+  const recallable = scored.slice(UPCOMING_PUBLIC_THREAD_LIMIT).map((x) => x.t);
+  return { ambientBlueLight, recallable };
+}
+
+/** 将未入蓝灯的可达公开传闻、公开世界线与场所痕迹投影为混合召回候选（零额外建表） */
+export function buildSnapshotRecallCandidates(
+  rev: Revision,
+  commSpeed?: CommSpeed,
+): MemoryRecord[] {
+  const { playerRegionChain, recallable: recallRumors } = collectReachablePublicRumors(
+    rev,
+    commSpeed,
+  );
+  const playerRegionIdSet = new Set(playerRegionChain.map((r) => r.entity_id));
+  const { recallable: recallThreads } = partitionPublicWorldThreads(rev, playerRegionIdSet);
+  const entityById = new Map(rev.snapshot.entities.map((e) => [e.entity_id, e]));
+  const out: MemoryRecord[] = [];
+
+  for (const { rumor, prop } of recallRumors) {
+    const regionEnt = rumor.origin_region_id ? entityById.get(rumor.origin_region_id) : undefined;
+    const entityIds = [
+      ...new Set(
+        [
+          ...(rumor.origin_region_id ? [rumor.origin_region_id] : []),
+          ...rumor.channels.filter((c) => entityById.has(c)),
+        ].filter(Boolean),
+      ),
+    ];
+    const delayLabel =
+      prop.delayDays > 0 ? `外地传闻（约${prop.delayDays}天前）` : '公开传闻';
+    out.push({
+      memory_id: `vrum:${rumor.rumor_id}`,
+      chat_id: rev.chat_id,
+      kind: 'rumor',
+      owner_ids: [],
+      entity_ids: entityIds,
+      focal_entity_ids: entityIds.slice(0, 2),
+      concepts: ['传闻', ...(regionEnt ? [regionEnt.name] : [])],
+      open_hooks: [],
+      location: regionEnt?.name,
+      summary: rumor.mutated_text,
+      propagation_path: [],
+      source_type: 'rumor',
+      source_detail: delayLabel,
+      visibility: 'public',
+      salience: 'normal',
+      pinned: false,
+      locked: false,
+      reveal_order: rev.story_order,
+      created_rev_id: rev.rev_id,
+      invalidated_rev_id: null,
+      content_hash: hashText(`rumor:${rumor.rumor_id}:${rumor.mutated_text}`),
+      story_time: rev.story_time,
+      story_day: rumor.created_day ?? rev.story_day,
+      created_at: rev.created_at,
+    });
+  }
+
+  for (const t of recallThreads) {
+    const regName = t.location_region_id ? entityById.get(t.location_region_id)?.name : undefined;
+    const entityIds = [
+      ...new Set([
+        ...(t.owner_id ? [t.owner_id] : []),
+        ...(t.location_region_id ? [t.location_region_id] : []),
+        ...t.counterparty_ids,
+      ]),
+    ];
+    out.push({
+      memory_id: `vthr:${t.thread_id}`,
+      chat_id: rev.chat_id,
+      kind: 'episodic',
+      owner_ids: t.owner_id ? [t.owner_id] : [],
+      entity_ids: entityIds,
+      focal_entity_ids: entityIds.slice(0, 2),
+      concepts: [t.kind === 'schedule' ? '公开日程' : '世界动态', t.title],
+      open_hooks: t.catalyst ? [t.catalyst] : [],
+      location: regName,
+      summary: `${t.title}${t.due_label ? `（${t.due_label}）` : ''}：${t.content}`,
+      propagation_path: [],
+      source_type: 'system',
+      source_detail: t.kind === 'schedule' ? '公开日程' : '公开世界事态',
+      visibility: 'public',
+      salience: t.status === 'converging' ? 'high' : 'normal',
+      pinned: false,
+      locked: false,
+      reveal_order: rev.story_order,
+      created_rev_id: rev.rev_id,
+      invalidated_rev_id: null,
+      content_hash: hashText(`thread:${t.thread_id}:${t.title}:${t.content}`),
+      story_time: t.last_progress_time || rev.story_time,
+      story_day: rev.story_day,
+      created_at: rev.created_at,
+    });
+  }
+
+  for (const tr of rev.snapshot.place_traces) {
+    if (tr.expires_day !== null && rev.story_day !== null && tr.expires_day < rev.story_day) {
+      continue;
+    }
+    const entityIds = tr.source_entity_id ? [tr.source_entity_id] : [];
+    out.push({
+      memory_id: `vtrc:${tr.trace_id}`,
+      chat_id: rev.chat_id,
+      kind: 'episodic',
+      owner_ids: [],
+      entity_ids: entityIds,
+      focal_entity_ids: entityIds,
+      concepts: ['场所痕迹', tr.place_key],
+      open_hooks: [],
+      location: tr.place_key,
+      summary: `${tr.place_key}可观察迹象：${tr.description}`,
+      propagation_path: [],
+      source_type: 'witnessed',
+      source_detail: `场所痕迹·${tr.place_key}`,
+      visibility: 'public',
+      salience: 'normal',
+      pinned: false,
+      locked: false,
+      reveal_order: rev.story_order,
+      created_rev_id: rev.rev_id,
+      invalidated_rev_id: null,
+      content_hash: hashText(`trace:${tr.trace_id}:${tr.description}`),
+      story_time: rev.story_time,
+      story_day: rev.story_day,
+      created_at: rev.created_at,
+    });
+  }
+
+  return out;
+}
 
 /** 过滤「队长（未具名）」「未知」「无」等占位负责人名，避免污染蓝灯与绿灯关键词 */
 function cleanLeaderName(raw?: string): string {
@@ -166,21 +432,20 @@ export function projectWorldbookEntries(
   }
   const playerRegionIdSet = new Set(playerRegionChain.map((r) => r.entity_id));
 
-  // 1. 蓝灯总览（对齐烟火公开摘要 + 彼方概要：现实阻力引导、当前地展开、本地异象、时滞传闻、全公开名录、未照面/已故点名）
-  const evaluatedRumors = snap.rumors
-    .filter((r) => r.visibility === 'public' && r.status === 'ripe')
-    .map((r) => ({
-      rumor: r,
-      prop: evaluateRumorPropagation(r, playerRegionChain, entityById, rev.story_day, opts?.commSpeed),
-    }))
-    .filter((x) => x.prop.reachable);
+  // 1. 蓝灯总览（对齐烟火公开摘要 + 彼方概要：现实阻力、当前地、本地异象、本地3条底噪传闻、近期公开日程、全公开名录）
+  const { ambientBlueLight: ambientRumors } = collectReachablePublicRumors(rev, opts?.commSpeed);
+  const { ambientBlueLight: upcomingPublicThreads } = partitionPublicWorldThreads(
+    rev,
+    playerRegionIdSet,
+  );
   const publicMetrics = snap.metrics.filter((m) => m.visibility === 'public');
   const overviewLines: string[] = [];
   if (
     rev.story_time ||
     playerRegionChain.length > 0 ||
     publicMetrics.length > 0 ||
-    evaluatedRumors.length > 0 ||
+    ambientRumors.length > 0 ||
+    upcomingPublicThreads.length > 0 ||
     activeNpcs.length > 0
   ) {
     overviewLines.push(
@@ -242,17 +507,27 @@ export function projectWorldbookEntries(
       '局势刻度：' + publicMetrics.map((m) => `${m.name}(${m.value}/${m.trend})`).join('；'),
     );
   }
-  if (evaluatedRumors.length > 0) {
+  if (ambientRumors.length > 0) {
     overviewLines.push(
-      '传闻：' +
-        evaluatedRumors
-          .slice(-8)
+      '本地风声：' +
+        ambientRumors
           .map(({ rumor, prop }) =>
             prop.delayDays > 0
               ? `${rumor.mutated_text}（外地传来 · 约${prop.delayDays}天前的消息）`
               : rumor.mutated_text,
           )
           .join('；'),
+    );
+  }
+  if (upcomingPublicThreads.length > 0) {
+    overviewLines.push(
+      '【近期公开日程与事态】\n' +
+        upcomingPublicThreads
+          .map(
+            (t) =>
+              `- ${t.title}${t.due_label ? `（${t.due_label}）` : ''}：${t.content}`,
+          )
+          .join('\n'),
     );
   }
 
@@ -383,15 +658,11 @@ export function projectWorldbookEntries(
       npc.state.resources ? `筹码：${npc.state.resources}` : '',
       npc.state.injury_stamina ? `身体：${npc.state.injury_stamina}` : '',
       npc.state.attire_items ? `随身：${npc.state.attire_items}` : '',
-      npc.romance_enabled && rel?.affection_stage
-        ? `关系：${rel.formal_title ? `${rel.formal_title}·` : ''}${rel.affection_stage}`
-        : rel?.stance_stage
-          ? `立场：${rel.stance_stage}`
-          : '',
+      formatRelationAnchorLine(npc, rel),
       peerRels.length > 0
-        ? `人际：${peerRels.slice(0, 4).map((r) => `${nameOf(r.to_id)}(${r.relation_type || r.summary})`).join('；')}`
+        ? `人际：${peerRels.slice(0, 6).map((r) => `${nameOf(r.to_id)}(${r.relation_type || r.summary})`).join('；')}`
         : '',
-      unresolvedMods.length > 0 ? `心结与印记：${unresolvedMods.slice(0, 4).join('；')}` : '',
+      unresolvedMods.length > 0 ? `心结与印记：${unresolvedMods.slice(0, 6).join('；')}` : '',
       // 生理监测防全知：未知孕期绝不透出；疑似阶段只给纯体征线索不写“怀孕”，已确认才输出完整阶段
       opts?.physiologyEnabled && npc.physiology?.applicable && npc.physiology.phase
         ? npc.physiology.conception_day != null

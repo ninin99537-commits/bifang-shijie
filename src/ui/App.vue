@@ -695,8 +695,12 @@ async function onUpdateEntity(
     Pick<
       EntityRecord,
       | 'avatar_ref'
+      | 'gender'
       | 'romance_enabled'
+      | 'romance_mode'
       | 'romance_temperament'
+      | 'attachment_style'
+      | 'core_boundary'
       | 'locked_fields'
       | 'status'
       | 'deceased_at'

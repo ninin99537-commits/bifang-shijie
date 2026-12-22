@@ -1,16 +1,26 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
 import type {
+  AttachmentStyle,
+  EntityGender,
   EntityRecord,
   MemoryRecord,
   RelationPoint,
   Revision,
+  RomanceMode,
   RomanceTemperament,
 } from '@/storage/schema';
 import {
+  ATTACHMENT_STYLE_LABEL,
+  ATTACHMENT_STYLE_OPTIONS,
   AWARENESS_CONFIRMED,
   ENTITY_STATUS_CLASS,
   ENTITY_STATUS_LABEL,
+  GENDER_LABEL,
+  GENDER_OPTIONS,
+  RELATION_EMOTION_LABEL,
+  ROMANCE_MODE_LABEL,
+  ROMANCE_MODE_OPTIONS,
   ROMANCE_TEMPERAMENT_OPTIONS,
   SIM_TIER_LABEL,
   THREAD_KIND_LABEL,
@@ -33,8 +43,12 @@ const emit = defineEmits<{
       Pick<
         EntityRecord,
         | 'avatar_ref'
+        | 'gender'
         | 'romance_enabled'
+        | 'romance_mode'
         | 'romance_temperament'
+        | 'attachment_style'
+        | 'core_boundary'
         | 'locked_fields'
         | 'status'
         | 'deceased_at'
@@ -150,8 +164,19 @@ function relFor(npc: EntityRecord) {
 
 const AXIS_LABEL = { stance: '立场', affection: '好感' } as const;
 
+function romanceModeOf(npc: EntityRecord): RomanceMode {
+  if (npc.romance_mode) return npc.romance_mode;
+  return npc.romance_enabled ? 'on' : 'auto';
+}
+
+function isRomanceOn(npc: EntityRecord): boolean {
+  const mode = romanceModeOf(npc);
+  if (mode === 'blocked') return false;
+  return Boolean(npc.romance_enabled || mode === 'on');
+}
+
 function curveAxis(npc: EntityRecord): 'stance' | 'affection' {
-  return npc.romance_enabled ? 'affection' : 'stance';
+  return isRomanceOn(npc) ? 'affection' : 'stance';
 }
 
 function curvePoints(npc: EntityRecord): RelationPoint[] {
@@ -328,10 +353,27 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
                 {{ SIM_TIER_LABEL[selected.sim_tier] }}
               </span>
               <span
-                v-if="relationLabel(relFor(selected), Boolean(selected.romance_enabled), immersive)"
+                v-if="relationLabel(relFor(selected), isRomanceOn(selected), immersive)"
                 class="ew-pill is-accent"
               >
-                {{ relationLabel(relFor(selected), Boolean(selected.romance_enabled), immersive) }}
+                {{ relationLabel(relFor(selected), isRomanceOn(selected), immersive) }}
+              </span>
+              <span
+                v-if="relFor(selected)?.emotion_state && relFor(selected)?.emotion_state !== 'normal'"
+                class="ew-pill"
+                :class="
+                  relFor(selected)?.emotion_state === 'ruptured' || relFor(selected)?.emotion_state === 'crisis'
+                    ? 'is-bad'
+                    : 'is-warn'
+                "
+              >
+                {{ RELATION_EMOTION_LABEL[relFor(selected)!.emotion_state!] }}
+                <template v-if="relFor(selected)?.emotion_turns_left">
+                  ({{ relFor(selected)!.emotion_turns_left }}轮)
+                </template>
+              </span>
+              <span v-if="!immersive && selected.attachment_style" class="ew-pill">
+                {{ ATTACHMENT_STYLE_LABEL[selected.attachment_style] }}
               </span>
               <span v-if="physioDisplay(selected)" class="ew-pill">{{ physioDisplay(selected) }}</span>
             </div>
@@ -376,6 +418,10 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           <template v-if="selected.state.resources">
             <dt>资源/筹码</dt>
             <dd>{{ selected.state.resources }}</dd>
+          </template>
+          <template v-if="selected.core_boundary">
+            <dt>核心底线</dt>
+            <dd>{{ selected.core_boundary }}</dd>
           </template>
           <template v-if="selected.speech_habit">
             <dt>言行习惯</dt>
@@ -463,16 +509,35 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
         </section>
 
         <div v-if="!immersive" class="ew-controls">
-          <button
-            type="button"
-            class="ew-btn ew-btn-sm"
-            :aria-pressed="Boolean(selected.romance_enabled)"
-            @click="emit('update-entity', selected.entity_id, { romance_enabled: !selected.romance_enabled })"
-          >
-            {{ selected.romance_enabled ? '恋爱中' : '标记恋爱' }}
-          </button>
           <select
-            v-if="selected.romance_enabled"
+            class="ew-select"
+            aria-label="性别"
+            :value="selected.gender || ''"
+            @change="
+              emit('update-entity', selected.entity_id, {
+                gender: (($event.target as HTMLSelectElement).value || undefined) as EntityGender | undefined,
+              })
+            "
+          >
+            <option value="">性别未标</option>
+            <option v-for="g in GENDER_OPTIONS" :key="g" :value="g">{{ GENDER_LABEL[g] }}</option>
+          </select>
+          <select
+            class="ew-select"
+            aria-label="恋爱线控制"
+            :value="romanceModeOf(selected)"
+            @change="
+              emit('update-entity', selected.entity_id, {
+                romance_mode: ($event.target as HTMLSelectElement).value as RomanceMode,
+              })
+            "
+          >
+            <option v-for="m in ROMANCE_MODE_OPTIONS" :key="m" :value="m">
+              恋爱：{{ ROMANCE_MODE_LABEL[m] }}
+            </option>
+          </select>
+          <select
+            v-if="isRomanceOn(selected)"
             class="ew-select"
             aria-label="情感倾向"
             :value="selected.romance_temperament || '常规'"
@@ -483,6 +548,22 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             "
           >
             <option v-for="t in ROMANCE_TEMPERAMENT_OPTIONS" :key="t" :value="t">{{ t }}</option>
+          </select>
+          <select
+            v-if="isRomanceOn(selected)"
+            class="ew-select"
+            aria-label="依恋模式"
+            :value="selected.attachment_style || ''"
+            @change="
+              emit('update-entity', selected.entity_id, {
+                attachment_style: (($event.target as HTMLSelectElement).value || undefined) as AttachmentStyle | undefined,
+              })
+            "
+          >
+            <option value="">依恋未标</option>
+            <option v-for="a in ATTACHMENT_STYLE_OPTIONS" :key="a" :value="a">
+              {{ ATTACHMENT_STYLE_LABEL[a] }}
+            </option>
           </select>
           <button
             type="button"

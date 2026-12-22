@@ -26,6 +26,18 @@ export const VisibilitySchema = z.enum(['public', 'secret']);
 export const RumorStatusSchema = z.enum(['latent', 'ripe', 'adopted', 'dead']);
 export const RiskLevelSchema = z.enum(['low', 'mid', 'high']);
 export const RomanceTemperamentSchema = z.enum(['内敛', '常规', '外放', '慢热', '病娇']);
+export const EntityGenderSchema = z.enum(['female', 'male', 'other']);
+export const AttachmentStyleSchema = z.enum(['secure', 'anxious', 'avoidant', 'disorganized']);
+export const RomanceModeSchema = z.enum(['auto', 'on', 'blocked']);
+export const RomanceTargetGenderSchema = z.enum(['opposite', 'female', 'male', 'any']);
+export const RelationEmotionStateSchema = z.enum([
+  'normal',
+  'cold_war',
+  'jealous',
+  'solitude',
+  'crisis',
+  'ruptured',
+]);
 export const AutonomyModeSchema = z.enum(['calm', 'living', 'wild']);
 export const CommSpeedSchema = z.enum(['ancient', 'early_modern', 'modern']);
 
@@ -37,6 +49,10 @@ export const ChatSwitchesSchema = z.object({
   backstage_theater: z.boolean().default(false),
   physiology: z.boolean().default(false),
   stance: z.boolean().default(true),
+  /** 是否允许 NPC 在满足自然晋升条件时自主激活情感线（仍受对象性别护栏与单人屏蔽约束） */
+  romance_auto: z.boolean().default(true),
+  /** 自主恋爱对象性别护栏：默认 opposite（按主角人设性别自动匹配异性，防兄弟/同性配角误入恋爱线） */
+  romance_target_gender: RomanceTargetGenderSchema.default('opposite'),
   sync_enabled: z.boolean().default(false),
   sync_vectors: z.boolean().default(false),
   max_turns: z.number().int().min(2).max(12).default(8),
@@ -148,9 +164,14 @@ export const EntityRecordSchema = z.object({
   controller: z.string().optional(),
   situation: z.string().optional(),
   adjacent_region_ids: z.array(z.string()).optional(),
-  // 恋爱模块字段（标记即开）
+  // 恋爱与依恋人格字段（兼容旧 romance_enabled，支持 auto / on / blocked 三态自主控制）
+  gender: EntityGenderSchema.optional(),
   romance_enabled: z.boolean().optional(),
+  romance_mode: RomanceModeSchema.optional(),
   romance_temperament: RomanceTemperamentSchema.optional(),
+  attachment_style: AttachmentStyleSchema.optional(),
+  /** 角色不可触碰的绝对底线（1 句短语，蓄意踩中将触发关系裂痕/摊牌） */
+  core_boundary: z.string().optional(),
   // 女性生理监测模块（默认关）
   physiology: PhysiologyMetaSchema.optional(),
   last_mentioned_floor: z.number().int().default(0),
@@ -242,9 +263,29 @@ export const RelationEdgeSchema = z.object({
   desire_value: z.number().min(0).max(100).optional(),
   desire_stage: z.string().optional(),
   formal_title: z.string().optional(),
+  former_title: z.string().optional(),
   tags: z.array(z.string()).default([]),
   /** 具名心结/恩情印记（Crusader Kings 风格可解释修正项） */
   modifiers: z.array(RelationModifierSchema).default([]),
+  /** 非公事实质私人互动累计轮数（自然晋升情感线用，公事/路人永不计入） */
+  private_interaction_count: z.number().int().min(0).optional(),
+  /** 连续未被主角直接互动的幕后轮数（忽N：驱动试探来信、冷战与长期失联自主离开） */
+  neglect_rounds: z.number().int().min(0).optional(),
+  /** 有限周期情绪态（冷战/吃醋/独处缓冲/裂痕预警/已破局） */
+  emotion_state: RelationEmotionStateSchema.optional(),
+  emotion_turns_left: z.number().int().min(0).optional(),
+  /** T+2 降阶/裂痕缓冲计数（防单次摩擦骤降或秒分手） */
+  crisis_strikes: z.number().int().min(0).optional(),
+  /** 轻浮讨好锁信（需连续真诚互动或危机相护解锁） */
+  trust_locked: z.boolean().optional(),
+  trust_unlock_progress: z.number().int().min(0).optional(),
+  /** 已达成的关系里程碑卡点（如 倾吐心事 / 危机相护 / 双向告白） */
+  unlocked_milestones: z.array(z.string()).optional(),
+  /** 历史是否曾进入亲密/恋人期（用于老友/旧爱保底与破局重开记忆） */
+  ever_reached_intimate: z.boolean().optional(),
+  /** 连续同质套路好感事件计数（边际递减防复读刷分） */
+  last_affection_type: z.string().optional(),
+  repeat_affection_streak: z.number().int().min(0).optional(),
   last_interaction_day: z.number().nullable().optional(),
   history_points: z.array(RelationPointSchema).default([]),
 });
@@ -797,22 +838,108 @@ export const StanceEventInputSchema = z.object({
   evidence: llmStr(),
 });
 
+const GENDER_ALIASES: Record<string, z.infer<typeof EntityGenderSchema>> = {
+  女: 'female',
+  女性: 'female',
+  女生: 'female',
+  少女: 'female',
+  f: 'female',
+  男: 'male',
+  男性: 'male',
+  男生: 'male',
+  少年: 'male',
+  m: 'male',
+  其他: 'other',
+  非二元: 'other',
+};
+
+const ATTACHMENT_ALIASES: Record<string, z.infer<typeof AttachmentStyleSchema>> = {
+  安全: 'secure',
+  安全型: 'secure',
+  安: 'secure',
+  焦虑: 'anxious',
+  焦虑型: 'anxious',
+  焦: 'anxious',
+  回避: 'avoidant',
+  回避型: 'avoidant',
+  避: 'avoidant',
+  混乱: 'disorganized',
+  混乱型: 'disorganized',
+  乱: 'disorganized',
+};
+
+const INTERACTION_KIND_ALIASES: Record<string, 'private' | 'business' | 'romantic_signal' | 'conflict'> = {
+  私人: 'private',
+  私聊: 'private',
+  日常: 'private',
+  公事: 'business',
+  事务: 'business',
+  公务: 'business',
+  暧昧: 'romantic_signal',
+  追求: 'romantic_signal',
+  表白: 'romantic_signal',
+  约会: 'romantic_signal',
+  危机相救: 'romantic_signal',
+  冲突: 'conflict',
+  争吵: 'conflict',
+};
+
 export const RomanceEventInputSchema = z.object({
   entity_name: llmStr(),
-  axis: llmEnum(['init', 'affection', 'desire', 'title', 'tags'] as const, 'affection', {
-    开局: 'init',
-    好感: 'affection',
-    情欲: 'desire',
-    名分: 'title',
-    标签: 'tags',
-  }),
+  axis: llmEnum(
+    ['init', 'affection', 'desire', 'title', 'tags', 'boundary', 'mood', 'rupture', 'reconcile'] as const,
+    'affection',
+    {
+      开局: 'init',
+      好感: 'affection',
+      情欲: 'desire',
+      名分: 'title',
+      标签: 'tags',
+      底线: 'boundary',
+      越界: 'boundary',
+      情绪: 'mood',
+      吃醋: 'mood',
+      冷战: 'mood',
+      独处: 'mood',
+      破局: 'rupture',
+      分手: 'rupture',
+      决裂: 'rupture',
+      和解: 'reconcile',
+      弥补: 'reconcile',
+    },
+  ),
   type: llmStr(),
   strength: llmOptEnum(['微', '小', '中', '大'] as const),
   init_affection_stage: llmOptStr(),
   init_desire_stage: llmOptStr(),
   init_title: llmOptStr(),
+  milestone: llmOptStr(),
+  attachment_style: llmOptEnum(['secure', 'anxious', 'avoidant', 'disorganized'] as const, ATTACHMENT_ALIASES),
+  core_boundary: llmOptStr(),
   tags: llmStrArr().optional(),
   evidence: llmStr(),
+});
+
+export const AutonomousRelationOpInputSchema = z.object({
+  entity_name: llmStr(),
+  action: llmEnum(
+    ['cold_war', 'solitude', 'crisis_warning', 'rupture_leave', 'ease_mood', 'rekindle'] as const,
+    'ease_mood',
+    {
+      冷战: 'cold_war',
+      独处: 'solitude',
+      裂痕预警: 'crisis_warning',
+      摊牌预警: 'crisis_warning',
+      主动离开: 'rupture_leave',
+      主动分手: 'rupture_leave',
+      缓和: 'ease_mood',
+      平复: 'ease_mood',
+      重燃试探: 'rekindle',
+    },
+  ),
+  reason: llmStr(),
+  attachment_style: llmOptEnum(['secure', 'anxious', 'avoidant', 'disorganized'] as const, ATTACHMENT_ALIASES),
+  core_boundary: llmOptStr(),
 });
 
 export const PhysiologyEventInputSchema = z.object({
@@ -900,12 +1027,22 @@ export const Stage1OutputSchema = z.object({
     z.object({
       name: llmStr(),
       mode: llmEnum(['on_scene', 'mentioned', 'remote'] as const, 'mentioned', PRESENCE_ALIASES),
+      interaction_kind: llmOptEnum(
+        ['private', 'business', 'romantic_signal', 'conflict'] as const,
+        INTERACTION_KIND_ALIASES,
+      ),
     }),
   ),
   new_entities: llmSafeArray(
     z.object({
       name: llmStr(),
       kind: llmEnum(['npc', 'faction', 'region'] as const, 'npc', ENTITY_KIND_ALIASES),
+      gender: llmOptEnum(['female', 'male', 'other'] as const, GENDER_ALIASES),
+      attachment_style: llmOptEnum(
+        ['secure', 'anxious', 'avoidant', 'disorganized'] as const,
+        ATTACHMENT_ALIASES,
+      ),
+      core_boundary: llmOptStr(),
       identity_anchor: llmStr(),
       parent_name: llmOptStr(),
       region_name: llmOptStr(),
@@ -1165,6 +1302,7 @@ export const WorldDeltaSchema = z.object({
     }),
   ),
   social_relation_ops: llmSafeArray(SocialRelationOpInputSchema),
+  autonomous_relation_ops: llmSafeArray(AutonomousRelationOpInputSchema),
   knowledge_propagations: llmSafeArray(KnowledgePropagationInputSchema),
   faction_turn_ran: llmOptBool(),
 });
@@ -1211,6 +1349,12 @@ export const BootstrapBatchOutputSchema = z.object({
     z.object({
       name: llmStr(),
       aliases: llmStrArr().optional(),
+      gender: llmOptEnum(['female', 'male', 'other'] as const, GENDER_ALIASES),
+      attachment_style: llmOptEnum(
+        ['secure', 'anxious', 'avoidant', 'disorganized'] as const,
+        ATTACHMENT_ALIASES,
+      ),
+      core_boundary: llmOptStr(),
       identity_anchor: llmStr(),
       speech_habit: llmOptStr(),
       birth_date: llmOptStr(),
@@ -1279,6 +1423,11 @@ export type Visibility = z.infer<typeof VisibilitySchema>;
 export type RumorStatus = z.infer<typeof RumorStatusSchema>;
 export type RiskLevel = z.infer<typeof RiskLevelSchema>;
 export type RomanceTemperament = z.infer<typeof RomanceTemperamentSchema>;
+export type EntityGender = z.infer<typeof EntityGenderSchema>;
+export type AttachmentStyle = z.infer<typeof AttachmentStyleSchema>;
+export type RomanceMode = z.infer<typeof RomanceModeSchema>;
+export type RomanceTargetGender = z.infer<typeof RomanceTargetGenderSchema>;
+export type RelationEmotionState = z.infer<typeof RelationEmotionStateSchema>;
 export type AutonomyMode = z.infer<typeof AutonomyModeSchema>;
 export type CommSpeed = z.infer<typeof CommSpeedSchema>;
 export type ChatSwitches = z.infer<typeof ChatSwitchesSchema>;
@@ -1319,6 +1468,7 @@ export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 export type ChatBackup = z.infer<typeof ChatBackupSchema>;
 export type StanceEventInput = z.infer<typeof StanceEventInputSchema>;
 export type RomanceEventInput = z.infer<typeof RomanceEventInputSchema>;
+export type AutonomousRelationOpInput = z.infer<typeof AutonomousRelationOpInputSchema>;
 export type SocialRelationOpInput = z.infer<typeof SocialRelationOpInputSchema>;
 export type KnowledgePropagationInput = z.infer<typeof KnowledgePropagationInputSchema>;
 export type ChronicleEntryInput = z.infer<typeof ChronicleEntryInputSchema>;

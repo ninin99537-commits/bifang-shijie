@@ -28,6 +28,7 @@ import {
   applyWorldDelta,
   clampStoryTime,
   classifySimulationLod,
+  detectAutonomousRelationSignals,
   detectBeliefInflections,
   detectCoLocationCollisions,
   detectMetricCrises,
@@ -38,7 +39,7 @@ import {
 } from '@/rules/world-rules';
 import { filterVisibleMemories } from '@/memory/retrieval';
 import { searchMemoriesHybrid } from '@/memory/hybrid-retriever';
-import { CHRONICLE_INDEX_LIMIT } from '@/projection/worldbook';
+import { buildSnapshotRecallCandidates, CHRONICLE_INDEX_LIMIT } from '@/projection/worldbook';
 import type { MemoryRuntimeConfig } from '@/storage/schema';
 import { extractJsonObject, type LlmCaller, type LlmMessage } from './llm-client';
 import { buildStage1Messages, buildStage2Tools, buildStage2Turn0Messages } from './prompts';
@@ -404,7 +405,10 @@ export class WorldEngine {
       maxRevealOrder: head.story_order,
       includePinned: true,
     });
-    if (allMemories.length === 0) return { chronicleIndex: [], recalledMemories: [] };
+    const virtualSnapshotCandidates = buildSnapshotRecallCandidates(head, chat.comm_speed);
+    if (allMemories.length === 0 && virtualSnapshotCandidates.length === 0) {
+      return { chronicleIndex: [], recalledMemories: [] };
+    }
 
     const indexLimit = Math.max(1, options?.indexLimit ?? CHRONICLE_INDEX_LIMIT);
     const recentIndexFixed = Math.max(0, Math.min(indexLimit, options?.recentIndexFixed ?? 50));
@@ -454,20 +458,24 @@ export class WorldEngine {
       );
     }
 
-    // 轨道 B：详情原貌回溯（跳过最新 1 条及本楼刚产生的现场记忆——本楼原文已在聊天底部，避免重复塞回）
+    // 轨道 B：详情原貌回溯（跳过本楼刚产生的现场记忆，并把未入蓝灯的可达传闻、公开日程/世界线、场所痕迹并入统一混合召回）
     const fixedDetail =
       recentDetailFixed > 0 && visibleChronicles.length > 1
         ? visibleChronicles.slice(Math.max(0, visibleChronicles.length - 1 - recentDetailFixed), visibleChronicles.length - 1)
         : [];
     const fixedDetailIds = new Set(fixedDetail.map((m) => m.memory_id));
-    const recallPool = allMemories.filter(
-      (m) =>
-        !(
-          m.created_rev_id === head.rev_id &&
-          !m.pinned &&
-          (m.kind === 'chronicle' || m.kind === 'episodic')
-        ),
-    );
+    const recallPool = [
+      ...allMemories.filter(
+        (m) =>
+          m.visibility !== 'secret' &&
+          !(
+            m.created_rev_id === head.rev_id &&
+            !m.pinned &&
+            (m.kind === 'chronicle' || m.kind === 'episodic')
+          ),
+      ),
+      ...virtualSnapshotCandidates,
+    ];
 
     let rankedDetail: MemoryRecord[] = [];
     if (query && recallPool.length > 0) {
@@ -683,7 +691,10 @@ export class WorldEngine {
         storyOrder,
         stanceEnabled: chat.switches.stance,
         physiologyEnabled: chat.switches.physiology,
+        romanceAuto: chat.switches.romance_auto,
+        romanceTargetGender: chat.switches.romance_target_gender,
         playerName: req.playerName,
+        playerPersona: req.playerPersona,
         ancestorRevIds: parentAncestors,
         existingMemories: existingVisibleMemories,
         rng: this.rng,
@@ -811,6 +822,10 @@ export class WorldEngine {
             storyDay,
             chat.switches.autonomy,
           );
+          const autonomousRelationSignals = detectAutonomousRelationSignals(
+            s1Applied.snapshot,
+            offscreenIds,
+          );
 
           // Turn 0 固定前缀（绝不传入 latestReply 与 userInput）
           const messages: LlmMessage[] = buildStage2Turn0Messages({
@@ -829,6 +844,7 @@ export class WorldEngine {
             collisions,
             beliefInflections,
             metricCrises,
+            autonomousRelationSignals,
           });
           const tools = buildStage2Tools({ theaterEnabled: chat.switches.backstage_theater });
           const maxTurns = chat.switches.max_turns;
@@ -1157,6 +1173,7 @@ export class WorldEngine {
               committedDelta.metric_ops.length > 0 ||
               committedDelta.rumor_ops.length > 0 ||
               committedDelta.place_traces.length > 0 ||
+              (committedDelta.autonomous_relation_ops?.length ?? 0) > 0 ||
               applied2.memories.length > 0;
             const cleanNote = committedDelta.narrative_note
               .replace(/\\r\\n/g, '\n')
@@ -1431,7 +1448,7 @@ export class WorldEngine {
     return result.scene;
   }
 
-  /** 人物卡片手动微调（头像 / 恋爱标记 / 情感倾向 / 锁定字段 / 休眠已故） */
+  /** 人物卡片手动微调（头像 / 性别 / 恋爱三态 / 依恋与情感倾向 / 锁定字段 / 休眠已故） */
   async updateEntityPatch(
     chatId: string,
     entityId: string,
@@ -1439,8 +1456,12 @@ export class WorldEngine {
       Pick<
         Revision['snapshot']['entities'][number],
         | 'avatar_ref'
+        | 'gender'
         | 'romance_enabled'
+        | 'romance_mode'
         | 'romance_temperament'
+        | 'attachment_style'
+        | 'core_boundary'
         | 'locked_fields'
         | 'status'
         | 'deceased_at'
@@ -1455,6 +1476,11 @@ export class WorldEngine {
     const nextEntities = head.snapshot.entities.map((e) => {
       if (e.entity_id !== entityId) return e;
       const merged = { ...e, ...patch };
+      if (patch.romance_mode === 'on') merged.romance_enabled = true;
+      else if (patch.romance_mode === 'blocked') merged.romance_enabled = false;
+      else if (patch.romance_mode === 'auto' && patch.romance_enabled === undefined) {
+        merged.romance_enabled = false;
+      }
       if (patch.status === 'deceased') {
         merged.deceased_at = patch.deceased_at?.trim() || head.story_time || merged.deceased_at;
         merged.state = { ...merged.state, proactive_reach: null };

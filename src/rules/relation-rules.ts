@@ -1,11 +1,17 @@
 import {
   makeId,
+  type AttachmentStyle,
+  type AutonomousRelationOpInput,
+  type EntityGender,
   type EntityRecord,
   type RelationEdge,
   type RomanceEventInput,
+  type RomanceMode,
+  type RomanceTargetGender,
   type RomanceTemperament,
   type SocialRelationOpInput,
   type StanceEventInput,
+  type WorldSnapshot,
 } from '@/storage/schema';
 
 // ── 立场单轴（非恋爱 NPC 对主角的距离） ────────────────────
@@ -105,8 +111,150 @@ export interface RelationSettlementContext {
   storyTime: string;
   storyDay: number | null;
   playerName?: string;
+  playerPersona?: string;
+  romanceAuto?: boolean;
+  romanceTargetGender?: RomanceTargetGender;
   /** Stage 2 幕后结算置 true，避免幕后单方面变动误刷新 NPC 与玩家的互动日 */
   isOffscreen?: boolean;
+  /** 可选：收集本轮关系重大节点（如正式破局/主动分手/定情告白）以自动写入永久里程碑记忆 */
+  milestoneDrafts?: Array<{ entityId: string; entityName: string; summary: string; pin?: boolean }>;
+}
+
+/** 统一计算 NPC 当前恋爱控制三态（兼容旧 romance_enabled 布尔值） */
+export function effectiveRomanceMode(entity: EntityRecord): RomanceMode {
+  if (entity.romance_mode) return entity.romance_mode;
+  return entity.romance_enabled ? 'on' : 'auto';
+}
+
+export function isRomanceActive(entity: EntityRecord): boolean {
+  const mode = effectiveRomanceMode(entity);
+  if (mode === 'blocked') return false;
+  return Boolean(entity.romance_enabled || mode === 'on');
+}
+
+/** 从玩家人设文本中安全识别主角性别（供 romance_target_gender='opposite' 自动匹配异性） */
+export function inferPlayerGender(playerPersona?: string): EntityGender | null {
+  const s = String(playerPersona ?? '').trim();
+  if (!s) return null;
+  const explicit = s.match(/性\s*别\s*[:：是为]?\s*(男|女|男性|女性|male|female)/i);
+  if (explicit) {
+    return /女|female/i.test(explicit[1]) ? 'female' : 'male';
+  }
+  const hasFemale = /(?:^|[\s，,。；;])(女性|女生|少女|女孩)(?:$|[\s，,。；;])/.test(s);
+  const hasMale = /(?:^|[\s，,。；;])(男性|男生|少年|男孩)(?:$|[\s，,。；;])/.test(s);
+  if (hasFemale && !hasMale) return 'female';
+  if (hasMale && !hasFemale) return 'male';
+  return null;
+}
+
+/** 识别 NPC 性别（优先读显式 gender；兼容旧档从生理标记或明确身份词安全推断，歧义时返回 null） */
+export function inferEntityGender(entity: EntityRecord): EntityGender | null {
+  if (entity.gender) return entity.gender;
+  if (entity.physiology?.applicable) return 'female';
+  const text = `${entity.identity_anchor} ${entity.state.attire_items ?? ''}`;
+  const femaleHit = /(女性|女生|少女|女孩|女士|小姐|学姐|学妹|师姐|师妹|拉拉队|女友|妻子|闺蜜|魔女|巫女|女警|女教)/.test(text);
+  const maleHit = /(男性|男生|少年|男孩|男士|先生|学长|学弟|师兄|师弟|男友|丈夫|兄弟|男警|男教|四分卫)/.test(text);
+  if (femaleHit && !maleHit) return 'female';
+  if (maleHit && !femaleHit) return 'male';
+  return null;
+}
+
+/** 严格校验性别定向护栏：防止同性兄弟/普通男性配角在自然私聊中误触发恋爱线 */
+export function matchesRomanceGenderGate(
+  entity: EntityRecord,
+  targetGender: RomanceTargetGender = 'opposite',
+  playerPersona?: string,
+): boolean {
+  if (targetGender === 'any') return true;
+  const npcGender = inferEntityGender(entity);
+  if (!npcGender) return false;
+  if (targetGender === 'female') return npcGender === 'female';
+  if (targetGender === 'male') return npcGender === 'male';
+  // opposite 模式：自动识别主角性别，只允许异性自然晋升；主角性别未明时不盲目猜测
+  const playerGender = inferPlayerGender(playerPersona);
+  if (playerGender === 'male') return npcGender === 'female';
+  if (playerGender === 'female') return npcGender === 'male';
+  return false;
+}
+
+const ATTACHMENT_MOD: Record<AttachmentStyle, { sens: number; sticky: number; crisisTrustFloor: number }> = {
+  secure: { sens: 1.0, sticky: 1.0, crisisTrustFloor: 20 },
+  anxious: { sens: 1.15, sticky: 0.75, crisisTrustFloor: 28 },
+  avoidant: { sens: 0.85, sticky: 1.1, crisisTrustFloor: 22 },
+  disorganized: { sens: 1.25, sticky: 0.65, crisisTrustFloor: 26 },
+};
+
+/**
+ * Stage 1 自主互动计数与双轨自然晋升（对齐 V13.3 防讨好铁律 + 性别定向护栏）：
+ * - 公事交互（business）永不累计私聊计数，也永不自然晋升；
+ * - 实质私人互动清零忽视计数 neglect_rounds，并累计 private_interaction_count；
+ * - 满足性别护栏 + auto 模式时：
+ *   ① 立场 ≥ 相熟(51) 且私聊累计 ≥ 3 轮；或
+ *   ② 本轮出现明确追求/暧昧试探/私约/危机相救（interaction_kind === 'romantic_signal'）
+ *   自动激活情感线，并平滑承接既有信任与立场底子，绝不洗白清零。
+ */
+export function processAutonomousInteractions(
+  relations: RelationEdge[],
+  entities: EntityRecord[],
+  presenceMap: ReadonlyArray<{
+    name: string;
+    mode: 'on_scene' | 'mentioned' | 'remote';
+    interaction_kind?: 'private' | 'business' | 'romantic_signal' | 'conflict';
+  }>,
+  ctx: RelationSettlementContext,
+): string[] {
+  const notes: string[] = [];
+  const autoEnabled = ctx.romanceAuto !== false;
+  const targetGender = ctx.romanceTargetGender ?? 'opposite';
+
+  for (const p of presenceMap) {
+    if (p.mode !== 'on_scene' && p.mode !== 'remote') continue;
+    const entity = findLiveNpc(entities, p.name);
+    if (!entity) continue;
+    const edge = relations.find((r) => r.from_id === entity.entity_id && r.to_id === 'PLAYER');
+
+    // 有直接互动即清零忽视计数（含远程回复）
+    if (edge && (edge.neglect_rounds ?? 0) > 0) {
+      edge.neglect_rounds = 0;
+    }
+
+    const kind = p.interaction_kind;
+    if (kind === 'business') continue;
+
+    const mode = effectiveRomanceMode(entity);
+    if (mode === 'blocked' || isRomanceActive(entity) || !autoEnabled) continue;
+
+    // 仅在真正发生私人互动或暧昧信号时累计计数（纯提及/纯公事不计）
+    if (kind === 'private' || kind === 'romantic_signal') {
+      const targetEdge = edge ?? getOrCreateRelation(relations, entity.entity_id, 'PLAYER');
+      targetEdge.private_interaction_count = (targetEdge.private_interaction_count ?? 0) + 1;
+      const genderOk = matchesRomanceGenderGate(entity, targetGender, ctx.playerPersona);
+      if (!genderOk) continue;
+
+      const stanceVal = targetEdge.stance_value ?? 42;
+      const reachedByPrivate = stanceVal >= 51 && targetEdge.private_interaction_count >= 3;
+      const reachedBySignal = kind === 'romantic_signal';
+      if (reachedByPrivate || reachedBySignal) {
+        entity.romance_enabled = true;
+        if (!entity.romance_mode) entity.romance_mode = 'auto';
+        // 平滑承接已有立场好感底子，不硬洗回 0
+        if (targetEdge.affection_value === undefined) {
+          const baseAff = Math.max(16, Math.min(48, Math.round(stanceVal * 0.65)));
+          targetEdge.affection_value = baseAff;
+          targetEdge.affection_stage = stageForValue(baseAff, AFFECTION_STAGES);
+        }
+        if (targetEdge.trust_value === undefined) {
+          targetEdge.trust_value = Math.max(30, Math.min(60, Math.round(stanceVal * 0.85)));
+        }
+        targetEdge.last_interaction_day = ctx.storyDay ?? targetEdge.last_interaction_day;
+        notes.push(
+          `自主激活情感线:${entity.name}(${reachedBySignal ? '明确暧昧/追求信号' : `私聊满${targetEdge.private_interaction_count}轮`})`,
+        );
+      }
+    }
+  }
+
+  return notes;
 }
 
 function findLiveNpc(entities: EntityRecord[], ref: string): EntityRecord | undefined {
@@ -139,7 +287,7 @@ export function applyStanceEvents(
 
   for (const [entityId, list] of grouped) {
     const entity = entities.find((e) => e.entity_id === entityId);
-    if (!entity || entity.kind !== 'npc' || entity.status === 'deceased' || entity.romance_enabled) {
+    if (!entity || entity.kind !== 'npc' || entity.status === 'deceased' || isRomanceActive(entity)) {
       continue;
     }
     const name = entity.name;
@@ -210,7 +358,7 @@ export function applyStanceEvents(
   // 3. 长期未互动时间衰减（地板为「路人」）
   if (ctx.storyDay !== null) {
     for (const entity of entities) {
-      if (entity.kind !== 'npc' || entity.status !== 'active' || entity.romance_enabled) continue;
+      if (entity.kind !== 'npc' || entity.status !== 'active' || isRomanceActive(entity)) continue;
       const edge = relations.find((r) => r.from_id === entity.entity_id && r.to_id === 'PLAYER');
       if (!edge || edge.stance_value === undefined || edge.last_interaction_day == null) continue;
       const gap = ctx.storyDay - edge.last_interaction_day;
@@ -266,6 +414,8 @@ const DESIRE_DROP_TABLE: Record<string, Record<string, number>> = {
 };
 const AFFECTION_DROP_TYPES = new Set(['冷落爽约', '言语伤人', '失信欺骗', '越界']);
 const AFFECTION_DROP_RE = /(冷落|爽约|伤人|伤害|争吵|吵架|背叛|失信|欺骗|越界|拒绝|疏远|冷战|羞辱|讨厌|反感)/;
+const H3_BOUNDARY_RE = /(强行|越界|逼迫|死缠|强吻|推拒仍|踩底线|绝对底线|无视抗拒)/;
+const SLEAZY_FLIRT_RE = /(轻浮|油腻|谄媚|广撒网|脚踏两条船|花言巧语|敷衍调情)/;
 const DESIRE_DROP_RE = /(性行为|做爱|交合|亲热结束|高潮|发泄|自慰|冷静|退烧|扫兴|打断)/;
 const TITLE_EVENT_MAP: Record<string, string> = {
   确认关系: '恋人',
@@ -324,21 +474,49 @@ export function applyRomanceEvents(
       entity.kind !== 'npc' ||
       entity.status === 'deceased' ||
       entity.status === 'archived' ||
-      !entity.romance_enabled
+      !isRomanceActive(entity)
     ) {
       continue;
     }
     const list = grouped.get(entity.entity_id) ?? [];
     const edge = getOrCreateRelation(relations, entity.entity_id, 'PLAYER');
-    const factor = TEMPERAMENT_FACTOR[entity.romance_temperament ?? '常规'];
+    const baseFactor = TEMPERAMENT_FACTOR[entity.romance_temperament ?? '常规'];
+    const attachMod = entity.attachment_style ? ATTACHMENT_MOD[entity.attachment_style] : null;
+    const factor = {
+      sens: baseFactor.sens * (attachMod?.sens ?? 1.0),
+      sticky: baseFactor.sticky * (attachMod?.sticky ?? 1.0),
+    };
+    const trustFloor = attachMod?.crisisTrustFloor ?? 20;
 
     let affGain = 0;
     let affDrop = 0;
     let affTouched = false;
+    let initSetAffection = false;
     let desGain = 0;
     let desDrop = 0;
     let desTouched = false;
-    let reasons: string[] = [];
+    let hadNegativeThisRound = false;
+    let hadSincerePositiveThisRound = false;
+    let reconciledThisRound = false;
+    const reasons: string[] = [];
+
+    // 0. 沉淀可选依恋类型与核心底线（仅缺省时填充，不随意洗人设）
+    for (const ev of list) {
+      if (ev.attachment_style && !entity.attachment_style) {
+        entity.attachment_style = ev.attachment_style;
+      }
+      if (ev.core_boundary?.trim() && !entity.core_boundary) {
+        entity.core_boundary = ev.core_boundary.trim();
+      }
+      if (ev.milestone?.trim()) {
+        const ms = ev.milestone.trim();
+        const prev = edge.unlocked_milestones ?? [];
+        if (!prev.includes(ms)) {
+          edge.unlocked_milestones = [...prev, ms];
+          notes.push(`${entity.name}达成关系卡点:${ms}`);
+        }
+      }
+    }
 
     // 1. 开局基线（仅填缺省）
     const initEv = list.find((e) => e.axis === 'init');
@@ -348,6 +526,7 @@ export function applyRomanceEvents(
         if (hit) {
           edge.affection_value = hit.min;
           affTouched = true;
+          initSetAffection = true;
           reasons.push(`开局(${hit.name})`);
         }
       }
@@ -363,16 +542,136 @@ export function applyRomanceEvents(
       }
     }
 
-    // 2. 事件分桶
+    // 1.5 先处理明确和解 / 重大弥补（reconcile）与正式破局（rupture）
     for (const ev of list) {
-      if (ev.axis === 'affection' && ev.strength) {
+      if (ev.axis === 'reconcile') {
+        if (!ev.evidence.trim()) continue;
+        reconciledThisRound = true;
+        if (edge.emotion_state === 'ruptured') {
+          // 重大弥补重开：保留永久记忆，回到克制起点（绝不一步洗回热恋）
+          edge.emotion_state = 'normal';
+          edge.emotion_turns_left = 0;
+          edge.crisis_strikes = 0;
+          edge.trust_locked = false;
+          edge.trust_unlock_progress = 0;
+          edge.trust_value = Math.max(edge.trust_value ?? 10, edge.ever_reached_intimate ? 25 : 15);
+          edge.affection_value = Math.min(edge.affection_value ?? 20, edge.ever_reached_intimate ? 31 : 16);
+          affTouched = true;
+          reasons.push(`弥补重开(${ev.evidence.trim().slice(0, 28)})`);
+          notes.push(`${entity.name}关系破局重开`);
+        } else if (
+          edge.emotion_state === 'cold_war' ||
+          edge.emotion_state === 'jealous' ||
+          edge.emotion_state === 'solitude' ||
+          edge.emotion_state === 'crisis'
+        ) {
+          edge.emotion_state = 'normal';
+          edge.emotion_turns_left = 0;
+          edge.crisis_strikes = Math.max(0, (edge.crisis_strikes ?? 0) - 1);
+          edge.trust_value = clamp100((edge.trust_value ?? 40) + 4);
+          reasons.push(`和解缓和(${ev.evidence.trim().slice(0, 24)})`);
+          notes.push(`${entity.name}情绪缓和`);
+        }
+      }
+    }
+
+    const isRuptured = edge.emotion_state === 'ruptured';
+
+    // 2. 事件分桶（已破局时暂停常规正向加分，防止死心后一句寒暄直接刷回来）
+    for (const ev of list) {
+      if (ev.axis === 'rupture') {
+        if (!ev.evidence.trim()) {
+          notes.push(`${entity.name}破局事件缺原文依据已拒`);
+          continue;
+        }
+        if (edge.emotion_state !== 'ruptured') {
+          const prevTitle =
+            edge.formal_title && edge.formal_title !== '无' ? edge.formal_title : edge.affection_stage;
+          if (prevTitle) edge.former_title = prevTitle;
+          edge.formal_title = '无';
+          edge.emotion_state = 'ruptured';
+          edge.emotion_turns_left = 0;
+          edge.crisis_strikes = 0;
+          edge.trust_value = Math.min(edge.trust_value ?? 15, 12);
+          affDrop += 12;
+          affTouched = true;
+          hadNegativeThisRound = true;
+          reasons.push(`正式破局(${ev.evidence.trim().slice(0, 28)})`);
+          notes.push(`${entity.name}正式破局/分手`);
+          ctx.milestoneDrafts?.push({
+            entityId: entity.entity_id,
+            entityName: entity.name,
+            summary: `与主角关系正式破局${prevTitle ? `（原为${prevTitle}）` : ''}：${ev.evidence.trim()}`,
+            pin: true,
+          });
+        }
+      } else if (ev.axis === 'boundary') {
+        // H3 跨阶越界 / 踩底线 / 轻浮油腻反制
+        hadNegativeThisRound = true;
+        const pts = Object.hasOwn(AFFECTION_PTS, ev.strength ?? '中')
+          ? AFFECTION_PTS[ev.strength ?? '中']
+          : 3;
+        affDrop += pts * 1.2 * factor.sens;
+        affTouched = true;
+        const trustPenalty = H3_BOUNDARY_RE.test(`${ev.type} ${ev.evidence}`) ? 12 : 7;
+        edge.trust_value = clamp100((edge.trust_value ?? 45) - trustPenalty);
+        if (SLEAZY_FLIRT_RE.test(`${ev.type} ${ev.evidence}`)) {
+          edge.trust_locked = true;
+          edge.trust_unlock_progress = 0;
+          notes.push(`${entity.name}因轻浮讨好锁信`);
+        } else {
+          edge.crisis_strikes = (edge.crisis_strikes ?? 0) + 1;
+          edge.emotion_state = edge.crisis_strikes >= 2 ? 'crisis' : 'cold_war';
+          edge.emotion_turns_left = edge.emotion_state === 'cold_war' ? 5 : 3;
+          notes.push(`${entity.name}越界设防(裂痕${edge.crisis_strikes})`);
+        }
+        if (ev.evidence.trim()) reasons.push(`越界(${ev.evidence.trim().slice(0, 28)})`);
+      } else if (ev.axis === 'mood' && !isRuptured) {
+        const t = `${ev.type} ${ev.evidence}`;
+        if (/吃醋|嫉妒|醋意|偏心/.test(t)) {
+          if (edge.emotion_state !== 'jealous') {
+            edge.emotion_state = 'jealous';
+            edge.emotion_turns_left = 3;
+            notes.push(`${entity.name}进入吃醋态(3轮)`);
+          }
+        } else if (/独处|静一静|回避|退缩/.test(t)) {
+          edge.emotion_state = 'solitude';
+          edge.emotion_turns_left = 3;
+          notes.push(`${entity.name}进入独处缓冲(3轮)`);
+        } else if (/冷战|冷处理|赌气/.test(t)) {
+          edge.emotion_state = 'cold_war';
+          edge.emotion_turns_left = 5;
+          notes.push(`${entity.name}进入冷战(5轮)`);
+        }
+      } else if (ev.axis === 'affection' && ev.strength) {
         const base = Object.hasOwn(AFFECTION_PTS, ev.strength) ? AFFECTION_PTS[ev.strength] : 0;
         if (base > 0) {
-          affTouched = true;
-          if (AFFECTION_DROP_TYPES.has(ev.type) || AFFECTION_DROP_RE.test(ev.type)) {
+          const isDrop =
+            AFFECTION_DROP_TYPES.has(ev.type) ||
+            AFFECTION_DROP_RE.test(ev.type) ||
+            H3_BOUNDARY_RE.test(ev.type);
+          if (isDrop) {
+            affTouched = true;
+            hadNegativeThisRound = true;
             affDrop += base * factor.sens;
-          } else {
-            affGain += base * factor.sens;
+            edge.trust_value = clamp100((edge.trust_value ?? 45) - Math.ceil(base));
+            edge.repeat_affection_streak = 0;
+          } else if (!isRuptured) {
+            affTouched = true;
+            hadSincerePositiveThisRound = true;
+            // 同质套路边际递减（连续 ≥3 轮同类日常套路正向加分折半）
+            const normType = ev.type.trim() || '日常互动';
+            if (edge.last_affection_type === normType) {
+              edge.repeat_affection_streak = (edge.repeat_affection_streak ?? 1) + 1;
+            } else {
+              edge.last_affection_type = normType;
+              edge.repeat_affection_streak = 1;
+            }
+            const dimFactor = (edge.repeat_affection_streak ?? 1) >= 3 ? 0.5 : 1.0;
+            affGain += base * factor.sens * dimFactor;
+            if (!edge.trust_locked) {
+              edge.trust_value = clamp100((edge.trust_value ?? 40) + Math.min(4, Math.ceil(base * 0.6)));
+            }
           }
           if (ev.evidence.trim()) reasons.push(ev.evidence.trim().slice(0, 36));
         }
@@ -395,7 +694,7 @@ export function applyRomanceEvents(
             desTouched = true;
             desDrop += base * factor.sticky;
           }
-        } else {
+        } else if (!isRuptured) {
           const base = Object.hasOwn(DESIRE_GAIN_PTS, ev.strength) ? DESIRE_GAIN_PTS[ev.strength] : 0;
           if (base > 0) {
             desTouched = true;
@@ -412,6 +711,25 @@ export function applyRomanceEvents(
           ? TITLE_EVENT_MAP[ev.type]
           : undefined;
         if (nextTitle) {
+          if ((ev.type === '分手' || ev.type === '离婚') && edge.formal_title && edge.formal_title !== '无') {
+            edge.former_title = edge.formal_title;
+            edge.emotion_state = 'ruptured';
+            ctx.milestoneDrafts?.push({
+              entityId: entity.entity_id,
+              entityName: entity.name,
+              summary: `与主角正式${ev.type}（原为${edge.formal_title}）：${ev.evidence.trim()}`,
+              pin: true,
+            });
+          } else if (nextTitle === '恋人' || nextTitle === '订婚' || nextTitle === '夫妻') {
+            edge.unlocked_milestones = [...new Set([...(edge.unlocked_milestones ?? []), '双向定情'])];
+            edge.ever_reached_intimate = true;
+            ctx.milestoneDrafts?.push({
+              entityId: entity.entity_id,
+              entityName: entity.name,
+              summary: `与主角确立「${nextTitle}」关系：${ev.evidence.trim()}`,
+              pin: true,
+            });
+          }
           edge.formal_title = nextTitle;
           reasons.push(`名分→${nextTitle}`);
         }
@@ -421,7 +739,35 @@ export function applyRomanceEvents(
       }
     }
 
-    // 3. 好感落值（先夹涨桶，再相抵）
+    // 2.5 轻浮锁信解锁进度 + 有限周期情绪态自然推进与期满清除（防死锁）
+    if (edge.trust_locked && hadSincerePositiveThisRound && !hadNegativeThisRound) {
+      const isCrisisRescue = list.some((e) => /危机|相救|护住|解围/.test(`${e.type} ${e.evidence}`));
+      edge.trust_unlock_progress = (edge.trust_unlock_progress ?? 0) + (isCrisisRescue ? 3 : 1);
+      if (edge.trust_unlock_progress >= 3) {
+        edge.trust_locked = false;
+        edge.trust_unlock_progress = 0;
+        notes.push(`${entity.name}恢复信任（锁信解除）`);
+      }
+    }
+    if (
+      !reconciledThisRound &&
+      list.length > 0 &&
+      (edge.emotion_state === 'cold_war' ||
+        edge.emotion_state === 'jealous' ||
+        edge.emotion_state === 'solitude')
+    ) {
+      if (edge.emotion_state === 'cold_war' && !hadSincerePositiveThisRound) {
+        edge.trust_value = clamp100((edge.trust_value ?? 40) - 1);
+      }
+      const left = Math.max(0, (edge.emotion_turns_left ?? 1) - 1);
+      edge.emotion_turns_left = left;
+      if (left === 0) {
+        edge.emotion_state = 'normal';
+        notes.push(`${entity.name}情绪期满自然平复`);
+      }
+    }
+
+    // 3. 好感落值（先夹涨桶，再相抵；增量攀升受卡点门控防纯数值刷满）
     if (affTouched) {
       const cur = edge.affection_value ?? 0;
       const dayKey = ctx.storyDay !== null ? String(ctx.storyDay) : ctx.storyTime.slice(0, 10);
@@ -431,10 +777,39 @@ export function applyRomanceEvents(
         AFFECTION_ROUND_CAP,
         Math.max(0, AFFECTION_DAILY_CAP - used),
       );
-      edge.affection_value = clamp100(cur + cappedGain - affDrop);
+      let nextAff = clamp100(cur + cappedGain - affDrop);
+      if (!initSetAffection && cappedGain > 0) {
+        const msCount = (edge.unlocked_milestones ?? []).length;
+        const hasFormal = Boolean(edge.formal_title && edge.formal_title !== '无');
+        // 朋友(70)→暧昧(71+) 需至少 1 个具名卡点；暧昧(85)→倾心/挚爱(86+) 需 ≥2 卡点或已确立名分
+        if (cur <= 70 && nextAff > 70 && msCount < 1 && !hasFormal) {
+          nextAff = 70;
+          notes.push(`${entity.name}好感触及暧昧卡点上限(70)，需节点事件突破`);
+        } else if (cur <= 85 && nextAff > 85 && msCount < 2 && !hasFormal) {
+          nextAff = 85;
+          notes.push(`${entity.name}好感触及倾心卡点上限(85)，需郑重节点或名分突破`);
+        }
+      }
+      edge.affection_value = nextAff;
       edge.affection_daily_key = dayKey;
       edge.affection_daily_gain = used + cappedGain;
+      if (nextAff >= 71) edge.ever_reached_intimate = true;
     }
+
+    // 3.5 T+2 信任危机裂痕缓冲（不会因单次掉分骤降或秒分手）
+    if (edge.emotion_state !== 'ruptured' && edge.trust_value !== undefined) {
+      if (edge.trust_value < trustFloor && hadNegativeThisRound) {
+        edge.crisis_strikes = (edge.crisis_strikes ?? 0) + 1;
+        edge.emotion_state = 'crisis';
+        if (edge.crisis_strikes >= 2) {
+          notes.push(`${entity.name}关系裂痕已达摊牌临界（trust=${edge.trust_value}）`);
+        }
+      } else if (edge.trust_value >= trustFloor + 12 && edge.emotion_state === 'crisis') {
+        edge.crisis_strikes = 0;
+        edge.emotion_state = 'normal';
+      }
+    }
+
     if (edge.affection_value !== undefined) {
       edge.affection_stage = stageWithHysteresis(
         edge.affection_value,
@@ -624,6 +999,166 @@ export function applySocialRelationOps(
       }
       if (!(ctx.isOffscreen && fromId === 'PLAYER')) {
         rev.last_interaction_day = ctx.storyDay ?? rev.last_interaction_day;
+      }
+    }
+  }
+
+  return notes;
+}
+
+// ── Stage 2 幕后自主情感雷达与确定性结算 ──────────────────────
+export interface AutonomousRelationSignal {
+  entity_id: string;
+  name: string;
+  stage: string;
+  attachment_style?: AttachmentStyle;
+  core_boundary?: string;
+  neglect_rounds: number;
+  emotion_state: NonNullable<RelationEdge['emotion_state']>;
+  crisis_strikes: number;
+  unresolved_neg_modifiers: string[];
+  directive: string;
+}
+
+/** 纯代码计算幕后情感自主驱动信号（0 token，供 Stage 2 Turn 0 雷达提示） */
+export function detectAutonomousRelationSignals(
+  snapshot: WorldSnapshot,
+  offscreenNpcIds: readonly string[],
+): AutonomousRelationSignal[] {
+  const offSet = new Set(offscreenNpcIds);
+  const out: AutonomousRelationSignal[] = [];
+  for (const npc of snapshot.entities) {
+    if (npc.kind !== 'npc' || npc.status !== 'active' || !offSet.has(npc.entity_id)) continue;
+    const edge = snapshot.relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
+    if (!edge) continue;
+    const romanceOn = isRomanceActive(npc);
+    const highStance = (edge.stance_value ?? 0) >= 68;
+    if (!romanceOn && !highStance) continue;
+
+    const neglect = edge.neglect_rounds ?? 0;
+    const state = edge.emotion_state ?? 'normal';
+    const strikes = edge.crisis_strikes ?? 0;
+    const negMods = (edge.modifiers ?? [])
+      .filter((m) => m.unresolved && m.polarity === 'negative')
+      .map((m) => m.label);
+
+    if (state === 'ruptured') continue;
+    if (neglect < 3 && state === 'normal' && strikes === 0 && negMods.length < 2) continue;
+
+    let directive = '';
+    if (neglect >= 10 && npc.state.proactive_reach) {
+      directive =
+        '重度长期失联（≥10 轮且先前主动联系遭无视）：若符合角色性格，允许提交 autonomous_relation_ops(rupture_leave) 留信告别或彻底退回疏远。';
+    } else if (strikes >= 2 || state === 'crisis') {
+      directive =
+        '关系裂痕已达摊牌临界：请通过 proactive_reach 主动找主角当面对质/摊牌（常规矛盾把最终分手或挽回留到正面正文演完）。';
+    } else if (neglect >= 6) {
+      directive =
+        '中度冷落（6~9 轮未互动）：按依恋风格可发出最后试探、转入冷战(cold_war)或独处缓冲(solitude)。';
+    } else if (neglect >= 3) {
+      directive =
+        '轻度冷落（3~5 轮未互动）：按依恋风格可自主决定是否发来一条自然试探消息(proactive_reach)。';
+    } else if (negMods.length >= 2) {
+      directive = `累计 ${negMods.length} 条未解负向心结：可自主转入冷战/独处缓冲，或主动挑明摊牌。`;
+    } else {
+      directive = `当前处于「${state}」态：请尊重该情绪态自然演化，勿突然遗忘或无因讨好。`;
+    }
+
+    out.push({
+      entity_id: npc.entity_id,
+      name: npc.name,
+      stage: romanceOn ? (edge.affection_stage ?? '认识') : (edge.stance_stage ?? '交好'),
+      attachment_style: npc.attachment_style,
+      core_boundary: npc.core_boundary,
+      neglect_rounds: neglect,
+      emotion_state: state,
+      crisis_strikes: strikes,
+      unresolved_neg_modifiers: negMods.slice(0, 3),
+      directive,
+    });
+  }
+  return out.slice(0, 6);
+}
+
+/** Stage 2 幕后忽视度推进与自主情绪/分手留信落盘（带严格积累护栏，防情绪化秒分手） */
+export function applyAutonomousStage2RelationOps(
+  relations: RelationEdge[],
+  entities: EntityRecord[],
+  ops: readonly AutonomousRelationOpInput[],
+  offscreenNpcIds: ReadonlySet<string>,
+  ctx: RelationSettlementContext,
+): string[] {
+  const notes: string[] = [];
+
+  // 1. 幕后活跃的情感线 / 交好以上 NPC 累计忽视轮数（已破局或本轮刚入场不计）
+  for (const npc of entities) {
+    if (npc.kind !== 'npc' || npc.status !== 'active' || !offscreenNpcIds.has(npc.entity_id)) {
+      continue;
+    }
+    const edge = relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
+    if (!edge || edge.emotion_state === 'ruptured') continue;
+    if (isRomanceActive(npc) || (edge.stance_value ?? 0) >= 68) {
+      edge.neglect_rounds = (edge.neglect_rounds ?? 0) + 1;
+    }
+  }
+
+  // 2. 应用 Stage 2 提交的自主关系态变动（带严格边界守卫）
+  for (const op of ops) {
+    const npc = findLiveNpc(entities, op.entity_name);
+    if (!npc || !offscreenNpcIds.has(npc.entity_id)) continue;
+    const edge = getOrCreateRelation(relations, npc.entity_id, 'PLAYER');
+    if (op.attachment_style && !npc.attachment_style) npc.attachment_style = op.attachment_style;
+    if (op.core_boundary?.trim() && !npc.core_boundary) npc.core_boundary = op.core_boundary.trim();
+
+    if (edge.emotion_state === 'ruptured') continue;
+
+    if (op.action === 'cold_war') {
+      edge.emotion_state = 'cold_war';
+      edge.emotion_turns_left = 5;
+      notes.push(`幕后自主冷战:${npc.name}`);
+    } else if (op.action === 'solitude') {
+      edge.emotion_state = 'solitude';
+      edge.emotion_turns_left = 3;
+      notes.push(`幕后自主独处:${npc.name}`);
+    } else if (op.action === 'crisis_warning') {
+      edge.emotion_state = 'crisis';
+      edge.crisis_strikes = Math.max(edge.crisis_strikes ?? 0, 1);
+      notes.push(`幕后关系裂痕预警:${npc.name}`);
+    } else if (op.action === 'ease_mood') {
+      if (
+        edge.emotion_state === 'cold_war' ||
+        edge.emotion_state === 'solitude' ||
+        edge.emotion_state === 'jealous'
+      ) {
+        edge.emotion_state = 'normal';
+        edge.emotion_turns_left = 0;
+        notes.push(`幕后情绪平复:${npc.name}`);
+      }
+    } else if (op.action === 'rupture_leave') {
+      const neglect = edge.neglect_rounds ?? 0;
+      const ignoredReach = Boolean(npc.state.proactive_reach && npc.state.proactive_reach.unanswered_rounds >= 1);
+      // 严守“长期彻底失联(≥10轮且主动试探被无视)”才允许幕后留信离开，否则自动降级为裂痕摊牌预警，把分手一幕留到正面正文
+      if (neglect >= 10 && ignoredReach) {
+        const prevTitle =
+          edge.formal_title && edge.formal_title !== '无'
+            ? edge.formal_title
+            : (edge.affection_stage ?? edge.stance_stage);
+        if (prevTitle) edge.former_title = prevTitle;
+        edge.formal_title = '无';
+        edge.emotion_state = 'ruptured';
+        edge.emotion_turns_left = 0;
+        edge.trust_value = Math.min(edge.trust_value ?? 15, 10);
+        notes.push(`幕后长期失联主动离开:${npc.name}(失联${neglect}轮)`);
+        ctx.milestoneDrafts?.push({
+          entityId: npc.entity_id,
+          entityName: npc.name,
+          summary: `${npc.name}因长期失联（连续${neglect}轮未得回应）主动告别并断联：${op.reason || '彻底失望离开'}`,
+          pin: true,
+        });
+      } else {
+        edge.emotion_state = 'crisis';
+        edge.crisis_strikes = Math.max(edge.crisis_strikes ?? 0, 2);
+        notes.push(`幕后分手拦截→转为正面摊牌预警:${npc.name}(失联仅${neglect}轮，须当面摊牌)`);
       }
     }
   }

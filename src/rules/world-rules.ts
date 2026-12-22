@@ -16,7 +16,17 @@ import {
   type WorldMetric,
   type WorldSnapshot,
 } from '@/storage/schema';
-import { applyRomanceEvents, applySocialRelationOps, applyStanceEvents } from './relation-rules';
+import {
+  applyAutonomousStage2RelationOps,
+  applyRomanceEvents,
+  applySocialRelationOps,
+  applyStanceEvents,
+  detectAutonomousRelationSignals,
+  isRomanceActive,
+  processAutonomousInteractions,
+  type AutonomousRelationSignal,
+} from './relation-rules';
+export { detectAutonomousRelationSignals, type AutonomousRelationSignal };
 import { applyPhysiologyEvents } from './physiology-rules';
 
 const PLACEHOLDER_RE =
@@ -1058,7 +1068,10 @@ export interface ApplyContext {
   storyOrder: number;
   stanceEnabled: boolean;
   physiologyEnabled?: boolean;
+  romanceAuto?: boolean;
+  romanceTargetGender?: 'opposite' | 'female' | 'male' | 'any';
   playerName?: string;
+  playerPersona?: string;
   ancestorRevIds?: Set<string>;
   existingMemories?: readonly MemoryRecord[];
   rng?: () => number;
@@ -1080,6 +1093,10 @@ function migrateMergedEntityRefs(
   }
   if (!dst.speech_habit && src.speech_habit) dst.speech_habit = src.speech_habit;
   if (!dst.birth_date && src.birth_date) dst.birth_date = src.birth_date;
+  if (!dst.gender && src.gender) dst.gender = src.gender;
+  if (!dst.attachment_style && src.attachment_style) dst.attachment_style = src.attachment_style;
+  if (!dst.core_boundary && src.core_boundary) dst.core_boundary = src.core_boundary;
+  if (!dst.romance_mode && src.romance_mode) dst.romance_mode = src.romance_mode;
   if (!dst.romance_enabled && src.romance_enabled) dst.romance_enabled = true;
   if (!dst.romance_temperament && src.romance_temperament) {
     dst.romance_temperament = src.romance_temperament;
@@ -1302,6 +1319,9 @@ export function applyStage1Output(
       kind: ne.kind,
       name: ne.name.trim(),
       ...(ne.name_provisional ? { name_provisional: true } : {}),
+      ...(ne.gender ? { gender: ne.gender } : {}),
+      ...(ne.attachment_style ? { attachment_style: ne.attachment_style } : {}),
+      ...(ne.core_boundary ? { core_boundary: ne.core_boundary } : {}),
       ...(parentEnt ? { parent_id: parentEnt.entity_id } : {}),
       ...(ne.visibility ? { visibility: ne.visibility } : {}),
       aliases: ne.aliases ?? [],
@@ -1431,6 +1451,35 @@ export function applyStage1Output(
     t.resolved_mode = 'on_scene';
     t.ended_day = ctx.storyDay;
     t.last_progress_time = ctx.storyTime;
+    if (t.visibility === 'public') {
+      const summary = `[${r.status === 'completed' ? '履约' : '作废'}] ${t.title}：${r.result || t.content}`;
+      memories.push({
+        memory_id: makeId('mem'),
+        chat_id: ctx.chatId,
+        kind: 'episodic',
+        owner_ids: t.owner_id ? [t.owner_id] : [],
+        entity_ids: t.owner_id ? [t.owner_id, ...t.counterparty_ids] : [...t.counterparty_ids],
+        focal_entity_ids: t.owner_id ? [t.owner_id] : [],
+        concepts: ['约定结果', r.status === 'completed' ? '履约' : '作废'],
+        open_hooks: [],
+        location: out.player_location || undefined,
+        propagation_path: [],
+        summary,
+        source_type: 'witnessed',
+        source_detail: `第 ${ctx.floor} 楼约定结案`,
+        visibility: 'public',
+        salience: 'high',
+        pinned: false,
+        locked: false,
+        reveal_order: ctx.storyOrder,
+        created_rev_id: ctx.revId,
+        invalidated_rev_id: null,
+        content_hash: hashText(summary),
+        story_time: ctx.storyTime,
+        story_day: ctx.storyDay,
+        created_at: Date.now(),
+      });
+    }
   }
 
   // 6. 已故报告（仅限 NPC，防诈尸权威锚点：清空主动交汇、中止未了个人暗线/日程、落里程碑死亡记忆）
@@ -1619,19 +1668,53 @@ export function applyStage1Output(
     });
   }
 
-  // 9. 立场、恋爱与生理纯函数结算（即使本轮事件数组为空，也照常执行时间衰减与印记过期清理）
+  // 9. 立场、自主情感线晋升、恋爱与生理纯函数结算（即使本轮事件数组为空，也照常执行时间衰减与印记过期清理）
+  const milestoneDrafts: Array<{ entityId: string; entityName: string; summary: string; pin?: boolean }> = [];
   const relCtx = {
     revId: ctx.revId,
     floor: ctx.floor,
     storyTime: ctx.storyTime,
     storyDay: ctx.storyDay,
     playerName: ctx.playerName,
+    playerPersona: ctx.playerPersona,
+    romanceAuto: ctx.romanceAuto,
+    romanceTargetGender: ctx.romanceTargetGender,
+    milestoneDrafts,
   };
   if (ctx.stanceEnabled) {
     notes.push(...applyStanceEvents(snap.relations, snap.entities, out.stance_events, relCtx));
   }
-  if (snap.entities.some((e) => e.romance_enabled)) {
+  notes.push(...processAutonomousInteractions(snap.relations, snap.entities, out.presence_map, relCtx));
+  if (snap.entities.some((e) => isRomanceActive(e))) {
     notes.push(...applyRomanceEvents(snap.relations, snap.entities, out.romance_events, relCtx));
+  }
+  for (const draft of milestoneDrafts) {
+    memories.push({
+      memory_id: makeId('mem'),
+      chat_id: ctx.chatId,
+      kind: draft.pin ? 'pinned' : 'episodic',
+      owner_ids: [draft.entityId],
+      entity_ids: [draft.entityId, 'PLAYER'],
+      focal_entity_ids: [draft.entityId],
+      concepts: ['关系里程碑', '情感转折'],
+      open_hooks: [],
+      location: out.player_location || undefined,
+      propagation_path: [],
+      summary: `${draft.entityName}：${draft.summary}`,
+      source_type: 'witnessed',
+      source_detail: `第 ${ctx.floor} 楼关系重大节点`,
+      visibility: 'public',
+      salience: 'milestone',
+      pinned: Boolean(draft.pin),
+      locked: Boolean(draft.pin),
+      reveal_order: ctx.storyOrder,
+      created_rev_id: ctx.revId,
+      invalidated_rev_id: null,
+      content_hash: hashText(`${draft.entityId}:${draft.summary}`),
+      story_time: ctx.storyTime,
+      story_day: ctx.storyDay,
+      created_at: Date.now(),
+    });
   }
   if ((out.social_relation_ops?.length ?? 0) > 0 || ctx.storyDay !== null) {
     notes.push(
@@ -1934,6 +2017,34 @@ export function applyWorldDelta(
         t.ended_day = ctx.storyDay;
         t.last_progress_time = ctx.storyTime;
         if (t.kind === 'world_plot') hadMajorWorldChange = true;
+        if (t.visibility === 'public') {
+          const summary = `[已了结] ${t.title}：${t.result || t.content}`;
+          memories.push({
+            memory_id: makeId('mem'),
+            chat_id: ctx.chatId,
+            kind: 'episodic',
+            owner_ids: t.owner_id ? [t.owner_id] : [],
+            entity_ids: t.owner_id ? [t.owner_id, ...t.counterparty_ids] : [...t.counterparty_ids],
+            focal_entity_ids: t.owner_id ? [t.owner_id] : [],
+            concepts: ['公开事件结果', t.kind],
+            open_hooks: [],
+            propagation_path: [],
+            summary,
+            source_type: 'system',
+            source_detail: `公开线索 ${t.thread_id} 结算`,
+            visibility: 'public',
+            salience: t.kind === 'world_plot' ? 'high' : 'normal',
+            pinned: false,
+            locked: false,
+            reveal_order: ctx.storyOrder,
+            created_rev_id: ctx.revId,
+            invalidated_rev_id: null,
+            content_hash: hashText(summary),
+            story_time: ctx.storyTime,
+            story_day: ctx.storyDay,
+            created_at: Date.now(),
+          });
+        }
       } else if (op.op === 'cancel') {
         if (t.frozen) {
           notes.push(`冻结承诺禁止幕后越权取消:${t.thread_id}`);
@@ -2212,6 +2323,56 @@ export function applyWorldDelta(
     for (const rec of prop2.mutatedOrAdded) byId.set(rec.memory_id, rec);
     memories.splice(0, memories.length, ...byId.values());
     notes.push(...prop2.notes);
+  }
+
+  // 9.5 幕后忽视度推进与自主情感态结算（严格积累护栏，长期失联主动告别落永久里程碑记忆）
+  const stage2Milestones: Array<{ entityId: string; entityName: string; summary: string; pin?: boolean }> = [];
+  if (ctx.allowedOffscreenIds) {
+    notes.push(
+      ...applyAutonomousStage2RelationOps(
+        snap.relations,
+        snap.entities,
+        delta.autonomous_relation_ops ?? [],
+        ctx.allowedOffscreenIds,
+        {
+          revId: ctx.revId,
+          floor: ctx.floor,
+          storyTime: ctx.storyTime,
+          storyDay: ctx.storyDay,
+          playerName: ctx.playerName,
+          playerPersona: ctx.playerPersona,
+          isOffscreen: true,
+          milestoneDrafts: stage2Milestones,
+        },
+      ),
+    );
+  }
+  for (const draft of stage2Milestones) {
+    memories.push({
+      memory_id: makeId('mem'),
+      chat_id: ctx.chatId,
+      kind: draft.pin ? 'pinned' : 'episodic',
+      owner_ids: [draft.entityId],
+      entity_ids: [draft.entityId, 'PLAYER'],
+      focal_entity_ids: [draft.entityId],
+      concepts: ['关系里程碑', '主动离开'],
+      open_hooks: [],
+      propagation_path: [],
+      summary: draft.summary,
+      source_type: 'system',
+      source_detail: `第 ${ctx.floor} 楼幕后自主关系决策`,
+      visibility: 'public',
+      salience: 'milestone',
+      pinned: Boolean(draft.pin),
+      locked: Boolean(draft.pin),
+      reveal_order: ctx.storyOrder,
+      created_rev_id: ctx.revId,
+      invalidated_rev_id: null,
+      content_hash: hashText(`${draft.entityId}:${draft.summary}`),
+      story_time: ctx.storyTime,
+      story_day: ctx.storyDay,
+      created_at: Date.now(),
+    });
   }
 
   if (delta.focal_highlights.length > 0) {

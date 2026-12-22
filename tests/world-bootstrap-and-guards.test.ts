@@ -1124,6 +1124,8 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
           backstage_theater: false,
           physiology: false,
           stance: true,
+          romance_auto: true,
+          romance_target_gender: 'opposite',
           sync_enabled: false,
           sync_vectors: false,
           max_turns: 4,

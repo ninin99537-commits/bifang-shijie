@@ -7,6 +7,7 @@ import type {
   LlmConfig,
   MemoryRuntimeConfig,
   Revision,
+  RomanceTargetGender,
   RunTrace,
   WorldbookTarget,
 } from '@/storage/schema';
@@ -14,6 +15,8 @@ import type { WorldbookEntrySpec } from '@/projection/worldbook';
 import {
   AUTONOMY_LABEL,
   MEMORY_MODE_LABEL,
+  ROMANCE_TARGET_GENDER_LABEL,
+  ROMANCE_TARGET_GENDER_OPTIONS,
   STAGE2_STATUS_LABEL,
   WORLDBOOK_TARGET_LABEL,
   toolLabel,
@@ -957,6 +960,36 @@ function stage2Class(t: RunTrace): string {
                 @change="updateSwitch('stance', ($event.target as HTMLInputElement).checked)"
               />
             </label>
+            <label class="ew-switch-row">
+              <span class="ew-switch-text">
+                <b>自主恋爱线</b>
+                <span>满足自然私聊或明确暧昧信号时自动激活情感线，含冷战、缓冲与底线摊牌。</span>
+              </span>
+              <input
+                type="checkbox"
+                class="ew-switch"
+                :checked="chat.switches.romance_auto ?? true"
+                @change="updateSwitch('romance_auto', ($event.target as HTMLInputElement).checked)"
+              />
+            </label>
+            <div v-if="chat.switches.romance_auto ?? true" class="ew-field">
+              <label for="ew-romance-gender">自主恋爱对象性别护栏</label>
+              <select
+                id="ew-romance-gender"
+                class="ew-select"
+                :value="chat.switches.romance_target_gender ?? 'opposite'"
+                @change="
+                  updateSwitch(
+                    'romance_target_gender',
+                    ($event.target as HTMLSelectElement).value as RomanceTargetGender,
+                  )
+                "
+              >
+                <option v-for="g in ROMANCE_TARGET_GENDER_OPTIONS" :key="g" :value="g">
+                  {{ ROMANCE_TARGET_GENDER_LABEL[g] }}
+                </option>
+              </select>
+            </div>
             <label class="ew-switch-row">
               <span class="ew-switch-text">
                 <b>势力博弈回合</b>

@@ -1,13 +1,24 @@
-import { RomanceTemperamentSchema } from '@/storage/schema';
+import {
+  AttachmentStyleSchema,
+  EntityGenderSchema,
+  RomanceModeSchema,
+  RomanceTargetGenderSchema,
+  RomanceTemperamentSchema,
+} from '@/storage/schema';
 import type {
+  AttachmentStyle,
   AutonomyMode,
+  EntityGender,
   EntityState,
   EntityStatus,
   MemoryKind,
   MemorySourceType,
   PhysiologyMeta,
   RelationEdge,
+  RelationEmotionState,
   Revision,
+  RomanceMode,
+  RomanceTargetGender,
   RumorStatus,
   RunTrace,
   SceneRecord,
@@ -48,7 +59,10 @@ export function relationLabel(
   immersive: boolean,
 ): string {
   if (!rel) return '';
-  const title = rel.formal_title ? `${rel.formal_title} · ` : '';
+  if (rel.emotion_state === 'ruptured') {
+    return `已破局${rel.former_title ? `（原为${rel.former_title}）` : ''}`;
+  }
+  const title = rel.formal_title && rel.formal_title !== '无' ? `${rel.formal_title} · ` : '';
   if (romanceEnabled && rel.affection_stage) {
     return `${title}${rel.affection_stage}${immersive ? '' : ` (${rel.affection_value ?? 0})`}`;
   }
@@ -57,6 +71,45 @@ export function relationLabel(
   }
   return '';
 }
+
+export const GENDER_LABEL: Record<EntityGender, string> = {
+  female: '女',
+  male: '男',
+  other: '其他',
+};
+export const GENDER_OPTIONS = EntityGenderSchema.options;
+
+export const ROMANCE_MODE_LABEL: Record<RomanceMode, string> = {
+  auto: '自主判断',
+  on: '恋爱中',
+  blocked: '屏蔽恋爱',
+};
+export const ROMANCE_MODE_OPTIONS = RomanceModeSchema.options;
+
+export const ROMANCE_TARGET_GENDER_LABEL: Record<RomanceTargetGender, string> = {
+  opposite: '仅异性（按主角人设自动识别）',
+  female: '仅女性',
+  male: '仅男性',
+  any: '不限性别',
+};
+export const ROMANCE_TARGET_GENDER_OPTIONS = RomanceTargetGenderSchema.options;
+
+export const ATTACHMENT_STYLE_LABEL: Record<AttachmentStyle, string> = {
+  secure: '安全型',
+  anxious: '焦虑型',
+  avoidant: '回避型',
+  disorganized: '混乱型',
+};
+export const ATTACHMENT_STYLE_OPTIONS = AttachmentStyleSchema.options;
+
+export const RELATION_EMOTION_LABEL: Record<RelationEmotionState, string> = {
+  normal: '平稳',
+  cold_war: '冷战中',
+  jealous: '吃醋中',
+  solitude: '独处缓冲',
+  crisis: '裂痕预警',
+  ruptured: '已破局',
+};
 
 export const MEMORY_KIND_LABEL: Record<MemoryKind, string> = {
   chronicle: '剧情纪要',

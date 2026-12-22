@@ -1,6 +1,7 @@
 import type { ChatMeta, MemoryRecord, WorldSnapshot } from '@/storage/schema';
 import { collectStage1PluginPrompts, collectStage2PluginPrompts } from '@/rules/plugins';
 import type {
+  AutonomousRelationSignal,
   BeliefInflectionCandidate,
   CoLocationCollision,
   MetricCrisisAlert,
@@ -99,8 +100,8 @@ export function buildStage1Messages(input: {
       '  "story_time": "字符串（若正文未推进时间则沿用上一轮）",',
       '  "time_span_hours": 0,',
       '  "player_location": "大地区 / 具体细处（用 / 分隔，勿用 ·）",',
-      '  "presence_map": [{"name":"","mode":"on_scene|mentioned|remote"}],',
-      '  "new_entities": [{"name":"","kind":"npc|faction|region","parent_name":"子地区/子组织所属上级名(选填)","region_name":"常驻地区名(选填)","identity_anchor":"","speech_habit":"","current_goal":"","inner_burden":"","resources":"","location_detail":"","name_provisional":false}],',
+      '  "presence_map": [{"name":"","mode":"on_scene|mentioned|remote","interaction_kind":"private|business|romantic_signal|conflict(仅on_scene/remote填：纯公事/点单/汇报填business，普通私聊填private，明确追求/私约/暧昧试探/危机相救填romantic_signal，正面冲突填conflict)"}],',
+      '  "new_entities": [{"name":"","kind":"npc|faction|region","gender":"female|male|other(仅npc填)","attachment_style":"secure|anxious|avoidant|disorganized(仅重要npc选填)","core_boundary":"1句绝对底线(选填)","parent_name":"子地区/子组织所属上级名(选填)","region_name":"常驻地区名(选填)","identity_anchor":"","speech_habit":"","current_goal":"","inner_burden":"","resources":"","location_detail":"","name_provisional":false}],',
       '  "entity_renames": [{"from_name":"旧暂代名","to_name":"正式真名"}],',
       '  "on_scene_updates": [{"name":"","doing":"","mood_state":"","next_intent":"","location_detail":"","attire_items":"","afterglow_note":"","current_goal":"仅长期目标新变时填，否则省略","inner_burden":"仅新心结暴露时填，否则省略","anomaly_trace":"仅明显异常时填，否则省略","resources":"仅重大筹码变化时填，否则省略"}],',
       '  "chronicle_entry": {"location":"","summary":"一句话纪要概要（供时间线目录）","detail":"完整客观事件经过","key_dialogue":"最值得记住的一两句原话台词（选填）","focal_names":[],"entity_names":[],"concepts":[],"open_hooks":[],"salience":"normal"},',
@@ -150,6 +151,7 @@ export function buildStage2Turn0Messages(input: {
   collisions?: CoLocationCollision[];
   beliefInflections?: BeliefInflectionCandidate[];
   metricCrises?: MetricCrisisAlert[];
+  autonomousRelationSignals?: AutonomousRelationSignal[];
 }): LlmMessage[] {
   const focusSet = new Set(input.focusNpcIds);
   const peripheralSet = new Set(input.peripheralNpcIds ?? []);
@@ -365,6 +367,23 @@ export function buildStage2Turn0Messages(input: {
         '\n（上述人物已积累足够心理转折，本轮可授权其发生不可逆的目标/暗线转向，正式改写 current_goal 或 secret_scheme 并记入反思结晶）'
       : '';
 
+  const relationSignalBlock =
+    (input.autonomousRelationSignals?.length ?? 0) > 0
+      ? `【关系自主动态雷达（忽视度 / 情绪缓冲 / 摊牌临界）】\n` +
+        input.autonomousRelationSignals!
+          .map(
+            (s) =>
+              `- ${s.name}(${s.stage}${s.attachment_style ? `,${s.attachment_style}` : ''})｜失联${s.neglect_rounds}轮｜当前态:${s.emotion_state}` +
+              (s.core_boundary ? `｜底线:${s.core_boundary}` : '') +
+              (s.unresolved_neg_modifiers.length
+                ? `｜未解负心结:${s.unresolved_neg_modifiers.join('、')}`
+                : '') +
+              ` → ${s.directive}`,
+          )
+          .join('\n') +
+        '\n（以上角色拥有独立人格与底线，不会无条件等待或一味讨好；可按需结合 entity_updates.proactive_reach 与 autonomous_relation_ops 自主推进）'
+      : '';
+
   // 常驻世界观基线置顶，最大化跨轮与多跳前缀缓存命中
   const playerProfile =
     input.playerName?.trim() || input.playerPersona?.trim()
@@ -386,6 +405,7 @@ export function buildStage2Turn0Messages(input: {
     checkoutBlock,
     collisionBlock,
     inflectionBlock,
+    relationSignalBlock,
     `【Tier 1 · 焦点幕后 NPC（细推演，${focusNpcs.length} 人）】\n${focusNpcText || '无'}`,
     peripheralNpcText ? `【Tier 2 · 外围幕后 NPC（按时钟低频推进，${peripheralNpcs.length} 人）】\n${peripheralNpcText}` : '',
     factionText ? `【Tier 2 · 已知活跃组织/势力（${activeFactions.length} 个）】\n${factionText}` : '',
@@ -737,6 +757,28 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
                 resolve_modifier_label: { type: 'string' },
               },
               required: ['from_name', 'to_name'],
+            },
+          },
+          autonomous_relation_ops: {
+            type: 'array',
+            description:
+              '幕后活跃角色对主角的自主情绪态与底线反应（冷战/独处缓冲/裂痕摊牌预警/长期失联≥10轮主动留信离开/情绪平复）',
+            items: {
+              type: 'object',
+              properties: {
+                entity_name: { type: 'string' },
+                action: {
+                  type: 'string',
+                  enum: ['cold_war', 'solitude', 'crisis_warning', 'rupture_leave', 'ease_mood', 'rekindle'],
+                },
+                reason: { type: 'string' },
+                attachment_style: {
+                  type: 'string',
+                  enum: ['secure', 'anxious', 'avoidant', 'disorganized'],
+                },
+                core_boundary: { type: 'string' },
+              },
+              required: ['entity_name', 'action', 'reason'],
             },
           },
           knowledge_propagations: {
