@@ -1,4 +1,4 @@
-import type { EntityRecord, MemoryRecord, Revision } from '@/storage/schema';
+import type { CommSpeed, EntityRecord, MemoryRecord, Revision, RumorRecord } from '@/storage/schema';
 
 export interface WorldbookEntrySpec {
   id: string;
@@ -32,10 +32,81 @@ export interface WorldbookOptions {
   physiologyEnabled?: boolean;
   reunionFloorGap?: number;
   reunionDayGap?: number;
+  /** 传讯速度（古代/近代/现代）：控制远方公开传闻的传播时滞 */
+  commSpeed?: CommSpeed;
   /** 宏观时间线目录（<=250 条全量注入，>250 条由混合召回精选 250 条按序注入） */
   chronicleIndex?: readonly MemoryRecord[];
   /** 混合召回后回流给主 AI 的相关历史记忆完整详情（自动过滤隐藏反思与未揭晓内容） */
   recalledMemories?: readonly MemoryRecord[];
+}
+
+const COMM_DELAY_DAYS: Record<CommSpeed, { adjacent: number; far: number }> = {
+  ancient: { adjacent: 4, far: 7 },
+  early_modern: { adjacent: 1, far: 2 },
+  modern: { adjacent: 0, far: 0 },
+};
+
+/** 判定一条公开传闻相对于玩家所在地的地缘关系与传播时滞 */
+function evaluateRumorPropagation(
+  rumor: RumorRecord,
+  playerRegionChain: readonly EntityRecord[],
+  entityById: ReadonlyMap<string, EntityRecord>,
+  storyDay: number | null,
+  commSpeed: CommSpeed | undefined,
+): { reachable: boolean; delayDays: number; relation: 'local' | 'adjacent' | 'far' } {
+  const playerIds = new Set(playerRegionChain.map((r) => r.entity_id));
+  const originId = rumor.origin_region_id ?? rumor.channels.find((c) => entityById.has(c)) ?? null;
+  const originRegion = originId ? entityById.get(originId) : undefined;
+
+  // 1. 地缘关系：本地 / 邻近 / 远方
+  let relation: 'local' | 'adjacent' | 'far' = 'local';
+  if (playerRegionChain.length > 0) {
+    const isLocal =
+      rumor.channels.length === 0 ||
+      (originId !== null && playerIds.has(originId)) ||
+      rumor.channels.some((c) => playerIds.has(c)) ||
+      playerRegionChain.some((reg) =>
+        rumor.channels.some(
+          (c) => c === reg.name || reg.state.location_detail.includes(c) || c.includes(reg.name),
+        ),
+      );
+    if (isLocal) {
+      relation = 'local';
+    } else if (originRegion) {
+      const isAdj = playerRegionChain.some(
+        (reg) =>
+          reg.adjacent_region_ids?.includes(originRegion.entity_id) ||
+          originRegion.adjacent_region_ids?.includes(reg.entity_id) ||
+          Boolean(reg.external_relations?.includes(originRegion.name)) ||
+          Boolean(originRegion.external_relations?.includes(reg.name)),
+      );
+      relation = isAdj ? 'adjacent' : 'far';
+    } else {
+      relation = 'adjacent';
+    }
+  }
+
+  // 2. 本地范围传不出本地；未选传讯速度或无日期时不阻塞（但仍尊重 local 作用域）
+  if (rumor.spread_scope === 'local' && relation !== 'local') {
+    return { reachable: false, delayDays: 0, relation };
+  }
+  if (!commSpeed || commSpeed === 'modern' || relation === 'local') {
+    return { reachable: true, delayDays: 0, relation };
+  }
+  if (rumor.spread_scope === 'regional' && relation === 'far') {
+    return { reachable: false, delayDays: 0, relation };
+  }
+  const table = COMM_DELAY_DAYS[commSpeed];
+  const delayDays = relation === 'adjacent' ? table.adjacent : table.far;
+  if (
+    storyDay !== null &&
+    rumor.created_day !== null &&
+    rumor.created_day !== undefined &&
+    rumor.created_day + delayDays > storyDay
+  ) {
+    return { reachable: false, delayDays, relation };
+  }
+  return { reachable: true, delayDays, relation };
 }
 
 /** 纯函数：从不可变 Revision 快照投影出零剧透的世界书条目 */
@@ -70,24 +141,27 @@ export function projectWorldbookEntries(
   }
   const playerRegionIdSet = new Set(playerRegionChain.map((r) => r.entity_id));
 
-  // 1. 蓝灯总览（对齐烟火公开摘要 + 彼方概要：当前地展开、公开地区/组织全名录不截断、未照面/休眠/已故极简点名）
-  const reachableRumors = snap.rumors.filter(
-    (r) =>
-      r.visibility === 'public' &&
-      r.status === 'ripe' &&
-      (r.channels.length === 0 ||
-        r.channels.some((c) => playerRegionIdSet.has(c)) ||
-        playerRegionChain.some((reg) =>
-          r.channels.some(
-            (c) =>
-              c === reg.name ||
-              reg.state.location_detail.includes(c) ||
-              c.includes(reg.name),
-          ),
-        )),
-  );
+  // 1. 蓝灯总览（对齐烟火公开摘要 + 彼方概要：现实阻力引导、当前地展开、本地异象、时滞传闻、全公开名录、未照面/已故点名）
+  const evaluatedRumors = snap.rumors
+    .filter((r) => r.visibility === 'public' && r.status === 'ripe')
+    .map((r) => ({
+      rumor: r,
+      prop: evaluateRumorPropagation(r, playerRegionChain, entityById, rev.story_day, opts?.commSpeed),
+    }))
+    .filter((x) => x.prop.reachable);
   const publicMetrics = snap.metrics.filter((m) => m.visibility === 'public');
   const overviewLines: string[] = [];
+  if (
+    rev.story_time ||
+    playerRegionChain.length > 0 ||
+    publicMetrics.length > 0 ||
+    evaluatedRumors.length > 0 ||
+    activeNpcs.length > 0
+  ) {
+    overviewLines.push(
+      '以下为当前世界动态与人物近况。所在地局势、本地异象与公开事态构成真实环境制约，叙事须尊重这些现实阻力并自然渗入环境或旁人口风；角色只能通过合理渠道得知，不可凭空全知。',
+    );
+  }
   if (rev.story_time) overviewLines.push(`时刻：${rev.story_time}`);
   if (playerRegionChain.length > 0) {
     overviewLines.push(`所在：${playerRegionChain.map((r) => r.name).join(' / ')}`);
@@ -104,13 +178,55 @@ export function projectWorldbookEntries(
       if (localParts.length > 0) overviewLines.push(localParts.join('｜'));
     }
   }
+
+  // 本地异象（零剧透暗流：仅输出主角所在地区保密暗线/传闻的外在反常表象，绝不泄底牌）
+  const localAnomalies: string[] = [];
+  for (const t of snap.threads) {
+    if (
+      t.visibility === 'secret' &&
+      (t.status === 'active' || t.status === 'incubating' || t.status === 'converging') &&
+      t.external_sign?.trim() &&
+      (!t.location_region_id || playerRegionIdSet.has(t.location_region_id))
+    ) {
+      localAnomalies.push(t.external_sign.trim());
+    }
+  }
+  for (const r of snap.rumors) {
+    if (
+      r.visibility === 'secret' &&
+      r.status !== 'dead' &&
+      r.external_sign?.trim() &&
+      (!r.origin_region_id || playerRegionIdSet.has(r.origin_region_id))
+    ) {
+      localAnomalies.push(r.external_sign.trim());
+    }
+  }
+  if (localAnomalies.length > 0) {
+    overviewLines.push(
+      '【本地异象（仅表象，内情未明）】\n' +
+        [...new Set(localAnomalies)]
+          .slice(0, 3)
+          .map((s) => `- ${s}`)
+          .join('\n'),
+    );
+  }
+
   if (publicMetrics.length > 0) {
     overviewLines.push(
       '局势刻度：' + publicMetrics.map((m) => `${m.name}(${m.value}/${m.trend})`).join('；'),
     );
   }
-  if (reachableRumors.length > 0) {
-    overviewLines.push('传闻：' + reachableRumors.map((r) => r.mutated_text).join('；'));
+  if (evaluatedRumors.length > 0) {
+    overviewLines.push(
+      '传闻：' +
+        evaluatedRumors
+          .map(({ rumor, prop }) =>
+            prop.delayDays > 0
+              ? `${rumor.mutated_text}（外地传来 · 约${prop.delayDays}天前的消息）`
+              : rumor.mutated_text,
+          )
+          .join('；'),
+    );
   }
 
   // 全部公开地区名录（除已在上方展开的当前所在地；不截断）

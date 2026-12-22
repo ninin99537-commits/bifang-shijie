@@ -521,6 +521,8 @@ export function planWorldbookDiff(
   };
 }
 
+const writtenWorldbooks = new Set<string>();
+
 async function clearTaggedEntriesInBook(
   th: TavernHelperGlobal,
   bookName: string,
@@ -532,6 +534,7 @@ async function clearTaggedEntriesInBook(
     if (plan.changed) {
       await th.replaceWorldbook!(bookName, plan.nextEntries, { render: 'debounced' });
     }
+    writtenWorldbooks.delete(bookName);
   });
 }
 
@@ -567,29 +570,58 @@ export async function syncWorldbookEntries(
   return withWorldbookLock(bookName, async () => {
     const existing = await th.getWorldbook!(bookName!);
     const plan = planWorldbookDiff(existing, entries);
+    if (entries.length > 0) writtenWorldbooks.add(bookName!);
+    else writtenWorldbooks.delete(bookName!);
     if (!plan.changed) return true;
     await th.replaceWorldbook!(bookName!, plan.nextEntries, { render: 'debounced' });
     return true;
   });
 }
 
+async function clearTaggedEntriesInOtherBooks(
+  keepBookName: string | null,
+  includeUntracked = false,
+): Promise<void> {
+  const th = getTh();
+  if (!th?.getWorldbook || !th?.replaceWorldbook) return;
+  const primary =
+    th.getCharWorldbookNames?.('current')?.primary ?? th.getCurrentCharPrimaryLorebook?.() ?? null;
+  const currentChatBook = th.getChatWorldbookName?.('current') ?? null;
+
+  // 只清当前上下文相关的世界书（当前卡主世界书、上一张卡主世界书、当前聊天世界书），绝不误清其它历史聊天的独立聊天世界书
+  const candidates = new Set<string>();
+  if (lastCharPrimaryBook) candidates.add(lastCharPrimaryBook);
+  if (primary && (includeUntracked || writtenWorldbooks.has(primary))) candidates.add(primary);
+  if (currentChatBook && (includeUntracked || writtenWorldbooks.has(currentChatBook))) {
+    candidates.add(currentChatBook);
+  }
+  for (const name of candidates) {
+    if (name === keepBookName) continue;
+    await clearTaggedEntriesInBook(th, name).catch(() => {});
+    if (name === lastCharPrimaryBook) lastCharPrimaryBook = null;
+  }
+}
+
 /**
- * 统一注入入口（互斥防双重注入 + 零无谓磁盘刷写）：
- * - memory 模式：全部条目直接走 setExtensionPrompt 内存注入（0 世界书 I/O）；
+ * 统一注入入口（互斥防双重注入 + 零无谓磁盘刷写 + 切模式自动清残留）：
+ * - memory 模式：全部条目直接走 setExtensionPrompt 内存注入；仅当此前写过世界书或显式要求清扫时才清世界书残留，日常零世界书 IO；
  * - chat / char_primary 模式：每轮瞬变的「相关历史记忆回溯」(role==='memory') 直接走内存注入主 AI，
- *   其余稳定的世界/人物/组织/地区/纪要目录按精确 Diff 增量同步世界书（无变化直接 0 写入跳过）；
- * - off 模式：清空内存注入。
+ *   其余稳定的世界/人物/组织/地区/纪要目录按精确 Diff 增量同步目标世界书，并清理另一侧残留；
+ * - off 模式：清空内存注入并清理此前写入的世界书残留。
  */
 export async function applyWorldInjection(
   entries: WorldbookEntrySpec[],
   target: WorldbookTarget,
   recentText = '',
+  options?: { sweepStaleBooks?: boolean },
 ): Promise<boolean> {
   if (target === 'memory') {
+    await clearTaggedEntriesInOtherBooks(null, Boolean(options?.sweepStaleBooks));
     return syncMemoryPrompt(renderMemoryPrompt(entries, recentText));
   }
   if (target === 'off') {
     syncMemoryPrompt('');
+    await clearTaggedEntriesInOtherBooks(null, Boolean(options?.sweepStaleBooks));
     return false;
   }
   const transientMemories = entries.filter((e) => e.role === 'memory');
@@ -597,7 +629,14 @@ export async function applyWorldInjection(
   syncMemoryPrompt(
     transientMemories.length > 0 ? renderMemoryPrompt(transientMemories, recentText) : '',
   );
-  return syncWorldbookEntries(persistentEntries, target);
+  const ok = await syncWorldbookEntries(persistentEntries, target);
+  const th = getTh();
+  const activeBook =
+    target === 'char_primary'
+      ? (th?.getCharWorldbookNames?.('current')?.primary ?? th?.getCurrentCharPrimaryLorebook?.() ?? null)
+      : (th?.getChatWorldbookName?.('current') ?? null);
+  await clearTaggedEntriesInOtherBooks(activeBook, Boolean(options?.sweepStaleBooks));
+  return ok;
 }
 
 export function subscribeHostEvents(handlers: HostEvents): () => void {

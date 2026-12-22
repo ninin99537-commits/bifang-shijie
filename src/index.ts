@@ -51,6 +51,7 @@ function bootstrap(): void {
         await applyWorldInjection(
           projectWorldbookEntries(rev, {
             physiologyEnabled: chat?.switches.physiology ?? false,
+            commSpeed: chat?.comm_speed,
             chronicleIndex,
             recalledMemories,
           }),

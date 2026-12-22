@@ -645,6 +645,7 @@ export function mergeBootstrapOutputs(
         ...(th.catalyst ? { catalyst: th.catalyst } : {}),
         due_day: null,
         ...(th.due_label ? { due_label: th.due_label } : {}),
+        ...(th.external_sign ? { external_sign: th.external_sign } : {}),
         ...(steps !== undefined ? { clock_steps: steps, clock_progress: progress } : {}),
         last_progress_time: storyTime,
         stagnant_rounds: 0,

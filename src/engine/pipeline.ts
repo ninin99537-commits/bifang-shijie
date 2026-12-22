@@ -28,6 +28,7 @@ import {
   applyWorldDelta,
   clampStoryTime,
   classifySimulationLod,
+  inferCommSpeed,
   parseStoryDay,
   rollResistance,
 } from '@/rules/world-rules';
@@ -90,14 +91,96 @@ function truncatePreview(text: string): string {
 }
 
 /** 剥离成对 XML 风格标签块（如 <think>...</think>、<aftertalk>...</aftertalk>） */
+/**
+ * 一次扫描 + 栈式配对标签过滤（移植老彼方/老烟火共用避坑逻辑）：
+ * - 闭标签只配栈里最近的同名开标签，块内未闭合开标签随块作废，绝不会让思维链里一条 stray 开标签吞光正文；
+ * - 配不上对的孤立开/闭标签与自闭合标签仅删除标签自身，绝不删到别处；
+ * - 剥离 HTML 注释与 Subtext 思维链注释块，并按长名优先防短前缀误匹配。
+ */
 export function stripReplyTags(text: string, tags: readonly string[]): string {
-  let out = String(text ?? '');
-  for (const raw of tags) {
-    const tag = raw.trim();
-    if (!tag || !/^[a-zA-Z0-9_-]+$/.test(tag)) continue;
-    const re = new RegExp(`<${tag}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${tag}>`, 'gi');
-    out = out.replace(re, '');
+  const input = String(text ?? '').replace(/<!--[\s\S]*?-->/g, '');
+  const normNames = [
+    ...new Set(
+      tags
+        .map((raw) => raw.trim().replace(/^<|>$/g, '').replace(/~+$/g, '').trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ].sort((a, b) => b.length - a.length);
+  if (normNames.length === 0) return input.trim();
+
+  const escaped = normNames.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const tokenRe = new RegExp(
+    `<(\\/)?(${escaped})(?![a-zA-Z0-9_-])([^>]*)>`,
+    'gi',
+  );
+
+  interface OpenTok {
+    name: string;
+    start: number;
+    end: number;
   }
+  const stack: OpenTok[] = [];
+  const removals: Array<[number, number]> = [];
+  let m: RegExpExecArray | null;
+
+  while ((m = tokenRe.exec(input)) !== null) {
+    const isClose = Boolean(m[1]);
+    const name = m[2].toLowerCase();
+    const tail = m[3] ?? '';
+    const start = m.index;
+    const end = start + m[0].length;
+    const selfClosing = !isClose && /\/\s*$/.test(tail);
+
+    if (selfClosing) {
+      removals.push([start, end]);
+      continue;
+    }
+    if (!isClose) {
+      stack.push({ name, start, end });
+      continue;
+    }
+    // 闭标签：从栈顶向栈底找最近的同名开标签
+    let hitIdx = -1;
+    for (let i = stack.length - 1; i >= 0; i--) {
+      if (stack[i].name === name) {
+        hitIdx = i;
+        break;
+      }
+    }
+    if (hitIdx >= 0) {
+      const openTok = stack[hitIdx];
+      // 块内未闭合的 stray 开标签随块一起作废，绝不跨块去吞后面的正文
+      stack.length = hitIdx;
+      removals.push([openTok.start, end]);
+    } else {
+      // 孤立闭标签：只删标签本身
+      removals.push([start, end]);
+    }
+  }
+  // 剩余未闭合的孤立开标签：只删标签本身
+  for (const stray of stack) {
+    removals.push([stray.start, stray.end]);
+  }
+  if (removals.length === 0) return input.trim();
+
+  // 合并重叠/嵌套区间后一次切出
+  removals.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const merged: Array<[number, number]> = [];
+  for (const [s, e] of removals) {
+    const prev = merged[merged.length - 1];
+    if (prev && s <= prev[1]) {
+      if (e > prev[1]) prev[1] = e;
+    } else {
+      merged.push([s, e]);
+    }
+  }
+  let out = '';
+  let cursor = 0;
+  for (const [s, e] of merged) {
+    if (s > cursor) out += input.slice(cursor, s);
+    cursor = e;
+  }
+  if (cursor < input.length) out += input.slice(cursor);
   return out.trim();
 }
 
@@ -223,6 +306,9 @@ export class WorldEngine {
     };
 
     chat.world_baseline = result.worldBaseline;
+    if (!chat.comm_speed) {
+      chat.comm_speed = inferCommSpeed(result.storyTime, result.worldBaseline);
+    }
     chat.bootstrapped_at = Date.now();
     chat.head_rev_id = revId;
     chat.updated_at = Date.now();

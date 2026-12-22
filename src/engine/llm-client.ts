@@ -217,6 +217,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
       }
       const data = (await res.json()) as {
         choices?: Array<{
+          finish_reason?: string | null;
           message?: {
             content?: string | null;
             reasoning_content?: string | null;
@@ -225,13 +226,20 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         }>;
         usage?: unknown;
       };
-      const msg = data.choices?.[0]?.message;
+      const choice = data.choices?.[0];
+      const msg = choice?.message;
+      const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+      if (choice?.finish_reason === 'length' && toolCalls.length === 0) {
+        throw new Error(
+          `模型输出达到 max_tokens(${body.max_tokens}) 上限被截断，请在「轨迹与设置」调大最大输出 Token 后重试`,
+        );
+      }
       return {
         content: typeof msg?.content === 'string' ? msg.content : '',
         ...(typeof msg?.reasoning_content === 'string' && msg.reasoning_content
           ? { reasoning_content: msg.reasoning_content }
           : {}),
-        tool_calls: Array.isArray(msg?.tool_calls) ? msg.tool_calls : [],
+        tool_calls: toolCalls,
         usage: extractTokenUsage(data.usage),
         raw: data,
       };

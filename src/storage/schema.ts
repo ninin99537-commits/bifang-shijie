@@ -27,6 +27,7 @@ export const RumorStatusSchema = z.enum(['latent', 'ripe', 'adopted', 'dead']);
 export const RiskLevelSchema = z.enum(['low', 'mid', 'high']);
 export const RomanceTemperamentSchema = z.enum(['内敛', '常规', '外放', '慢热', '病娇']);
 export const AutonomyModeSchema = z.enum(['calm', 'living', 'wild']);
+export const CommSpeedSchema = z.enum(['ancient', 'early_modern', 'modern']);
 
 // ── 1. chats ─────────────────────────────────────────────────
 export const ChatSwitchesSchema = z.object({
@@ -52,6 +53,8 @@ export const ChatMetaSchema = z.object({
   cleared_after_floor: z.number().int().nullable().default(null),
   /** 冷启动提炼的固定常驻世界观基线（后续每轮稳定复用以命中前缀缓存） */
   world_baseline: z.string().default(''),
+  /** 传讯速度（古代/近代/现代）：决定远方公开传闻的传播时滞，冷启动自动按年份/年号推断 */
+  comm_speed: CommSpeedSchema.optional(),
   bootstrapped_at: z.number().nullable().default(null),
   switches: ChatSwitchesSchema.default(() => ChatSwitchesSchema.parse({})),
   sync_cursor: z
@@ -187,6 +190,10 @@ export const ThreadRecordSchema = z.object({
   clock_progress: z.number().int().min(0).max(12).optional(),
   result: z.string().optional(),
   resolved_mode: z.enum(['on_scene', 'offscreen', 'auto_missed', 'manual']).optional(),
+  /** 本地保密暗线/事态的外在反常表象（不泄底牌，供蓝灯【本地异象】零剧透注入） */
+  external_sign: z.string().optional(),
+  /** 了结/失效的剧情日（供长聊 30 天只读窗口裁剪） */
+  ended_day: z.number().nullable().optional(),
   last_progress_time: z.string().default(''),
   stagnant_rounds: z.number().int().min(0).default(0),
 });
@@ -248,6 +255,12 @@ export const RumorRecordSchema = z.object({
   earliest_reveal_day: z.number(),
   ttl_days: z.number().positive().default(7),
   visibility: VisibilitySchema.default('public'),
+  /** 发源地区 ID 与产生日（供邻近/远方传播时滞计算） */
+  origin_region_id: z.string().nullable().optional(),
+  created_day: z.number().nullable().optional(),
+  spread_scope: z.enum(['local', 'regional', 'global']).optional(),
+  /** 保密暗流在本地留下的外在征兆（不泄底牌） */
+  external_sign: z.string().optional(),
 });
 
 export const DisclosureEdgeSchema = z.object({
@@ -278,6 +291,8 @@ export const WorldSnapshotSchema = z.object({
   place_traces: z.array(PlaceTraceSchema).default([]),
   last_round_highlights: z.array(z.string()).default([]),
   last_faction_turn_day: z.number().nullable().default(null),
+  /** 上次重大世界变动/推进的剧情日（供 Stage 2 【节奏事实】使用） */
+  last_major_change_day: z.number().nullable().optional(),
 });
 
 export const RevisionSchema = z.object({
@@ -979,6 +994,7 @@ const ThreadOpInputSchema = z.preprocess(
     risk_level: llmOptEnum(['low', 'mid', 'high'] as const, RISK_ALIASES),
     clock_steps: llmOptInt(2, 12),
     clock_delta: llmOptInt(-4, 4),
+    external_sign: llmOptStr(),
     result: llmOptStr(),
   }),
 );
@@ -1050,6 +1066,15 @@ export const WorldDeltaSchema = z.object({
       earliest_reveal_day: llmOptNum(),
       ttl_days: llmOptNum(1),
       visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
+      origin_region_id: z
+        .preprocess((v) => (typeof v === 'string' && v.trim() ? v.trim() : null), z.string().nullable())
+        .optional(),
+      spread_scope: llmOptEnum(['local', 'regional', 'global'] as const, {
+        本地: 'local',
+        区域: 'regional',
+        全域: 'global',
+      }),
+      external_sign: llmOptStr(),
     }),
   ),
   disclosure_ops: llmSafeArray(
@@ -1177,6 +1202,7 @@ export const BootstrapBatchOutputSchema = z.object({
       due_label: llmOptStr(),
       clock_steps: llmOptInt(2, 12),
       clock_progress: llmOptInt(0, 12),
+      external_sign: llmOptStr(),
     }),
   ),
   initial_metrics: llmSafeArray(
@@ -1212,6 +1238,7 @@ export type RumorStatus = z.infer<typeof RumorStatusSchema>;
 export type RiskLevel = z.infer<typeof RiskLevelSchema>;
 export type RomanceTemperament = z.infer<typeof RomanceTemperamentSchema>;
 export type AutonomyMode = z.infer<typeof AutonomyModeSchema>;
+export type CommSpeed = z.infer<typeof CommSpeedSchema>;
 export type ChatSwitches = z.infer<typeof ChatSwitchesSchema>;
 export type ChatMeta = z.infer<typeof ChatMetaSchema>;
 export type EntityState = z.infer<typeof EntityStateSchema>;

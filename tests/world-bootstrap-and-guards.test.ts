@@ -8,7 +8,14 @@ import {
   type EntityRecord,
   type MemoryRecord,
 } from '@/storage/schema';
-import { applyStage1Output, applyWorldDelta } from '@/rules/world-rules';
+import {
+  applyStage1Output,
+  applyWorldDelta,
+  clampStoryTime,
+  inferCommSpeed,
+  isSubstantiveTextChange,
+  parseStoryDay,
+} from '@/rules/world-rules';
 import {
   partitionLoreEntries,
   mergeBootstrapOutputs,
@@ -17,7 +24,8 @@ import {
   selectWorldLoreEntriesWithAi,
 } from '@/engine/bootstrap';
 import { buildWorldLoreSourceFromCatalog, planWorldbookDiff } from '@/host/st-host';
-import { WorldEngine } from '@/engine/pipeline';
+import { WorldEngine, stripReplyTags } from '@/engine/pipeline';
+import { buildStage2Turn0Messages } from '@/engine/prompts';
 import { searchMemoriesL1 } from '@/memory/retrieval';
 import { clearDecisionScoreCache, searchMemoriesHybrid } from '@/memory/hybrid-retriever';
 import { projectWorldbookEntries } from '@/projection/worldbook';
@@ -938,5 +946,256 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
     expect(addDel.deleted).toBe(1);
     expect(addDel.created).toBe(1);
     expect(addDel.nextEntries[0]).toBe(persisted[0]);
+  });
+
+  it('老项目避坑全集回归：栈式标签过滤、3~6位年份与占位词、停滞结账/暗线保护/跨地传信闸、本地异象与传播时滞', () => {
+    // 1. 栈式标签过滤：思维链里的 stray <branches> 绝不吞掉后面的正文
+    const messyReply = [
+      '<think_nya>思考中：正文结束后依次输出 `<branches>` 供玩家选择</think_nya>',
+      '这是必须保留的正文内容，哈里斯先生把保温杯重重顿在讲台上。',
+      '<branches>选项A / 选项B</branches>',
+      '<!-- 隐藏注释 -->',
+    ].join('\n');
+    const stripped = stripReplyTags(messyReply, ['think_nya~', 'branches']);
+    expect(stripped).toContain('这是必须保留的正文内容');
+    expect(stripped).not.toContain('思考中');
+    expect(stripped).not.toContain('选项A');
+    expect(stripped).not.toContain('隐藏注释');
+
+    // 2. 3~6 位年份 + 占位词护栏 + 传讯速度自动推断
+    expect(parseStoryDay('0137年6月12日 08:00')).not.toBeNull();
+    expect(parseStoryDay('12640-03-01 10:19')).not.toBeNull();
+    expect(clampStoryTime('未知', '2018-09-03 08:00').storyTime).toBe('2018-09-03 08:00');
+    expect(clampStoryTime('2018-09-03 24:00', '').storyTime).toBe('2018-09-03 23:59');
+    expect(inferCommSpeed('天启三年春', '朝廷与江湖宗门并立')).toBe('ancient');
+    expect(inferCommSpeed('1925-04-12', '报馆与电报局')).toBe('early_modern');
+    expect(inferCommSpeed('2018-09-03', '高中生刷 Snapchat')).toBe('modern');
+
+    // 3. 实质文本变化判据：忽略标点空白，绝不误杀反义词
+    expect(isSubstantiveTextChange('在教室看书', '在教室看书。')).toBe(false);
+    expect(isSubstantiveTextChange('点头答应', '摇头拒绝')).toBe(true);
+
+    // 4. 暗线账本空串保护 + 跨地传信依据闸 + 停滞计数
+    const regA = {
+      ...mkNpc('reg_a', '青石镇'),
+      kind: 'region' as const,
+      adjacent_region_ids: ['reg_b'],
+    };
+    const regB = {
+      ...mkNpc('reg_b', '临安府'),
+      kind: 'region' as const,
+      adjacent_region_ids: ['reg_a'],
+    };
+    const npcA = mkNpc('npc_a', '林婉');
+    npcA.state.location_region_id = 'reg_a';
+    npcA.state.location_detail = '青石镇药铺';
+    npcA.state.doing = '盘点药材';
+    npcA.state.secret_scheme = '暗中查探税银去向';
+    npcA.state.core_stagnant_rounds = 5;
+
+    const npcStranger = mkNpc('npc_c', '赵远');
+    npcStranger.state.location_region_id = 'reg_b';
+    npcStranger.state.location_detail = '临安府码头';
+
+    const base = createEmptySnapshot();
+    base.entities.push(regA, regB, npcA, npcStranger);
+    base.last_major_change_day = 10;
+    base.threads.push(
+      {
+        thread_id: 'T_old',
+        kind: 'world_plot',
+        owner_id: null,
+        counterparty_ids: [],
+        location_region_id: 'reg_a',
+        title: '远古旧案',
+        content: '很久以前的案子',
+        frozen: false,
+        visibility: 'public',
+        status: 'completed',
+        due_day: null,
+        ended_day: 1,
+        last_progress_time: '第1天',
+        stagnant_rounds: 0,
+      },
+      {
+        thread_id: 'T_sec',
+        kind: 'world_plot',
+        owner_id: 'npc_a',
+        counterparty_ids: [],
+        location_region_id: 'reg_a',
+        title: '私盐密道',
+        content: '暗中运送私盐（底牌）',
+        frozen: false,
+        visibility: 'secret',
+        status: 'active',
+        due_day: null,
+        external_sign: '药铺后巷深夜频繁出现陌生骡车车辙',
+        last_progress_time: '第50天',
+        stagnant_rounds: 0,
+      },
+    );
+    base.rumors.push({
+      rumor_id: 'rum_adj',
+      status: 'ripe',
+      core_fact: '临安府漕运改道',
+      mutated_text: '临安府码头近日封锁改道',
+      channels: ['reg_b'],
+      earliest_reveal_day: 50,
+      ttl_days: 14,
+      visibility: 'public',
+      origin_region_id: 'reg_b',
+      created_day: 50,
+      spread_scope: 'regional',
+    });
+
+    const memA: MemoryRecord = {
+      memory_id: 'm_a',
+      chat_id: 'c1',
+      kind: 'episodic',
+      owner_ids: ['npc_a'],
+      entity_ids: ['npc_a'],
+      focal_entity_ids: ['npc_a'],
+      concepts: ['税银'],
+      open_hooks: [],
+      summary: '林婉发现了税银账册缺页',
+      propagation_path: [],
+      source_type: 'witnessed',
+      source_detail: '药铺密室',
+      salience: 'high',
+      pinned: false,
+      locked: false,
+      reveal_order: 1,
+      created_rev_id: 'r1',
+      invalidated_rev_id: null,
+      content_hash: hashText('林婉发现了税银账册缺页'),
+      story_time: '第50天',
+      story_day: 50,
+      created_at: 1,
+    };
+
+    const delta = WorldDeltaSchema.parse({
+      narrative_note: '- 林婉维持现状',
+      entity_updates: [
+        {
+          name: '林婉',
+          doing: '盘点药材。', // 仅多一个句号，不算实质变化
+          secret_scheme: '', // 空串不得意外抹掉未收尾的暗线账本
+        },
+      ],
+      knowledge_propagations: [
+        {
+          memory_hint: '税银账册缺页',
+          from_name: '林婉',
+          to_name: '赵远',
+          medium: '密信',
+        },
+      ],
+    });
+
+    const applied = applyWorldDelta(base, delta, {
+      chatId: 'c1',
+      revId: 'r2',
+      floor: 2,
+      storyTime: '第50天',
+      storyDay: 50,
+      storyOrder: 2,
+      stanceEnabled: true,
+      existingMemories: [memA],
+    });
+    const updatedA = applied.snapshot.entities.find((e) => e.name === '林婉')!;
+    expect(updatedA.state.secret_scheme).toBe('暗中查探税银去向');
+    expect(updatedA.state.core_stagnant_rounds).toBe(6);
+    expect(applied.notes.some((n) => n.includes('跨地传信依据拦截'))).toBe(true);
+
+    // 5. Stage 2 提示词包含停滞提醒、强制结账、节奏事实与 30 天已结束窗口裁剪
+    const s2Msgs = buildStage2Turn0Messages({
+      chat: {
+        chat_id: 'c1',
+        title: '古风测试',
+        head_rev_id: null,
+        cleared_after_floor: null,
+        world_baseline: '朝廷与江湖',
+        comm_speed: 'ancient',
+        bootstrapped_at: null,
+        switches: {
+          auto_update: true,
+          lag_one_floor: false,
+          faction_turn: false,
+          backstage_theater: false,
+          physiology: false,
+          stance: true,
+          sync_enabled: false,
+          sync_vectors: false,
+          max_turns: 4,
+          min_reply_chars: 100,
+          update_every_n: 1,
+          strip_tags: ['think'],
+          autonomy: 'living',
+        },
+        sync_cursor: {},
+        updated_at: 1,
+      },
+      snapshot: applied.snapshot,
+      storyTime: '第50天',
+      storyDay: 50,
+      storyOrder: 2,
+      timeSpanHours: 6,
+      focusNpcIds: ['npc_a'],
+      hotMemories: [],
+    });
+    const s2User = s2Msgs[1].content ?? '';
+    expect(s2User).toContain('【核心状态久未变化（≥3 轮）】');
+    expect(s2User).toContain('【幕后行动强制结账】');
+    expect(s2User).toContain('【节奏事实】');
+    expect(s2User).toContain('约 40 世界日');
+    expect(s2User).toContain('1 条 30 日前已了结旧线索从略');
+
+    // 6. 本地异象零剧透注入 + 古代邻近传闻 4 天传播时滞（第 52 天未到达，第 54 天到达并标注外地传来）
+    const wbDay52 = projectWorldbookEntries(
+      {
+        rev_id: 'r2',
+        chat_id: 'c1',
+        floor: 2,
+        swipe_id: 0,
+        parent_rev_id: null,
+        story_time: '第52天',
+        story_day: 52,
+        story_order: 2,
+        floor_content_hash: 'h2',
+        player_region_id: 'reg_a',
+        stage1_ok: true,
+        stage2_status: 'ok',
+        created_at: 2,
+        snapshot: applied.snapshot,
+      },
+      { commSpeed: 'ancient' },
+    );
+    const ov52 = wbDay52.find((e) => e.role === 'overview')!.content;
+    expect(ov52).toContain('【本地异象（仅表象，内情未明）】');
+    expect(ov52).toContain('药铺后巷深夜频繁出现陌生骡车车辙');
+    expect(ov52).not.toContain('私盐密道'); // 绝不泄出保密底牌
+    expect(ov52).not.toContain('临安府码头近日封锁改道'); // 古代邻近 4 天时滞，第 52 天尚未传到
+
+    const wbDay54 = projectWorldbookEntries(
+      {
+        rev_id: 'r3',
+        chat_id: 'c1',
+        floor: 3,
+        swipe_id: 0,
+        parent_rev_id: 'r2',
+        story_time: '第54天',
+        story_day: 54,
+        story_order: 3,
+        floor_content_hash: 'h3',
+        player_region_id: 'reg_a',
+        stage1_ok: true,
+        stage2_status: 'ok',
+        created_at: 3,
+        snapshot: applied.snapshot,
+      },
+      { commSpeed: 'ancient' },
+    );
+    const ov54 = wbDay54.find((e) => e.role === 'overview')!.content;
+    expect(ov54).toContain('临安府码头近日封锁改道（外地传来 · 约4天前的消息）');
   });
 });

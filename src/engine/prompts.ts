@@ -66,7 +66,7 @@ export function buildStage1Messages(input: {
     '5. 若本轮正文有实质剧情推进，请填 chronicle_entry（正面剧情纪要）：忠实记录事件经过，并将最关键的台词原话/金句/誓言完整放进 key_dialogue（勿改写、勿截断）；纯过渡/无进展可省略；',
     '6. memory_events 中 source_type 为 witnessed/told 时必须写明 source_detail；若某条事实明确推翻/更新旧事，填 supersedes_hint 指出被取代的旧事关键词；',
     '7. 角色间的非对称关系（NPC↔NPC、NPC↔组织、或对主角的具名心结/恩情印记）写进 social_relation_ops；若本轮发生了某人把已知消息转述给另一人（无论如实或传歪），写进 knowledge_propagations；',
-    '8. 立场与恋爱只报方向/类型/强度/依据，严禁输出数字。',
+    '8. 立场与恋爱只报方向/类型/强度/依据，严禁输出数字；未实质变动的字段直接省略或原样照抄旧卡文本，严禁为“显得有变化”换词润色。',
     pluginPrompts,
   ]
     .filter(Boolean)
@@ -237,17 +237,78 @@ export function buildStage2Turn0Messages(input: {
     '4. 高/中风险暗线推进前必须先调用 roll_resistance 掷阻力签，并尊重骰子结果；',
     '5. 关系与知情联动：角色间态度变化、心结产生/化解写进 social_relation_ops；幕后消息沿关系边转述或传歪写进 knowledge_propagations；',
     '6. 幕后纪要定位：commit_world_delta.narrative_note 只写冷峻客观的【幕后变动台账】（3~5 条要点，格式：主体 → 动作/决策 → 客观结果或痕迹），严禁写成散文、心理描写或小说式正文；',
-    '7. place_traces.place_key 必须使用中文可读具体地点名（如「学校侧门」「二楼走廊」），严禁使用英文下划线 ID；',
-    '8. 严禁复活已故角色，严禁篡改冻结的 promise.content，严禁写主角现场行为。',
+    '7. place_traces.place_key 必须使用中文可读具体地点名（如「学校侧门」「二楼走廊」），严禁使用英文下划线 ID；保密暗线若在主角所在地区有旁人可见的反常表象，可填 external_sign（只写表象，绝不泄底牌）；',
+    '8. 严禁复活已故角色，严禁篡改冻结的 promise.content，严禁写主角现场行为；某项状态未实质变化时原样照抄或省略，严禁换词润色；幕后非公开跨地传信须基于已有关系边，无既有关系的异地人物不得凭空瞬移情报。',
     pluginPrompt,
   ]
     .filter(Boolean)
     .join('\n\n');
 
+  // 停滞提醒与幕后行动强制结账（移植老彼方 3 轮 / 5 轮停滞闸）
+  const stagnantNpcs = focusNpcs.filter((e) => e.state.core_stagnant_rounds >= 3);
+  const forceCheckoutNpcs =
+    input.chat.switches.autonomy === 'calm'
+      ? []
+      : focusNpcs.filter(
+          (e) =>
+            e.state.core_stagnant_rounds >= 5 ||
+            input.snapshot.threads.some(
+              (t) =>
+                t.owner_id === e.entity_id &&
+                (t.status === 'converging' ||
+                  (t.due_day !== null && input.storyDay !== null && t.due_day <= input.storyDay)),
+            ),
+        );
+  const stagnantBlock =
+    stagnantNpcs.length > 0
+      ? `【核心状态久未变化（≥3 轮）】${stagnantNpcs.map((e) => `${e.name}(已停留 ${e.state.core_stagnant_rounds} 轮)`).join('、')}。除睡眠/拘禁/病重等客观受限外，请结合其独立身份与目标推动实质生活进展，不要继续原地踏步。`
+      : '';
+  const checkoutBlock =
+    forceCheckoutNpcs.length > 0
+      ? `【幕后行动强制结账】${forceCheckoutNpcs.map((e) => e.name).join('、')} 的目标或暗线已久滞/到期：请在本轮果断给出阶段性结果（做成 / 搞砸受挫 / 被迫改道三选一），禁止继续无限期观望。`
+      : '';
+
+  // 节奏事实（移植老烟火 v2.9.3：客观报距上次重大变动天数，不是配额）
+  let paceBlock = '';
+  if (input.storyDay !== null) {
+    const lastMajor = input.snapshot.last_major_change_day;
+    const gapText =
+      lastMajor !== null && lastMajor !== undefined
+        ? Math.max(0, input.storyDay - lastMajor) === 0
+          ? '当日'
+          : `约 ${Math.max(0, input.storyDay - lastMajor)} 世界日`
+        : '尚无记录';
+    paceBlock = `【节奏事实】截至本轮，距上次重大世界变动：${gapText}。（仅为客观事实参考，并非配额，零新增始终合法）`;
+  }
+
+  // 只读已结束线索窗口裁剪（近 30 世界日内防重开，更早从略防长聊上下文膨胀）
+  const endedThreads = input.snapshot.threads.filter(
+    (t) => t.status === 'completed' || t.status === 'missed' || t.status === 'cancelled',
+  );
+  let skippedEnded = 0;
+  const recentEndedLines = endedThreads
+    .filter((t) => {
+      if (input.storyDay === null || t.ended_day === null || t.ended_day === undefined) return true;
+      if (input.storyDay - t.ended_day > 30) {
+        skippedEnded++;
+        return false;
+      }
+      return true;
+    })
+    .slice(-10)
+    .map((t) => `- ${t.thread_id}「${t.title}」(${t.status})${t.result ? `：${t.result}` : ''}`);
+  const endedBlock =
+    recentEndedLines.length > 0 || skippedEnded > 0
+      ? `【近期已了结线索（只读，严禁重开）】\n${recentEndedLines.join('\n') || '（无近 30 日内了结项）'}${skippedEnded > 0 ? `\n（另有 ${skippedEnded} 条 30 日前已了结旧线索从略）` : ''}`
+      : '';
+
   // 常驻世界观基线置顶，最大化跨轮与多跳前缀缓存命中
   const turn0User = [
     input.worldLore ? `【常驻世界观基线】\n${input.worldLore}` : '',
     `【当前权威时刻】${input.storyTime || '未知'}（剧情日:${input.storyDay ?? '未知'}｜剧情序:${input.storyOrder}｜本轮流逝时长:${spanLabel}）`,
+    paceBlock,
+    stagnantBlock,
+    checkoutBlock,
     `【Tier 1 · 焦点幕后 NPC（细推演，${focusNpcs.length} 人）】\n${focusNpcText || '无'}`,
     peripheralNpcText ? `【Tier 2 · 外围幕后 NPC（按时钟低频推进，${peripheralNpcs.length} 人）】\n${peripheralNpcText}` : '',
     factionText ? `【Tier 2 · 已知活跃组织/势力（${activeFactions.length} 个）】\n${factionText}` : '',
@@ -255,9 +316,10 @@ export function buildStage2Turn0Messages(input: {
     regionText ? `【已知地区层级与局势】\n${regionText}` : '',
     metricsText ? `【宏观局势刻度】\n${metricsText}` : '',
     threadsText ? `【活跃推进项与进度时钟】\n${threadsText}` : '',
+    endedBlock,
     rumorText ? `【活跃传闻】\n${rumorText}` : '',
     memText ? `【预筛热记忆】\n${memText}` : '',
-    '请开始推演：结合各人物的目标/心事/暗线账本与组织的诉求/动向推进实质变化；暗线行动在外留下可观察伏笔时可写入 anomaly_trace 或 place_traces（绝不向公开字段泄底牌）。如已掌握全部信息，可直接调用 commit_world_delta；若本轮确实无实质幕后变动，提交空变更集即可。',
+    '请开始推演：结合各人物的目标/心事/暗线账本与组织的诉求/动向推进实质变化；暗线行动在外留下可观察伏笔时可写入 anomaly_trace、external_sign 或 place_traces（绝不向公开字段泄底牌）。如已掌握全部信息，可直接调用 commit_world_delta；若本轮确实无实质幕后变动，提交空变更集即可。',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -432,6 +494,7 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
                 risk_level: { type: 'string', enum: ['low', 'mid', 'high'] },
                 clock_steps: { type: 'integer', minimum: 2, maximum: 12, description: '进度时钟总格数（如 4/6/8）' },
                 clock_delta: { type: 'integer', minimum: -4, maximum: 4, description: '本轮时钟推进/回退格数' },
+                external_sign: { type: 'string', description: '保密暗线在当地留下的纯表象反常征兆（绝不泄底牌）' },
                 result: { type: 'string' },
               },
               required: ['op'],

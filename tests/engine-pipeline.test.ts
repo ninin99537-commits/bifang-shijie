@@ -637,6 +637,10 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
       expect(await syncWorldbookEntries(sample, 'char_primary')).toBe(true);
       expect(bookStore.card_A_wb).toEqual([{ name: '原设定A', extra: {} }]);
       expect(bookStore.card_B_wb).toHaveLength(2);
+
+      // 再从 char_primary 切回 memory：应自动清掉卡B主世界书里的残留条目，避免双重注入
+      expect(await applyWorldInjection(sample, 'memory', '')).toBe(true);
+      expect(bookStore.card_B_wb).toEqual([{ name: '原设定B', extra: {} }]);
     } finally {
       (globalThis as Record<string, unknown>).TavernHelper = prevTh;
       (globalThis as Record<string, unknown>).SillyTavern = prevSt;
