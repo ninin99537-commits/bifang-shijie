@@ -101,8 +101,15 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
       snapshot: merged.snapshot,
     });
     const overview = wb.find((e) => e.role === 'overview')?.content ?? '';
-    expect(overview).toContain('哈里斯先生');
-    expect(overview).not.toContain('凯特琳');
+    const activeSection = overview.split('【未照面/久未露面人物】')[0];
+    expect(activeSection).toContain('哈里斯先生');
+    expect(activeSection).not.toContain('凯特琳');
+    expect(overview).toContain('【未照面/久未露面人物】');
+    expect(overview).toContain('- 凯特琳：拉拉队长');
+    expect(overview).toContain('【已知组织】');
+    expect(overview).toContain('叛者橄榄球队');
+    expect(wb.some((e) => e.comment === '【彼方世界】未照面档案·凯特琳' && !e.constant)).toBe(true);
+    expect(wb.some((e) => e.comment === '【彼方世界】组织动态·叛者橄榄球队' && !e.constant)).toBe(true);
   });
 
   it('暂代名揭晓真名自动合并 + 待登场角色首次出场自动激活', () => {

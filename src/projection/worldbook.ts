@@ -47,7 +47,14 @@ export function projectWorldbookEntries(
   const entries: WorldbookEntrySpec[] = [];
 
   const entityById = new Map(snap.entities.map((e) => [e.entity_id, e]));
+  const nameById = new Map(snap.entities.map((e) => [e.entity_id, e.name]));
+  const nameOf = (id: string) => (id === 'PLAYER' ? '你' : (nameById.get(id) ?? id));
   const activeNpcs = snap.entities.filter((e) => e.kind === 'npc' && e.status === 'active');
+  const unintroducedNpcs = snap.entities.filter((e) => e.kind === 'npc' && e.status === 'unintroduced');
+  const sleepingNpcs = snap.entities.filter(
+    (e) => e.kind === 'npc' && (e.status === 'sleeping_auto' || e.status === 'sleeping_manual'),
+  );
+  const deceasedNpcs = snap.entities.filter((e) => e.kind === 'npc' && e.status === 'deceased');
   const playerRegion = rev.player_region_id ? entityById.get(rev.player_region_id) : undefined;
 
   // 沿 parent_id 向上收集玩家所在地区及全部祖先地区（用于完整路径显示与父大区传闻可达性）
@@ -63,7 +70,7 @@ export function projectWorldbookEntries(
   }
   const playerRegionIdSet = new Set(playerRegionChain.map((r) => r.entity_id));
 
-  // 1. 蓝灯总览：仅公开、地域可达、极低 token
+  // 1. 蓝灯总览（对齐烟火公开摘要 + 彼方概要：当前地展开、公开地区/组织全名录不截断、未照面/休眠/已故极简点名）
   const reachableRumors = snap.rumors.filter(
     (r) =>
       r.visibility === 'public' &&
@@ -84,32 +91,72 @@ export function projectWorldbookEntries(
   if (rev.story_time) overviewLines.push(`时刻：${rev.story_time}`);
   if (playerRegionChain.length > 0) {
     overviewLines.push(`所在：${playerRegionChain.map((r) => r.name).join(' / ')}`);
-    if (playerRegion?.situation) {
-      overviewLines.push(`此地局势：${playerRegion.situation}`);
+    if (playerRegion) {
+      const localParts = [
+        playerRegion.identity_anchor ? `概况：${playerRegion.identity_anchor}` : '',
+        playerRegion.controller ? `主事：${playerRegion.controller}` : '',
+        playerRegion.situation ? `此地局势：${playerRegion.situation}` : '',
+        playerRegion.external_relations ? `外部关系：${playerRegion.external_relations}` : '',
+        playerRegion.adjacent_region_ids?.length
+          ? `邻近：${playerRegion.adjacent_region_ids.map(nameOf).join('、')}`
+          : '',
+      ].filter(Boolean);
+      if (localParts.length > 0) overviewLines.push(localParts.join('｜'));
     }
   }
   if (publicMetrics.length > 0) {
     overviewLines.push(
-      '局势：' + publicMetrics.map((m) => `${m.name}(${m.value}/${m.trend})`).join('；'),
-    );
-  }
-  const publicMovingFactions = snap.entities.filter(
-    (e) => e.kind === 'faction' && e.status === 'active' && e.visibility !== 'secret' && e.state.doing,
-  );
-  if (publicMovingFactions.length > 0) {
-    overviewLines.push(
-      '组织动向：' +
-        publicMovingFactions
-          .slice(0, 6)
-          .map((f) => `${f.name}(${f.state.doing})`)
-          .join('；'),
+      '局势刻度：' + publicMetrics.map((m) => `${m.name}(${m.value}/${m.trend})`).join('；'),
     );
   }
   if (reachableRumors.length > 0) {
     overviewLines.push('传闻：' + reachableRumors.map((r) => r.mutated_text).join('；'));
   }
+
+  // 全部公开地区名录（除已在上方展开的当前所在地；不截断）
+  const otherPublicRegions = snap.entities.filter(
+    (e) =>
+      e.kind === 'region' &&
+      e.status === 'active' &&
+      e.visibility !== 'secret' &&
+      e.entity_id !== playerRegion?.entity_id,
+  );
+  if (otherPublicRegions.length > 0) {
+    overviewLines.push('【已知地区】');
+    for (const reg of otherPublicRegions) {
+      const meta = [
+        reg.parent_id ? `属:${nameOf(reg.parent_id)}` : '',
+        reg.controller ? `主事:${reg.controller}` : '',
+      ]
+        .filter(Boolean)
+        .join('｜');
+      const head = meta ? `${reg.name}（${meta}）` : reg.name;
+      overviewLines.push(reg.identity_anchor ? `- ${head}：${reg.identity_anchor}` : `- ${head}`);
+    }
+  }
+
+  // 全部公开组织名录（不截断，没动过的也列；保密组织严禁泄出）
+  const publicFactions = snap.entities.filter(
+    (e) => e.kind === 'faction' && e.status === 'active' && e.visibility !== 'secret',
+  );
+  if (publicFactions.length > 0) {
+    overviewLines.push('【已知组织】');
+    for (const fac of publicFactions) {
+      const meta = [
+        fac.parent_id ? `隶属:${nameOf(fac.parent_id)}` : '',
+        fac.leader_name || '',
+        fac.territory || '',
+      ]
+        .filter(Boolean)
+        .join('｜');
+      const head = meta ? `${fac.name}（${meta}）` : fac.name;
+      const tail = fac.state.doing || fac.faction_goal || fac.identity_anchor;
+      overviewLines.push(tail ? `- ${head}：${tail}` : `- ${head}`);
+    }
+  }
+
   if (activeNpcs.length > 0) {
-    overviewLines.push('众人近况：');
+    overviewLines.push('【活跃众人近况】');
     for (const npc of activeNpcs) {
       const parts = [
         npc.name,
@@ -121,6 +168,29 @@ export function projectWorldbookEntries(
       overviewLines.push(`- ${parts.join('｜')}`);
     }
   }
+
+  // 未照面与久未露面人物极简点名（对齐彼方自动休眠索引：只给名字+简短身份，不给过期动作/位置）
+  const quietNpcs = [...unintroducedNpcs, ...sleepingNpcs];
+  if (quietNpcs.length > 0) {
+    overviewLines.push(
+      '【未照面/久未露面人物】（仅作存在备忘，剧情需要时可自然提及或安排登场，切勿强行全部塞入同一场景）',
+    );
+    for (const npc of quietNpcs) {
+      const brief = npc.identity_anchor.replace(/\s*[（(][^）)]*[）)]\s*$/, '').trim() || npc.identity_anchor;
+      overviewLines.push(brief ? `- ${npc.name}：${brief}` : `- ${npc.name}`);
+    }
+  }
+
+  // 已故人物蓝灯点名防诈尸（对齐彼方已故索引）
+  if (deceasedNpcs.length > 0) {
+    overviewLines.push('【已故人物·严禁当作在世角色写入出场】');
+    for (const npc of deceasedNpcs) {
+      overviewLines.push(
+        `- ${npc.name}｜死亡时间：${npc.deceased_at || '未知'}｜死因：${npc.deceased_reason || '未记录'}`,
+      );
+    }
+  }
+
   if (overviewLines.length > 0) {
     entries.push({
       id: 'overview',
@@ -131,9 +201,6 @@ export function projectWorldbookEntries(
       role: 'overview',
     });
   }
-
-  const nameById = new Map(snap.entities.map((e) => [e.entity_id, e.name]));
-  const nameOf = (id: string) => (id === 'PLAYER' ? '你' : (nameById.get(id) ?? id));
 
   // 2. 绿灯人物明细（严格屏蔽 secret 暗线与内部数值）
   for (const npc of activeNpcs) {
@@ -224,9 +291,8 @@ export function projectWorldbookEntries(
     }
   }
 
-  // 2.5 绿灯公开组织与活跃地区动态明细（严禁泄出 visibility==='secret' 的保密组织/隐秘据点）
-  for (const fac of snap.entities) {
-    if (fac.kind !== 'faction' || fac.status !== 'active' || fac.visibility === 'secret') continue;
+  // 2.5 绿灯全部公开组织与公开地区档案（对齐烟火：全覆盖，不因未动过跳过；组织关键词含负责人；保密组织严禁泄出）
+  for (const fac of publicFactions) {
     const lines = [
       `【组织·${fac.name}】${fac.identity_anchor || ''}`,
       fac.parent_id ? `隶属：${nameOf(fac.parent_id)}` : '',
@@ -234,29 +300,39 @@ export function projectWorldbookEntries(
       fac.faction_goal ? `诉求：${fac.faction_goal}` : '',
       fac.state.doing ? `近期动向：${fac.state.doing}` : '',
       fac.state.mood_state ? `现状：${fac.state.mood_state}` : '',
-      fac.territory ? `范围：${fac.territory}` : '',
+      fac.leverage ? `实力/筹码：${fac.leverage}` : '',
+      fac.territory ? `覆盖范围：${fac.territory}` : '',
       fac.external_relations ? `外部关系：${fac.external_relations}` : '',
     ].filter(Boolean);
-    if (lines.length <= 1) continue;
+    const keys = [
+      ...new Set([
+        ...visibleAliasesForEntity(fac, rev),
+        ...(fac.leader_name && fac.leader_name.trim().length >= 2 ? [fac.leader_name.trim()] : []),
+      ]),
+    ];
     entries.push({
       id: `detail:${fac.entity_id}`,
       comment: `${WORLDBOOK_PREFIX}组织动态·${fac.name}`,
-      keys: visibleAliasesForEntity(fac, rev),
+      keys,
       constant: false,
       content: lines.join('\n'),
       role: 'detail',
     });
   }
 
-  for (const reg of snap.entities) {
-    if (reg.kind !== 'region' || reg.status !== 'active' || reg.visibility === 'secret') continue;
-    if (!reg.situation && !reg.controller && !reg.external_relations) continue;
+  for (const reg of otherPublicRegions) {
     const lines = [
       `【地区·${reg.name}】${reg.identity_anchor || ''}`,
       reg.parent_id ? `所属：${nameOf(reg.parent_id)}` : '',
       reg.controller ? `主事方：${reg.controller}` : '',
       reg.situation ? `当前局势：${reg.situation}` : '',
       reg.external_relations ? `外部关系：${reg.external_relations}` : '',
+      reg.adjacent_region_ids?.length
+        ? `邻近地区：${reg.adjacent_region_ids.map(nameOf).join('、')}`
+        : '',
+      reg.state.location_detail && reg.state.location_detail !== reg.name
+        ? `细处：${reg.state.location_detail}`
+        : '',
     ].filter(Boolean);
     entries.push({
       id: `detail:${reg.entity_id}`,
@@ -265,6 +341,32 @@ export function projectWorldbookEntries(
       constant: false,
       content: lines.join('\n'),
       role: 'detail',
+    });
+  }
+
+  // 2.6 未照面人物的极简绿灯旧档（被提及时亮起持久身份与关系，绝不泄漏暗线账本）
+  for (const npc of unintroducedNpcs) {
+    const peerRels = snap.relations.filter(
+      (r) => r.from_id === npc.entity_id && r.to_id !== 'PLAYER' && (r.relation_type || r.summary),
+    );
+    const lines = [
+      `【人物初档·${npc.name}】（尚未正式照面，以下为已知公开身份与人际，具体当下动作由正文自然展开）`,
+      npc.identity_anchor ? `身份：${npc.identity_anchor}` : '',
+      npc.speech_habit ? `言行：${npc.speech_habit}` : '',
+      npc.state.current_goal ? `目标：${npc.state.current_goal}` : '',
+      npc.state.inner_burden ? `心事：${npc.state.inner_burden}` : '',
+      npc.state.resources ? `筹码：${npc.state.resources}` : '',
+      peerRels.length > 0
+        ? `人际：${peerRels.slice(0, 4).map((r) => `${nameOf(r.to_id)}(${r.relation_type || r.summary})`).join('；')}`
+        : '',
+    ].filter(Boolean);
+    entries.push({
+      id: `archive:${npc.entity_id}`,
+      comment: `${WORLDBOOK_PREFIX}未照面档案·${npc.name}`,
+      keys: visibleAliasesForEntity(npc, rev),
+      constant: false,
+      content: lines.join('\n'),
+      role: 'archive',
     });
   }
 
