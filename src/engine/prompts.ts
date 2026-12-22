@@ -21,6 +21,8 @@ export function buildStage1Messages(input: {
   previousStoryDay: number | null;
   latestReply: string;
   userInput: string;
+  playerName?: string;
+  playerPersona?: string;
   recentContext?: string;
   worldLore?: string;
 }): LlmMessage[] {
@@ -78,8 +80,19 @@ export function buildStage1Messages(input: {
     .join('\n\n');
 
   // 固定基线与契约置顶，动态本轮字段放后，最大化前缀缓存复用
+  const playerProfile =
+    input.playerName?.trim() || input.playerPersona?.trim()
+      ? [
+          '【主角档案（玩家本人，严禁建档为 NPC；关系网中代表主角 PLAYER）】',
+          input.playerName?.trim() ? `姓名：${input.playerName.trim()}` : '',
+          input.playerPersona?.trim() ? input.playerPersona.trim() : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : '';
   const user = [
     input.worldLore ? `【常驻世界观基线】\n${input.worldLore}` : '',
+    playerProfile,
     [
       '【输出 JSON 契约】',
       '{',
@@ -95,6 +108,7 @@ export function buildStage1Messages(input: {
       '  "resolved_promise_ids": [{"thread_id":"T1","status":"completed|cancelled","result":""}],',
       '  "stance_events": [],',
       '  "romance_events": [],',
+      ...(input.chat.switches.physiology ? ['  "physiology_events": [],'] : []),
       '  "social_relation_ops": [{"from_name":"","to_name":"","relation_type":"","summary":"","trust_delta":0,"respect_delta":0,"add_modifier":{"label":"具名心结或恩情","polarity":"positive|negative|complex","intensity":"微|小|中|大","ttl_days":30},"resolve_modifier_label":""}],',
       '  "knowledge_propagations": [{"memory_hint":"源事件关键词","from_name":"转述者","to_name":"听者","medium":"当面/短信/传闻","distorted_summary":"若传歪则填走样版本，如实转述省略"}],',
       '  "memory_events": [{"owner_names":[],"entity_names":[],"focal_names":[],"concepts":[],"open_hooks":[],"summary":"","source_type":"witnessed|told|inferred|rumor","source_detail":"","salience":"normal","supersedes_hint":""}],',
@@ -127,6 +141,8 @@ export function buildStage2Turn0Messages(input: {
   storyDay: number | null;
   storyOrder: number;
   timeSpanHours: number | null;
+  playerName?: string;
+  playerPersona?: string;
   focusNpcIds: string[];
   peripheralNpcIds?: string[];
   hotMemories: MemoryRecord[];
@@ -350,8 +366,19 @@ export function buildStage2Turn0Messages(input: {
       : '';
 
   // 常驻世界观基线置顶，最大化跨轮与多跳前缀缓存命中
+  const playerProfile =
+    input.playerName?.trim() || input.playerPersona?.trim()
+      ? [
+          '【主角档案（玩家本人，严禁建档或编造其现场行为；关系网中代表 PLAYER）】',
+          input.playerName?.trim() ? `姓名：${input.playerName.trim()}` : '',
+          input.playerPersona?.trim() ? input.playerPersona.trim() : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : '';
   const turn0User = [
     input.worldLore ? `【常驻世界观基线】\n${input.worldLore}` : '',
+    playerProfile,
     `【当前权威时刻】${input.storyTime || '未知'}（剧情日:${input.storyDay ?? '未知'}｜剧情序:${input.storyOrder}｜本轮流逝时长:${spanLabel}）`,
     paceBlock,
     crisisBlock,
@@ -609,6 +636,13 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
                 earliest_reveal_day: { type: 'number' },
                 ttl_days: { type: 'number' },
                 visibility: { type: 'string', enum: ['public', 'secret'] },
+                origin_region_id: { type: 'string', description: '传闻发源地区名或 ID' },
+                spread_scope: {
+                  type: 'string',
+                  enum: ['local', 'regional', 'global'],
+                  description: 'local=仅发源地可见，regional=同区/邻区，global=全域传播',
+                },
+                external_sign: { type: 'string', description: '保密传闻在发源地可见的零剧透反常表象' },
               },
               required: ['op'],
             },
@@ -653,6 +687,11 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
                 full_text: { type: 'string' },
                 source_type: { type: 'string', enum: ['witnessed', 'told', 'inferred', 'rumor'] },
                 source_detail: { type: 'string' },
+                visibility: {
+                  type: 'string',
+                  enum: ['public', 'secret'],
+                  description: '默认 secret（仅幕后可用）；仅当属于公开新闻/传闻时填 public',
+                },
                 is_fallible: { type: 'boolean' },
                 salience: { type: 'string', enum: ['milestone', 'high', 'normal', 'low'] },
                 supersedes_hint: { type: 'string' },

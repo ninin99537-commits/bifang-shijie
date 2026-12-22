@@ -83,6 +83,7 @@ const scenes = ref<SceneRecord[]>([]);
 const traces = ref<RunTrace[]>([]);
 
 let epoch = 0;
+let refreshSeq = 0;
 let pendingAutoRun = false;
 let abortCtrl: AbortController | null = null;
 let autoTimer: ReturnType<typeof setTimeout> | null = null;
@@ -115,6 +116,9 @@ function invalidateInFlight(): void {
     autoTimer = null;
   }
   abortCtrl?.abort();
+  abortCtrl = null;
+  busy.value = false;
+  bootstrapAiBusy.value = false;
 }
 
 function syncEngineLlmCallers(settings: GlobalSettings): void {
@@ -138,94 +142,109 @@ function persistSettings(next: GlobalSettings): void {
 }
 
 async function refresh(): Promise<void> {
+  const seq = ++refreshSeq;
   try {
     const ctx = readCurrentChatContext();
     if (!ctx) return;
     const meta = await props.engine.ensureChat(ctx.chatId, ctx.title);
-    chat.value = meta;
+    if (seq !== refreshSeq || currentChatId() !== ctx.chatId) return;
     const revs = await props.engine.repo.listRevisions(ctx.chatId);
-    revisions.value = [...revs].sort((a, b) => b.floor - a.floor || b.created_at - a.created_at);
+    if (seq !== refreshSeq || currentChatId() !== ctx.chatId) return;
     const head = meta.head_rev_id ? (revs.find((r) => r.rev_id === meta.head_rev_id) ?? null) : null;
+    const ancestors = head ? collectAncestorRevIds(revs, head.rev_id) : new Set<string>();
+    const [mems, rawScenes, trs] = await Promise.all([
+      head
+        ? props.engine.repo.listMemories(ctx.chatId, {
+            revIds: ancestors,
+            maxRevealOrder: head.story_order,
+            includePinned: true,
+          })
+        : Promise.resolve<MemoryRecord[]>([]),
+      head ? props.engine.repo.listScenes(ctx.chatId, undefined, 50) : Promise.resolve<SceneRecord[]>([]),
+      props.engine.repo.listRunTraces(ctx.chatId, 30),
+    ]);
+    if (seq !== refreshSeq || currentChatId() !== ctx.chatId) return;
+    chat.value = meta;
+    revisions.value = [...revs].sort((a, b) => b.floor - a.floor || b.created_at - a.created_at);
     revision.value = head;
-    if (head) {
-      const ancestors = collectAncestorRevIds(revs, head.rev_id);
-      memories.value = await props.engine.repo.listMemories(ctx.chatId, {
-        revIds: ancestors,
-        maxRevealOrder: head.story_order,
-      });
-    } else {
-      memories.value = [];
-    }
-    scenes.value = await props.engine.repo.listScenes(ctx.chatId, undefined, 25);
-    traces.value = await props.engine.repo.listRunTraces(ctx.chatId, 30);
+    memories.value = mems;
+    scenes.value = rawScenes.filter((s) => ancestors.has(s.rev_id)).slice(0, 25);
+    traces.value = trs;
   } catch (err) {
+    if (seq !== refreshSeq) return;
     // 读不出来时要说出来，而不是让界面一直停在空状态
     progressText.value = `读取世界数据失败：${err instanceof Error ? err.message : String(err)}`;
   } finally {
-    ready.value = true;
+    if (seq === refreshSeq) ready.value = true;
   }
 }
 
 async function runUpdate(manual = true): Promise<void> {
-  if (busy.value) {
+  if (busy.value || bootstrapAiBusy.value) {
     if (!manual) pendingAutoRun = true;
     return;
   }
   const ctx = readCurrentChatContext();
   if (!ctx || ctx.messages.length === 0) return;
-  const meta = await props.engine.ensureChat(ctx.chatId, ctx.title);
-  if (!manual && !meta.switches.auto_update) return;
   if (!llmConfig.value.baseUrl.trim() || !llmConfig.value.model.trim()) {
     progressText.value = '请先在「轨迹与设置」填写主接口地址与模型名';
     if (manual) activeTab.value = 'trace';
     return;
   }
 
-  const aiMessages = ctx.messages.filter((m) => !m.isUser);
-  const targetList =
-    !manual && meta.switches.lag_one_floor ? aiMessages.slice(0, -1) : aiMessages;
-  const latestAi = targetList[targetList.length - 1];
-  if (!latestAi) return;
-
-  // 自动触发走严格幂等守卫（开场白 / 字数闸 / 频率闸 / 重复楼层 / 非最新楼层）
-  if (!manual) {
-    const headRev = meta.head_rev_id ? await props.engine.repo.getRevision(meta.head_rev_id) : null;
-    const baseFloor = Math.max(headRev?.floor ?? 0, meta.cleared_after_floor ?? 0);
-    const unprocessedAiCount = targetList.filter((m) => m.floor > baseFloor).length;
-    const guard = await props.engine.shouldAutoRun({
-      chatId: ctx.chatId,
-      floor: latestAi.floor,
-      swipeId: latestAi.swipeId,
-      text: latestAi.text,
-      unprocessedAiCount,
-    });
-    if (!guard.ok) {
-      lastSkip.value = { time: Date.now(), floor: latestAi.floor, reason: guard.reason };
-      return;
-    }
-    lastSkip.value = null;
-  }
-
-  const prevUser = [...ctx.messages].reverse().find((m) => m.isUser && m.floor < latestAi.floor);
-  // 提取前 2~3 楼简短前情供 Stage 1 消解代词指代（跳过当前最新回复本身）
-  const recentContext = ctx.messages
-    .filter((m) => m.floor < latestAi.floor && m.floor !== prevUser?.floor)
-    .slice(-3)
-    .map((m) => `${m.isUser ? '玩家' : '正文'}（第 ${m.floor} 楼）：${m.text}`)
-    .join('\n\n');
-  const needBootstrap = !meta.head_rev_id && !meta.bootstrapped_at;
+  // 同步锁住 busy，防止两次快速点击或自动事件在首个 await 前并重入
   const ticket = epoch;
   const startedChatId = ctx.chatId;
-
   busy.value = true;
-  progressText.value = '正在准备推演…';
   abortCtrl = new AbortController();
-  syncEngineLlmCallers(globalSettings.value);
 
   try {
+    const meta = await props.engine.ensureChat(startedChatId, ctx.title);
+    if (ticket !== epoch || currentChatId() !== startedChatId) return;
+    if (!manual && !meta.switches.auto_update) return;
+
+    const aiMessages = ctx.messages.filter((m) => !m.isUser);
+    const targetList =
+      !manual && meta.switches.lag_one_floor ? aiMessages.slice(0, -1) : aiMessages;
+    const latestAi = targetList[targetList.length - 1];
+    if (!latestAi) return;
+
+    // 自动触发走严格幂等守卫（开场白 / 字数闸 / 频率闸 / 重复楼层 / 非最新楼层）
+    if (!manual) {
+      const headRev = meta.head_rev_id ? await props.engine.repo.getRevision(meta.head_rev_id) : null;
+      const baseFloor = Math.max(headRev?.floor ?? 0, meta.cleared_after_floor ?? 0);
+      const unprocessedAiCount = targetList.filter((m) => m.floor > baseFloor).length;
+      const guard = await props.engine.shouldAutoRun({
+        chatId: startedChatId,
+        floor: latestAi.floor,
+        swipeId: latestAi.swipeId,
+        text: latestAi.text,
+        unprocessedAiCount,
+      });
+      if (ticket !== epoch || currentChatId() !== startedChatId) return;
+      if (!guard.ok) {
+        lastSkip.value = { time: Date.now(), floor: latestAi.floor, reason: guard.reason };
+        return;
+      }
+      lastSkip.value = null;
+    }
+
+    const prevUser = [...ctx.messages].reverse().find((m) => m.isUser && m.floor < latestAi.floor);
+    // 提取前 2~3 楼简短前情供 Stage 1 消解代词指代（跳过当前最新回复本身）
+    const recentContext = ctx.messages
+      .filter((m) => m.floor < latestAi.floor && m.floor !== prevUser?.floor)
+      .slice(-3)
+      .map((m) => `${m.isUser ? '玩家' : '正文'}（第 ${m.floor} 楼）：${m.text}`)
+      .join('\n\n');
+    const needBootstrap = !meta.head_rev_id && !meta.bootstrapped_at;
+
+    progressText.value = '正在准备推演…';
+    syncEngineLlmCallers(globalSettings.value);
+
     let bootstrapSource = undefined;
     if (needBootstrap) {
       const catalog = await readWorldLoreCatalog();
+      if (ticket !== epoch || currentChatId() !== startedChatId) return;
       if (catalog) {
         const saved = globalSettings.value.bootstrap_lore_selection[catalog.char_key];
         if (Array.isArray(saved)) {
@@ -239,6 +258,7 @@ async function runUpdate(manual = true): Promise<void> {
                 defaultCandidates,
                 abortCtrl.signal,
               );
+              if (ticket !== epoch || currentChatId() !== startedChatId) return;
               persistSettings({
                 ...globalSettings.value,
                 bootstrap_lore_selection: {
@@ -268,6 +288,7 @@ async function runUpdate(manual = true): Promise<void> {
       latestReply: latestAi.text,
       userInput: prevUser?.text ?? '',
       playerName: ctx.playerName,
+      playerPersona: ctx.playerPersona,
       recentContext: recentContext || undefined,
       bootstrapSource,
       signal: abortCtrl.signal,
@@ -275,7 +296,7 @@ async function runUpdate(manual = true): Promise<void> {
         if (ticket === epoch) progressText.value = stage;
       },
     });
-    if (ticket !== epoch || readCurrentChatContext()?.chatId !== startedChatId) return;
+    if (ticket !== epoch || currentChatId() !== startedChatId) return;
     progressText.value = '本轮推演已完成';
     await refresh();
   } catch (err) {
@@ -290,9 +311,6 @@ async function runUpdate(manual = true): Promise<void> {
         pendingAutoRun = false;
         scheduleAutoRun();
       }
-    } else {
-      busy.value = false;
-      abortCtrl = null;
     }
   }
 }
@@ -359,8 +377,10 @@ async function onAiFilterBootstrap(targetKeys: string[]): Promise<void> {
     if (ticket !== epoch) return;
     progressText.value = `AI 筛选失败（原勾选未改动）：${err instanceof Error ? err.message : String(err)}`;
   } finally {
-    bootstrapAiBusy.value = false;
-    abortCtrl = null;
+    if (ticket === epoch) {
+      bootstrapAiBusy.value = false;
+      abortCtrl = null;
+    }
   }
 }
 
@@ -409,8 +429,10 @@ async function onConfirmBootstrap(): Promise<void> {
     progressText.value = `初始化失败：${err instanceof Error ? err.message : String(err)}`;
     await refresh();
   } finally {
-    busy.value = false;
-    abortCtrl = null;
+    if (ticket === epoch) {
+      busy.value = false;
+      abortCtrl = null;
+    }
   }
 }
 
@@ -419,23 +441,32 @@ async function onExpandScene(payload: {
   location: string;
   premise: string;
 }): Promise<void> {
-  if (!chat.value || busy.value) return;
+  if (!chat.value || busy.value || bootstrapAiBusy.value) return;
+  const ticket = epoch;
+  const startedChatId = chat.value.chat_id;
   busy.value = true;
   progressText.value = '正在实演隔离幕间小剧场…';
+  abortCtrl = new AbortController();
   syncEngineLlmCallers(globalSettings.value);
   try {
     await props.engine.expandSceneOnDemand({
-      chatId: chat.value.chat_id,
+      chatId: startedChatId,
       participantIds: payload.participantIds,
       location: payload.location,
       premise: payload.premise,
+      signal: abortCtrl.signal,
     });
+    if (ticket !== epoch || currentChatId() !== startedChatId) return;
     progressText.value = '幕间小剧场已生成';
     await refresh();
   } catch (err) {
+    if (ticket !== epoch) return;
     progressText.value = `小剧场失败：${err instanceof Error ? err.message : String(err)}`;
   } finally {
-    busy.value = false;
+    if (ticket === epoch) {
+      busy.value = false;
+      abortCtrl = null;
+    }
   }
 }
 
@@ -569,6 +600,7 @@ async function onSaveSwitches(switches: ChatMeta['switches']): Promise<void> {
   const next = { ...chat.value, switches, updated_at: Date.now() };
   await props.engine.repo.saveChat(next);
   chat.value = next;
+  await props.engine.syncWorldbookForChat(next.chat_id);
 }
 
 async function onCheckoutRev(revId: string): Promise<void> {
@@ -606,7 +638,9 @@ async function onImportChat(file: File): Promise<void> {
     const bundle = ChatBackupSchema.parse(raw);
     invalidateInFlight();
     await props.engine.repo.importChatBundle(bundle);
-    await props.engine.syncWorldbookForChat(bundle.chat.chat_id);
+    if (bundle.chat.chat_id === currentChatId()) {
+      await props.engine.syncWorldbookForChat(bundle.chat.chat_id);
+    }
     progressText.value = `已导入 ${bundle.revisions.length} 个快照 / ${bundle.memories.length} 条记忆`;
     await refresh();
   } catch (err) {
@@ -692,12 +726,15 @@ async function onToggleDisclosureLock(edgeId: string): Promise<void> {
 
 async function onSyncPull(): Promise<void> {
   if (!chat.value) return;
+  const targetChatId = chat.value.chat_id;
+  invalidateInFlight();
   try {
-    const res = await syncChatPull(props.engine.repo, syncTransport, chat.value.chat_id);
+    const res = await syncChatPull(props.engine.repo, syncTransport, targetChatId);
     syncConflict.value = null;
     syncStatusText.value =
       res.status === 'noop' ? '已是最新' : `已拉取 ${res.status === 'synced' ? res.files_count : 0} 个文件`;
     await refresh();
+    await props.engine.syncWorldbookForChat(targetChatId);
   } catch (err) {
     syncStatusText.value = `拉取失败：${err instanceof Error ? err.message : String(err)}`;
   }
@@ -806,7 +843,9 @@ onMounted(() => {
       if (!ctx) return;
       const meta = await props.engine.ensureChat(ctx.chatId, ctx.title);
       const latestAiFloor = [...ctx.messages].reverse().find((m) => !m.isUser)?.floor ?? -1;
-      if (meta.switches.lag_one_floor && floor === latestAiFloor) return;
+      const headFloor = revision.value?.floor ?? -1;
+      // lag_one_floor 下仅当最新楼尚未被手动推演过时才忽略其 swipe；若已推演到该楼则必须正常回退
+      if (meta.switches.lag_one_floor && floor === latestAiFloor && headFloor < floor) return;
       invalidateInFlight();
       const res = await props.engine.switchSwipe(ctx.chatId, floor, swipeId);
       await refresh();
@@ -824,9 +863,9 @@ onMounted(() => {
         await refresh();
       }
     },
-    onBeforeGenerate: () => {
+    onBeforeGenerate: async () => {
       const ctx = readCurrentChatContext();
-      if (ctx) void props.engine.syncWorldbookForChat(ctx.chatId);
+      if (ctx) await props.engine.syncWorldbookForChat(ctx.chatId);
     },
     onChatChanged: async (chatId) => {
       invalidateInFlight();
@@ -857,7 +896,13 @@ function scheduleBootRetry(): void {
 let chatWatchTimer: ReturnType<typeof setInterval> | null = null;
 function syncWithHostChat(): void {
   const id = currentChatId();
-  if (id && chat.value?.chat_id !== id) void refresh();
+  if (id && chat.value?.chat_id !== id) {
+    invalidateInFlight();
+    lastSkip.value = null;
+    bootstrapCatalog.value = null;
+    bootstrapExcludedReasons.value = {};
+    void refresh().then(() => props.engine.syncWorldbookForChat(id));
+  }
 }
 
 watch(open, (isOpen) => {

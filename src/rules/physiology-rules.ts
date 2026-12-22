@@ -45,6 +45,21 @@ function ensureMeta(entity: EntityRecord, rng: () => number): PhysiologyMeta {
   return entity.physiology;
 }
 
+function findLiveNpcForPhysiology(
+  entities: EntityRecord[],
+  ref: string,
+): EntityRecord | undefined {
+  const clean = ref.trim();
+  if (!clean) return undefined;
+  return entities.find(
+    (e) =>
+      e.kind === 'npc' &&
+      e.status !== 'deceased' &&
+      e.status !== 'archived' &&
+      (e.entity_id === clean || e.name === clean || e.aliases.includes(clean)),
+  );
+}
+
 /** 女性生理监测纯函数：按剧情日推进周期/孕周/哺乳期，代码查表掷骰判定受孕 */
 export function applyPhysiologyEvents(
   entities: EntityRecord[],
@@ -55,14 +70,19 @@ export function applyPhysiologyEvents(
   const notes: string[] = [];
   const grouped = new Map<string, PhysiologyEventInput[]>();
   for (const ev of events) {
-    const list = grouped.get(ev.entity_name) ?? [];
+    if (ev.kind === 'ignore') continue;
+    const entity = findLiveNpcForPhysiology(entities, ev.entity_name);
+    if (!entity) continue;
+    const list = grouped.get(entity.entity_id) ?? [];
     list.push(ev);
-    grouped.set(ev.entity_name, list);
+    grouped.set(entity.entity_id, list);
   }
 
   for (const entity of entities) {
-    if (entity.kind !== 'npc' || entity.status === 'deceased') continue;
-    const list = grouped.get(entity.name) ?? [];
+    if (entity.kind !== 'npc' || entity.status === 'deceased' || entity.status === 'archived') {
+      continue;
+    }
+    const list = grouped.get(entity.entity_id) ?? [];
     if (!entity.physiology && list.length === 0) continue;
 
     const meta = ensureMeta(entity, rng);
@@ -70,9 +90,16 @@ export function applyPhysiologyEvents(
 
     // 1. 先处理 init / applicable
     const initEv = list.find((e) => e.kind === 'init');
+    const cycleLen = meta.cycle_length_days ?? 28;
+    meta.cycle_length_days = cycleLen;
     if (initEv) {
       if (initEv.applicable !== undefined) meta.applicable = initEv.applicable;
-      if (initEv.cycle_day !== undefined) meta.cycle_day = initEv.cycle_day;
+      if (initEv.cycle_day !== undefined) {
+        meta.cycle_day = Math.max(1, Math.min(cycleLen, initEv.cycle_day));
+        if (meta.conception_day == null && meta.lactation_month === undefined) {
+          meta.phase = computePhase(meta.cycle_day, cycleLen);
+        }
+      }
       if (initEv.protection) meta.protection = initEv.protection;
       if (initEv.awareness) meta.awareness = initEv.awareness;
     }
@@ -81,20 +108,35 @@ export function applyPhysiologyEvents(
       continue;
     }
 
-    const cycleLen = meta.cycle_length_days ?? 28;
-    meta.cycle_length_days = cycleLen;
-
     // 2. 按剧情日推进周期或孕周
     if (storyDay !== null) {
       const prevDay = meta.last_checked_day;
       if (prevDay != null && storyDay > prevDay) {
         const delta = storyDay - prevDay;
         if (meta.conception_day != null) {
-          meta.pregnancy_week = Math.min(42, Math.floor((storyDay - meta.conception_day) / 7));
+          meta.pregnancy_week = Math.max(
+            0,
+            Math.min(42, Math.floor((storyDay - meta.conception_day) / 7)),
+          );
           meta.phase = `孕${meta.pregnancy_week}周`;
+          // 孕满 6 周后经期推迟与早孕体征自然浮现，自动从“未知”进至“疑似”打破永不察觉死锁
+          if (meta.pregnancy_week >= 6 && meta.awareness === '未知') {
+            meta.awareness = '疑似';
+            notes.push(`${entity.name}经期推迟显露早孕体征（知晓→疑似）`);
+          }
         } else if (meta.lactation_month !== undefined) {
-          meta.lactation_month = Math.round((meta.lactation_month + delta / 30) * 10) / 10;
-          meta.phase = `哺乳期${meta.lactation_month}月`;
+          meta.lactation_month = Math.min(
+            36,
+            Math.round((meta.lactation_month + delta / 30) * 10) / 10,
+          );
+          if (meta.lactation_month >= 18) {
+            meta.lactation_month = undefined;
+            meta.cycle_day = 1;
+            meta.phase = computePhase(1, cycleLen);
+            notes.push(`${entity.name}自然断奶，生理周期恢复`);
+          } else {
+            meta.phase = `哺乳期${meta.lactation_month}月`;
+          }
         } else {
           const curDay = meta.cycle_day ?? 1;
           meta.cycle_day = ((curDay - 1 + delta) % cycleLen) + 1;
@@ -103,40 +145,58 @@ export function applyPhysiologyEvents(
       } else if (!meta.phase) {
         meta.phase =
           meta.conception_day != null
-            ? `孕${Math.max(0, Math.floor((storyDay - meta.conception_day) / 7))}周`
-            : computePhase(meta.cycle_day ?? 1, cycleLen);
+            ? `孕${Math.max(0, Math.min(42, Math.floor((storyDay - meta.conception_day) / 7)))}周`
+            : meta.lactation_month !== undefined
+              ? `哺乳期${meta.lactation_month}月`
+              : computePhase(meta.cycle_day ?? 1, cycleLen);
       }
       meta.last_checked_day = storyDay;
     }
 
-    // 3. 处理性行为 / 受孕判定（同一剧情日只判一次，多次加成封顶 ×1.3）
-    let judgedToday = false;
+    // 3. 处理性行为 / 受孕判定（跨楼持久化 last_intercourse_day：同一剧情日只判一次，多次加成封顶 ×1.3）
+    let judgedToday =
+      storyDay !== null &&
+      meta.last_intercourse_day != null &&
+      meta.last_intercourse_day === storyDay;
     for (const ev of list) {
       if (ev.kind === 'awareness' && ev.awareness) {
+        if (meta.conception_day == null) continue;
         meta.awareness = ev.awareness;
         notes.push(`${entity.name}怀孕知晓→${ev.awareness}`);
       } else if (ev.kind === 'birth') {
+        if (meta.conception_day == null) continue;
         meta.conception_day = null;
         meta.pregnancy_week = undefined;
         meta.lactation_month = 0;
         meta.awareness = '已确认';
         meta.phase = '哺乳期0月';
         notes.push(`${entity.name}分娩→哺乳期`);
+      } else if (ev.kind === 'wean') {
+        if (meta.lactation_month === undefined) continue;
+        meta.lactation_month = undefined;
+        meta.cycle_day = 1;
+        meta.phase = computePhase(1, cycleLen);
+        notes.push(`${entity.name}断奶→生理周期恢复`);
       } else if (ev.kind === 'intercourse') {
         if (meta.conception_day != null || judgedToday) continue;
-        const protKey = (ev.protection ?? '').trim();
+        const protKey = (ev.protection ?? meta.protection ?? '').trim();
         if (!protKey || !Object.hasOwn(PROTECTION_FACTOR, protKey)) {
           warnings.push(`防护缺失或无法识别（"${protKey || '空'}"），已跳过受孕判定`);
           continue;
         }
         judgedToday = true;
+        if (storyDay !== null) meta.last_intercourse_day = storyDay;
         const base = baseConceptionProbability(meta.cycle_day ?? 14, cycleLen);
+        // 早期哺乳闭经（<6 月）受孕率大幅降低
+        const lactationFactor =
+          meta.lactation_month !== undefined && meta.lactation_month < 6 ? 0.15 : 1.0;
         const repeatBoost = Math.min(1.3, 1 + Math.max(0, (ev.count ?? 1) - 1) * 0.1);
-        const prob = Math.min(0.95, base * PROTECTION_FACTOR[protKey] * repeatBoost);
+        const prob = Math.min(0.95, base * PROTECTION_FACTOR[protKey] * repeatBoost * lactationFactor);
         const roll = rng();
         if (roll < prob && storyDay !== null) {
           meta.conception_day = storyDay;
           meta.pregnancy_week = 0;
+          meta.lactation_month = undefined;
           meta.awareness = '未知';
           meta.phase = '孕0周';
           notes.push(`${entity.name}触发受孕（本人未知，p=${prob.toFixed(3)}）`);

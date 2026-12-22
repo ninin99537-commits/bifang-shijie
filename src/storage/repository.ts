@@ -30,7 +30,7 @@ export interface WorldRepository {
 
   listMemories(
     chatId: string,
-    filter?: { revIds?: Set<string>; maxRevealOrder?: number },
+    filter?: { revIds?: Set<string>; maxRevealOrder?: number; includePinned?: boolean },
   ): Promise<MemoryRecord[]>;
   upsertMemories(records: MemoryRecord[]): Promise<void>;
   getVectorsByModel(chatId: string, model: string): Promise<MemoryVector[]>;
@@ -170,12 +170,14 @@ export class MemoryWorldRepository implements WorldRepository {
 
   async listMemories(
     chatId: string,
-    filter?: { revIds?: Set<string>; maxRevealOrder?: number },
+    filter?: { revIds?: Set<string>; maxRevealOrder?: number; includePinned?: boolean },
   ): Promise<MemoryRecord[]> {
     return [...this.memories.values()]
       .filter((m) => {
         if (m.chat_id !== chatId) return false;
-        if (filter?.revIds && !filter.revIds.has(m.created_rev_id)) return false;
+        if (filter?.revIds && !(filter.includePinned && m.pinned) && !filter.revIds.has(m.created_rev_id)) {
+          return false;
+        }
         if (filter?.maxRevealOrder !== undefined && m.reveal_order > filter.maxRevealOrder) {
           return false;
         }

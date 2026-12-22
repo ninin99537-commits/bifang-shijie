@@ -75,8 +75,22 @@ export class IndexedDbWorldRepository implements WorldRepository {
           s.createIndex('chat_created', ['chat_id', 'created_at']);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error ?? new Error('Failed to open IndexedDB'));
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          db.close();
+          this.dbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        this.dbPromise = null;
+        reject(req.error ?? new Error('Failed to open IndexedDB'));
+      };
+      req.onblocked = () => {
+        this.dbPromise = null;
+        reject(new Error('IndexedDB upgrade blocked by another tab'));
+      };
     });
     return this.dbPromise;
   }
@@ -153,7 +167,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
 
   async listMemories(
     chatId: string,
-    filter?: { revIds?: Set<string>; maxRevealOrder?: number },
+    filter?: { revIds?: Set<string>; maxRevealOrder?: number; includePinned?: boolean },
   ): Promise<MemoryRecord[]> {
     const db = await this.open();
     const tx = db.transaction('memories', 'readonly');
@@ -162,7 +176,9 @@ export class IndexedDbWorldRepository implements WorldRepository {
     )) as MemoryRecord[];
     return all
       .filter((m) => {
-        if (filter?.revIds && !filter.revIds.has(m.created_rev_id)) return false;
+        if (filter?.revIds && !(filter.includePinned && m.pinned) && !filter.revIds.has(m.created_rev_id)) {
+          return false;
+        }
         if (filter?.maxRevealOrder !== undefined && m.reveal_order > filter.maxRevealOrder) {
           return false;
         }
@@ -389,7 +405,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
     const chatId = bundle.chat.chat_id;
     const db = await this.open();
     const tx = db.transaction(
-      ['chats', 'revisions', 'memories', 'memory_vectors', 'scenes'],
+      ['chats', 'revisions', 'memories', 'memory_vectors', 'scenes', 'run_traces'],
       'readwrite',
     );
 
@@ -420,6 +436,10 @@ export class IndexedDbWorldRepository implements WorldRepository {
       sceneStore.index('chat_created').getAll(range),
     )) as SceneRecord[];
     for (const s of oldScenes) sceneStore.delete(s.scene_id);
+
+    const traceStore = tx.objectStore('run_traces');
+    const oldTraces = (await reqToPromise(traceStore.index('chat_id').getAll(chatId))) as RunTrace[];
+    for (const t of oldTraces) traceStore.delete(t.run_id);
 
     tx.objectStore('chats').put(structuredClone(bundle.chat));
     for (const r of bundle.revisions) revStore.put(structuredClone(r));

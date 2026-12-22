@@ -49,14 +49,18 @@ watch(selectedMemoryId, async () => {
 });
 
 const npcs = computed(() =>
-  (props.revision?.snapshot.entities ?? []).filter((e): e is EntityRecord => e.kind === 'npc'),
+  (props.revision?.snapshot.entities ?? []).filter(
+    (e): e is EntityRecord => e.kind === 'npc' && e.status !== 'archived',
+  ),
 );
-/** 关系网节点同时包含人物与活跃组织，形成真正的全实体社交/阵营网络 */
+/** 关系网节点同时包含人物与活跃组织（沉浸见闻下屏蔽保密组织），形成真正的全实体社交/阵营网络 */
 const graphEntities = computed(() =>
   (props.revision?.snapshot.entities ?? []).filter(
     (e): e is EntityRecord =>
       (e.kind === 'npc' && e.status !== 'archived') ||
-      (e.kind === 'faction' && e.status === 'active'),
+      (e.kind === 'faction' &&
+        e.status === 'active' &&
+        (!props.immersive || e.visibility !== 'secret')),
   ),
 );
 const relations = computed(() => props.revision?.snapshot.relations ?? []);
@@ -66,9 +70,11 @@ function relToPlayer(npc: EntityRecord): RelationEdge | undefined {
   return relations.value.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
 }
 
-/** 沉浸见闻下不给玩家看信念结晶 */
+/** 沉浸见闻下屏蔽信念结晶、保密记忆与已推翻失效旧账 */
 function playerCanSee(m: MemoryRecord): boolean {
-  return !props.immersive || m.kind !== 'reflection';
+  if (m.invalidated_rev_id) return false;
+  if (!props.immersive) return true;
+  return m.kind !== 'reflection' && m.visibility !== 'secret';
 }
 
 const visibleMemories = computed(() => {
@@ -299,7 +305,11 @@ function nameOf(id: string): string {
 const relationRows = computed(() => {
   const id = centerId.value;
   return relations.value
-    .filter((r) => r.from_id === id || r.to_id === id)
+    .filter((r) => {
+      if (r.from_id !== id && r.to_id !== id) return false;
+      const otherId = r.from_id === id ? r.to_id : r.from_id;
+      return Boolean(nodeOf(otherId));
+    })
     .map((r, i) => {
       const outgoing = r.from_id === id;
       const otherId = outgoing ? r.to_id : r.from_id;
@@ -358,11 +368,14 @@ const focusedPeers = computed(() => {
   const me = focused.value;
   if (!me) return [];
   return relations.value
-    .filter(
-      (r) =>
+    .filter((r) => {
+      const match =
         (r.from_id === me.entity_id && r.to_id !== 'PLAYER') ||
-        (r.to_id === me.entity_id && r.from_id !== 'PLAYER'),
-    )
+        (r.to_id === me.entity_id && r.from_id !== 'PLAYER');
+      if (!match) return false;
+      const otherId = r.from_id === me.entity_id ? r.to_id : r.from_id;
+      return Boolean(nodeOf(otherId));
+    })
     .map((r) => {
       const outgoing = r.from_id === me.entity_id;
       const otherId = outgoing ? r.to_id : r.from_id;

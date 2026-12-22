@@ -111,6 +111,8 @@ export const PhysiologyMetaSchema = z.object({
   awareness: z.enum(['未知', '疑似', '已确认']).default('未知'),
   protection: z.string().optional(),
   last_checked_day: z.number().nullable().optional(),
+  /** 最近一次进行受孕掷骰的剧情日（持久化保证同一剧情日跨多楼只判一次） */
+  last_intercourse_day: z.number().nullable().optional(),
   warnings: z.array(z.string()).default([]),
 });
 
@@ -344,6 +346,8 @@ export const MemoryRecordSchema = z.object({
   propagation_path: z.array(PropagationHopSchema).default([]),
   source_type: MemorySourceTypeSchema,
   source_detail: z.string().default(''),
+  /** 公开性：幕后私密记忆、小剧场内心独白、保密暗线结果标为 secret，严禁回流主 AI 与沉浸视角 */
+  visibility: VisibilitySchema.optional(),
   is_fallible: z.boolean().optional(),
   truth_ref_id: z.string().optional(),
   salience: z.enum(['milestone', 'high', 'normal', 'low']).default('normal'),
@@ -498,6 +502,8 @@ export const BootstrapLoreCandidateSchema = z.object({
 export const BootstrapLoreCatalogSchema = z.object({
   char_key: z.string(),
   char_name: z.string(),
+  player_name: z.string().optional(),
+  player_persona: z.string().optional(),
   description: z.string(),
   scenario: z.string(),
   opening_text: z.string(),
@@ -596,6 +602,27 @@ function llmOptInt(min?: number, max?: number) {
   }, z.number().optional());
 }
 
+function llmOptBool() {
+  return z.preprocess((v) => {
+    if (v === undefined || v === null || v === '') return undefined;
+    if (typeof v === 'boolean') return v;
+    if (typeof v === 'string') {
+      const low = v.trim().toLowerCase();
+      if (low === 'true' || low === '1' || low === '是') return true;
+      if (low === 'false' || low === '0' || low === '否') return false;
+    }
+    return undefined;
+  }, z.boolean().optional());
+}
+
+/** 构造安全 UTC 纪元日（修复 JS Date.UTC 对 0~99 年强制加 1900 的百年偏移坑） */
+export function utcDateToEpochDay(year: number, month: number, day: number): number {
+  const d = new Date(0);
+  d.setUTCFullYear(year, month - 1, day);
+  d.setUTCHours(0, 0, 0, 0);
+  return Math.floor(d.getTime() / 86_400_000);
+}
+
 function parseLooseDay(v: unknown): number | null {
   if (v === null || v === undefined || v === '') return null;
   if (typeof v === 'number') return Number.isFinite(v) ? Math.trunc(v) : null;
@@ -603,14 +630,18 @@ function parseLooseDay(v: unknown): number | null {
     const s = v.trim();
     if (!s) return null;
     if (/^-?\d+$/.test(s)) return Number(s);
+    // 优先匹配绝对年月日（3~6 位年），避免 "2018-09-05 开学第3天" 被误解析成相对日 3
+    const dateMatch = s.match(/(\d{3,6})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})/);
+    if (dateMatch) {
+      const y = Number(dateMatch[1]);
+      const m = Number(dateMatch[2]);
+      const d = Number(dateMatch[3]);
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        return utcDateToEpochDay(y, m, d);
+      }
+    }
     const dayMatch = s.match(/(?:第\s*(\d+)\s*[天日]|day\s*(\d+))/i);
     if (dayMatch) return Number(dayMatch[1] ?? dayMatch[2]);
-    const dateMatch = s.match(/(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})/);
-    if (dateMatch) {
-      return Math.floor(
-        Date.UTC(Number(dateMatch[1]), Number(dateMatch[2]) - 1, Number(dateMatch[3])) / 86_400_000,
-      );
-    }
   }
   return null;
 }
@@ -786,16 +817,17 @@ export const RomanceEventInputSchema = z.object({
 
 export const PhysiologyEventInputSchema = z.object({
   entity_name: llmStr(),
-  kind: llmEnum(['init', 'intercourse', 'awareness', 'birth'] as const, 'init', {
+  kind: llmEnum(['init', 'intercourse', 'awareness', 'birth', 'wean', 'ignore'] as const, 'ignore', {
     初始化: 'init',
     性行为: 'intercourse',
     知晓: 'awareness',
     分娩: 'birth',
+    断奶: 'wean',
   }),
   protection: llmOptStr(),
   count: llmOptNum(1, 10).transform((n) => (n !== undefined ? Math.max(1, Math.min(10, Math.round(n))) : 1)),
   awareness: llmOptEnum(['未知', '疑似', '已确认'] as const),
-  applicable: z.boolean().optional(),
+  applicable: llmOptBool(),
   cycle_day: llmOptInt(1, 40),
   evidence: llmStr(),
 });
@@ -819,21 +851,24 @@ export const SocialRelationOpInputSchema = z.object({
   summary: llmOptStr(),
   trust_delta: llmOptNum(-30, 30),
   respect_delta: llmOptNum(-30, 30),
-  bidirectional: z.boolean().optional(),
-  add_modifier: z
-    .object({
-      label: llmStr(),
-      polarity: llmEnum(['positive', 'negative', 'complex'] as const, 'complex', {
-        正面: 'positive',
-        恩情: 'positive',
-        负面: 'negative',
-        心结: 'negative',
-        复杂: 'complex',
-      }),
-      intensity: llmEnum(['微', '小', '中', '大'] as const, '小'),
-      ttl_days: llmOptInt(1, 365),
-    })
-    .optional(),
+  bidirectional: llmOptBool(),
+  add_modifier: z.preprocess(
+    (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : undefined),
+    z
+      .object({
+        label: llmStr(),
+        polarity: llmEnum(['positive', 'negative', 'complex'] as const, 'complex', {
+          正面: 'positive',
+          恩情: 'positive',
+          负面: 'negative',
+          心结: 'negative',
+          复杂: 'complex',
+        }),
+        intensity: llmEnum(['微', '小', '中', '大'] as const, '小'),
+        ttl_days: llmOptInt(1, 365),
+      })
+      .optional(),
+  ),
   resolve_modifier_label: llmOptStr(),
 });
 
@@ -889,7 +924,7 @@ export const Stage1OutputSchema = z.object({
       territory: llmOptStr(),
       visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
       aliases: llmStrArr().optional(),
-      name_provisional: z.boolean().optional(),
+      name_provisional: llmOptBool(),
     }),
   ),
   entity_renames: llmSafeArray(
@@ -1034,7 +1069,11 @@ export const WorldDeltaSchema = z.object({
       controller: llmOptStr(),
       visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
       proactive_reach: z.preprocess(
-        (v) => (v === undefined ? undefined : v === null ? null : v),
+        (v) => {
+          if (v === undefined) return undefined;
+          if (v === null || v === false || v === '') return null;
+          return typeof v === 'object' && !Array.isArray(v) ? v : undefined;
+        },
         z.object({ medium: llmStr(), message: llmStr() }).nullable().optional(),
       ),
     }),
@@ -1054,7 +1093,7 @@ export const WorldDeltaSchema = z.object({
       faction_id: z
         .preprocess((v) => (typeof v === 'string' && v.trim() ? v.trim() : null), z.string().nullable())
         .optional(),
-      visibility: llmEnum(['public', 'secret'] as const, 'public', VISIBILITY_ALIASES),
+      visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
       rationale: llmStr(),
     }),
   ),
@@ -1065,7 +1104,7 @@ export const WorldDeltaSchema = z.object({
       core_fact: llmOptStr(),
       mutated_text: llmOptStr(),
       channels: llmStrArr().optional(),
-      earliest_reveal_day: llmOptNum(),
+      earliest_reveal_day: llmDay().optional(),
       ttl_days: llmOptNum(1),
       visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
       origin_region_id: z
@@ -1112,7 +1151,8 @@ export const WorldDeltaSchema = z.object({
         SOURCE_TYPE_ALIASES,
       ),
       source_detail: llmStr(),
-      is_fallible: z.boolean().optional(),
+      visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
+      is_fallible: llmOptBool(),
       salience: llmEnum(['milestone', 'high', 'normal', 'low'] as const, 'normal', SALIENCE_ALIASES),
       supersedes_hint: llmOptStr(),
     }),
@@ -1126,7 +1166,7 @@ export const WorldDeltaSchema = z.object({
   ),
   social_relation_ops: llmSafeArray(SocialRelationOpInputSchema),
   knowledge_propagations: llmSafeArray(KnowledgePropagationInputSchema),
-  faction_turn_ran: z.boolean().optional(),
+  faction_turn_ran: llmOptBool(),
 });
 
 // ── 世界冷启动（Bootstrap）输出契约 ───────────────────────────
@@ -1181,7 +1221,7 @@ export const BootstrapBatchOutputSchema = z.object({
       attire_items: llmOptStr(),
       location_detail: llmOptStr(),
       region_name: llmOptStr(),
-      appeared_in_opening: z.boolean().optional(),
+      appeared_in_opening: llmOptBool(),
     }),
   ),
   initial_relations: llmSafeArray(
@@ -1190,7 +1230,7 @@ export const BootstrapBatchOutputSchema = z.object({
       to_name: llmStr(),
       relation_type: llmStr(),
       summary: llmStr(),
-      bidirectional: z.boolean().optional(),
+      bidirectional: llmOptBool(),
     }),
   ),
   initial_threads: llmSafeArray(

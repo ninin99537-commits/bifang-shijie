@@ -25,6 +25,21 @@ interface TreeRow {
 
 const allEntities = computed(() => props.revision?.snapshot.entities ?? []);
 const nameById = computed(() => new Map(allEntities.value.map((e) => [e.entity_id, e.name])));
+const hiddenEntityIds = computed(() => {
+  const set = new Set<string>();
+  for (const e of allEntities.value) {
+    if (e.status === 'archived') set.add(e.entity_id);
+    if (props.immersive && (e.kind === 'faction' || e.kind === 'region') && e.visibility === 'secret') {
+      set.add(e.entity_id);
+    }
+  }
+  return set;
+});
+
+function visibleNameOf(id: string | null | undefined): string {
+  if (!id || hiddenEntityIds.value.has(id)) return '';
+  return nameById.value.get(id) ?? '';
+}
 
 function buildHierarchyRows(items: EntityRecord[]): TreeRow[] {
   const inSet = new Set(items.map((e) => e.entity_id));
@@ -49,10 +64,8 @@ function buildHierarchyRows(items: EntityRecord[]): TreeRow[] {
       entity: node,
       depth: Math.min(depth, 3),
       parentId: node.parent_id && inSet.has(node.parent_id) ? node.parent_id : null,
-      parentName: node.parent_id ? (nameById.value.get(node.parent_id) ?? '') : '',
-      regionName: node.state.location_region_id
-        ? (nameById.value.get(node.state.location_region_id) ?? '')
-        : '',
+      parentName: visibleNameOf(node.parent_id),
+      regionName: visibleNameOf(node.state.location_region_id),
       childCount: kids.length,
     });
     for (const k of kids) walk(k, depth + 1);
@@ -66,14 +79,20 @@ function buildHierarchyRows(items: EntityRecord[]): TreeRow[] {
 
 const regions = computed(() =>
   allEntities.value.filter(
-    (e) => e.kind === 'region' && (!props.immersive || e.visibility !== 'secret'),
+    (e) =>
+      e.kind === 'region' &&
+      e.status !== 'archived' &&
+      (!props.immersive || e.visibility !== 'secret'),
   ),
 );
 const regionRows = computed(() => buildHierarchyRows(regions.value));
 
 const factions = computed(() =>
   allEntities.value.filter(
-    (e) => e.kind === 'faction' && (!props.immersive || e.visibility !== 'secret'),
+    (e) =>
+      e.kind === 'faction' &&
+      e.status !== 'archived' &&
+      (!props.immersive || e.visibility !== 'secret'),
   ),
 );
 const factionRows = computed(() => buildHierarchyRows(factions.value));
@@ -154,14 +173,27 @@ const playerRegionChainIds = computed(() => {
   return ids;
 });
 
-// ── 传闻：按状态分组，正在流传的排最前 ──────────────────────────
+// ── 传闻：按状态分组，正在流传的排最前（沉浸模式下与 worldbook.ts 保持一致的区域可达过滤） ──
 const rumors = computed(() =>
   (props.revision?.snapshot.rumors ?? []).filter((r) => {
     if (!props.immersive) return true;
     if (r.visibility !== 'public' || r.status !== 'ripe') return false;
-    return (
-      r.channels.length === 0 || r.channels.some((ch) => playerRegionChainIds.value.has(ch))
-    );
+    if (playerRegionChainIds.value.size === 0) {
+      return r.spread_scope !== 'local';
+    }
+    const inOrigin = Boolean(r.origin_region_id && playerRegionChainIds.value.has(r.origin_region_id));
+    const inChannels =
+      r.channels.length === 0 ||
+      r.channels.some(
+        (ch) =>
+          playerRegionChainIds.value.has(ch) ||
+          [...playerRegionChainIds.value].some((rid) => {
+            const rn = nameById.value.get(rid);
+            return Boolean(rn && (ch === rn || ch.includes(rn)));
+          }),
+      );
+    if (r.spread_scope === 'local') return inOrigin || (r.channels.length > 0 && inChannels);
+    return inOrigin || inChannels || r.spread_scope === 'global';
   }),
 );
 
@@ -186,6 +218,7 @@ const worldThreads = computed(() =>
 function adjacentLabels(r: EntityRecord): string {
   const ids = r.adjacent_region_ids ?? [];
   return ids
+    .filter((id) => !hiddenEntityIds.value.has(id))
     .map((id) => nameById.value.get(id) ?? id)
     .filter(Boolean)
     .join('、');

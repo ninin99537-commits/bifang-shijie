@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import type {
   BootstrapLoreCandidate,
   BootstrapLoreCatalog,
@@ -154,6 +154,14 @@ function triggerAiFilter(): void {
 const highlights = computed(() => props.revision?.snapshot.last_round_highlights ?? []);
 const activeNpcs = computed(() =>
   (props.revision?.snapshot.entities ?? []).filter((e) => e.kind === 'npc' && e.status === 'active'),
+);
+
+watch(
+  () => [props.revision?.chat_id, activeNpcs.value.map((e) => e.entity_id).join(',')],
+  () => {
+    const valid = new Set(activeNpcs.value.map((e) => e.entity_id));
+    selectedCast.value = selectedCast.value.filter((id) => valid.has(id));
+  },
 );
 
 const proactiveList = computed(() =>

@@ -96,11 +96,12 @@ export async function runIsolatedBackstageScene(
   for (let r = 0; r < rounds; r++) {
     for (const actor of cast) {
       const otherNames = cast.filter((x) => x.entity_id !== actor.entity_id).map((x) => x.name);
-      // 物理隔离：只取该角色自己拥有（或公共无主）的记忆
+      // 物理隔离：只取该角色自己拥有（或公开公共传闻）且未被推翻的记忆
       const ownMems = req.allMemories.filter(
         (m) =>
-          m.owner_ids.includes(actor.entity_id) ||
-          (m.owner_ids.length === 0 && m.source_type === 'rumor'),
+          !m.invalidated_rev_id &&
+          (m.owner_ids.includes(actor.entity_id) ||
+            (m.owner_ids.length === 0 && m.source_type === 'rumor' && m.visibility !== 'secret')),
       );
       const msgs = buildIsolatedParticipantMessages(
         actor,
@@ -110,7 +111,8 @@ export async function runIsolatedBackstageScene(
         ownMems,
         transcript,
       );
-      const resp = await llm({ messages: msgs, temperature: 0.7, maxTokens: 420, signal: req.signal });
+      // 不硬编码 maxTokens，交由调用方配置的模型上限生效，避免推理模型因 420 截断
+      const resp = await llm({ messages: msgs, signal: req.signal });
       totalUsage.prompt += resp.usage.prompt;
       totalUsage.completion += resp.usage.completion;
       totalUsage.cached += resp.usage.cached;
@@ -147,7 +149,8 @@ export async function runIsolatedBackstageScene(
     focal_highlights: [`[幕间对手戏] ${namesLabel} 在 ${req.location}`],
     participant_ids: cast.map((c) => c.entity_id),
     location_region_id: null,
-    visibility: 'public',
+    // 自动幕后对手戏默认保密（避免沉浸见闻剧透）；玩家手动“展开这一幕”才公开可见
+    visibility: req.kind === 'backstage_theater' ? 'secret' : 'public',
     narrative_markdown: transcript.map((t) => `**${t.speaker_name}**：${t.text}`).join('\n\n'),
     turns: transcript,
     created_at: Date.now(),
@@ -176,6 +179,8 @@ export async function runIsolatedBackstageScene(
       propagation_path: [],
       source_type: 'witnessed',
       source_detail: `${req.location}幕间对话（${scene.scene_id}）`,
+      // 幕间对手戏沉淀的主观反思严格保密，绝不回流给主 AI 或在沉浸模式下泄出内心独白
+      visibility: 'secret',
       is_fallible: true,
       salience: 'high',
       pinned: false,

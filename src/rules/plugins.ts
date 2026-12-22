@@ -26,7 +26,8 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
     stage1Prompt: () =>
       [
         '【恋爱事件（仅已标记恋爱对象的 NPC）】',
-        '只报事实：romance_events 每项含 entity_name、axis("init"|"affection"|"desire"|"title"|"tags")、type、strength("微"|"小"|"中"|"大")、init_affection_stage/init_desire_stage/init_title(axis="init"时选填)、evidence(名分变更必填原文依据)。严禁输出数字。',
+        '只报事实：romance_events 每项含 entity_name、axis("init"|"affection"|"desire"|"title"|"tags")、type、strength("微"|"小"|"中"|"大")、init_affection_stage("陌生"|"认识"|"熟悉"|"朋友"|"暧昧"|"倾心"|"挚爱")、init_desire_stage("无感"|"有性趣"|"想要"|"饥渴")、init_title、tags、evidence(名分变更必填原文依据)。',
+        '约定 type：好感下降用"冷落爽约"|"言语伤人"|"失信欺骗"|"越界"；情欲回落用"性行为"|"自慰"|"冷静收场"；名分用"确认关系"|"婚约"|"结婚"|"无恋爱的性关系"|"分手"|"离婚"；tags 仅限"青梅竹马"|"主仆"|"单恋"|"冷战"|"心结"|"猜忌"|"占有欲"|"依赖"|"口是心非"|"敌意"|"恐惧"|"厌恶"。严禁输出数字。',
       ].join('\n'),
   },
   {
@@ -35,7 +36,7 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
     stage1Prompt: () =>
       [
         '【女性生理事件（仅可怀孕角色，开关已启用）】',
-        '只报事实：physiology_events 每项含 entity_name、kind("init"|"intercourse"|"awareness"|"birth")、protection(必须写明具体措施如"避孕套"/"无"/"短效避孕药")、count、awareness("未知"|"疑似"|"已确认")、evidence。严禁自行判断是否怀孕。',
+        '只报事实：physiology_events 每项含 entity_name、kind("init"|"intercourse"|"awareness"|"birth"|"wean")、applicable(布尔，选填)、cycle_day(1~32，init选填)、protection(必须写明具体措施如"避孕套"/"无"/"短效避孕药"/"体外射精"/"紧急避孕药"/"宫内节育器"/"结扎")、count、awareness("未知"|"疑似"|"已确认")、evidence。严禁自行判断是否怀孕。',
       ].join('\n'),
   },
   {

@@ -9,7 +9,9 @@ import {
 } from '@/storage/schema';
 import type { WorldRepository } from '@/storage/repository';
 import {
+  expandEntitiesWithDisclosures,
   filterVisibleMemories,
+  resolveQueryEntityIds,
   searchMemoriesL1,
   type MemorySearchHit,
   type MemorySearchRequest,
@@ -35,9 +37,16 @@ export function decodeF32Base64(b64: string): Float32Array {
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   } else {
     const buf = Buffer.from(b64, 'base64');
-    bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    // 复制独立对齐的 ArrayBuffer，防止 Buffer.pool 非 4 字节对齐导致 Float32Array RangeError
+    bytes = new Uint8Array(buf.byteLength);
+    bytes.set(buf);
   }
-  return new Float32Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 4));
+  const alignedLen = Math.floor(bytes.byteLength / 4) * 4;
+  const alignedBuf =
+    bytes.byteOffset % 4 === 0
+      ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + alignedLen)
+      : bytes.slice(0, alignedLen).buffer;
+  return new Float32Array(alignedBuf);
 }
 
 export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
@@ -391,15 +400,20 @@ async function rerankWithDecisions(
         keyPool,
         signal,
       );
+      let validCount = 0;
       batch.forEach((h, i) => {
         const ans = answers[`q${i}`];
         if (ans && typeof ans.score === 'number' && Number.isFinite(ans.score)) {
+          validCount++;
           scored!.set(h.memory.memory_id, {
             score: ans.score,
             confidence: typeof ans.confidence === 'number' ? ans.confidence : 0,
           });
         }
       });
+      if (batch.length > 0 && validCount === 0) {
+        throw new Error('Decisions 返回结构无有效评分字段，已触发降级');
+      }
     }
 
     decisionScoreCache.set(fingerprint, scored);
@@ -450,14 +464,28 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
     ...opts.request,
     limit: Math.min(300, Math.max(limit * 2, 24)),
   });
-  const visibleMems = filterVisibleMemories(
+  const allVisible = filterVisibleMemories(
     opts.allMemories,
     opts.request.ancestor_rev_ids,
     opts.request.max_order,
     opts.request.kinds,
   );
+  // 若调用方显式限定了 entity_ids，则 L2 与 <=40 全量补全也必须遵循该实体过滤（含延迟揭晓等价类）
+  const scopedEntityIds = opts.request.entity_ids?.length
+    ? expandEntitiesWithDisclosures(
+        resolveQueryEntityIds(opts.request.entity_ids, '', opts.request.entities),
+        opts.disclosureEdges,
+        opts.request.max_order,
+      )
+    : null;
+  const visibleMems = scopedEntityIds
+    ? allVisible.filter((m) =>
+        [...m.owner_ids, ...m.entity_ids].some((id) => scopedEntityIds.has(id)),
+      )
+    : allVisible;
 
-  // L2 Embedding（增量指纹）
+  // L2 Embedding（增量指纹 + 32 条分批持久化 + 维度一致性校验）
+  const EMBED_BATCH_SIZE = 32;
   const embCfg = opts.config?.embedding;
   let l2Ok = false;
   let l2Hits: MemorySearchHit[] = [];
@@ -468,15 +496,19 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
     visibleMems.length > 0
   ) {
     try {
+      const [qVecRaw] = await fetchEmbeddings(embCfg, [opts.request.query], fetchFn, opts.signal);
+      const qVec = new Float32Array(qVecRaw);
       const existing = await opts.repo.getVectorsByModel(opts.chatId, embCfg.model.trim());
       const vecByMemId = new Map(existing.map((v) => [v.memory_id, v]));
-      const dirty = visibleMems.filter(
-        (m) => vecByMemId.get(m.memory_id)?.content_hash !== m.content_hash,
-      );
-      if (dirty.length > 0) {
-        const texts = dirty.map((m) => `${m.summary} ${m.full_text ?? ''}`.trim());
+      const dirty = visibleMems.filter((m) => {
+        const prev = vecByMemId.get(m.memory_id);
+        return !prev || prev.content_hash !== m.content_hash || prev.dimension !== qVec.length;
+      });
+      for (let offset = 0; offset < dirty.length; offset += EMBED_BATCH_SIZE) {
+        const chunk = dirty.slice(offset, offset + EMBED_BATCH_SIZE);
+        const texts = chunk.map((m) => `${m.summary} ${m.full_text ?? ''}`.trim());
         const encoded = await fetchEmbeddings(embCfg, texts, fetchFn, opts.signal);
-        const toSave: MemoryVector[] = dirty.map((m, idx) => ({
+        const toSave: MemoryVector[] = chunk.map((m, idx) => ({
           memory_id: m.memory_id,
           model: embCfg.model.trim(),
           chat_id: opts.chatId,
@@ -489,12 +521,10 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
         for (const v of toSave) vecByMemId.set(v.memory_id, v);
       }
 
-      const [qVecRaw] = await fetchEmbeddings(embCfg, [opts.request.query], fetchFn, opts.signal);
-      const qVec = new Float32Array(qVecRaw);
       l2Hits = visibleMems
         .map((m) => {
           const rec = vecByMemId.get(m.memory_id);
-          if (!rec) return null;
+          if (!rec || rec.dimension !== qVec.length) return null;
           const sim = cosineSimilarity(qVec, decodeF32Base64(rec.vec_f32b64));
           return { memory: m, score: sim, reasons: [`vec:${sim.toFixed(2)}`] } as MemorySearchHit;
         })

@@ -91,7 +91,7 @@ export function tokenize(text: string): string[] {
         if (!STOP_WORDS.has(run)) tokens.push(run);
         continue;
       }
-      if (run.length <= 4 && !STOP_WORDS.has(run)) tokens.push(run);
+      if (run.length >= 3 && run.length <= 4 && !STOP_WORDS.has(run)) tokens.push(run);
       for (let i = 0; i < run.length - 1; i++) {
         const bg = run.slice(i, i + 2);
         if (!STOP_WORDS.has(bg[0]) || !STOP_WORDS.has(bg[1])) tokens.push(bg);
@@ -200,7 +200,9 @@ function runHeteroGraphPpr(
       arr.push(i);
       entDocs.set(eid, arr);
     }
-    const cons = new Set([...m.concepts, ...m.open_hooks].map((c) => c.trim().toLowerCase()).filter(Boolean));
+    const cons = new Set(
+      [...m.concepts, ...(m.open_hooks ?? [])].map((c) => c.trim().toLowerCase()).filter(Boolean),
+    );
     for (const cid of cons) {
       const arr = conDocs.get(cid) ?? [];
       arr.push(i);
@@ -240,9 +242,9 @@ function runHeteroGraphPpr(
     const ents = [...new Set([...m.owner_ids, ...m.entity_ids])].filter(
       (id) => (entDocs.get(id)?.length ?? 0) <= maxEntDf,
     );
-    const cons = [...new Set([...m.concepts, ...m.open_hooks].map((c) => c.trim().toLowerCase()))].filter(
-      (c) => c && (conDocs.get(c)?.length ?? 0) <= maxConDf,
-    );
+    const cons = [
+      ...new Set([...m.concepts, ...(m.open_hooks ?? [])].map((c) => c.trim().toLowerCase())),
+    ].filter((c) => c && (conDocs.get(c)?.length ?? 0) <= maxConDf);
     const deg = ents.length + cons.length;
     if (deg === 0) continue;
     const share = (PPR_DAMPING * dm) / deg;
@@ -373,6 +375,7 @@ export function searchMemoriesL1(
       bm25Raw += idf * ((pseudoTf * (BM25F_K1 + 1)) / (pseudoTf + BM25F_K1));
       if (docFreq <= 2) rarityBoost += 0.35;
     }
+    rarityBoost = Math.min(1.4, rarityBoost);
     const bm25Score = bm25Raw > 0 ? bm25Raw / (bm25Raw + BM25_SAT_TAU) : 0;
 
     // (B) 实体信号（主/次焦点加权）
@@ -462,7 +465,8 @@ export function searchMemoriesL1(
       buckets[bi].push(item);
     }
     let round = 0;
-    while (picked.length < limit && round < 10) {
+    const maxRounds = Math.max(10, Math.ceil(limit / Math.max(1, buckets.length)) + 2);
+    while (picked.length < limit && round < maxRounds) {
       let added = false;
       for (const bk of buckets) {
         if (bk[round] && picked.length < limit) {

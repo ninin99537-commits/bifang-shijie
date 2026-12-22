@@ -8,7 +8,7 @@ import {
   type TokenUsage,
   type WorldSnapshot,
 } from '@/storage/schema';
-import { clampStoryTime, parseStoryDay } from '@/rules/world-rules';
+import { clampStoryTime, isPlaceholderText, parseStoryDay } from '@/rules/world-rules';
 import { extractJsonObject, type LlmCaller, type LlmMessage } from './llm-client';
 
 export interface BootstrapLoreEntry {
@@ -20,6 +20,8 @@ export interface BootstrapLoreEntry {
 
 export interface BootstrapSource {
   charName: string;
+  playerName?: string;
+  playerPersona?: string;
   description: string;
   scenario: string;
   openingText: string;
@@ -172,7 +174,6 @@ export async function selectWorldLoreEntriesWithAi(
   const messages = buildLoreAutoSelectMessages(candidates);
   const resp = await llm({
     messages,
-    temperature: 0.1,
     signal: options?.signal,
   });
   const { selectedKeys, excludedReasonsByKey } = parseLoreAutoSelectResponse(
@@ -219,6 +220,8 @@ function buildBootstrapMessages(input: {
   batchIndex: number;
   totalBatches: number;
   charName: string;
+  playerName?: string;
+  playerPersona?: string;
   description: string;
   scenario: string;
   openingText: string;
@@ -252,6 +255,17 @@ function buildBootstrapMessages(input: {
   // 固定前缀置顶（所有批次字节级完全一致，最大化命中 LLM 前缀缓存）
   const fixedBlocks: string[] = [];
   if (input.charName) fixedBlocks.push(`【世界/角色卡名】${input.charName}`);
+  if (input.playerName?.trim() || input.playerPersona?.trim()) {
+    fixedBlocks.push(
+      [
+        '【主角档案（玩家本人，严禁建档为 NPC）】',
+        input.playerName?.trim() ? `姓名：${input.playerName.trim()}` : '',
+        input.playerPersona?.trim() ? input.playerPersona.trim() : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    );
+  }
   if (input.description) fixedBlocks.push(`【角色卡设定】\n${input.description}`);
   if (input.scenario) fixedBlocks.push(`【初始场景】\n${input.scenario}`);
   if (input.openingText) {
@@ -299,12 +313,25 @@ function buildBootstrapMessages(input: {
   ];
 }
 
-function findEntityLoose(entities: EntityRecord[], name: string, aliases?: string[]): EntityRecord | undefined {
+function findEntityLoose(
+  entities: EntityRecord[],
+  name: string,
+  aliases?: string[],
+  kind?: EntityRecord['kind'],
+): EntityRecord | undefined {
   const candidates = [name, ...(aliases ?? [])].map((s) => s.trim().toLowerCase()).filter(Boolean);
   return entities.find((e) => {
+    if (kind && e.kind !== kind) return false;
     const pool = [e.name, ...e.aliases].map((s) => s.trim().toLowerCase());
     return candidates.some((c) => pool.includes(c));
   });
+}
+
+function isPlayerSelfName(name: string, playerName?: string): boolean {
+  const clean = name.trim();
+  if (!clean) return false;
+  if (clean === 'PLAYER' || clean === '主角' || clean === '玩家' || clean === '你') return true;
+  return Boolean(playerName?.trim() && clean.toLowerCase() === playerName.trim().toLowerCase());
 }
 
 function mergeAliases(existing: string[], extra: string[] | undefined, canonical: string): string[] {
@@ -386,6 +413,7 @@ function findPersonalMetricOwner(
  */
 export function mergeBootstrapOutputs(
   batches: readonly BootstrapBatchOutput[],
+  options?: { playerName?: string },
 ): Omit<BootstrapResult, 'batchCount' | 'usage'> {
   const snap = createEmptySnapshot();
   const baselineParts: string[] = [];
@@ -404,20 +432,25 @@ export function mergeBootstrapOutputs(
     if (!storyTime && b.initial_story_time?.trim()) {
       storyTime = clampStoryTime(b.initial_story_time, '').storyTime;
     }
-    if (!playerLocation && b.player_location?.trim()) {
+    if (!playerLocation && b.player_location?.trim() && !isPlaceholderText(b.player_location)) {
       playerLocation = b.player_location.trim();
     }
 
     for (const r of b.regions) {
       const name = r.name.trim();
-      if (!name) continue;
-      const hit = findEntityLoose(snap.entities, name, r.aliases);
+      if (!name || isPlaceholderText(name)) continue;
+      const hit = findEntityLoose(snap.entities, name, r.aliases, 'region');
       if (hit) {
         hit.aliases = mergeAliases(hit.aliases, r.aliases, hit.name);
-        if (!hit.identity_anchor && r.identity_anchor) hit.identity_anchor = r.identity_anchor;
+        if ((!hit.identity_anchor || hit.identity_anchor === hit.name) && r.identity_anchor) {
+          hit.identity_anchor = r.identity_anchor;
+        }
         if (!hit.situation && r.situation) hit.situation = r.situation;
         if (!hit.controller && r.controller) hit.controller = r.controller;
         if (!hit.external_relations && r.external_relations) hit.external_relations = r.external_relations;
+        if (r.visibility === 'secret' || (!hit.visibility && r.visibility)) {
+          hit.visibility = r.visibility;
+        }
         if (r.location_detail && (!hit.state.location_detail || hit.state.location_detail === hit.name)) {
           hit.state.location_detail = r.location_detail;
         }
@@ -457,18 +490,25 @@ export function mergeBootstrapOutputs(
 
     for (const f of b.factions) {
       const name = f.name.trim();
-      if (!name) continue;
-      const hit = findEntityLoose(snap.entities, name, f.aliases);
+      if (!name || isPlaceholderText(name)) continue;
+      const hit = findEntityLoose(snap.entities, name, f.aliases, 'faction');
       if (hit) {
         hit.aliases = mergeAliases(hit.aliases, f.aliases, hit.name);
-        if (!hit.identity_anchor && f.identity_anchor) hit.identity_anchor = f.identity_anchor;
+        if ((!hit.identity_anchor || hit.identity_anchor === hit.name) && f.identity_anchor) {
+          hit.identity_anchor = f.identity_anchor;
+        }
         if (!hit.doctrine && f.doctrine) hit.doctrine = f.doctrine;
         if (!hit.leverage && f.leverage) hit.leverage = f.leverage;
         if (!hit.faction_goal && f.faction_goal) hit.faction_goal = f.faction_goal;
         if (!hit.territory && f.territory) hit.territory = f.territory;
         if (!hit.leader_name && f.leader_name) hit.leader_name = f.leader_name;
         if (!hit.external_relations && f.external_relations) hit.external_relations = f.external_relations;
-        if (!hit.visibility && f.visibility) hit.visibility = f.visibility;
+        if (f.visibility === 'secret' || (!hit.visibility && f.visibility)) {
+          hit.visibility = f.visibility;
+        }
+        if (!hit.state.location_detail && f.location_detail) {
+          hit.state.location_detail = f.location_detail;
+        }
         if (!hit.state.doing && f.doing) hit.state.doing = f.doing;
         if (!hit.state.mood_state && f.mood_state) hit.state.mood_state = f.mood_state;
         if (f.parent_name) pendingParentLinks.push({ entityId: hit.entity_id, parentName: f.parent_name, kind: 'faction' });
@@ -510,13 +550,18 @@ export function mergeBootstrapOutputs(
 
     for (const n of b.npcs) {
       const name = n.name.trim();
-      if (!name) continue;
-      const hit = findEntityLoose(snap.entities, name, n.aliases);
+      if (!name || isPlaceholderText(name) || isPlayerSelfName(name, options?.playerName)) continue;
+      const hit = findEntityLoose(snap.entities, name, n.aliases, 'npc');
       if (hit) {
         hit.aliases = mergeAliases(hit.aliases, n.aliases, hit.name);
-        if (!hit.identity_anchor && n.identity_anchor) hit.identity_anchor = n.identity_anchor;
+        if ((!hit.identity_anchor || hit.identity_anchor === hit.name) && n.identity_anchor) {
+          hit.identity_anchor = n.identity_anchor;
+        }
         if (!hit.speech_habit && n.speech_habit) hit.speech_habit = n.speech_habit;
         if (!hit.birth_date && n.birth_date) hit.birth_date = n.birth_date;
+        if (!hit.state.location_detail && n.location_detail) {
+          hit.state.location_detail = n.location_detail;
+        }
         if (!hit.state.current_goal && n.current_goal) hit.state.current_goal = n.current_goal;
         if (!hit.state.inner_burden && n.inner_burden) hit.state.inner_burden = n.inner_burden;
         if (!hit.state.secret_scheme && n.secret_scheme) hit.state.secret_scheme = n.secret_scheme;
@@ -560,38 +605,27 @@ export function mergeBootstrapOutputs(
       if (n.region_name) pendingRegionLinks.push({ entityId: id, regionName: n.region_name });
     }
 
-    for (const rm of b.initial_rumors) {
-      const fact = rm.core_fact.trim();
-      if (!fact) continue;
-      if (snap.rumors.some((x) => x.core_fact === fact)) continue;
-      const channels = (rm.channels ?? [])
-        .map((c) => findEntityLoose(snap.entities, c)?.entity_id ?? c)
-        .filter(Boolean);
-      snap.rumors.push({
-        rumor_id: makeId('rum'),
-        status: 'ripe',
-        core_fact: fact,
-        mutated_text: rm.mutated_text?.trim() || fact,
-        channels,
-        earliest_reveal_day: 0,
-        ttl_days: 14,
-        visibility: rm.visibility ?? 'public',
-        created_day: null,
-        spread_scope: 'regional',
-      });
-    }
-
-    // initial_metrics 延后至全部批次实体聚合后统一收口（个人刻度自动降格为 personal_plot，宏观刻度去重收敛 ≤8 条）
+    // initial_rumors / initial_metrics 均延后至全部批次实体聚合后统一解析，确保跨批实体 ID 命中
   }
 
-  // 所有批次实体聚合完毕后，统一解析跨批 parent_id、location_region_id、adjacent_region_ids 与 ruler_faction_id
+  // 所有批次实体聚合完毕后，先落显式 region_name，再落 parent_id 兜底，避免粗粒度 parent 覆盖精确驻地
   const byId = new Map(snap.entities.map((e) => [e.entity_id, e]));
+  const regionsOnly = snap.entities.filter((e) => e.kind === 'region');
+  const factionsOnly = snap.entities.filter((e) => e.kind === 'faction');
+  for (const link of pendingRegionLinks) {
+    const ent = byId.get(link.entityId);
+    if (!ent || ent.state.location_region_id) continue;
+    const reg = findEntityLoose(regionsOnly, link.regionName, undefined, 'region');
+    if (reg && reg.entity_id !== ent.entity_id) {
+      ent.state.location_region_id = reg.entity_id;
+    }
+  }
   for (const link of pendingParentLinks) {
     const child = byId.get(link.entityId);
     if (!child || child.parent_id) continue;
     const candidates =
       link.kind === 'region'
-        ? snap.entities.filter((e) => e.kind === 'region')
+        ? regionsOnly
         : snap.entities.filter((e) => e.kind === 'faction' || e.kind === 'region');
     const parent = findEntityLoose(candidates, link.parentName);
     if (parent && !wouldCreateParentCycle(snap.entities, child.entity_id, parent.entity_id)) {
@@ -604,36 +638,47 @@ export function mergeBootstrapOutputs(
       }
     }
   }
-
-  const regionsOnly = snap.entities.filter((e) => e.kind === 'region');
-  const factionsOnly = snap.entities.filter((e) => e.kind === 'faction');
-  for (const link of pendingRegionLinks) {
-    const ent = byId.get(link.entityId);
-    if (!ent || ent.state.location_region_id) continue;
-    const reg = findEntityLoose(regionsOnly, link.regionName);
-    if (reg && reg.entity_id !== ent.entity_id) {
-      ent.state.location_region_id = reg.entity_id;
-    }
-  }
   for (const link of pendingAdjacentLinks) {
     const reg = byId.get(link.entityId);
     if (!reg) continue;
     const ids = new Set(reg.adjacent_region_ids ?? []);
     for (const adjName of link.adjacentNames) {
-      const target = findEntityLoose(regionsOnly, adjName);
+      const target = findEntityLoose(regionsOnly, adjName, undefined, 'region');
       if (target && target.entity_id !== reg.entity_id) ids.add(target.entity_id);
     }
     if (ids.size > 0) reg.adjacent_region_ids = [...ids];
   }
   for (const reg of regionsOnly) {
     if (reg.controller && !reg.ruler_faction_id) {
-      const fac = findEntityLoose(factionsOnly, reg.controller);
+      const fac = findEntityLoose(factionsOnly, reg.controller, undefined, 'faction');
       if (fac) reg.ruler_faction_id = fac.entity_id;
     }
   }
 
-  // 所有批次实体聚合完毕后再统一落盘初始关系边与开局暗线/日程
+  // 所有批次实体聚合完毕后再统一落盘初始传闻、初始关系边与开局暗线/日程
   for (const b of batches) {
+    for (const rm of b.initial_rumors ?? []) {
+      const fact = rm.core_fact.trim();
+      if (!fact) continue;
+      if (snap.rumors.some((x) => x.core_fact === fact)) continue;
+      const channels = (rm.channels ?? [])
+        .map((c) => findEntityLoose(snap.entities, c)?.entity_id ?? c)
+        .filter(Boolean);
+      const originRegion = channels.find((c) => byId.get(c)?.kind === 'region') ?? null;
+      snap.rumors.push({
+        rumor_id: makeId('rum'),
+        status: 'ripe',
+        core_fact: fact,
+        mutated_text: rm.mutated_text?.trim() || fact,
+        channels,
+        earliest_reveal_day: 0,
+        ttl_days: 14,
+        visibility: rm.visibility ?? 'public',
+        origin_region_id: originRegion,
+        created_day: null,
+        spread_scope: 'regional',
+      });
+    }
     for (const rel of b.initial_relations ?? []) {
       const fromEnt = findEntityLoose(snap.entities, rel.from_name);
       const toEnt = findEntityLoose(snap.entities, rel.to_name);
@@ -802,7 +847,8 @@ export function mergeBootstrapOutputs(
 
   for (const e of snap.entities) {
     e.last_mentioned_day = storyDay;
-    if (e.kind !== 'region' && !e.state.location_region_id && playerRegionId) {
+    // 只为开场白已在场（active）且未写驻地的 NPC 兜底玩家所在地区，绝不把远方未登场人物或组织强行塞进开场教室
+    if (e.kind === 'npc' && e.status === 'active' && !e.state.location_region_id && playerRegionId) {
       e.state.location_region_id = playerRegionId;
     }
   }
@@ -866,6 +912,8 @@ export async function runWorldBootstrap(
       batchIndex: i,
       totalBatches: effectiveBatches.length,
       charName: source.charName,
+      playerName: source.playerName,
+      playerPersona: source.playerPersona,
       description: source.description,
       scenario: source.scenario,
       openingText: source.openingText,
@@ -875,7 +923,6 @@ export async function runWorldBootstrap(
     });
     const resp = await llm({
       messages,
-      temperature: 0.2,
       cacheKey: options?.cacheKey,
       signal: options?.signal,
     });
@@ -897,7 +944,7 @@ export async function runWorldBootstrap(
     }
   }
 
-  const merged = mergeBootstrapOutputs(outputs);
+  const merged = mergeBootstrapOutputs(outputs, { playerName: source.playerName });
   return {
     ...merged,
     batchCount: effectiveBatches.length,

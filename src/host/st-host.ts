@@ -15,6 +15,7 @@ const LEGACY_CONFIG_KEY = 'elsewhere_world_llm_config_v1';
 const LEGACY_MEMORY_CFG_KEY = 'elsewhere_world_memory_config_v1';
 const WORLDBOOK_TAG = 'elsewhere_world_entry';
 const MEMORY_PROMPT_KEY = 'elsewhere_world_context';
+const WRITTEN_BOOKS_KEY = 'elsewhere_world_written_books_v1';
 
 let lastCharPrimaryBook: string | null = null;
 
@@ -22,6 +23,7 @@ export interface HostChatContext {
   chatId: string;
   title: string;
   playerName?: string;
+  playerPersona?: string;
   messages: Array<{
     floor: number;
     isUser: boolean;
@@ -39,6 +41,8 @@ export interface WorldLoreEntry {
 
 export interface WorldLoreSource {
   charName: string;
+  playerName?: string;
+  playerPersona?: string;
   description: string;
   scenario: string;
   openingText: string;
@@ -50,7 +54,7 @@ export interface HostEvents {
   onMessageDeleted?: (maxFloor: number) => void;
   onMessageSwiped?: (floor: number, swipeId: number) => void;
   onMessageEdited?: (floor: number, newText: string) => void;
-  onBeforeGenerate?: () => void;
+  onBeforeGenerate?: () => Promise<void> | void;
   onChatChanged?: (chatId: string) => void;
 }
 
@@ -60,12 +64,29 @@ interface SillyTavernGlobal {
     name1?: string;
     name2?: string;
     characterId?: string | number;
+    powerUserSettings?: {
+      persona_description?: string;
+    };
     characters?: Record<
       string | number,
       {
         name?: string;
         description?: string;
         scenario?: string;
+        personality?: string;
+        first_mes?: string;
+        data?: {
+          name?: string;
+          description?: string;
+          scenario?: string;
+          personality?: string;
+          first_mes?: string;
+          extensions?: {
+            depth_prompt?: {
+              prompt?: string;
+            };
+          };
+        };
       }
     >;
     chat?: Array<{
@@ -192,10 +213,12 @@ export function saveMemoryConfig(cfg: MemoryRuntimeConfig): void {
 export function readCurrentChatContext(): HostChatContext | null {
   const ctx = getSt()?.getContext?.();
   if (!ctx?.chatId || !Array.isArray(ctx.chat)) return null;
+  const rawPersona = ctx.powerUserSettings?.persona_description;
   return {
     chatId: ctx.chatId,
     title: ctx.name2 || ctx.chatId,
     playerName: typeof ctx.name1 === 'string' && ctx.name1.trim() ? ctx.name1.trim() : undefined,
+    playerPersona: typeof rawPersona === 'string' && rawPersona.trim() ? rawPersona.trim() : undefined,
     messages: ctx.chat.map((m, idx) => ({
       floor: idx,
       isUser: Boolean(m.is_user),
@@ -247,12 +270,29 @@ export async function readWorldLoreCatalog(): Promise<BootstrapLoreCatalog | nul
 
   const charObj =
     ctx.characterId !== undefined && ctx.characters ? ctx.characters[ctx.characterId] : undefined;
-  const charName = String(charObj?.name ?? ctx.name2 ?? '').trim();
+  const v2 = charObj?.data;
+  const charName = String(charObj?.name ?? v2?.name ?? ctx.name2 ?? '').trim();
   const charKey = charName || String(ctx.characterId ?? ctx.chatId);
-  const description = String(charObj?.description ?? '').trim();
-  const scenario = String(charObj?.scenario ?? '').trim();
+  const playerName =
+    typeof ctx.name1 === 'string' && ctx.name1.trim() ? ctx.name1.trim() : undefined;
+  const rawPersona = ctx.powerUserSettings?.persona_description;
+  const playerPersona =
+    typeof rawPersona === 'string' && rawPersona.trim() ? rawPersona.trim() : undefined;
+  const baseDesc = String(charObj?.description ?? v2?.description ?? '').trim();
+  const personality = String(charObj?.personality ?? v2?.personality ?? '').trim();
+  const depthPrompt = String(v2?.extensions?.depth_prompt?.prompt ?? '').trim();
+  const description = [
+    baseDesc,
+    personality ? `【角色性格补充】\n${personality}` : '',
+    depthPrompt ? `【角色卡补充设定】\n${depthPrompt}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+  const scenario = String(charObj?.scenario ?? v2?.scenario ?? '').trim();
   const firstMsg = Array.isArray(ctx.chat) ? ctx.chat[0] : undefined;
-  const openingText = firstMsg && !firstMsg.is_user ? String(firstMsg.mes ?? '').trim() : '';
+  const openingText =
+    (firstMsg && !firstMsg.is_user ? String(firstMsg.mes ?? '').trim() : '') ||
+    String(charObj?.first_mes ?? v2?.first_mes ?? '').trim();
 
   const entries: BootstrapLoreCandidate[] = [];
   const th = getTh();
@@ -322,6 +362,8 @@ export async function readWorldLoreCatalog(): Promise<BootstrapLoreCatalog | nul
   return {
     char_key: charKey,
     char_name: charName,
+    ...(playerName ? { player_name: playerName } : {}),
+    ...(playerPersona ? { player_persona: playerPersona } : {}),
     description,
     scenario,
     opening_text: openingText,
@@ -339,6 +381,8 @@ export function buildWorldLoreSourceFromCatalog(
   );
   return {
     charName: catalog.char_name,
+    ...(catalog.player_name ? { playerName: catalog.player_name } : {}),
+    ...(catalog.player_persona ? { playerPersona: catalog.player_persona } : {}),
     description: catalog.description,
     scenario: catalog.scenario,
     openingText: catalog.opening_text,
@@ -387,11 +431,13 @@ const worldbookLocks = new Map<string, Promise<unknown>>();
 function withWorldbookLock<T>(bookName: string, fn: () => Promise<T>): Promise<T> {
   const prev = worldbookLocks.get(bookName) ?? Promise.resolve();
   const next = prev.catch(() => {}).then(fn);
-  const tracked = next.finally(() => {
-    if (worldbookLocks.get(bookName) === tracked) {
-      worldbookLocks.delete(bookName);
-    }
-  });
+  const tracked = next
+    .catch(() => {})
+    .finally(() => {
+      if (worldbookLocks.get(bookName) === tracked) {
+        worldbookLocks.delete(bookName);
+      }
+    });
   worldbookLocks.set(bookName, tracked);
   return next;
 }
@@ -530,7 +576,29 @@ export function planWorldbookDiff(
   };
 }
 
-const writtenWorldbooks = new Set<string>();
+function loadPersistedWrittenBooks(): Set<string> {
+  try {
+    const raw = localStorage.getItem(WRITTEN_BOOKS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((x): x is string => typeof x === 'string' && Boolean(x.trim())));
+    }
+  } catch {
+    // ignore storage read failure
+  }
+  return new Set();
+}
+
+const writtenWorldbooks = loadPersistedWrittenBooks();
+
+function persistWrittenBooks(): void {
+  try {
+    localStorage.setItem(WRITTEN_BOOKS_KEY, JSON.stringify([...writtenWorldbooks]));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 async function clearTaggedEntriesInBook(
   th: TavernHelperGlobal,
@@ -544,6 +612,7 @@ async function clearTaggedEntriesInBook(
       await th.replaceWorldbook!(bookName, plan.nextEntries, { render: 'debounced' });
     }
     writtenWorldbooks.delete(bookName);
+    persistWrittenBooks();
   });
 }
 
@@ -581,6 +650,7 @@ export async function syncWorldbookEntries(
     const plan = planWorldbookDiff(existing, entries);
     if (entries.length > 0) writtenWorldbooks.add(bookName!);
     else writtenWorldbooks.delete(bookName!);
+    persistWrittenBooks();
     if (!plan.changed) return true;
     await th.replaceWorldbook!(bookName!, plan.nextEntries, { render: 'debounced' });
     return true;
@@ -697,8 +767,8 @@ export function subscribeHostEvents(handlers: HostEvents): () => void {
       });
     }
     if (handlers.onBeforeGenerate) {
-      bind(types.GENERATION_AFTER_COMMANDS, () => {
-        handlers.onBeforeGenerate?.();
+      bind(types.GENERATION_AFTER_COMMANDS, async () => {
+        await handlers.onBeforeGenerate?.();
       });
     }
     bind(types.CHAT_CHANGED, () => {

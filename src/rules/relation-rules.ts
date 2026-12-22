@@ -105,6 +105,20 @@ export interface RelationSettlementContext {
   storyTime: string;
   storyDay: number | null;
   playerName?: string;
+  /** Stage 2 幕后结算置 true，避免幕后单方面变动误刷新 NPC 与玩家的互动日 */
+  isOffscreen?: boolean;
+}
+
+function findLiveNpc(entities: EntityRecord[], ref: string): EntityRecord | undefined {
+  const clean = ref.trim();
+  if (!clean) return undefined;
+  return entities.find(
+    (e) =>
+      e.kind === 'npc' &&
+      e.status !== 'deceased' &&
+      e.status !== 'archived' &&
+      (e.entity_id === clean || e.name === clean || e.aliases.includes(clean)),
+  );
 }
 
 export function applyStanceEvents(
@@ -114,19 +128,21 @@ export function applyStanceEvents(
   ctx: RelationSettlementContext,
 ): string[] {
   const notes: string[] = [];
-  const byName = new Map(entities.map((e) => [e.name, e]));
   const grouped = new Map<string, StanceEventInput[]>();
   for (const ev of events) {
-    const list = grouped.get(ev.entity_name) ?? [];
+    const entity = findLiveNpc(entities, ev.entity_name);
+    if (!entity) continue;
+    const list = grouped.get(entity.entity_id) ?? [];
     list.push(ev);
-    grouped.set(ev.entity_name, list);
+    grouped.set(entity.entity_id, list);
   }
 
-  for (const [name, list] of grouped) {
-    const entity = byName.get(name);
+  for (const [entityId, list] of grouped) {
+    const entity = entities.find((e) => e.entity_id === entityId);
     if (!entity || entity.kind !== 'npc' || entity.status === 'deceased' || entity.romance_enabled) {
       continue;
     }
+    const name = entity.name;
     const existingEdge = relations.find(
       (r) => r.from_id === entity.entity_id && r.to_id === 'PLAYER',
     );
@@ -182,6 +198,9 @@ export function applyStanceEvents(
       edge = edge ?? getOrCreateRelation(relations, entity.entity_id, 'PLAYER');
       edge.stance_value = value;
       edge.stance_stage = stageWithHysteresis(value, edge.stance_stage, STANCE_STAGES, true);
+      if (ctx.storyDay !== null && edge.last_interaction_day == null) {
+        edge.last_interaction_day = ctx.storyDay;
+      }
       const reason = reasons.join('；') || '互动变化';
       pushPoint(edge, 'stance', value, edge.stance_stage, reason, ctx);
       notes.push(`${name}立场→${edge.stance_stage}`);
@@ -246,6 +265,8 @@ const DESIRE_DROP_TABLE: Record<string, Record<string, number>> = {
   冷静收场: { 微: 5, 小: 10, 中: 15, 大: 20 },
 };
 const AFFECTION_DROP_TYPES = new Set(['冷落爽约', '言语伤人', '失信欺骗', '越界']);
+const AFFECTION_DROP_RE = /(冷落|爽约|伤人|伤害|争吵|吵架|背叛|失信|欺骗|越界|拒绝|疏远|冷战|羞辱|讨厌|反感)/;
+const DESIRE_DROP_RE = /(性行为|做爱|交合|亲热结束|高潮|发泄|自慰|冷静|退烧|扫兴|打断)/;
 const TITLE_EVENT_MAP: Record<string, string> = {
   确认关系: '恋人',
   婚约: '订婚',
@@ -289,17 +310,25 @@ export function applyRomanceEvents(
   ctx: RelationSettlementContext,
 ): string[] {
   const notes: string[] = [];
-  const byName = new Map(entities.map((e) => [e.name, e]));
   const grouped = new Map<string, RomanceEventInput[]>();
   for (const ev of events) {
-    const list = grouped.get(ev.entity_name) ?? [];
+    const entity = findLiveNpc(entities, ev.entity_name);
+    if (!entity) continue;
+    const list = grouped.get(entity.entity_id) ?? [];
     list.push(ev);
-    grouped.set(ev.entity_name, list);
+    grouped.set(entity.entity_id, list);
   }
 
   for (const entity of entities) {
-    if (entity.kind !== 'npc' || entity.status === 'deceased' || !entity.romance_enabled) continue;
-    const list = grouped.get(entity.name) ?? [];
+    if (
+      entity.kind !== 'npc' ||
+      entity.status === 'deceased' ||
+      entity.status === 'archived' ||
+      !entity.romance_enabled
+    ) {
+      continue;
+    }
+    const list = grouped.get(entity.entity_id) ?? [];
     const edge = getOrCreateRelation(relations, entity.entity_id, 'PLAYER');
     const factor = TEMPERAMENT_FACTOR[entity.romance_temperament ?? '常规'];
 
@@ -340,8 +369,11 @@ export function applyRomanceEvents(
         const base = Object.hasOwn(AFFECTION_PTS, ev.strength) ? AFFECTION_PTS[ev.strength] : 0;
         if (base > 0) {
           affTouched = true;
-          if (AFFECTION_DROP_TYPES.has(ev.type)) affDrop += base * factor.sens;
-          else affGain += base * factor.sens;
+          if (AFFECTION_DROP_TYPES.has(ev.type) || AFFECTION_DROP_RE.test(ev.type)) {
+            affDrop += base * factor.sens;
+          } else {
+            affGain += base * factor.sens;
+          }
           if (ev.evidence.trim()) reasons.push(ev.evidence.trim().slice(0, 36));
         }
       } else if (ev.axis === 'desire' && ev.strength) {
@@ -350,6 +382,17 @@ export function applyRomanceEvents(
           if (base > 0) {
             desTouched = true;
             // 情欲回落只乘粘性，不乘敏感度
+            desDrop += base * factor.sticky;
+          }
+        } else if (DESIRE_DROP_RE.test(ev.type)) {
+          const fallbackTable = /(自慰)/.test(ev.type)
+            ? DESIRE_DROP_TABLE.自慰
+            : /(冷静|退烧|扫兴|打断)/.test(ev.type)
+              ? DESIRE_DROP_TABLE.冷静收场
+              : DESIRE_DROP_TABLE.性行为;
+          const base = fallbackTable[ev.strength] ?? 0;
+          if (base > 0) {
+            desTouched = true;
             desDrop += base * factor.sticky;
           }
         } else {
@@ -438,11 +481,9 @@ export function applyRomanceEvents(
         pushPoint(edge, 'desire', edge.desire_value, edge.desire_stage, '情欲变化', ctx);
       }
     }
-    if (ctx.storyDay !== null && (affTouched || desTouched)) {
+    if (ctx.storyDay !== null && (affTouched || desTouched || timeDecay > 0)) {
       edge.last_interaction_day = ctx.storyDay;
     }
-    // 防止未使用的 Map 变量 warning
-    void byName;
   }
 
   return notes;
@@ -467,10 +508,13 @@ function resolveParticipantId(
   const hit = entities.find(
     (e) =>
       e.status !== 'archived' &&
+      e.status !== 'deceased' &&
       (e.entity_id === clean || e.name === clean || e.aliases.includes(clean)),
   );
   return hit ? hit.entity_id : null;
 }
+
+const SOCIAL_PLACEHOLDER_RE = /^(未知|不详|无|没有|暂无|无变化|不变|同上|略|—|none|null)[。．.!！\s]*$/i;
 
 /**
  * 非对称全实体关系网结算（NPC↔NPC / NPC↔组织 / 组织↔组织 / NPC↔玩家）：
@@ -505,8 +549,12 @@ export function applySocialRelationOps(
     }
 
     const edge = getOrCreateRelation(relations, fromId, toId);
-    if (op.relation_type?.trim()) edge.relation_type = op.relation_type.trim();
-    if (op.summary?.trim()) edge.summary = op.summary.trim();
+    if (op.relation_type?.trim() && !SOCIAL_PLACEHOLDER_RE.test(op.relation_type.trim())) {
+      edge.relation_type = op.relation_type.trim();
+    }
+    if (op.summary?.trim() && !SOCIAL_PLACEHOLDER_RE.test(op.summary.trim())) {
+      edge.summary = op.summary.trim();
+    }
     if (typeof op.trust_delta === 'number' && Number.isFinite(op.trust_delta) && op.trust_delta !== 0) {
       const cur = edge.trust_value ?? 50;
       edge.trust_value = clamp100(cur + Math.max(-25, Math.min(25, op.trust_delta)));
@@ -558,13 +606,25 @@ export function applySocialRelationOps(
       }
     }
 
-    edge.last_interaction_day = ctx.storyDay ?? edge.last_interaction_day;
+    if (!(ctx.isOffscreen && toId === 'PLAYER')) {
+      edge.last_interaction_day = ctx.storyDay ?? edge.last_interaction_day;
+    }
 
     if (op.bidirectional) {
       const rev = getOrCreateRelation(relations, toId, fromId);
-      if (op.relation_type?.trim() && !rev.relation_type) rev.relation_type = op.relation_type.trim();
-      if (op.summary?.trim() && !rev.summary) rev.summary = op.summary.trim();
-      rev.last_interaction_day = ctx.storyDay ?? rev.last_interaction_day;
+      if (
+        op.relation_type?.trim() &&
+        !SOCIAL_PLACEHOLDER_RE.test(op.relation_type.trim()) &&
+        !rev.relation_type
+      ) {
+        rev.relation_type = op.relation_type.trim();
+      }
+      if (op.summary?.trim() && !SOCIAL_PLACEHOLDER_RE.test(op.summary.trim()) && !rev.summary) {
+        rev.summary = op.summary.trim();
+      }
+      if (!(ctx.isOffscreen && fromId === 'PLAYER')) {
+        rev.last_interaction_day = ctx.storyDay ?? rev.last_interaction_day;
+      }
     }
   }
 

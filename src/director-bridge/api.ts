@@ -88,6 +88,7 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
       const mems = await repo.listMemories(chatId, {
         revIds: ancestorIds,
         maxRevealOrder: head.story_order,
+        includePinned: true,
       });
       return searchMemoriesL1(mems, head.snapshot.disclosure_edges, {
         query: req.query,
@@ -100,7 +101,12 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
     },
 
     async getRecentScenes(chatId, limit = 10) {
-      return repo.listScenes(chatId, undefined, limit);
+      const head = await getHead(chatId);
+      if (!head) return [];
+      const revs = await repo.listRevisions(chatId);
+      const ancestorIds = collectAncestorRevIds(revs, head.rev_id);
+      const all = await repo.listScenes(chatId, undefined, Math.max(limit * 3, 30));
+      return all.filter((s) => ancestorIds.has(s.rev_id)).slice(0, limit);
     },
   };
 }

@@ -1,5 +1,11 @@
 import { collectAncestorRevIds, type WorldRepository } from '@/storage/repository';
-import { hashText, type MemoryRecord, type Revision, type SceneRecord } from '@/storage/schema';
+import {
+  createDefaultChatMeta,
+  hashText,
+  type MemoryRecord,
+  type Revision,
+  type SceneRecord,
+} from '@/storage/schema';
 
 export interface SyncManifest {
   chat_id: string;
@@ -9,6 +15,7 @@ export interface SyncManifest {
   updated_at: number;
   files: {
     head_snapshot: string;
+    revisions?: string;
     memories: string;
     scenes: string[];
   };
@@ -29,11 +36,30 @@ function safeChatDir(chatId: string): string {
   return `elsewhere_world/${slug}_${hashText(chatId)}`;
 }
 
-/** 默认 SillyTavern Files 传输层（走原生 /api/files/upload 与 /user/files） */
+function getStRequestHeaders(): Record<string, string> {
+  try {
+    const st = (
+      globalThis as unknown as {
+        SillyTavern?: { getContext?: () => { getRequestHeaders?: () => Record<string, string> } };
+      }
+    ).SillyTavern;
+    const h = st?.getContext?.()?.getRequestHeaders?.();
+    if (h && typeof h === 'object') return { ...h };
+  } catch {
+    // ignore outside SillyTavern host
+  }
+  return {};
+}
+
+/** 默认 SillyTavern Files 传输层（走原生 /api/files/upload 与 /user/files，统一扁平文件名并附带 CSRF 头） */
 export function createStFilesTransport(fetchFn: typeof fetch = fetch): SyncTransport {
+  const toFlatName = (relPath: string): string => relPath.replace(/\//g, '__');
   return {
     async readJson<T>(relPath: string): Promise<T | null> {
-      const res = await fetchFn(`/user/files/${relPath}?t=${Date.now()}`, { cache: 'no-store' });
+      const flatName = toFlatName(relPath);
+      const res = await fetchFn(`/user/files/${encodeURIComponent(flatName)}?t=${Date.now()}`, {
+        cache: 'no-store',
+      });
       if (res.status === 404) return null;
       if (!res.ok) throw new Error(`Sync read failed: HTTP ${res.status}`);
       return (await res.json()) as T;
@@ -44,10 +70,10 @@ export function createStFilesTransport(fetchFn: typeof fetch = fetch): SyncTrans
         typeof btoa === 'function'
           ? btoa(unescape(encodeURIComponent(payload)))
           : Buffer.from(payload, 'utf8').toString('base64');
-      const flatName = relPath.replace(/\//g, '__');
+      const flatName = toFlatName(relPath);
       const res = await fetchFn('/api/files/upload', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { ...getStRequestHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: flatName, data: b64 }),
       });
       if (!res.ok) throw new Error(`Sync upload failed: HTTP ${res.status}`);
@@ -65,12 +91,21 @@ export async function syncChatPull(
   const manifest = await transport.readJson<SyncManifest>(`${dir}/manifest.json`);
   if (!manifest) return { status: 'noop' };
 
-  const chat = await repo.getChat(chatId);
-  if (chat?.sync_cursor.remote_manifest_etag === manifest.etag) {
+  const chat = (await repo.getChat(chatId)) ?? createDefaultChatMeta(chatId);
+  if (chat.sync_cursor.remote_manifest_etag === manifest.etag) {
     return { status: 'noop' };
   }
 
   let count = 0;
+  if (manifest.files.revisions) {
+    const ancestorRevs = await transport.readJson<Revision[]>(`${dir}/${manifest.files.revisions}`);
+    if (Array.isArray(ancestorRevs) && ancestorRevs.length > 0) {
+      for (const r of ancestorRevs) {
+        await repo.saveRevision(r, false);
+      }
+      count++;
+    }
+  }
   const headRev = await transport.readJson<Revision>(`${dir}/${manifest.files.head_snapshot}`);
   if (headRev) {
     await repo.saveRevision(headRev, true);
@@ -89,12 +124,10 @@ export async function syncChatPull(
     }
   }
 
-  if (chat) {
-    chat.head_rev_id = manifest.head_rev_id ?? chat.head_rev_id;
-    chat.sync_cursor = { remote_manifest_etag: manifest.etag, last_synced_at: Date.now() };
-    chat.updated_at = Date.now();
-    await repo.saveChat(chat);
-  }
+  chat.head_rev_id = manifest.head_rev_id ?? chat.head_rev_id;
+  chat.sync_cursor = { remote_manifest_etag: manifest.etag, last_synced_at: Date.now() };
+  chat.updated_at = Date.now();
+  await repo.saveChat(chat);
   return { status: 'synced', direction: 'pull', head_rev_id: manifest.head_rev_id, files_count: count };
 }
 
@@ -134,14 +167,18 @@ export async function syncChatPush(
   const headRev = await repo.getRevision(chat.head_rev_id);
   if (!headRev) return { status: 'noop' };
 
-  const memories = await repo.listMemories(chatId, { revIds: localAncestors });
-  const scenes = await repo.listScenes(chatId, undefined, 40);
+  const ancestorRevs = localRevs.filter((r) => localAncestors.has(r.rev_id));
+  const memories = await repo.listMemories(chatId, { revIds: localAncestors, includePinned: true });
+  const scenes = (await repo.listScenes(chatId, undefined, 80))
+    .filter((s) => localAncestors.has(s.rev_id))
+    .slice(0, 40);
   const remoteSceneSet = new Set(remoteManifest?.files.scenes ?? []);
 
-  // 先写分片
+  // 先写分片（包含完整祖先链修订版，确保拉取端保留全部历史记忆可见性与回滚能力）
   await transport.writeJson(`${dir}/head-snapshot.json`, headRev);
+  await transport.writeJson(`${dir}/revisions.json`, ancestorRevs);
   await transport.writeJson(`${dir}/memories.json`, memories);
-  let filesCount = 2;
+  let filesCount = 3;
 
   const scenePaths: string[] = [];
   for (const sc of scenes) {
@@ -154,7 +191,7 @@ export async function syncChatPush(
   }
 
   // 最后写 manifest.json 作为提交点
-  const etag = hashText(`${headRev.rev_id}:${memories.length}:${scenePaths.length}:${Date.now()}`);
+  const etag = hashText(`${headRev.rev_id}:${ancestorRevs.length}:${memories.length}:${scenePaths.length}:${Date.now()}`);
   const nextManifest: SyncManifest = {
     chat_id: chatId,
     schema_ver: 1,
@@ -163,6 +200,7 @@ export async function syncChatPush(
     updated_at: Date.now(),
     files: {
       head_snapshot: 'head-snapshot.json',
+      revisions: 'revisions.json',
       memories: 'memories.json',
       scenes: scenePaths,
     },

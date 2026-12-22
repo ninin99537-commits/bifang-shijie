@@ -72,7 +72,9 @@ const detailOpen = ref(false);
 const detailEl = ref<HTMLElement | null>(null);
 
 const npcs = computed(() =>
-  (props.revision?.snapshot.entities ?? []).filter((e): e is EntityRecord => e.kind === 'npc'),
+  (props.revision?.snapshot.entities ?? []).filter(
+    (e): e is EntityRecord => e.kind === 'npc' && e.status !== 'archived',
+  ),
 );
 
 watch(
@@ -102,9 +104,26 @@ const entityNameById = computed(
   () => new Map((props.revision?.snapshot.entities ?? []).map((e) => [e.entity_id, e.name])),
 );
 
+const hiddenEntityIds = computed(() => {
+  const set = new Set<string>();
+  for (const e of props.revision?.snapshot.entities ?? []) {
+    if (e.status === 'archived') set.add(e.entity_id);
+    if (props.immersive && (e.kind === 'faction' || e.kind === 'region') && e.visibility === 'secret') {
+      set.add(e.entity_id);
+    }
+  }
+  return set;
+});
+
 function peerRelationsFor(entityId: string) {
   return (props.revision?.snapshot.relations ?? [])
-    .filter((r) => r.from_id === entityId && r.to_id !== 'PLAYER' && (r.relation_type || r.summary))
+    .filter(
+      (r) =>
+        r.from_id === entityId &&
+        r.to_id !== 'PLAYER' &&
+        !hiddenEntityIds.value.has(r.to_id) &&
+        (r.relation_type || r.summary),
+    )
     .map((r) => ({
       key: `${r.from_id}->${r.to_id}`,
       target: entityNameById.value.get(r.to_id) ?? r.to_id,
@@ -114,7 +133,7 @@ function peerRelationsFor(entityId: string) {
 }
 
 function regionNameFor(regionId: string | null | undefined): string {
-  if (!regionId) return '';
+  if (!regionId || hiddenEntityIds.value.has(regionId)) return '';
   return entityNameById.value.get(regionId) ?? '';
 }
 
@@ -184,7 +203,7 @@ function visibleThreads(entityId: string) {
 
 function reflectionsFor(entityId: string) {
   return props.memories
-    .filter((m) => m.kind === 'reflection' && m.owner_ids.includes(entityId))
+    .filter((m) => m.kind === 'reflection' && !m.invalidated_rev_id && m.owner_ids.includes(entityId))
     .slice(-2);
 }
 
@@ -192,7 +211,9 @@ function physioDisplay(npc: EntityRecord): string {
   const p = npc.physiology;
   if (!props.physiologyEnabled || !p?.applicable || !p.phase) return '';
   const unconfirmed = p.conception_day != null && p.awareness !== AWARENESS_CONFIRMED;
-  if (unconfirmed && props.immersive) return '';
+  if (unconfirmed && props.immersive) {
+    return p.awareness === '疑似' ? '近来经期推迟、偶有晨间不适' : '';
+  }
   return p.phase + (unconfirmed ? `（本人${p.awareness}）` : '');
 }
 
@@ -399,7 +420,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             <b>{{ curveHead(selected, curvePoints(selected)) }}</b>
           </figcaption>
           <div class="ew-plot">
-            <div class="ew-plot-y" aria-hidden="true"><span>100</span><span>50</span><span>0</span></div>
+            <div v-if="!immersive" class="ew-plot-y" aria-hidden="true"><span>100</span><span>50</span><span>0</span></div>
             <svg class="ew-plot-svg" viewBox="0 0 220 100" preserveAspectRatio="none" role="img"
               :aria-label="`${selected.name}的${AXIS_LABEL[curveAxis(selected)]}走势，共 ${curvePoints(selected).length} 个拐点`">
               <line x1="0" y1="0" x2="220" y2="0" />

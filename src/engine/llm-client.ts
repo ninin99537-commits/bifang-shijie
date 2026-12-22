@@ -125,12 +125,12 @@ export function extractTokenUsage(rawUsage: unknown): TokenUsage {
   };
 }
 
-/** 为 Claude 多轮会话静态前缀（system 与首条 user）附加 ephemeral 缓存断点，其它模型保持纯字符串 */
+/** 为 Claude 会话静态前缀（system 与首条 user）附加 ephemeral 缓存断点，其它模型保持纯字符串 */
 export function formatMessagesForModel(
   model: string,
   messages: LlmMessage[],
 ): Array<Record<string, unknown>> {
-  const needsBreakpoints = /claude/i.test(model) && messages.length > 2;
+  const needsBreakpoints = /claude/i.test(model) && messages.length >= 2;
   if (!needsBreakpoints) {
     return messages as unknown as Array<Record<string, unknown>>;
   }
@@ -145,27 +145,61 @@ export function formatMessagesForModel(
   });
 }
 
-/** 宽松提取 JSON 对象（兼容 ```json 围栏与前后说明文字） */
-export function extractJsonObject(raw: string): Record<string, unknown> {
-  const s = String(raw ?? '').trim();
-  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = (fenced ? fenced[1] : s).trim();
+function tryParseJsonObject(text: string): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(candidate);
+    const parsed = JSON.parse(text.trim());
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
   } catch {
-    // fallback below
+    // ignore
   }
-  const first = candidate.indexOf('{');
-  const last = candidate.lastIndexOf('}');
-  if (first >= 0 && last > first) {
-    const parsed = JSON.parse(candidate.slice(first, last + 1));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
+  return null;
+}
+
+/** 宽松提取 JSON 对象（剥离思维链、兼容多围栏与前后说明文字） */
+export function extractJsonObject(raw: string): Record<string, unknown> {
+  const stripped = String(raw ?? '')
+    .replace(/<(think|thought|reasoning)>[\s\S]*?<\/\1>/gi, '')
+    .trim();
+
+  // 1. 优先尝试直接解析全文
+  const direct = tryParseJsonObject(stripped);
+  if (direct) return direct;
+
+  // 2. 尝试所有 ```json / ``` 代码围栏（从后往前，防思考前言里的示例块抢占）
+  const fences = [...stripped.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  for (let i = fences.length - 1; i >= 0; i--) {
+    const hit = tryParseJsonObject(fences[i][1]);
+    if (hit) return hit;
+  }
+
+  // 3. 括号平衡扫描提取最外层合法 JSON 对象（防正文杂散花括号破坏首尾匹配）
+  for (let start = stripped.indexOf('{'); start >= 0; start = stripped.indexOf('{', start + 1)) {
+    let depth = 0;
+    let inStr = false;
+    let escaped = false;
+    for (let i = start; i < stripped.length; i++) {
+      const ch = stripped[i];
+      if (inStr) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') inStr = true;
+      else if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          const hit = tryParseJsonObject(stripped.slice(start, i + 1));
+          if (hit) return hit;
+          break;
+        }
+      }
     }
   }
+
   throw new Error('模型输出无法解析为 JSON 对象');
 }
 
@@ -224,7 +258,15 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
       const choice = data.choices?.[0];
       const msg = choice?.message;
       const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
-      if (choice?.finish_reason === 'length' && toolCalls.length === 0) {
+      const hasBrokenToolArgs = toolCalls.some((tc) => {
+        try {
+          JSON.parse(tc.function?.arguments || '{}');
+          return false;
+        } catch {
+          return true;
+        }
+      });
+      if (choice?.finish_reason === 'length' && (toolCalls.length === 0 || hasBrokenToolArgs)) {
         throw new Error(
           `模型输出达到 max_tokens(${body.max_tokens}) 上限被截断，请在「轨迹与设置」调大最大输出 Token 后重试`,
         );

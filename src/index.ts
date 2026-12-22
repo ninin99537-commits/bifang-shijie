@@ -8,6 +8,7 @@ import { createWorldReadAPI } from './director-bridge/api';
 import { projectWorldbookEntries } from './projection/worldbook';
 import {
   applyWorldInjection,
+  currentChatId,
   loadGlobalSettings,
   readCurrentChatContext,
 } from './host/st-host';
@@ -20,6 +21,7 @@ function bootstrap(): void {
     initialSettings.backstage_llm?.baseUrl?.trim() && initialSettings.backstage_llm?.model?.trim(),
   );
   const repo = new IndexedDbWorldRepository();
+  let commitSeq = 0;
   const engine = new WorldEngine({
     repo,
     llm: createOpenAiCaller(initialSettings.llm),
@@ -31,23 +33,29 @@ function bootstrap(): void {
     stage2ModelName: hasBackstage ? initialSettings.backstage_llm?.model : undefined,
     memoryConfig: initialSettings.memory,
     onWorldCommitted: async (rev, chatId) => {
+      const seq = ++commitSeq;
       try {
+        // 防跨聊串书：仅当酒馆当前活跃聊天仍是该 chatId 时才注入
+        if (currentChatId() !== chatId) return;
         const target = loadGlobalSettings().worldbook_target;
         const ctx = readCurrentChatContext();
-        const recentText = ctx
-          ? ctx.messages
-              .slice(-4)
-              .map((m) => m.text)
-              .join('\n')
-          : '';
+        if (!ctx || ctx.chatId !== chatId) return;
+        const recentText = ctx.messages
+          .slice(-4)
+          .map((m) => m.text)
+          .join('\n');
         if (!rev) {
-          await applyWorldInjection([], target, recentText);
+          if (seq === commitSeq && currentChatId() === chatId) {
+            await applyWorldInjection([], target, recentText);
+          }
           return;
         }
         const chat = await repo.getChat(chatId);
         const { chronicleIndex, recalledMemories } = await engine
           .prepareMainAiContext(chatId, recentText)
           .catch(() => ({ chronicleIndex: [], recalledMemories: [] }));
+        // 异步召回完成后再次核对当前聊天与单调序号，防止慢请求覆盖新聊天或新提交
+        if (seq !== commitSeq || currentChatId() !== chatId) return;
         await applyWorldInjection(
           projectWorldbookEntries(rev, {
             physiologyEnabled: chat?.switches.physiology ?? false,
