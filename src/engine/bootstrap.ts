@@ -529,6 +529,8 @@ export function mergeBootstrapOutputs(
         earliest_reveal_day: 0,
         ttl_days: 14,
         visibility: rm.visibility ?? 'public',
+        created_day: null,
+        spread_scope: 'regional',
       });
     }
 
@@ -654,6 +656,12 @@ export function mergeBootstrapOutputs(
   }
 
   const storyDay = parseStoryDay(storyTime, null);
+  for (const rm of snap.rumors) {
+    if (storyDay !== null) {
+      rm.earliest_reveal_day = storyDay;
+      rm.created_day = storyDay;
+    }
+  }
   let playerRegionId: string | null = null;
   if (playerLocation) {
     const segs = playerLocation

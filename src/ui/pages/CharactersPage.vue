@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import type {
   EntityRecord,
   MemoryRecord,
@@ -32,14 +32,44 @@ const emit = defineEmits<{
     patch: Partial<
       Pick<
         EntityRecord,
-        'avatar_ref' | 'romance_enabled' | 'romance_temperament' | 'locked_fields' | 'status'
+        | 'avatar_ref'
+        | 'romance_enabled'
+        | 'romance_temperament'
+        | 'locked_fields'
+        | 'status'
+        | 'deceased_at'
+        | 'deceased_reason'
       >
     >,
   ): void;
 }>();
 
+const deceasedForm = ref<{ open: boolean; time: string; reason: string }>({
+  open: false,
+  time: '',
+  reason: '',
+});
+
+function openDeceasedForm(npc: EntityRecord): void {
+  deceasedForm.value = {
+    open: true,
+    time: npc.deceased_at || props.revision?.story_time || '',
+    reason: npc.deceased_reason || '',
+  };
+}
+
+function submitDeceased(npc: EntityRecord): void {
+  emit('update-entity', npc.entity_id, {
+    status: 'deceased',
+    deceased_at: deceasedForm.value.time.trim() || props.revision?.story_time || '',
+    deceased_reason: deceasedForm.value.reason.trim(),
+  });
+  deceasedForm.value.open = false;
+}
+
 const selectedId = ref<string | null>(null);
 const detailOpen = ref(false);
+const detailEl = ref<HTMLElement | null>(null);
 
 const npcs = computed(() =>
   (props.revision?.snapshot.entities ?? []).filter((e): e is EntityRecord => e.kind === 'npc'),
@@ -60,6 +90,13 @@ watch(
 );
 
 const selected = computed(() => npcs.value.find((n) => n.entity_id === selectedId.value) ?? null);
+
+// 换一个人时详情回到顶部；列表自己滚动，不再带着整页上下跑
+watch(selectedId, async () => {
+  deceasedForm.value.open = false;
+  await nextTick();
+  if (detailEl.value) detailEl.value.scrollTop = 0;
+});
 
 const entityNameById = computed(
   () => new Map((props.revision?.snapshot.entities ?? []).map((e) => [e.entity_id, e.name])),
@@ -191,7 +228,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
 </script>
 
 <template>
-  <div class="ew-page">
+  <div class="ew-page ew-page-people">
     <header class="ew-head">
       <div>
         <h1>人物</h1>
@@ -238,7 +275,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
         </button>
       </div>
 
-      <article v-if="selected" class="ew-person-detail" :aria-label="selected.name">
+      <article v-if="selected" ref="detailEl" class="ew-person-detail" :aria-label="selected.name">
         <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost ew-back" @click="detailOpen = false">
           返回列表
         </button>
@@ -435,6 +472,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             {{ selected.locked_fields.includes('doing') ? '解除锁定' : '锁定在做' }}
           </button>
           <button
+            v-if="selected.status !== 'deceased'"
             type="button"
             class="ew-btn ew-btn-sm"
             @click="
@@ -445,6 +483,47 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           >
             {{ selected.status === 'active' ? '休眠' : '唤醒' }}
           </button>
+          <button
+            v-if="selected.status !== 'deceased'"
+            type="button"
+            class="ew-btn ew-btn-sm ew-btn-danger"
+            @click="openDeceasedForm(selected)"
+          >
+            标记已故
+          </button>
+          <button
+            v-else
+            type="button"
+            class="ew-btn ew-btn-sm"
+            @click="emit('update-entity', selected.entity_id, { status: 'active' })"
+          >
+            恢复在世
+          </button>
+        </div>
+
+        <div v-if="!immersive && deceasedForm.open" class="ew-thread">
+          <div class="ew-row">
+            <input
+              v-model="deceasedForm.time"
+              class="ew-input"
+              placeholder="死亡时间（如 2018-09-05）"
+              aria-label="死亡时间"
+            />
+            <input
+              v-model="deceasedForm.reason"
+              class="ew-input"
+              placeholder="死因简述"
+              aria-label="死因简述"
+            />
+          </div>
+          <div class="ew-row">
+            <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" @click="submitDeceased(selected)">
+              确认已故
+            </button>
+            <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="deceasedForm.open = false">
+              取消
+            </button>
+          </div>
         </div>
       </article>
     </div>

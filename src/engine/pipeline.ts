@@ -85,6 +85,22 @@ export interface WorldEngineOptions {
 
 const PREVIEW_MAX_CHARS = 12_000;
 
+/** 内置始终剥离的常见酒馆元标签（大纲、选项、MVU 脚本、时间戳等），不依赖用户手动配置 */
+const BUILTIN_META_TAGS = [
+  'ink_plan',
+  'ink_draft',
+  'options',
+  'UpdateVariable',
+  'Analysis',
+  'StatusPlaceHolderImpl',
+  'time_start',
+  'time_end',
+] as const;
+
+function mergedStripTags(userTags?: readonly string[]): string[] {
+  return [...new Set([...(userTags ?? ['think', 'thought', 'aftertalk']), ...BUILTIN_META_TAGS])];
+}
+
 function truncatePreview(text: string): string {
   if (text.length <= PREVIEW_MAX_CHARS) return text;
   return `${text.slice(0, PREVIEW_MAX_CHARS)}\n…（已截断，总长 ${text.length} 字符）`;
@@ -429,19 +445,27 @@ export class WorldEngine {
       );
     }
 
-    // 轨道 B：详情原貌回溯（跳过最新 1 条，保底倒数第 2~3 条正面纪要 + 混合召回补齐）
+    // 轨道 B：详情原貌回溯（跳过最新 1 条及本楼刚产生的现场记忆——本楼原文已在聊天底部，避免重复塞回）
     const fixedDetail =
       recentDetailFixed > 0 && visibleChronicles.length > 1
         ? visibleChronicles.slice(Math.max(0, visibleChronicles.length - 1 - recentDetailFixed), visibleChronicles.length - 1)
         : [];
     const fixedDetailIds = new Set(fixedDetail.map((m) => m.memory_id));
+    const recallPool = allMemories.filter(
+      (m) =>
+        !(
+          m.created_rev_id === head.rev_id &&
+          !m.pinned &&
+          (m.kind === 'chronicle' || m.kind === 'episodic')
+        ),
+    );
 
     let rankedDetail: MemoryRecord[] = [];
-    if (query) {
+    if (query && recallPool.length > 0) {
       const detailRes = await searchMemoriesHybrid({
         chatId,
         repo: this.repo,
-        allMemories,
+        allMemories: recallPool,
         disclosureEdges: head.snapshot.disclosure_edges,
         request: {
           query,
@@ -503,8 +527,9 @@ export class WorldEngine {
     if (chat?.cleared_after_floor != null && req.floor <= chat.cleared_after_floor) {
       return { ok: false, reason: '处于清空锚点之前' };
     }
-    const stripTags = chat?.switches.strip_tags ?? ['think', 'thought', 'aftertalk'];
-    const cleanLen = stripReplyTags(req.text, stripTags).replace(/[\r\n\t]+/g, '').trim().length;
+    const cleanLen = stripReplyTags(req.text, mergedStripTags(chat?.switches.strip_tags))
+      .replace(/[\r\n\t]+/g, '')
+      .trim().length;
     const minChars = chat?.switches.min_reply_chars ?? 100;
     if (minChars > 0 && cleanLen < minChars) {
       return { ok: false, reason: `正文过滤后仅 ${cleanLen} 字（不足 ${minChars} 字闸）` };
@@ -598,7 +623,7 @@ export class WorldEngine {
     try {
       // ── Stage 1：现场书记员（唯一看本轮正文与玩家输入） ─────
       req.onProgress?.('Stage 1 · 提取现场事实…');
-      const cleanedReply = stripReplyTags(req.latestReply, chat.switches.strip_tags);
+      const cleanedReply = stripReplyTags(req.latestReply, mergedStripTags(chat.switches.strip_tags));
       const stage1Messages = buildStage1Messages({
         chat,
         baseSnapshot,
@@ -1273,7 +1298,13 @@ export class WorldEngine {
     patch: Partial<
       Pick<
         Revision['snapshot']['entities'][number],
-        'avatar_ref' | 'romance_enabled' | 'romance_temperament' | 'locked_fields' | 'status'
+        | 'avatar_ref'
+        | 'romance_enabled'
+        | 'romance_temperament'
+        | 'locked_fields'
+        | 'status'
+        | 'deceased_at'
+        | 'deceased_reason'
       >
     >,
   ): Promise<Revision | null> {
@@ -1281,12 +1312,37 @@ export class WorldEngine {
     if (!chat?.head_rev_id) return null;
     const head = await this.repo.getRevision(chat.head_rev_id);
     if (!head) return null;
-    const nextEntities = head.snapshot.entities.map((e) =>
-      e.entity_id === entityId ? { ...e, ...patch } : e,
-    );
+    const nextEntities = head.snapshot.entities.map((e) => {
+      if (e.entity_id !== entityId) return e;
+      const merged = { ...e, ...patch };
+      if (patch.status === 'deceased') {
+        merged.deceased_at = patch.deceased_at?.trim() || head.story_time || merged.deceased_at;
+        merged.state = { ...merged.state, proactive_reach: null };
+      } else if (patch.status === 'active' && e.status === 'deceased') {
+        delete merged.deceased_at;
+        delete merged.deceased_reason;
+      }
+      return merged;
+    });
+    const nextThreads =
+      patch.status === 'deceased'
+        ? head.snapshot.threads.map((t) =>
+            t.owner_id === entityId &&
+            t.kind !== 'promise' &&
+            (t.status === 'active' || t.status === 'incubating' || t.status === 'converging')
+              ? {
+                  ...t,
+                  status: 'cancelled' as const,
+                  result: '因角色已故中止',
+                  ended_day: head.story_day,
+                  last_progress_time: head.story_time,
+                }
+              : t,
+          )
+        : head.snapshot.threads;
     const nextRev: Revision = {
       ...head,
-      snapshot: { ...head.snapshot, entities: nextEntities },
+      snapshot: { ...head.snapshot, entities: nextEntities, threads: nextThreads },
     };
     await this.repo.saveRevision(nextRev, false);
     await this.onWorldCommitted?.(nextRev, chatId);

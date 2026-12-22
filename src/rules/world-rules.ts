@@ -20,7 +20,7 @@ import { applyRomanceEvents, applySocialRelationOps, applyStanceEvents } from '.
 import { applyPhysiologyEvents } from './physiology-rules';
 
 const PLACEHOLDER_RE =
-  /^(未知|不详|不明|无|没有|无变化|没有变化|无明显变化|暂无变化|依旧|照旧|维持原状|不变|同上|同前|沿用上轮|略)[。．.!！?？…\s]*$/;
+  /^(未知|不详|不明|无|没有|暂无|待定|未具名|无变化|没有变化|无明显变化|暂无变化|暂无明显变化|未变化|未在正文显露|正文未显露|正文未提|正文未提及|未显露|未提及|未表露|暂未显露|暂未提及|未体现|未明确|未出现|尚未明确|依旧|照旧|维持原状|不变|同上|同前|沿用上轮|略)[。．.!！?？…\s]*$/;
 
 /** 识别「未知/同上/无变化」等模型占位词，防止覆盖已有有效状态 */
 export function isPlaceholderText(text: string | undefined | null): boolean {
@@ -202,16 +202,21 @@ export function sweepExpiredThreads(
 export function refreshRumors(rumors: RumorRecord[], currentDay: number | null): RumorRecord[] {
   if (currentDay === null) return rumors;
   return rumors.map((r) => {
+    // 兼容历史冷启动写入的 earliest_reveal_day=0（在 ISO 日期体系如 17777 下会误判过期）
+    const anchorDay =
+      r.earliest_reveal_day === 0 && currentDay > 1000
+        ? (r.created_day ?? currentDay)
+        : r.earliest_reveal_day;
     if (
       (r.status === 'latent' || r.status === 'ripe') &&
-      currentDay - r.earliest_reveal_day > r.ttl_days
+      currentDay - anchorDay > r.ttl_days
     ) {
-      return { ...r, status: 'dead' as const };
+      return { ...r, earliest_reveal_day: anchorDay, status: 'dead' as const };
     }
-    if (r.status === 'latent' && currentDay >= r.earliest_reveal_day) {
-      return { ...r, status: 'ripe' as const };
+    if (r.status === 'latent' && currentDay >= anchorDay) {
+      return { ...r, earliest_reveal_day: anchorDay, status: 'ripe' as const };
     }
-    return r;
+    return anchorDay !== r.earliest_reveal_day ? { ...r, earliest_reveal_day: anchorDay } : r;
   });
 }
 
@@ -885,13 +890,52 @@ export function applyStage1Output(
     t.last_progress_time = ctx.storyTime;
   }
 
-  // 6. 已故报告（防诈尸权威锚点）
+  // 6. 已故报告（防诈尸权威锚点：清空主动交汇、中止未了个人暗线/日程、落里程碑死亡记忆）
   for (const d of out.deceased_reports) {
     const e = findEntity(snap.entities, d.name);
     if (!e || e.status === 'deceased') continue;
     e.status = 'deceased';
     e.deceased_at = d.deceased_at || ctx.storyTime;
     e.deceased_reason = d.reason;
+    e.state.proactive_reach = null;
+    for (const th of snap.threads) {
+      if (
+        th.owner_id === e.entity_id &&
+        th.kind !== 'promise' &&
+        (th.status === 'active' || th.status === 'incubating' || th.status === 'converging')
+      ) {
+        th.status = 'cancelled';
+        th.result = `因${e.name}已故中止`;
+        th.ended_day = ctx.storyDay;
+        th.last_progress_time = ctx.storyTime;
+      }
+    }
+    const deathSummary = `${e.name}已确认离世（${e.deceased_at || '时间未明'}）：${e.deceased_reason || '死因未明'}`;
+    memories.push({
+      memory_id: makeId('mem'),
+      chat_id: ctx.chatId,
+      kind: 'episodic',
+      owner_ids: [e.entity_id],
+      entity_ids: [e.entity_id],
+      focal_entity_ids: [e.entity_id],
+      concepts: ['死亡', '离世'],
+      open_hooks: [],
+      location: out.player_location || undefined,
+      propagation_path: [],
+      summary: deathSummary,
+      source_type: 'witnessed',
+      source_detail: `第 ${ctx.floor} 楼确认死亡`,
+      salience: 'milestone',
+      pinned: false,
+      locked: false,
+      reveal_order: ctx.storyOrder,
+      created_rev_id: ctx.revId,
+      invalidated_rev_id: null,
+      content_hash: hashText(deathSummary),
+      story_time: ctx.storyTime,
+      story_day: ctx.storyDay,
+      created_at: Date.now(),
+    });
     notes.push(`已故:${e.name}`);
   }
 

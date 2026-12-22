@@ -659,7 +659,13 @@ async function onUpdateEntity(
   patch: Partial<
     Pick<
       EntityRecord,
-      'avatar_ref' | 'romance_enabled' | 'romance_temperament' | 'locked_fields' | 'status'
+      | 'avatar_ref'
+      | 'romance_enabled'
+      | 'romance_temperament'
+      | 'locked_fields'
+      | 'status'
+      | 'deceased_at'
+      | 'deceased_reason'
     >
   >,
 ): Promise<void> {

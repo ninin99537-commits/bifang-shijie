@@ -12,6 +12,14 @@ export interface WorldbookEntrySpec {
 export const WORLDBOOK_PREFIX = '【彼方世界】';
 export const CHRONICLE_INDEX_LIMIT = 250;
 
+/** 过滤「队长（未具名）」「未知」「无」等占位负责人名，避免污染蓝灯与绿灯关键词 */
+function cleanLeaderName(raw?: string): string {
+  const s = String(raw ?? '').trim();
+  if (!s || s.length < 2) return '';
+  if (/(未具名|无具名|未知|不详|暂无|待定|空缺|^无$)/.test(s)) return '';
+  return s;
+}
+
 function visibleAliasesForEntity(entity: EntityRecord, rev: Revision): string[] {
   const names = new Set([entity.name, ...entity.aliases]);
   // 仅合并已到达 reveal_order 的揭晓边，绝不提前泄漏马甲别名
@@ -220,6 +228,7 @@ export function projectWorldbookEntries(
     overviewLines.push(
       '传闻：' +
         evaluatedRumors
+          .slice(-8)
           .map(({ rumor, prop }) =>
             prop.delayDays > 0
               ? `${rumor.mutated_text}（外地传来 · 约${prop.delayDays}天前的消息）`
@@ -258,9 +267,10 @@ export function projectWorldbookEntries(
   if (publicFactions.length > 0) {
     overviewLines.push('【已知组织】');
     for (const fac of publicFactions) {
+      const leader = cleanLeaderName(fac.leader_name);
       const meta = [
         fac.parent_id ? `隶属:${nameOf(fac.parent_id)}` : '',
-        fac.leader_name || '',
+        leader,
         fac.territory || '',
       ]
         .filter(Boolean)
@@ -407,12 +417,13 @@ export function projectWorldbookEntries(
     }
   }
 
-  // 2.5 绿灯全部公开组织与公开地区档案（对齐烟火：全覆盖，不因未动过跳过；组织关键词含负责人；保密组织严禁泄出）
+  // 2.5 绿灯全部公开组织与公开地区档案（对齐烟火：全覆盖，不因未动过跳过；组织关键词含具名负责人；保密组织严禁泄出）
   for (const fac of publicFactions) {
+    const leader = cleanLeaderName(fac.leader_name);
     const lines = [
       `【组织·${fac.name}】${fac.identity_anchor || ''}`,
       fac.parent_id ? `隶属：${nameOf(fac.parent_id)}` : '',
-      fac.leader_name ? `负责人：${fac.leader_name}` : '',
+      leader ? `负责人：${leader}` : '',
       fac.faction_goal ? `诉求：${fac.faction_goal}` : '',
       fac.state.doing ? `近期动向：${fac.state.doing}` : '',
       fac.state.mood_state ? `现状：${fac.state.mood_state}` : '',
@@ -423,7 +434,7 @@ export function projectWorldbookEntries(
     const keys = [
       ...new Set([
         ...visibleAliasesForEntity(fac, rev),
-        ...(fac.leader_name && fac.leader_name.trim().length >= 2 ? [fac.leader_name.trim()] : []),
+        ...(leader ? [leader] : []),
       ]),
     ];
     entries.push({

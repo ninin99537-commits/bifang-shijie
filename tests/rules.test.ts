@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest';
 import {
   applyStage1Output,
   applyWorldDelta,
+  isPlaceholderText,
   refreshRumors,
   rollResistance,
   sweepExpiredThreads,
 } from '@/rules/world-rules';
+import { mergeBootstrapOutputs } from '@/engine/bootstrap';
+import { projectWorldbookEntries } from '@/projection/worldbook';
 import { applyRomanceEvents, applyStanceEvents } from '@/rules/relation-rules';
 import {
   Stage1OutputSchema,
@@ -383,5 +386,154 @@ describe('确定性规则引擎', () => {
     expect(mariaEdge?.stance_stage).toBe('路人');
     expect(mariaEdge?.history_points).toHaveLength(1);
     expect(relations.find((r) => r.from_id === 'n_empty')).toBeUndefined();
+  });
+
+  it('冷启动传闻按 storyDay 锚定防首轮团灭；未在正文显露占位词不洗白心事；角色死亡清暗线落里程碑；绿灯过滤占位负责人', () => {
+    // 1. 占位词拦截
+    expect(isPlaceholderText('未在正文显露')).toBe(true);
+    expect(isPlaceholderText('暂未提及')).toBe(true);
+    expect(isPlaceholderText('真正的新心事')).toBe(false);
+
+    // 2. 冷启动初始传闻按 2018-09-03 (17777) 锚定，不会在第一轮 refreshRumors 被误杀为 dead
+    const merged = mergeBootstrapOutputs([
+      {
+        world_baseline_fragment: '2018 德州高中',
+        initial_story_time: '2018-09-03 07:30',
+        player_location: '罗伯特·E·李高中 / 二楼教室',
+        regions: [{ name: '罗伯特·E·李高中', aliases: [], identity_anchor: '公立高中', visibility: 'public' }],
+        factions: [
+          {
+            name: '逆者拉拉队',
+            aliases: [],
+            identity_anchor: '校园社团',
+            leader_name: '队长（未具名）',
+            visibility: 'public',
+          },
+        ],
+        npcs: [
+          {
+            name: '伊妮德',
+            aliases: [],
+            identity_anchor: '10年级转校生',
+            inner_burden: '迟迟无法狼化，怕被家族抛弃',
+            appeared_in_opening: true,
+          },
+        ],
+        initial_relations: [],
+        initial_threads: [
+          {
+            kind: 'personal_plot',
+            owner_name: '伊妮德',
+            title: '八卦风暴',
+            content: '收集开学周八卦',
+            visibility: 'secret',
+          },
+        ],
+        initial_metrics: [],
+        initial_rumors: [
+          {
+            core_fact: '旧泳池墙洞传闻',
+            mutated_text: '听说旧泳池储物柜后面有个洞',
+            channels: ['罗伯特·E·李高中'],
+            visibility: 'public',
+          },
+        ],
+      },
+    ]);
+    expect(merged.storyDay).toBe(17777);
+    expect(merged.snapshot.rumors[0].earliest_reveal_day).toBe(17777);
+    const refreshed = refreshRumors(merged.snapshot.rumors, 17777);
+    expect(refreshed[0].status).toBe('ripe');
+
+    // 兼容历史脏数据（earliest_reveal_day=0 在 ISO 日期体系下不被瞬间杀成 dead）
+    const legacyRefreshed = refreshRumors(
+      [{ ...merged.snapshot.rumors[0], earliest_reveal_day: 0, created_day: null }],
+      17777,
+    );
+    expect(legacyRefreshed[0].status).toBe('ripe');
+
+    // 3. Stage 1 输出「未在正文显露」不得覆盖已有 inner_burden；同时测试死亡结算（清暗线+里程碑记忆+保留承诺）
+    const snapWithPromise = structuredClone(merged.snapshot);
+    const enid = snapWithPromise.entities.find((e) => e.name === '伊妮德')!;
+    snapWithPromise.threads.push({
+      thread_id: 'T_keep',
+      kind: 'promise',
+      owner_id: enid.entity_id,
+      counterparty_ids: ['PLAYER'],
+      location_region_id: null,
+      title: '还笔记本',
+      content: '周五归还笔记本',
+      frozen: true,
+      visibility: 'public',
+      status: 'active',
+      due_day: null,
+      last_progress_time: '2018-09-03 07:30',
+      stagnant_rounds: 0,
+    });
+    const s1Guard = applyStage1Output(
+      snapWithPromise,
+      Stage1OutputSchema.parse({
+        story_time: '2018-09-03 09:18',
+        player_location: '罗伯特·E·李高中',
+        presence_map: [{ name: '伊妮德', mode: 'on_scene' }],
+        on_scene_updates: [{ name: '伊妮德', doing: '说话', inner_burden: '未在正文显露' }],
+      }),
+      {
+        chatId: 'c_test',
+        revId: 'r2',
+        floor: 2,
+        storyTime: '2018-09-03 09:18',
+        storyDay: 17777,
+        storyOrder: 1,
+        stanceEnabled: true,
+      },
+    );
+    expect(s1Guard.snapshot.entities.find((e) => e.name === '伊妮德')?.state.inner_burden).toBe(
+      '迟迟无法狼化，怕被家族抛弃',
+    );
+
+    // 确认死亡后：中止 personal_plot，保留 promise，写入 milestone 死亡记忆
+    const s1Dead = applyStage1Output(
+      s1Guard.snapshot,
+      Stage1OutputSchema.parse({
+        story_time: '2018-09-04 10:00',
+        player_location: '罗伯特·E·李高中',
+        deceased_reports: [{ name: '伊妮德', deceased_at: '2018-09-04', reason: '遭遇意外' }],
+      }),
+      {
+        chatId: 'c_test',
+        revId: 'r3',
+        floor: 4,
+        storyTime: '2018-09-04 10:00',
+        storyDay: 17778,
+        storyOrder: 2,
+        stanceEnabled: true,
+      },
+    );
+    expect(s1Dead.snapshot.threads.find((t) => t.title === '八卦风暴')?.status).toBe('cancelled');
+    expect(s1Dead.snapshot.threads.find((t) => t.thread_id === 'T_keep')?.status).toBe('active');
+    expect(s1Dead.memories.some((m) => m.salience === 'milestone' && m.summary.includes('伊妮德'))).toBe(
+      true,
+    );
+
+    // 4. 绿灯关键词过滤占位负责人名「队长（未具名）」
+    const wbEntries = projectWorldbookEntries({
+      rev_id: 'r2',
+      chat_id: 'c_test',
+      floor: 2,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '2018-09-03 09:18',
+      story_day: 17777,
+      story_order: 1,
+      floor_content_hash: 'h',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'ok',
+      created_at: 1,
+      snapshot: s1Guard.snapshot,
+    });
+    const cheerEntry = wbEntries.find((e) => e.comment.includes('逆者拉拉队'))!;
+    expect(cheerEntry.keys).not.toContain('队长（未具名）');
   });
 });
