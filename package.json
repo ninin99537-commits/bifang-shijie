@@ -8,7 +8,11 @@
     "dev": "vite build --watch",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "preview:build": "vite build --config vite.preview.config.ts",
+    "preview:serve": "node preview/serve.mjs",
+    "preview:shots": "node preview/shots.mjs",
+    "preview:check": "node preview/checks/audit.mjs && node preview/checks/contrast.mjs && node preview/checks/flows.mjs"
   },
   "dependencies": {
     "vue": "^3.5.13",

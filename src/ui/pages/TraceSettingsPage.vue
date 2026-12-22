@@ -11,6 +11,13 @@ import type {
 import type { LlmConfig } from '@/engine/llm-client';
 import type { MemoryRuntimeConfig } from '@/memory/hybrid-retriever';
 import type { WorldbookEntrySpec } from '@/projection/worldbook';
+import {
+  AUTONOMY_LABEL,
+  MEMORY_MODE_LABEL,
+  STAGE2_STATUS_LABEL,
+  WORLDBOOK_TARGET_LABEL,
+  toolLabel,
+} from '../labels';
 
 const props = defineProps<{
   chat: ChatMeta | null;
@@ -49,6 +56,15 @@ const emit = defineEmits<{
   (e: 'test-llm', cfg: LlmConfig): void;
 }>();
 
+const AREAS = [
+  { id: 'api', label: '接口' },
+  { id: 'rules', label: '规则' },
+  { id: 'snapshots', label: '快照' },
+  { id: 'traces', label: '轨迹' },
+] as const;
+type AreaId = (typeof AREAS)[number]['id'];
+const activeArea = ref<AreaId>('api');
+
 const form = reactive<LlmConfig>({
   ...props.llmConfig,
   temperature: props.llmConfig.temperature ?? 0.3,
@@ -68,8 +84,8 @@ const memForm = reactive({
   decKeysRaw: props.memoryConfig.decisions?.keysRaw ?? '',
   decModel: props.memoryConfig.decisions?.model ?? '',
 });
-const showAdvanced = ref(false);
 const confirmClear = ref(false);
+const confirmForce = ref(false);
 const importInput = ref<HTMLInputElement | null>(null);
 const previewTabByRun = reactive<Record<string, 's1req' | 's1res' | 's2req' | 's2delta' | ''>>({});
 
@@ -79,11 +95,29 @@ const wbTotalChars = computed(() =>
   props.worldbookPreview.reduce((sum, e) => sum + e.content.length, 0),
 );
 
-const autonomyOptions: Array<{ value: AutonomyMode; label: string }> = [
-  { value: 'calm', label: '静水' },
-  { value: 'living', label: '活水' },
-  { value: 'wild', label: '野生' },
-];
+/** 每个自主度都要有一句说明：Schema 加了新档位而这里没写，编译直接报错 */
+const AUTONOMY_HINT: Record<AutonomyMode, string> = {
+  calm: '只推进日常，不制造个人转折',
+  living: '允许换差事、失约、闹翻或结盟',
+  wild: '允许暗线与危机在无人干预时摊牌',
+};
+const autonomyOptions = (Object.keys(AUTONOMY_LABEL) as AutonomyMode[]).map((value) => ({
+  value,
+  hint: AUTONOMY_HINT[value],
+}));
+const autonomyHint = computed(
+  () => autonomyOptions.find((o) => o.value === props.chat?.switches.autonomy)?.hint ?? '',
+);
+
+const worldbookTargets = Object.keys(WORLDBOOK_TARGET_LABEL) as WorldbookTarget[];
+
+// 冲突提示每次出现都要从「未确认」开始，避免上一次留下的确认态直接生效
+watch(
+  () => props.syncConflict,
+  () => {
+    confirmForce.value = false;
+  },
+);
 
 watch(
   () => props.llmConfig,
@@ -156,11 +190,15 @@ function cacheRate(t: RunTrace): string {
   const prompt = t.stage2_turns.reduce((s, x) => s + x.usage.prompt, 0);
   const cached = t.stage2_turns.reduce((s, x) => s + x.usage.cached, 0);
   if (!prompt) return '—';
-  return `${Math.round((cached / prompt) * 100)}% (${cached}/${prompt})`;
+  return `${Math.round((cached / prompt) * 100)}%`;
 }
 
 function fmtTime(ts: number): string {
   return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+function fmtDuration(ms: number): string {
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} 秒` : `${ms} 毫秒`;
 }
 
 function updateSwitch<K extends keyof ChatMeta['switches']>(
@@ -188,412 +226,723 @@ function previewContent(t: RunTrace): string {
   return '';
 }
 
+function togglePreview(runId: string, tab: 's1req' | 's1res' | 's2req' | 's2delta'): void {
+  previewTabByRun[runId] = previewTabByRun[runId] === tab ? '' : tab;
+}
+
 function confirmClearChat(): void {
   confirmClear.value = false;
   emit('clear-chat');
+}
+
+function stage2Class(t: RunTrace): string {
+  if (t.error) return 'is-bad';
+  if (t.degrade_reasons.length) return 'is-warn';
+  return 'is-ok';
 }
 </script>
 
 <template>
   <div class="ew-page">
-    <!-- 1. 主接口与预设 -->
-    <div class="ew-card">
-      <h3>主接口与预设</h3>
-      <div class="ew-row" style="margin-bottom: 8px">
-        <input
-          v-model="presetName"
-          class="ew-input"
-          style="max-width: 180px"
-          placeholder="新预设名（如 DeepSeek）"
-          @keyup.enter="onSavePreset"
-        />
-        <button class="ew-btn" @click="onSavePreset">存为预设</button>
-        <template v-if="presetNames.length">
-          <select v-model="selectedPreset" class="ew-input" style="max-width: 160px">
-            <option value="">选择预设…</option>
-            <option v-for="name in presetNames" :key="name" :value="name">{{ name }}</option>
-          </select>
-          <button class="ew-btn" :disabled="!selectedPreset" @click="emit('load-preset', selectedPreset)">
-            加载
-          </button>
-          <button class="ew-btn" :disabled="!selectedPreset" @click="emit('delete-preset', selectedPreset); selectedPreset = ''">
-            删除
-          </button>
-        </template>
+    <header class="ew-head">
+      <div>
+        <h1>轨迹与设置</h1>
+        <p class="ew-sub">接口、规则、快照与每一轮推演的运行轨迹。</p>
       </div>
-
-      <div class="ew-grid" style="margin-bottom: 8px">
-        <label>
-          <span class="ew-muted">Base URL</span>
-          <input v-model="form.baseUrl" class="ew-input" placeholder="https://api.deepseek.com/v1" />
-        </label>
-        <label>
-          <span class="ew-muted">API Key</span>
-          <div class="ew-row" style="gap: 4px; flex-wrap: nowrap">
-            <input v-model="form.apiKey" :type="showKey ? 'text' : 'password'" class="ew-input" placeholder="sk-..." />
-            <button type="button" class="ew-btn" @click="showKey = !showKey">{{ showKey ? '隐' : '显' }}</button>
-          </div>
-        </label>
-        <label>
-          <span class="ew-muted">模型名</span>
-          <div class="ew-row" style="gap: 4px; flex-wrap: nowrap">
-            <input v-model="form.model" class="ew-input" placeholder="deepseek-chat" />
-            <button
-              type="button"
-              class="ew-btn"
-              :disabled="fetchingModels"
-              @click="emit('fetch-models', currentLlmPayload())"
-            >
-              {{ fetchingModels ? '…' : '列表' }}
-            </button>
-          </div>
-        </label>
-      </div>
-
-      <div v-if="modelCandidates.length" class="ew-row" style="margin-bottom: 8px">
-        <span class="ew-muted">候选模型：</span>
-        <select
-          class="ew-input"
-          style="max-width: 280px"
-          :value="form.model"
-          @change="form.model = ($event.target as HTMLSelectElement).value"
+      <div class="ew-areas" role="group" aria-label="设置分区">
+        <button
+          v-for="area in AREAS"
+          :key="area.id"
+          type="button"
+          class="ew-seg-btn"
+          :aria-pressed="activeArea === area.id"
+          @click="activeArea = area.id"
         >
-          <option v-for="m in modelCandidates" :key="m" :value="m">{{ m }}</option>
-        </select>
-      </div>
-
-      <div class="ew-grid" style="margin-bottom: 10px">
-        <label>
-          <span class="ew-muted">温度 (0~2)</span>
-          <input v-model.number="form.temperature" type="number" step="0.05" min="0" max="2" class="ew-input" />
-        </label>
-        <label>
-          <span class="ew-muted">Max Tokens</span>
-          <input v-model.number="form.maxTokens" type="number" step="256" min="256" max="32768" class="ew-input" />
-        </label>
-        <label>
-          <span class="ew-muted">超时（秒）</span>
-          <input v-model.number="timeoutSeconds" type="number" min="5" max="300" class="ew-input" />
-        </label>
-      </div>
-
-      <div class="ew-row">
-        <button class="ew-btn ew-btn-primary" @click="emit('save-llm', currentLlmPayload())">保存主接口</button>
-        <button class="ew-btn" @click="emit('test-llm', currentLlmPayload())">测试连接</button>
-      </div>
-    </div>
-
-    <!-- 2. 更新规则、世界书与模块开关 -->
-    <div v-if="chat" class="ew-card">
-      <h3>更新规则、世界书与模块开关</h3>
-      <div class="ew-row" style="gap: 14px; margin-bottom: 10px">
-        <label class="ew-row">
-          <input type="checkbox" :checked="chat.switches.auto_update" @change="updateSwitch('auto_update', ($event.target as HTMLInputElement).checked)" />
-          自动更新
-        </label>
-        <label class="ew-row">
-          <input type="checkbox" :checked="chat.switches.lag_one_floor" @change="updateSwitch('lag_one_floor', ($event.target as HTMLInputElement).checked)" />
-          慢一步（N-1 层）
-        </label>
-        <label class="ew-row">
-          <input type="checkbox" :checked="chat.switches.stance" @change="updateSwitch('stance', ($event.target as HTMLInputElement).checked)" />
-          立场单轴
-        </label>
-        <label class="ew-row">
-          <input type="checkbox" :checked="chat.switches.faction_turn" @change="updateSwitch('faction_turn', ($event.target as HTMLInputElement).checked)" />
-          势力博弈回合
-        </label>
-        <label class="ew-row">
-          <input type="checkbox" :checked="chat.switches.backstage_theater" @change="updateSwitch('backstage_theater', ($event.target as HTMLInputElement).checked)" />
-          隔离小剧场
-        </label>
-        <label class="ew-row">
-          <input type="checkbox" :checked="chat.switches.physiology" @change="updateSwitch('physiology', ($event.target as HTMLInputElement).checked)" />
-          女性生理监测
-        </label>
-      </div>
-
-      <div class="ew-grid" style="margin-bottom: 10px">
-        <label>
-          <span class="ew-muted">每 N 条回复更新</span>
-          <input
-            type="number"
-            min="1"
-            max="20"
-            class="ew-input"
-            :value="chat.switches.update_every_n"
-            @change="updateSwitch('update_every_n', Math.max(1, Math.min(20, Number(($event.target as HTMLInputElement).value) || 1)))"
-          />
-        </label>
-        <label>
-          <span class="ew-muted">最小字数闸（0=不限）</span>
-          <input
-            type="number"
-            min="0"
-            max="5000"
-            class="ew-input"
-            :value="chat.switches.min_reply_chars"
-            @change="updateSwitch('min_reply_chars', Math.max(0, Math.min(5000, Number(($event.target as HTMLInputElement).value) || 0)))"
-          />
-        </label>
-        <label>
-          <span class="ew-muted">主脑轮数上限</span>
-          <input
-            type="number"
-            min="2"
-            max="12"
-            class="ew-input"
-            :value="chat.switches.max_turns"
-            @change="updateSwitch('max_turns', Math.max(2, Math.min(12, Number(($event.target as HTMLInputElement).value) || 8)))"
-          />
-        </label>
-        <label>
-          <span class="ew-muted">世界信息注入方式</span>
-          <select
-            class="ew-input"
-            :value="globalSettings.worldbook_target"
-            @change="emit('save-worldbook-target', ($event.target as HTMLSelectElement).value as WorldbookTarget)"
-          >
-            <option value="memory">原生内存注入（推荐，不写世界书文件）</option>
-            <option value="chat">当前聊天世界书（供第三方插件读取）</option>
-            <option value="char_primary">角色卡主世界书（供第三方插件读取）</option>
-            <option value="off">关闭注入</option>
-          </select>
-        </label>
-        <label>
-          <span class="ew-muted">幕后自主度</span>
-          <div class="ew-row" style="gap: 4px">
-            <button
-              v-for="opt in autonomyOptions"
-              :key="opt.value"
-              type="button"
-              class="ew-btn"
-              :class="{ 'ew-btn-primary': chat.switches.autonomy === opt.value }"
-              @click="updateSwitch('autonomy', opt.value)"
-            >
-              {{ opt.label }}
-            </button>
-          </div>
-        </label>
-        <label>
-          <span class="ew-muted">过滤标签（逗号分隔）</span>
-          <input
-            class="ew-input"
-            :value="stripTagsText"
-            placeholder="think, thought, aftertalk"
-            @change="updateStripTags(($event.target as HTMLInputElement).value)"
-          />
-        </label>
-      </div>
-    </div>
-
-    <!-- 3. 快照与数据管理 -->
-    <div v-if="chat" class="ew-card">
-      <div class="ew-between" style="margin-bottom: 8px">
-        <h3 style="margin: 0">快照与数据管理（{{ revisions.length }} 个快照）</h3>
-        <div class="ew-row">
-          <button class="ew-btn" :disabled="busy" @click="emit('gc-orphans')">清理孤儿分支</button>
-          <button class="ew-btn" @click="emit('export-chat')">导出 JSON</button>
-          <button class="ew-btn" :disabled="busy" @click="importInput?.click()">导入 JSON</button>
-          <input ref="importInput" type="file" accept="application/json" style="display: none" @change="onFileChange" />
-          <button v-if="!confirmClear" class="ew-btn ew-btn-danger" :disabled="busy" @click="confirmClear = true">
-            清空本聊
-          </button>
-          <template v-else>
-            <button class="ew-btn ew-btn-danger" :disabled="busy" @click="confirmClearChat">确认清空</button>
-            <button class="ew-btn" @click="confirmClear = false">取消</button>
-          </template>
-        </div>
-      </div>
-      <p v-if="revisions.length === 0" class="ew-muted" style="margin: 0">暂无快照。</p>
-      <div v-else style="max-height: 200px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px">
-        <div
-          v-for="rev in revisions"
-          :key="rev.rev_id"
-          class="ew-between"
-          style="padding: 6px 8px; border-radius: 6px; background: var(--ew-panel)"
-        >
-          <div class="ew-muted">
-            <strong style="color: var(--ew-text)">第 {{ rev.floor }} 楼</strong>
-            · swipe {{ rev.swipe_id }}
-            · {{ rev.story_time || '无时刻' }}
-            <span class="ew-pill" style="margin-left: 6px">{{ rev.stage2_status }}</span>
-            <span v-if="rev.rev_id === chat.head_rev_id" class="ew-pill is-accent" style="margin-left: 4px">
-              HEAD
-            </span>
-          </div>
-          <button
-            v-if="rev.rev_id !== chat.head_rev_id"
-            class="ew-btn"
-            :disabled="busy"
-            @click="emit('checkout-rev', rev.rev_id)"
-          >
-            切到此快照
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- 4. 三路记忆增强与 ST Files 同步 -->
-    <div class="ew-card">
-      <div class="ew-between">
-        <h3 style="margin: 0">三路记忆增强与跨端同步</h3>
-        <button class="ew-btn" @click="showAdvanced = !showAdvanced">
-          {{ showAdvanced ? '收起' : '展开配置' }}
+          {{ area.label }}
         </button>
       </div>
-      <div v-if="showAdvanced" style="margin-top: 10px; display: flex; flex-direction: column; gap: 10px">
-        <div class="ew-grid">
-          <label>
-            <span class="ew-muted">Embedding URL</span>
-            <input v-model="memForm.embBaseUrl" class="ew-input" placeholder="https://api.siliconflow.cn/v1" />
-          </label>
-          <label>
-            <span class="ew-muted">Embedding Key</span>
-            <input v-model="memForm.embApiKey" type="password" class="ew-input" placeholder="sk-..." />
-          </label>
-          <label>
-            <span class="ew-muted">Embedding 模型</span>
-            <input v-model="memForm.embModel" class="ew-input" placeholder="BAAI/bge-m3" />
-          </label>
+    </header>
+
+    <!-- 接口 -->
+    <template v-if="activeArea === 'api'">
+      <section class="ew-set">
+        <div class="ew-set-head">
+          <h2>主接口</h2>
+          <p>推演用的对话模型。预设可以存多套，随时切换。</p>
         </div>
-        <div class="ew-grid">
-          <label>
-            <span class="ew-muted">Decisions URL</span>
-            <input v-model="memForm.decBaseUrl" class="ew-input" placeholder="https://generativelanguage.googleapis.com" />
-          </label>
-          <label>
-            <span class="ew-muted">Decisions 模型</span>
-            <input v-model="memForm.decModel" class="ew-input" placeholder="gemini-decision-1" />
-          </label>
-          <label>
-            <span class="ew-muted">Decisions Key 池（支持多行 / 逗号 / # 注释）</span>
-            <textarea v-model="memForm.decKeysRaw" class="ew-input" rows="2" placeholder="key1&#10;key2" />
-          </label>
-        </div>
-        <div>
-          <button class="ew-btn ew-btn-primary" @click="saveMem">保存记忆增强配置</button>
-        </div>
-        <div v-if="chat" style="border-top: 1px solid var(--ew-border); padding-top: 10px">
-          <div class="ew-row" style="margin-bottom: 6px">
-            <button class="ew-btn" @click="emit('sync-pull')">从远端拉取</button>
-            <button class="ew-btn" @click="emit('sync-push', false)">推送到远端</button>
-            <span class="ew-muted">{{ syncStatusText || '未同步' }}</span>
+        <div class="ew-set-body">
+          <div class="ew-row">
+            <input
+              v-model="presetName"
+              class="ew-input ew-narrow"
+              name="preset-name"
+              autocomplete="off"
+              aria-label="新预设名"
+              placeholder="新预设名"
+              @keyup.enter="onSavePreset"
+            />
+            <button type="button" class="ew-btn" @click="onSavePreset">存为预设</button>
+            <template v-if="presetNames.length">
+              <select v-model="selectedPreset" class="ew-select ew-narrow" aria-label="选择预设">
+                <option value="">选择预设</option>
+                <option v-for="name in presetNames" :key="name" :value="name">{{ name }}</option>
+              </select>
+              <button
+                type="button"
+                class="ew-btn ew-btn-ghost"
+                :disabled="!selectedPreset"
+                @click="emit('load-preset', selectedPreset)"
+              >
+                加载
+              </button>
+              <button
+                type="button"
+                class="ew-btn ew-btn-ghost"
+                :disabled="!selectedPreset"
+                @click="emit('delete-preset', selectedPreset); selectedPreset = ''"
+              >
+                删除
+              </button>
+            </template>
           </div>
-          <div v-if="syncConflict" class="ew-progress">
-            检测到双端离线分叉（本地 {{ syncConflict.local_head }} / 远端 {{ syncConflict.remote_head }}），已阻止静默覆盖：
-            <div class="ew-row" style="margin-top: 6px">
-              <button class="ew-btn" @click="emit('sync-pull')">以远端为准</button>
-              <button class="ew-btn ew-btn-danger" @click="emit('sync-push', true)">强制覆盖远端</button>
+
+          <div class="ew-fields">
+            <div class="ew-field">
+              <label for="ew-llm-base">接口地址</label>
+              <input
+                id="ew-llm-base"
+                v-model="form.baseUrl"
+                class="ew-input"
+                name="llm-base-url"
+                type="url"
+                inputmode="url"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="https://api.deepseek.com/v1"
+              />
+            </div>
+            <div class="ew-field">
+              <label for="ew-llm-key">密钥</label>
+              <div class="ew-inline">
+                <input
+                  id="ew-llm-key"
+                  v-model="form.apiKey"
+                  :type="showKey ? 'text' : 'password'"
+                  class="ew-input"
+                  name="llm-api-key"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="sk-…"
+                />
+                <button type="button" class="ew-btn" @click="showKey = !showKey">
+                  {{ showKey ? '隐藏' : '显示' }}
+                </button>
+              </div>
+            </div>
+            <div class="ew-field">
+              <label for="ew-llm-model">模型名</label>
+              <div class="ew-inline">
+                <input
+                  id="ew-llm-model"
+                  v-model="form.model"
+                  class="ew-input"
+                  name="llm-model"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="deepseek-chat"
+                />
+                <button
+                  type="button"
+                  class="ew-btn"
+                  :disabled="fetchingModels"
+                  @click="emit('fetch-models', currentLlmPayload())"
+                >
+                  {{ fetchingModels ? '拉取中…' : '拉取列表' }}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      </div>
-    </div>
 
-    <!-- 5. 运行日志与排障 -->
-    <div class="ew-card">
-      <div class="ew-between" style="margin-bottom: 8px">
-        <h3 style="margin: 0">运行日志与排障（最近 {{ traces.length }} 条）</h3>
-        <div class="ew-row">
-          <button class="ew-btn" @click="emit('copy-report')">复制排障报告</button>
-          <button class="ew-btn" @click="emit('clear-traces')">清空日志</button>
-        </div>
-      </div>
+          <div v-if="modelCandidates.length" class="ew-field">
+            <label for="ew-llm-candidates">候选模型</label>
+            <select
+              id="ew-llm-candidates"
+              class="ew-select ew-mid"
+              :value="form.model"
+              @change="form.model = ($event.target as HTMLSelectElement).value"
+            >
+              <option v-for="m in modelCandidates" :key="m" :value="m">{{ m }}</option>
+            </select>
+          </div>
 
-      <div v-if="lastSkip" class="ew-progress" style="margin-bottom: 8px">
-        最近自动跳过（{{ fmtTime(lastSkip.time) }}
-        <span v-if="lastSkip.floor !== undefined"> · 第 {{ lastSkip.floor }} 楼</span>）：{{ lastSkip.reason }}
-      </div>
-
-      <details class="ew-card" style="background: var(--ew-panel); margin-bottom: 8px">
-        <summary style="cursor: pointer">
-          当前注入预览（{{ worldbookPreview.length }} 条 · {{ wbTotalChars }} 字）
-        </summary>
-        <div v-if="worldbookPreview.length === 0" class="ew-muted" style="margin-top: 6px">当前无世界书条目。</div>
-        <div v-else style="margin-top: 6px; display: flex; flex-direction: column; gap: 6px">
-          <div v-for="entry in worldbookPreview" :key="entry.id">
-            <div class="ew-muted">
-              <strong style="color: var(--ew-text)">{{ entry.comment }}</strong>
-              · {{ entry.constant ? '蓝灯常驻' : `绿灯 [${entry.keys.join('/')}]` }}
+          <div class="ew-fields">
+            <div class="ew-field">
+              <label for="ew-llm-temp">温度（0 到 2）</label>
+              <input
+                id="ew-llm-temp"
+                v-model.number="form.temperature"
+                type="number"
+                name="llm-temperature"
+                inputmode="decimal"
+                step="0.05"
+                min="0"
+                max="2"
+                class="ew-input"
+              />
             </div>
-            <pre style="margin: 2px 0 0; white-space: pre-wrap; font-size: 12px">{{ entry.content }}</pre>
+            <div class="ew-field">
+              <label for="ew-llm-max">最大输出 token</label>
+              <input
+                id="ew-llm-max"
+                v-model.number="form.maxTokens"
+                type="number"
+                name="llm-max-tokens"
+                inputmode="numeric"
+                step="256"
+                min="256"
+                max="32768"
+                class="ew-input"
+              />
+            </div>
+            <div class="ew-field">
+              <label for="ew-llm-timeout">超时（秒）</label>
+              <input
+                id="ew-llm-timeout"
+                v-model.number="timeoutSeconds"
+                type="number"
+                name="llm-timeout"
+                inputmode="numeric"
+                min="5"
+                max="300"
+                class="ew-input"
+              />
+            </div>
+          </div>
+
+          <div class="ew-row">
+            <button type="button" class="ew-btn ew-btn-primary" @click="emit('save-llm', currentLlmPayload())">
+              保存主接口
+            </button>
+            <button type="button" class="ew-btn" @click="emit('test-llm', currentLlmPayload())">测试连接</button>
           </div>
         </div>
-      </details>
+      </section>
 
-      <p v-if="traces.length === 0" class="ew-muted" style="margin: 0">暂无运行记录。</p>
-      <div v-else style="display: flex; flex-direction: column; gap: 10px">
-        <details v-for="t in traces" :key="t.run_id" class="ew-card" style="background: var(--ew-panel)">
-          <summary class="ew-between" style="cursor: pointer">
-            <span>
-              第 {{ t.floor }} 楼<span v-if="t.swipe_id !== undefined"> (s{{ t.swipe_id }})</span>
-              · {{ t.duration_ms }}ms · Stage 2 {{ t.stage2_turns.length }} 轮
-              <span v-if="t.model" class="ew-muted"> · {{ t.model }}</span>
-              <span class="ew-pill" style="margin-left: 6px">{{ t.memory_mode }}</span>
-            </span>
-            <span class="ew-muted">缓存命中：{{ cacheRate(t) }}</span>
-          </summary>
-          <div style="margin-top: 8px; display: flex; flex-direction: column; gap: 4px">
-            <div class="ew-muted">
-              Stage 1 token: prompt={{ t.stage1_usage.prompt }}, completion={{ t.stage1_usage.completion }}
+      <section class="ew-set">
+        <div class="ew-set-head">
+          <h2>记忆增强</h2>
+          <p>两项都留空时，只用本地混合召回，不会断线。</p>
+        </div>
+        <div class="ew-set-body">
+          <div class="ew-fields">
+            <div class="ew-field">
+              <label for="ew-emb-base">向量接口地址</label>
+              <input
+                id="ew-emb-base"
+                v-model="memForm.embBaseUrl"
+                class="ew-input"
+                name="embedding-base-url"
+                type="url"
+                inputmode="url"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="https://api.siliconflow.cn/v1"
+              />
             </div>
-            <div v-for="turn in t.stage2_turns" :key="turn.turn" class="ew-muted">
-              T{{ turn.turn }} [{{ turn.kind }}] {{ turn.llm_ms }}ms · cached={{ turn.usage.cached }}/{{ turn.usage.prompt }}
-              <span v-if="turn.calls.length">
-                → {{ turn.calls.map((c) => `${c.name}(${c.summary})`).join(' · ') }}
+            <div class="ew-field">
+              <label for="ew-emb-key">向量接口密钥</label>
+              <input
+                id="ew-emb-key"
+                v-model="memForm.embApiKey"
+                type="password"
+                class="ew-input"
+                name="embedding-api-key"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="sk-…"
+              />
+            </div>
+            <div class="ew-field">
+              <label for="ew-emb-model">向量模型</label>
+              <input
+                id="ew-emb-model"
+                v-model="memForm.embModel"
+                class="ew-input"
+                name="embedding-model"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="BAAI/bge-m3"
+              />
+            </div>
+          </div>
+          <div class="ew-fields">
+            <div class="ew-field">
+              <label for="ew-dec-base">精排接口地址</label>
+              <input
+                id="ew-dec-base"
+                v-model="memForm.decBaseUrl"
+                class="ew-input"
+                name="rerank-base-url"
+                type="url"
+                inputmode="url"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="https://generativelanguage.googleapis.com"
+              />
+            </div>
+            <div class="ew-field">
+              <label for="ew-dec-model">精排模型</label>
+              <input
+                id="ew-dec-model"
+                v-model="memForm.decModel"
+                class="ew-input"
+                name="rerank-model"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="gemini-2.5-flash"
+              />
+            </div>
+          </div>
+          <div class="ew-field">
+            <label for="ew-dec-keys">精排密钥池（一行一个，# 开头为注释）</label>
+            <textarea
+              id="ew-dec-keys"
+              v-model="memForm.decKeysRaw"
+              class="ew-textarea"
+              name="rerank-keys"
+              autocomplete="off"
+              spellcheck="false"
+              rows="3"
+              placeholder="key1&#10;key2"
+            />
+          </div>
+          <div class="ew-row">
+            <button type="button" class="ew-btn ew-btn-primary" @click="saveMem">保存记忆增强</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="ew-set">
+        <div class="ew-set-head">
+          <h2>跨端同步</h2>
+          <p>通过 SillyTavern 文件在电脑与手机之间搬运当前聊天的世界数据。</p>
+        </div>
+        <div class="ew-set-body">
+          <p v-if="!chat" class="ew-empty">尚未进入聊天。</p>
+          <template v-else>
+            <div class="ew-row">
+              <button type="button" class="ew-btn" @click="emit('sync-pull')">从远端拉取</button>
+              <button type="button" class="ew-btn" @click="emit('sync-push', false)">推送到远端</button>
+              <span class="ew-muted">{{ syncStatusText || '尚未同步' }}</span>
+            </div>
+            <div v-if="syncConflict" class="ew-notice">
+              两端各自离线改过，远端已经不是本地这条线上的快照。为防静默覆盖，已停止推送。
+              <div class="ew-row">
+                <button type="button" class="ew-btn ew-btn-sm" @click="emit('sync-pull')">以远端为准</button>
+                <button
+                  v-if="!confirmForce"
+                  type="button"
+                  class="ew-btn ew-btn-sm ew-btn-danger"
+                  @click="confirmForce = true"
+                >
+                  强制覆盖远端
+                </button>
+                <template v-else>
+                  <button
+                    type="button"
+                    class="ew-btn ew-btn-sm ew-btn-danger"
+                    @click="confirmForce = false; emit('sync-push', true)"
+                  >
+                    确认覆盖远端
+                  </button>
+                  <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="confirmForce = false">
+                    取消
+                  </button>
+                </template>
+              </div>
+            </div>
+          </template>
+        </div>
+      </section>
+    </template>
+
+    <!-- 规则 -->
+    <template v-else-if="activeArea === 'rules'">
+      <p v-if="!chat" class="ew-empty">尚未进入聊天。</p>
+      <template v-else>
+        <section class="ew-set">
+          <div class="ew-set-head">
+            <h2>更新规则</h2>
+            <p>决定什么时候在幕后推演一次。</p>
+          </div>
+          <div class="ew-set-body">
+            <label class="ew-switch-row">
+              <span class="ew-switch-text">
+                <b>自动更新</b>
+                <span>每收到一条 AI 回复，就在幕后推演一次。</span>
               </span>
+              <input
+                type="checkbox"
+                class="ew-switch"
+                :checked="chat.switches.auto_update"
+                @change="updateSwitch('auto_update', ($event.target as HTMLInputElement).checked)"
+              />
+            </label>
+            <label class="ew-switch-row">
+              <span class="ew-switch-text">
+                <b>慢一步</b>
+                <span>只推演到倒数第二条回复，等下一条到来再补上。</span>
+              </span>
+              <input
+                type="checkbox"
+                class="ew-switch"
+                :checked="chat.switches.lag_one_floor"
+                @change="updateSwitch('lag_one_floor', ($event.target as HTMLInputElement).checked)"
+              />
+            </label>
+            <div class="ew-fields">
+              <div class="ew-field">
+                <label for="ew-every-n">每 N 条回复更新一次</label>
+                <input
+                  id="ew-every-n"
+                  type="number"
+                  name="update-every-n"
+                  inputmode="numeric"
+                  min="1"
+                  max="20"
+                  class="ew-input"
+                  :value="chat.switches.update_every_n"
+                  @change="updateSwitch('update_every_n', Math.max(1, Math.min(20, Number(($event.target as HTMLInputElement).value) || 1)))"
+                />
+              </div>
+              <div class="ew-field">
+                <label for="ew-min-chars">最小字数闸（0 为不限）</label>
+                <input
+                  id="ew-min-chars"
+                  type="number"
+                  name="min-reply-chars"
+                  inputmode="numeric"
+                  min="0"
+                  max="5000"
+                  class="ew-input"
+                  :value="chat.switches.min_reply_chars"
+                  @change="updateSwitch('min_reply_chars', Math.max(0, Math.min(5000, Number(($event.target as HTMLInputElement).value) || 0)))"
+                />
+              </div>
+              <div class="ew-field">
+                <label for="ew-max-turns">主脑轮数上限</label>
+                <input
+                  id="ew-max-turns"
+                  type="number"
+                  name="max-turns"
+                  inputmode="numeric"
+                  min="2"
+                  max="12"
+                  class="ew-input"
+                  :value="chat.switches.max_turns"
+                  @change="updateSwitch('max_turns', Math.max(2, Math.min(12, Number(($event.target as HTMLInputElement).value) || 8)))"
+                />
+              </div>
+              <div class="ew-field">
+                <label for="ew-strip-tags">过滤标签（逗号分隔）</label>
+                <input
+                  id="ew-strip-tags"
+                  class="ew-input"
+                  name="strip-tags"
+                  autocomplete="off"
+                  spellcheck="false"
+                  :value="stripTagsText"
+                  placeholder="think, thought, aftertalk"
+                  @change="updateStripTags(($event.target as HTMLInputElement).value)"
+                />
+              </div>
             </div>
-            <div v-if="t.notes && t.notes.length" class="ew-muted">
-              规则备注：{{ t.notes.join('；') }}
-            </div>
-            <div v-if="t.degrade_reasons.length" style="color: var(--ew-warn); font-size: 12px">
-              降级：{{ t.degrade_reasons.join('；') }}
-            </div>
-            <div v-if="t.error" style="color: var(--ew-danger); font-size: 12px">
-              错误：{{ t.error }}
-            </div>
-            <div class="ew-row" style="margin-top: 4px">
-              <button
-                v-if="t.stage1_preview"
-                class="ew-btn"
-                :class="{ 'ew-btn-primary': previewTabByRun[t.run_id] === 's1req' }"
-                @click="previewTabByRun[t.run_id] = previewTabByRun[t.run_id] === 's1req' ? '' : 's1req'"
-              >
-                S1 请求
-              </button>
-              <button
-                v-if="t.stage1_preview"
-                class="ew-btn"
-                :class="{ 'ew-btn-primary': previewTabByRun[t.run_id] === 's1res' }"
-                @click="previewTabByRun[t.run_id] = previewTabByRun[t.run_id] === 's1res' ? '' : 's1res'"
-              >
-                S1 响应
-              </button>
-              <button
-                v-if="t.stage2_preview"
-                class="ew-btn"
-                :class="{ 'ew-btn-primary': previewTabByRun[t.run_id] === 's2req' }"
-                @click="previewTabByRun[t.run_id] = previewTabByRun[t.run_id] === 's2req' ? '' : 's2req'"
-              >
-                S2 底座
-              </button>
-              <button
-                v-if="t.stage2_preview"
-                class="ew-btn"
-                :class="{ 'ew-btn-primary': previewTabByRun[t.run_id] === 's2delta' }"
-                @click="previewTabByRun[t.run_id] = previewTabByRun[t.run_id] === 's2delta' ? '' : 's2delta'"
-              >
-                S2 Delta
-              </button>
-            </div>
-            <pre
-              v-if="previewTabByRun[t.run_id]"
-              style="margin: 4px 0 0; max-height: 220px; overflow: auto; white-space: pre-wrap; font-size: 11px; padding: 8px; border-radius: 6px; background: var(--ew-bg)"
-            >{{ previewContent(t) }}</pre>
           </div>
-        </details>
-      </div>
-    </div>
+        </section>
+
+        <section class="ew-set">
+          <div class="ew-set-head">
+            <h2>模块开关</h2>
+            <p>关掉的模块不会下发工具、不拼提示词、不进世界书。</p>
+          </div>
+          <div class="ew-set-body">
+            <label class="ew-switch-row">
+              <span class="ew-switch-text">
+                <b>立场单轴</b>
+                <span>记录没有恋爱标记的人物对主角的距离。</span>
+              </span>
+              <input
+                type="checkbox"
+                class="ew-switch"
+                :checked="chat.switches.stance"
+                @change="updateSwitch('stance', ($event.target as HTMLInputElement).checked)"
+              />
+            </label>
+            <label class="ew-switch-row">
+              <span class="ew-switch-text">
+                <b>势力博弈回合</b>
+                <span>每三天或局势压力达到 75 时，组织之间博弈一轮。</span>
+              </span>
+              <input
+                type="checkbox"
+                class="ew-switch"
+                :checked="chat.switches.faction_turn"
+                @change="updateSwitch('faction_turn', ($event.target as HTMLInputElement).checked)"
+              />
+            </label>
+            <label class="ew-switch-row">
+              <span class="ew-switch-text">
+                <b>隔离小剧场</b>
+                <span>每轮最多自动实演一场镜头之外的对手戏。</span>
+              </span>
+              <input
+                type="checkbox"
+                class="ew-switch"
+                :checked="chat.switches.backstage_theater"
+                @change="updateSwitch('backstage_theater', ($event.target as HTMLInputElement).checked)"
+              />
+            </label>
+            <label class="ew-switch-row">
+              <span class="ew-switch-text">
+                <b>女性生理监测</b>
+                <span>记录生理周期；未确认的孕期不会透给主 AI。</span>
+              </span>
+              <input
+                type="checkbox"
+                class="ew-switch"
+                :checked="chat.switches.physiology"
+                @change="updateSwitch('physiology', ($event.target as HTMLInputElement).checked)"
+              />
+            </label>
+            <div class="ew-field">
+              <span>幕后自主度</span>
+              <div class="ew-row" role="group" aria-label="幕后自主度">
+                <button
+                  v-for="opt in autonomyOptions"
+                  :key="opt.value"
+                  type="button"
+                  class="ew-btn ew-chip"
+                  :aria-pressed="chat.switches.autonomy === opt.value"
+                  @click="updateSwitch('autonomy', opt.value)"
+                >
+                  {{ AUTONOMY_LABEL[opt.value] }}
+                </button>
+                <span class="ew-muted">{{ autonomyHint }}</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="ew-set">
+          <div class="ew-set-head">
+            <h2>世界信息注入</h2>
+            <p>把投影出的世界状态送到主 AI 的哪条通道。</p>
+          </div>
+          <div class="ew-set-body">
+            <div class="ew-field">
+              <label for="ew-wb-target">注入方式</label>
+              <select
+                id="ew-wb-target"
+                class="ew-select ew-mid"
+                :value="globalSettings.worldbook_target"
+                @change="emit('save-worldbook-target', ($event.target as HTMLSelectElement).value as WorldbookTarget)"
+              >
+                <option v-for="t in worldbookTargets" :key="t" :value="t">{{ WORLDBOOK_TARGET_LABEL[t] }}</option>
+              </select>
+            </div>
+            <p class="ew-note">
+              原生内存注入不写世界书文件；两种世界书方式供第三方插件读取。切换时旧位置的条目会被清掉。
+            </p>
+          </div>
+        </section>
+      </template>
+    </template>
+
+    <!-- 快照 -->
+    <template v-else-if="activeArea === 'snapshots'">
+      <p v-if="!chat" class="ew-empty">尚未进入聊天。</p>
+      <template v-else>
+        <section class="ew-set">
+          <div class="ew-set-head">
+            <h2>快照</h2>
+            <p>每次推演落一份整包快照。切回旧快照只是移动指针，随时可以再切回来。</p>
+          </div>
+          <div class="ew-set-body">
+            <div class="ew-row">
+              <button type="button" class="ew-btn" @click="emit('export-chat')">导出 JSON</button>
+              <button type="button" class="ew-btn" :disabled="busy" @click="importInput?.click()">导入 JSON</button>
+              <input
+                ref="importInput"
+                type="file"
+                accept="application/json"
+                class="ew-sr-only"
+                @change="onFileChange"
+              />
+            </div>
+            <p v-if="revisions.length === 0" class="ew-empty">暂无快照。</p>
+            <div v-else class="ew-revs">
+              <div v-for="rev in revisions" :key="rev.rev_id" class="ew-rev">
+                <div class="ew-rev-meta">
+                  <b>第 {{ rev.floor }} 楼</b>
+                  <span v-if="rev.swipe_id > 0" class="ew-muted">重 roll {{ rev.swipe_id }}</span>
+                  <span class="ew-muted">{{ rev.story_time || '无时刻' }}</span>
+                  <span class="ew-pill" :class="rev.stage2_status === 'ok' ? 'is-ok' : 'is-warn'">
+                    {{ STAGE2_STATUS_LABEL[rev.stage2_status] }}
+                  </span>
+                  <span v-if="rev.rev_id === chat.head_rev_id" class="ew-pill is-accent">当前</span>
+                </div>
+                <button
+                  v-if="rev.rev_id !== chat.head_rev_id"
+                  type="button"
+                  class="ew-btn ew-btn-sm"
+                  :disabled="busy"
+                  @click="emit('checkout-rev', rev.rev_id)"
+                >
+                  切到此快照
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="ew-set">
+          <div class="ew-set-head">
+            <h2>清理</h2>
+            <p>不可撤销的操作放在这里。</p>
+          </div>
+          <div class="ew-set-body">
+            <div class="ew-danger">
+              <p>清理孤儿分支会删掉当前指针之外的快照、记忆与纪要，铭刻的记忆会保留。</p>
+              <button type="button" class="ew-btn" :disabled="busy" @click="emit('gc-orphans')">清理孤儿分支</button>
+            </div>
+            <div class="ew-danger">
+              <p>清空本聊会删除当前聊天的全部世界数据，并停止后续自动推演直到你重新开启。</p>
+              <button
+                v-if="!confirmClear"
+                type="button"
+                class="ew-btn ew-btn-danger"
+                :disabled="busy"
+                @click="confirmClear = true"
+              >
+                清空本聊
+              </button>
+              <template v-else>
+                <button type="button" class="ew-btn ew-btn-danger" :disabled="busy" @click="confirmClearChat">
+                  确认清空本聊
+                </button>
+                <button type="button" class="ew-btn ew-btn-ghost" @click="confirmClear = false">取消</button>
+              </template>
+            </div>
+          </div>
+        </section>
+      </template>
+    </template>
+
+    <!-- 轨迹 -->
+    <template v-else>
+      <section class="ew-set">
+        <div class="ew-set-head">
+          <h2>运行记录</h2>
+          <p>每轮推演的耗时、缓存命中与降级原因。</p>
+        </div>
+        <div class="ew-set-body">
+          <div class="ew-row">
+            <button type="button" class="ew-btn" @click="emit('copy-report')">复制排障报告</button>
+            <button type="button" class="ew-btn ew-btn-ghost" @click="emit('clear-traces')">清空日志</button>
+          </div>
+
+          <p v-if="lastSkip" class="ew-notice">
+            最近自动跳过（{{ fmtTime(lastSkip.time) }}<template v-if="lastSkip.floor !== undefined">
+              · 第 {{ lastSkip.floor }} 楼</template
+            >）：{{ lastSkip.reason }}
+          </p>
+
+          <details class="ew-preview">
+            <summary>当前注入预览（{{ worldbookPreview.length }} 条 · {{ wbTotalChars }} 字）</summary>
+            <div class="ew-preview-body">
+              <p v-if="worldbookPreview.length === 0" class="ew-empty">当前无世界书条目。</p>
+              <div v-for="entry in worldbookPreview" :key="entry.id">
+                <b>{{ entry.comment }}</b>
+                <span class="ew-muted">
+                  {{ entry.constant ? '常驻' : `按关键词触发：${entry.keys.join(' / ')}` }}
+                </span>
+                <pre>{{ entry.content }}</pre>
+              </div>
+            </div>
+          </details>
+
+          <p v-if="traces.length === 0" class="ew-empty">暂无运行记录。</p>
+          <details v-for="t in traces" :key="t.run_id" class="ew-trace">
+            <summary>
+              <b>第 {{ t.floor }} 楼</b>
+              <span v-if="t.swipe_id" class="ew-muted">重 roll {{ t.swipe_id }}</span>
+              <span class="ew-muted">{{ fmtDuration(t.duration_ms) }}</span>
+              <span class="ew-muted">主脑 {{ t.stage2_turns.length }} 轮</span>
+              <span class="ew-pill" :class="stage2Class(t)">{{ MEMORY_MODE_LABEL[t.memory_mode] }}</span>
+              <span class="ew-spacer"></span>
+              <span class="ew-muted">缓存命中 {{ cacheRate(t) }}</span>
+            </summary>
+            <div class="ew-trace-body">
+              <div class="ew-turn-log">
+                <b>现场书记员</b>
+                输入 {{ t.stage1_usage.prompt }} · 输出 {{ t.stage1_usage.completion }} · 命中缓存
+                {{ t.stage1_usage.cached }}
+              </div>
+              <div v-for="turn in t.stage2_turns" :key="turn.turn" class="ew-turn-log">
+                <b>主脑第 {{ turn.turn }} 轮</b>
+                {{ fmtDuration(turn.llm_ms) }} · 命中缓存 {{ turn.usage.cached }}/{{ turn.usage.prompt }}
+                <span v-if="turn.calls.length">
+                  调用了 {{ turn.calls.map((c) => `${toolLabel(c.name)}（${c.summary}）`).join('、') }}
+                </span>
+              </div>
+              <div v-if="t.notes && t.notes.length" class="ew-turn-log">规则备注：{{ t.notes.join('；') }}</div>
+              <div v-if="t.degrade_reasons.length" class="ew-turn-log is-warn">
+                降级：{{ t.degrade_reasons.join('；') }}
+              </div>
+              <div v-if="t.error" class="ew-turn-log is-bad">错误：{{ t.error }}</div>
+              <div class="ew-row">
+                <button
+                  v-if="t.stage1_preview"
+                  type="button"
+                  class="ew-btn ew-btn-sm"
+                  :aria-pressed="previewTabByRun[t.run_id] === 's1req'"
+                  @click="togglePreview(t.run_id, 's1req')"
+                >
+                  书记员请求
+                </button>
+                <button
+                  v-if="t.stage1_preview"
+                  type="button"
+                  class="ew-btn ew-btn-sm"
+                  :aria-pressed="previewTabByRun[t.run_id] === 's1res'"
+                  @click="togglePreview(t.run_id, 's1res')"
+                >
+                  书记员响应
+                </button>
+                <button
+                  v-if="t.stage2_preview"
+                  type="button"
+                  class="ew-btn ew-btn-sm"
+                  :aria-pressed="previewTabByRun[t.run_id] === 's2req'"
+                  @click="togglePreview(t.run_id, 's2req')"
+                >
+                  主脑底座
+                </button>
+                <button
+                  v-if="t.stage2_preview"
+                  type="button"
+                  class="ew-btn ew-btn-sm"
+                  :aria-pressed="previewTabByRun[t.run_id] === 's2delta'"
+                  @click="togglePreview(t.run_id, 's2delta')"
+                >
+                  主脑变更集
+                </button>
+              </div>
+              <pre v-if="previewTabByRun[t.run_id]">{{ previewContent(t) }}</pre>
+            </div>
+          </details>
+        </div>
+      </section>
+    </template>
   </div>
 </template>

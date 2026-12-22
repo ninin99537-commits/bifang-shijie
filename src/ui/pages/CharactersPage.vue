@@ -1,6 +1,19 @@
 <script setup lang="ts">
-import { computed } from 'vue';
-import type { EntityRecord, MemoryRecord, RelationPoint, Revision, RomanceTemperament } from '@/storage/schema';
+import { computed, ref, watch } from 'vue';
+import type {
+  EntityRecord,
+  MemoryRecord,
+  RelationPoint,
+  Revision,
+  RomanceTemperament,
+} from '@/storage/schema';
+import {
+  AWARENESS_CONFIRMED,
+  ENTITY_STATUS_LABEL,
+  ROMANCE_TEMPERAMENT_OPTIONS,
+  THREAD_KIND_LABEL,
+  THREAD_STATUS_LABEL,
+} from '../labels';
 
 const props = defineProps<{
   revision: Revision | null;
@@ -13,13 +26,42 @@ const emit = defineEmits<{
   (
     e: 'update-entity',
     entityId: string,
-    patch: Partial<Pick<EntityRecord, 'avatar_ref' | 'romance_enabled' | 'romance_temperament' | 'locked_fields' | 'status'>>,
+    patch: Partial<
+      Pick<
+        EntityRecord,
+        'avatar_ref' | 'romance_enabled' | 'romance_temperament' | 'locked_fields' | 'status'
+      >
+    >,
   ): void;
 }>();
+
+const selectedId = ref<string | null>(null);
+const detailOpen = ref(false);
 
 const npcs = computed(() =>
   (props.revision?.snapshot.entities ?? []).filter((e): e is EntityRecord => e.kind === 'npc'),
 );
+
+watch(
+  npcs,
+  (list) => {
+    if (!list.length) {
+      selectedId.value = null;
+      return;
+    }
+    if (!selectedId.value || !list.some((n) => n.entity_id === selectedId.value)) {
+      selectedId.value = list[0].entity_id;
+    }
+  },
+  { immediate: true },
+);
+
+const selected = computed(() => npcs.value.find((n) => n.entity_id === selectedId.value) ?? null);
+
+function select(npc: EntityRecord): void {
+  selectedId.value = npc.entity_id;
+  detailOpen.value = true;
+}
 
 function relFor(npc: EntityRecord) {
   return props.revision?.snapshot.relations.find(
@@ -41,23 +83,39 @@ function relationLabel(npc: EntityRecord): string {
   return '';
 }
 
+const AXIS_LABEL = { stance: '立场', affection: '好感' } as const;
+
+function curveAxis(npc: EntityRecord): 'stance' | 'affection' {
+  return npc.romance_enabled ? 'affection' : 'stance';
+}
+
 function curvePoints(npc: EntityRecord): RelationPoint[] {
   const rel = relFor(npc);
   if (!rel) return [];
-  const axis = npc.romance_enabled ? 'affection' : 'stance';
-  return rel.history_points.filter((p) => p.axis === axis).slice(-16);
+  return rel.history_points.filter((p) => p.axis === curveAxis(npc)).slice(-16);
 }
 
+/** viewBox 固定 220×100、y = 100 - 值；容器拉伸时用 non-scaling-stroke 保持线宽 */
 function polylineFor(pts: RelationPoint[]): string {
-  if (pts.length === 0) return '';
-  if (pts.length === 1) return `120,${60 - (pts[0].value / 100) * 50}`;
+  if (pts.length < 2) return '';
   return pts
     .map((p, i) => {
-      const x = 10 + (i / (pts.length - 1)) * 220;
-      const y = 55 - (p.value / 100) * 46;
+      const x = 4 + (i / (pts.length - 1)) * 212;
+      const y = 100 - p.value;
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     })
     .join(' ');
+}
+
+function curveHead(npc: EntityRecord, pts: RelationPoint[]): string {
+  const rel = relFor(npc);
+  const stage =
+    (curveAxis(npc) === 'affection' ? rel?.affection_stage : rel?.stance_stage) ??
+    pts[pts.length - 1]?.stage_label ??
+    '';
+  if (props.immersive) return stage;
+  const value = curveAxis(npc) === 'affection' ? rel?.affection_value : rel?.stance_value;
+  return value === undefined ? stage : `${stage} · ${value}`;
 }
 
 function visibleThreads(entityId: string) {
@@ -78,8 +136,15 @@ function reflectionsFor(entityId: string) {
 function physioDisplay(npc: EntityRecord): string {
   const p = npc.physiology;
   if (!props.physiologyEnabled || !p?.applicable || !p.phase) return '';
-  if (p.conception_day != null && p.awareness !== '已确认' && props.immersive) return '';
-  return p.phase + (p.conception_day != null && p.awareness !== '已确认' ? `（本人${p.awareness}）` : '');
+  const unconfirmed = p.conception_day != null && p.awareness !== AWARENESS_CONFIRMED;
+  if (unconfirmed && props.immersive) return '';
+  return p.phase + (unconfirmed ? `（本人${p.awareness}）` : '');
+}
+
+function statusClass(npc: EntityRecord): string {
+  if (npc.status === 'active') return 'is-ok';
+  if (npc.status === 'deceased') return 'is-bad';
+  return '';
 }
 
 function toggleLock(npc: EntityRecord, field: string): void {
@@ -115,109 +180,191 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
 
 <template>
   <div class="ew-page">
-    <div v-if="npcs.length === 0" class="ew-card ew-muted">
+    <header class="ew-head">
+      <div>
+        <h1>人物</h1>
+        <p class="ew-sub">镜头之外，他们各自在做什么、打算做什么。</p>
+      </div>
+    </header>
+
+    <p v-if="npcs.length === 0" class="ew-empty">
       还没有追踪任何人物。先在「此刻」页运行一轮推演，让 AI 自动识别重要角色。
-    </div>
-    <div v-else class="ew-grid">
-      <article v-for="npc in npcs" :key="npc.entity_id" class="ew-card">
-        <div class="ew-between" style="margin-bottom: 8px; align-items: flex-start">
-          <div class="ew-row">
-            <label class="ew-avatar-wrap" title="点击更换头像">
-              <img v-if="npc.avatar_ref" :src="npc.avatar_ref" class="ew-avatar" :alt="npc.name" />
-              <span v-else class="ew-avatar ew-avatar-fallback">{{ npc.name.slice(0, 1) }}</span>
-              <input type="file" accept="image/*" style="display: none" @change="onAvatarPick(npc, $event)" />
-            </label>
-            <div>
-              <strong>{{ npc.name }}</strong>
-              <div class="ew-muted">{{ npc.identity_anchor || '暂无身份锚点' }}</div>
+    </p>
+
+    <div v-else class="ew-people" :class="{ 'is-detail': detailOpen }">
+      <div class="ew-people-list" role="listbox" aria-label="人物列表">
+        <button
+          v-for="npc in npcs"
+          :key="npc.entity_id"
+          type="button"
+          class="ew-person"
+          :class="{ 'is-active': npc.entity_id === selectedId }"
+          :aria-current="npc.entity_id === selectedId ? 'true' : undefined"
+          @click="select(npc)"
+        >
+          <img
+            v-if="npc.avatar_ref"
+            :src="npc.avatar_ref"
+            class="ew-avatar"
+            width="36"
+            height="36"
+            :alt="npc.name"
+          />
+          <span v-else class="ew-avatar ew-avatar-fallback" aria-hidden="true">
+            {{ npc.name.slice(0, 1) }}
+          </span>
+          <span class="ew-person-text">
+            <span class="ew-person-name">
+              {{ npc.name }}
+              <span v-if="npc.state.proactive_reach" class="ew-person-dot" aria-hidden="true" />
+              <span v-if="npc.state.proactive_reach" class="ew-sr-only">有未读来信</span>
+            </span>
+            <span class="ew-person-line">{{ npc.state.doing || npc.state.location_detail || '—' }}</span>
+          </span>
+        </button>
+      </div>
+
+      <article v-if="selected" class="ew-person-detail" :aria-label="selected.name">
+        <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost ew-back" @click="detailOpen = false">
+          返回列表
+        </button>
+
+        <div class="ew-person-head">
+          <label class="ew-avatar-wrap" title="点击更换头像">
+            <img
+              v-if="selected.avatar_ref"
+              :src="selected.avatar_ref"
+              class="ew-avatar ew-avatar-lg"
+              width="56"
+              height="56"
+              alt=""
+            />
+            <span v-else class="ew-avatar ew-avatar-lg ew-avatar-fallback" aria-hidden="true">
+              {{ selected.name.slice(0, 1) }}
+            </span>
+            <span class="ew-sr-only">更换 {{ selected.name }} 的头像</span>
+            <input type="file" accept="image/*" class="ew-sr-only" @change="onAvatarPick(selected, $event)" />
+          </label>
+          <div>
+            <h2>{{ selected.name }}</h2>
+            <p class="ew-note">{{ selected.identity_anchor || '暂无身份锚点' }}</p>
+            <div class="ew-row">
+              <span class="ew-pill" :class="statusClass(selected)">
+                {{ ENTITY_STATUS_LABEL[selected.status] }}
+              </span>
+              <span v-if="relationLabel(selected)" class="ew-pill is-accent">
+                {{ relationLabel(selected) }}
+              </span>
+              <span v-if="physioDisplay(selected)" class="ew-pill">{{ physioDisplay(selected) }}</span>
             </div>
           </div>
-          <span class="ew-pill" :class="npc.status === 'active' ? 'is-ok' : 'is-warn'">
-            {{ npc.status }}
-          </span>
         </div>
 
-        <div class="ew-row" style="margin-bottom: 6px">
-          <span v-if="relationLabel(npc)" class="ew-pill is-accent">{{ relationLabel(npc) }}</span>
-          <span v-if="physioDisplay(npc)" class="ew-pill">{{ physioDisplay(npc) }}</span>
-        </div>
+        <dl class="ew-kv">
+          <dt>位置</dt>
+          <dd>{{ selected.state.location_detail || '未知' }}</dd>
+          <dt>在做</dt>
+          <dd>
+            {{ selected.state.doing || '—' }}
+            <span v-if="selected.locked_fields.includes('doing')" class="ew-pill">已锁定</span>
+          </dd>
+          <dt>状态</dt>
+          <dd>{{ selected.state.mood_state || '—' }}</dd>
+          <template v-if="selected.state.next_intent">
+            <dt>打算</dt>
+            <dd>{{ selected.state.next_intent }}</dd>
+          </template>
+          <template v-if="selected.status === 'deceased'">
+            <dt>已故</dt>
+            <dd>{{ selected.deceased_at || '时间未记' }} · {{ selected.deceased_reason || '原因未记' }}</dd>
+          </template>
+        </dl>
 
-        <div style="font-size: 12px; display: flex; flex-direction: column; gap: 4px">
-          <div><span class="ew-muted">位置：</span>{{ npc.state.location_detail || '未知' }}</div>
-          <div><span class="ew-muted">在做：</span>{{ npc.state.doing || '—' }}</div>
-          <div><span class="ew-muted">状态：</span>{{ npc.state.mood_state || '—' }}</div>
-          <div v-if="npc.state.next_intent">
-            <span class="ew-muted">打算：</span>{{ npc.state.next_intent }}
+        <figure v-if="curvePoints(selected).length >= 2" class="ew-chart">
+          <figcaption class="ew-chart-head">
+            <span>{{ AXIS_LABEL[curveAxis(selected)] }}走势</span>
+            <b>{{ curveHead(selected, curvePoints(selected)) }}</b>
+          </figcaption>
+          <div class="ew-plot">
+            <div class="ew-plot-y" aria-hidden="true"><span>100</span><span>50</span><span>0</span></div>
+            <svg class="ew-plot-svg" viewBox="0 0 220 100" preserveAspectRatio="none" role="img"
+              :aria-label="`${selected.name}的${AXIS_LABEL[curveAxis(selected)]}走势，共 ${curvePoints(selected).length} 个拐点`">
+              <line x1="0" y1="0" x2="220" y2="0" />
+              <line x1="0" y1="50" x2="220" y2="50" />
+              <line x1="0" y1="100" x2="220" y2="100" />
+              <polyline
+                :class="{ 'is-romance': curveAxis(selected) === 'affection' }"
+                :points="polylineFor(curvePoints(selected))"
+              />
+            </svg>
           </div>
-        </div>
-
-        <!-- 立场 / 好感拐点走势曲线 -->
-        <div v-if="curvePoints(npc).length >= 2" style="margin-top: 8px">
-          <svg viewBox="0 0 240 62" style="width: 100%; height: 52px; background: #14161e; border-radius: 8px">
-            <polyline
-              :points="polylineFor(curvePoints(npc))"
-              fill="none"
-              :stroke="npc.romance_enabled ? '#e88ba8' : '#e09153'"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-        </div>
-
-        <div v-if="npc.state.last_voice_snippet" class="ew-voice">
-          “{{ npc.state.last_voice_snippet }}”
-        </div>
-
-        <div v-if="visibleThreads(npc.entity_id).length > 0" style="margin-top: 8px">
-          <div class="ew-muted" style="margin-bottom: 4px">未了推进项</div>
-          <div
-            v-for="t in visibleThreads(npc.entity_id)"
-            :key="t.thread_id"
-            class="ew-muted"
-            style="color: var(--ew-text); margin-bottom: 2px"
-          >
-            [{{ t.kind === 'promise' ? '承诺' : '暗线' }}] {{ t.title }}：{{ t.content }}
+          <div class="ew-plot-x" aria-hidden="true">
+            <span>第 {{ curvePoints(selected)[0].floor }} 楼</span>
+            <span>第 {{ curvePoints(selected)[curvePoints(selected).length - 1].floor }} 楼</span>
           </div>
-        </div>
+        </figure>
 
-        <div v-if="!immersive && reflectionsFor(npc.entity_id).length > 0" style="margin-top: 8px">
-          <div class="ew-muted" style="margin-bottom: 4px">信念结晶</div>
-          <div v-for="ref in reflectionsFor(npc.entity_id)" :key="ref.memory_id" class="ew-muted">
-            • {{ ref.summary }}
+        <p v-if="selected.state.last_voice_snippet" class="ew-voice">“{{ selected.state.last_voice_snippet }}”</p>
+
+        <section v-if="visibleThreads(selected.entity_id).length > 0">
+          <h3 class="ew-block-title">未了推进项</h3>
+          <div v-for="t in visibleThreads(selected.entity_id)" :key="t.thread_id" class="ew-thread">
+            <div class="ew-row">
+              <b>{{ THREAD_KIND_LABEL[t.kind] }} · {{ t.title }}</b>
+              <span class="ew-pill">{{ THREAD_STATUS_LABEL[t.status] }}</span>
+              <span v-if="t.due_label" class="ew-pill">限 {{ t.due_label }}</span>
+            </div>
+            <p>{{ t.content }}</p>
           </div>
-        </div>
+        </section>
 
-        <div v-if="!immersive" class="ew-row" style="margin-top: 10px; gap: 6px">
+        <section v-if="!immersive && reflectionsFor(selected.entity_id).length > 0">
+          <h3 class="ew-block-title">信念结晶</h3>
+          <div v-for="ref in reflectionsFor(selected.entity_id)" :key="ref.memory_id" class="ew-thread">
+            <p>{{ ref.summary }}</p>
+          </div>
+        </section>
+
+        <div v-if="!immersive" class="ew-controls">
           <button
-            class="ew-btn"
-            style="padding: 3px 8px"
-            @click="emit('update-entity', npc.entity_id, { romance_enabled: !npc.romance_enabled })"
+            type="button"
+            class="ew-btn ew-btn-sm"
+            :aria-pressed="Boolean(selected.romance_enabled)"
+            @click="emit('update-entity', selected.entity_id, { romance_enabled: !selected.romance_enabled })"
           >
-            {{ npc.romance_enabled ? '♥ 恋爱中' : '标记恋爱' }}
+            {{ selected.romance_enabled ? '恋爱中' : '标记恋爱' }}
           </button>
           <select
-            v-if="npc.romance_enabled"
+            v-if="selected.romance_enabled"
             class="ew-select"
-            style="width: 72px; padding: 2px 6px"
-            :value="npc.romance_temperament || '常规'"
-            @change="emit('update-entity', npc.entity_id, { romance_temperament: ($event.target as HTMLSelectElement).value as RomanceTemperament })"
+            aria-label="情感倾向"
+            :value="selected.romance_temperament || '常规'"
+            @change="
+              emit('update-entity', selected.entity_id, {
+                romance_temperament: ($event.target as HTMLSelectElement).value as RomanceTemperament,
+              })
+            "
           >
-            <option value="内敛">内敛</option>
-            <option value="常规">常规</option>
-            <option value="外放">外放</option>
-            <option value="慢热">慢热</option>
-            <option value="病娇">病娇</option>
+            <option v-for="t in ROMANCE_TEMPERAMENT_OPTIONS" :key="t" :value="t">{{ t }}</option>
           </select>
-          <button class="ew-btn" style="padding: 3px 8px" @click="toggleLock(npc, 'doing')">
-            {{ npc.locked_fields.includes('doing') ? '🔒 做事' : '锁做事' }}
+          <button
+            type="button"
+            class="ew-btn ew-btn-sm"
+            :aria-pressed="selected.locked_fields.includes('doing')"
+            @click="toggleLock(selected, 'doing')"
+          >
+            {{ selected.locked_fields.includes('doing') ? '解除锁定' : '锁定在做' }}
           </button>
           <button
-            class="ew-btn"
-            style="padding: 3px 8px"
-            @click="emit('update-entity', npc.entity_id, { status: npc.status === 'active' ? 'sleeping_manual' : 'active' })"
+            type="button"
+            class="ew-btn ew-btn-sm"
+            @click="
+              emit('update-entity', selected.entity_id, {
+                status: selected.status === 'active' ? 'sleeping_manual' : 'active',
+              })
+            "
           >
-            {{ npc.status === 'active' ? '休眠' : '唤醒' }}
+            {{ selected.status === 'active' ? '休眠' : '唤醒' }}
           </button>
         </div>
       </article>

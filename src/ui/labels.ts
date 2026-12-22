@@ -1,0 +1,161 @@
+import { RomanceTemperamentSchema } from '@/storage/schema';
+import type {
+  AutonomyMode,
+  EntityState,
+  EntityStatus,
+  MemoryKind,
+  MemorySourceType,
+  PhysiologyMeta,
+  Revision,
+  RumorStatus,
+  RunTrace,
+  SceneRecord,
+  ThreadKind,
+  ThreadStatus,
+  WorldMetric,
+  WorldbookTarget,
+} from '@/storage/schema';
+
+/**
+ * 枚举 → 人话标签。键类型由 Zod 单一事实源推导：
+ * 存储层新增枚举值而这里没跟上时，TypeScript 直接报错。
+ */
+export const ENTITY_STATUS_LABEL: Record<EntityStatus, string> = {
+  active: '在场',
+  sleeping_auto: '自动休眠',
+  sleeping_manual: '手动休眠',
+  deceased: '已故',
+  archived: '已归档',
+};
+
+export const MEMORY_KIND_LABEL: Record<MemoryKind, string> = {
+  episodic: '亲历',
+  rumor: '传闻',
+  reflection: '信念结晶',
+  pinned: '铭刻',
+};
+
+export const MEMORY_SOURCE_LABEL: Record<MemorySourceType, string> = {
+  witnessed: '亲眼所见',
+  told: '听人说起',
+  inferred: '自己推测',
+  rumor: '道听途说',
+  system: '系统记录',
+};
+
+export const THREAD_KIND_LABEL: Record<ThreadKind, string> = {
+  promise: '承诺',
+  personal_plot: '个人暗线',
+  world_plot: '世界暗线',
+  schedule: '日程',
+};
+
+export const THREAD_STATUS_LABEL: Record<ThreadStatus, string> = {
+  active: '进行中',
+  incubating: '酝酿中',
+  converging: '将至',
+  completed: '已了结',
+  missed: '已错过',
+  cancelled: '已作废',
+};
+
+export const RUMOR_STATUS_LABEL: Record<RumorStatus, string> = {
+  latent: '未传开',
+  ripe: '正在流传',
+  adopted: '已采信',
+  dead: '已平息',
+};
+
+export const METRIC_KIND_LABEL: Record<WorldMetric['kind'], string> = {
+  pressure: '压力',
+  growth: '积累',
+};
+
+export const TREND_LABEL: Record<WorldMetric['trend'], string> = {
+  rising: '上升',
+  stable: '平稳',
+  falling: '回落',
+};
+
+export const SCENE_KIND_LABEL: Record<SceneRecord['kind'], string> = {
+  round_note: '纪要',
+  backstage_theater: '自动小剧场',
+  on_demand_theater: '按需小剧场',
+};
+
+export const STAGE2_STATUS_LABEL: Record<Revision['stage2_status'], string> = {
+  ok: '完成',
+  skipped: '跳过',
+  degraded: '降级',
+  failed: '失败',
+};
+
+export const MEMORY_MODE_LABEL: Record<RunTrace['memory_mode'], string> = {
+  full: '三路满配',
+  degraded_no_l3: '缺精排',
+  degraded_no_l2: '缺向量',
+  fallback_local: '仅本地召回',
+};
+
+export const WORLDBOOK_TARGET_LABEL: Record<WorldbookTarget, string> = {
+  memory: '原生内存注入',
+  chat: '当前聊天世界书',
+  char_primary: '角色卡主世界书',
+  off: '关闭注入',
+};
+
+export const AUTONOMY_LABEL: Record<AutonomyMode, string> = {
+  calm: '静水',
+  living: '活水',
+  wild: '野生',
+};
+
+/** 情感倾向的可选值直接取自 Schema：存储层增删取值，下拉框自动跟上 */
+export const ROMANCE_TEMPERAMENT_OPTIONS = RomanceTemperamentSchema.options;
+
+export const REACH_STAGE_LABEL: Record<
+  NonNullable<EntityState['proactive_reach']>['stage'],
+  string
+> = {
+  delivered: '已送达',
+  escalated: '催促',
+};
+
+/**
+ * 界面上需要单独判断的枚举取值，集中在这里。
+ * 写成 satisfies：Schema 里删掉或改名会直接编译报错，不会悄悄失配。
+ */
+export const AWARENESS_CONFIRMED = '已确认' satisfies PhysiologyMeta['awareness'];
+export const REACH_ESCALATED = 'escalated' satisfies NonNullable<
+  EntityState['proactive_reach']
+>['stage'];
+
+/** 主脑工具名 → 人话；未登记的工具按原名显示 */
+const TOOL_LABEL: Record<string, string> = {
+  query_memory: '查记忆',
+  inspect_entity: '查人物',
+  roll_resistance: '掷阻力签',
+  run_backstage_scene: '演小剧场',
+  commit_world_delta: '提交变更',
+};
+
+export function toolLabel(name: string): string {
+  return TOOL_LABEL[name] ?? name;
+}
+
+const STATE_FIELD_LABEL: Partial<Record<keyof EntityState, string>> = {
+  location_detail: '位置',
+  doing: '在做',
+  mood_state: '状态',
+  next_intent: '打算',
+  attire_items: '随身',
+  injury_stamina: '身体',
+  afterglow_note: '余波',
+  proactive_reach: '来信',
+  last_voice_snippet: '心声',
+};
+
+/** 本轮变动字段名 → 人话；未登记的按原样显示 */
+export function stateFieldLabel(key: string): string {
+  return STATE_FIELD_LABEL[key as keyof EntityState] ?? key;
+}

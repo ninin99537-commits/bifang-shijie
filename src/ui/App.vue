@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { WorldEngine } from '@/engine/pipeline';
 import { createOpenAiCaller, fetchModelList, type LlmConfig } from '@/engine/llm-client';
 import type { MemoryRuntimeConfig } from '@/memory/hybrid-retriever';
@@ -31,11 +31,22 @@ import CharactersPage from './pages/CharactersPage.vue';
 import WorldPage from './pages/WorldPage.vue';
 import GraphMemoryPage from './pages/GraphMemoryPage.vue';
 import TraceSettingsPage from './pages/TraceSettingsPage.vue';
+import { WORLDBOOK_TARGET_LABEL } from './labels';
 
 const props = defineProps<{ engine: WorldEngine }>();
 
-type TabId = 'now' | 'characters' | 'world' | 'graph' | 'trace';
+const TABS = [
+  { id: 'now', label: '此刻', short: '此刻' },
+  { id: 'characters', label: '人物', short: '人物' },
+  { id: 'world', label: '世界', short: '世界' },
+  { id: 'graph', label: '关系与记忆', short: '记忆' },
+  { id: 'trace', label: '轨迹与设置', short: '设置' },
+] as const;
+type TabId = (typeof TABS)[number]['id'];
+
 const open = ref(false);
+const orbEl = ref<HTMLButtonElement | null>(null);
+const shellEl = ref<HTMLElement | null>(null);
 const activeTab = ref<TabId>('now');
 const immersive = ref(true);
 const busy = ref(false);
@@ -250,13 +261,7 @@ function onSaveMemoryCfg(cfg: MemoryRuntimeConfig): void {
 async function onSaveWorldbookTarget(target: WorldbookTarget): Promise<void> {
   const prevTarget = globalSettings.value.worldbook_target;
   persistSettings({ ...globalSettings.value, worldbook_target: target });
-  const labelMap: Record<WorldbookTarget, string> = {
-    memory: '原生内存注入',
-    chat: '当前聊天世界书',
-    char_primary: '角色卡主世界书',
-    off: '关闭注入',
-  };
-  progressText.value = `注入方式已切至：${labelMap[target]}`;
+  progressText.value = `注入方式已切至：${WORLDBOOK_TARGET_LABEL[target]}`;
   if ((prevTarget === 'chat' || prevTarget === 'char_primary') && prevTarget !== target) {
     await syncWorldbookEntries([], prevTarget).catch(() => {});
   }
@@ -493,7 +498,49 @@ function scheduleAutoRun(): void {
   }, 600);
 }
 
+// 对话框的键盘约定：Esc 收起；Tab 在工作台内循环，不会跑到背后的聊天区；
+// 收起后焦点回到悬浮球，键盘用户不会丢位置。
+const FOCUSABLE =
+  'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary';
+
+/** 真的能被 Tab 走到的元素：跳过 tabindex=-1、以及未渲染的（display:none、收起的 details 内容） */
+function tabbable(root: HTMLElement): HTMLElement[] {
+  return [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+    (el) => el.tabIndex >= 0 && el.getClientRects().length > 0,
+  );
+}
+
+function onKeydown(ev: KeyboardEvent): void {
+  if (!open.value) return;
+  if (ev.key === 'Escape') {
+    open.value = false;
+    return;
+  }
+  if (ev.key !== 'Tab' || !shellEl.value) return;
+  const items = tabbable(shellEl.value);
+  if (items.length === 0) return;
+  const first = items[0];
+  const last = items[items.length - 1];
+  const active = document.activeElement;
+  const outside = !shellEl.value.contains(active);
+  if (ev.shiftKey && (active === first || outside)) {
+    ev.preventDefault();
+    last.focus();
+  } else if (!ev.shiftKey && (active === last || outside)) {
+    ev.preventDefault();
+    first.focus();
+  }
+}
+
+watch(open, async (isOpen) => {
+  await nextTick();
+  // 焦点落在对话框本身而不是某个按钮上：读屏先报出「彼方世界工作台」，不替用户预选任何操作
+  if (isOpen) shellEl.value?.focus();
+  else orbEl.value?.focus();
+});
+
 onMounted(() => {
+  window.addEventListener('keydown', onKeydown);
   void refresh();
   disposeEvents = subscribeHostEvents({
     onMessageReceived: () => scheduleAutoRun(),
@@ -541,6 +588,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown);
   invalidateInFlight();
   disposeEvents?.();
   disposeEvents = null;
@@ -549,50 +597,97 @@ onUnmounted(() => {
 
 <template>
   <button
+    ref="orbEl"
     type="button"
     class="ew-orb"
-    :class="{ 'is-busy': busy }"
-    title="打开彼方世界工作台"
+    :aria-expanded="open"
+    :aria-label="hasUnreadReach ? '彼方世界工作台（有未读来信）' : '彼方世界工作台'"
+    title="彼方世界"
     @click="open = !open"
   >
-    彼方
-    <span v-if="hasUnreadReach" class="ew-orb-dot" />
+    <svg class="ew-mark" viewBox="0 0 20 20" aria-hidden="true">
+      <circle cx="10" cy="10" r="8.25" />
+      <path class="ew-mark-lit" d="M10 1.75a8.25 8.25 0 0 0 0 16.5 4.2 8.25 0 0 1 0-16.5z" />
+    </svg>
+    <svg v-if="busy" class="ew-orb-ring" viewBox="0 0 48 48" aria-hidden="true">
+      <circle cx="24" cy="24" r="23" />
+    </svg>
+    <span v-if="hasUnreadReach" class="ew-orb-dot" aria-hidden="true" />
   </button>
 
   <div v-if="open" class="ew-overlay" @click.self="open = false">
-    <section class="ew-shell" role="dialog" aria-label="彼方世界工作台">
-      <header class="ew-header">
-        <div class="ew-brand">
-          <strong>彼方世界</strong>
-          <span>ElsewhereWorld</span>
+    <section
+      ref="shellEl"
+      class="ew-shell"
+      role="dialog"
+      aria-modal="true"
+      aria-label="彼方世界工作台"
+      tabindex="-1"
+    >
+      <aside class="ew-side">
+        <div class="ew-wordmark">
+          <svg class="ew-mark" viewBox="0 0 20 20" aria-hidden="true">
+            <circle cx="10" cy="10" r="8.25" />
+            <path class="ew-mark-lit" d="M10 1.75a8.25 8.25 0 0 0 0 16.5 4.2 8.25 0 0 1 0-16.5z" />
+          </svg>
+          <span>彼方世界</span>
         </div>
-        <div class="ew-head-actions">
-          <button type="button" class="ew-btn" @click="immersive = !immersive">
-            {{ immersive ? '沉浸见闻' : '上帝视角' }}
+        <nav class="ew-nav" aria-label="主导航">
+          <button
+            v-for="tab in TABS"
+            :key="tab.id"
+            type="button"
+            class="ew-nav-btn"
+            :class="{ 'is-active': activeTab === tab.id }"
+            :aria-current="activeTab === tab.id ? 'page' : undefined"
+            :aria-label="
+              tab.id === 'now' && hasUnreadReach ? `${tab.label}（有未读来信）` : tab.label
+            "
+            @click="activeTab = tab.id"
+          >
+            <span class="ew-nav-full" aria-hidden="true">{{ tab.label }}</span>
+            <span class="ew-nav-short" aria-hidden="true">{{ tab.short }}</span>
+            <span v-if="tab.id === 'now' && hasUnreadReach" class="ew-nav-dot" aria-hidden="true" />
           </button>
-          <button type="button" class="ew-btn" @click="open = false">收起</button>
+        </nav>
+      </aside>
+
+      <header class="ew-top">
+        <div class="ew-scope">
+          <svg class="ew-mark ew-scope-mark" viewBox="0 0 20 20" aria-hidden="true">
+            <circle cx="10" cy="10" r="8.25" />
+            <path class="ew-mark-lit" d="M10 1.75a8.25 8.25 0 0 0 0 16.5 4.2 8.25 0 0 1 0-16.5z" />
+          </svg>
+          <span class="ew-scope-name">{{ chat?.title || '尚未进入聊天' }}</span>
+        </div>
+        <div class="ew-top-actions">
+          <div class="ew-seg" role="group" aria-label="视角">
+            <button type="button" class="ew-seg-btn" :aria-pressed="immersive" @click="immersive = true">
+              沉浸见闻
+            </button>
+            <button type="button" class="ew-seg-btn" :aria-pressed="!immersive" @click="immersive = false">
+              上帝视角
+            </button>
+          </div>
+          <button type="button" class="ew-icon-btn" aria-label="收起工作台" title="收起" @click="open = false">
+            <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8" />
+            </svg>
+          </button>
         </div>
       </header>
 
-      <nav class="ew-nav" aria-label="主导航">
-        <button class="ew-nav-btn" :class="{ 'is-active': activeTab === 'now' }" @click="activeTab = 'now'">
-          此刻
-        </button>
-        <button class="ew-nav-btn" :class="{ 'is-active': activeTab === 'characters' }" @click="activeTab = 'characters'">
-          人物
-        </button>
-        <button class="ew-nav-btn" :class="{ 'is-active': activeTab === 'world' }" @click="activeTab = 'world'">
-          世界
-        </button>
-        <button class="ew-nav-btn" :class="{ 'is-active': activeTab === 'graph' }" @click="activeTab = 'graph'">
-          关系与记忆
-        </button>
-        <button class="ew-nav-btn" :class="{ 'is-active': activeTab === 'trace' }" @click="activeTab = 'trace'">
-          轨迹与设置
-        </button>
-      </nav>
-
-      <main class="ew-main">
+      <div class="ew-body">
+        <p
+          v-if="progressText"
+          class="ew-status"
+          :class="{ 'is-busy': busy }"
+          role="status"
+          aria-live="polite"
+        >
+          {{ progressText }}
+        </p>
+        <main class="ew-main">
         <NowPage
           v-if="activeTab === 'now'"
           :revision="revision"
@@ -600,13 +695,13 @@ onUnmounted(() => {
           :immersive="immersive"
           :busy="busy"
           :theater-enabled="Boolean(chat?.switches.backstage_theater)"
-          :progress-text="progressText"
           @run-update="runUpdate(true)"
           @abort="abortCtrl?.abort()"
           @fill-input="fillChatInput"
           @clear-reach="onClearReach"
           @undo-entity="onUndoEntity"
           @expand-scene="onExpandScene"
+          @go-settings="activeTab = 'trace'"
         />
         <CharactersPage
           v-else-if="activeTab === 'characters'"
@@ -659,7 +754,8 @@ onUnmounted(() => {
           @sync-push="onSyncPush"
           @test-llm="onTestLlm"
         />
-      </main>
+        </main>
+      </div>
     </section>
   </div>
 </template>

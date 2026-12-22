@@ -37,6 +37,7 @@
 - **[AGENTS.md](./AGENTS.md)**：工程宪法（最小「完美」实现 6 条刚性纪律与提交前自检三问）。
 - **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)**：系统总纲、目录分层、双阶段 Agent 推演管线、5 把正交工具契约、三路记忆与降级矩阵、零侵入模块规范、世界书防剧透投影、导演预留接口、前端 5 页工作台与三期里程碑。
 - **[docs/DATABASE_SCHEMA.md](./docs/DATABASE_SCHEMA.md)**：纯 IndexedDB 最小完美 6 表模型（不可变热快照 + 3 张冷表）、单一事实源原则、指针回滚与异步 GC、ST Files 跨端增量同步协议、精简 `WorldRepository` 接口。
+- **[docs/DESIGN_ROUNDS.md](./docs/DESIGN_ROUNDS.md)**：工作台界面的多轮设计记录（每轮一个设计 skill、逐轮截图、最终融合取舍与验证结果）。
 
 > 当前阶段仅落盘架构与库表设计文档，待审阅确认后再进入 Phase 1 工程骨架与核心代码编写。
 

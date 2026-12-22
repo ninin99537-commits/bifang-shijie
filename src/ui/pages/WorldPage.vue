@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { Revision } from '@/storage/schema';
+import {
+  METRIC_KIND_LABEL,
+  RUMOR_STATUS_LABEL,
+  THREAD_KIND_LABEL,
+  THREAD_STATUS_LABEL,
+  TREND_LABEL,
+} from '../labels';
 
 const props = defineProps<{
   revision: Revision | null;
@@ -36,69 +43,108 @@ const worldThreads = computed(() =>
       (!props.immersive || t.visibility === 'public'),
   ),
 );
+
+function rumorClass(status: string): string {
+  if (status === 'ripe') return 'is-warn';
+  if (status === 'adopted') return 'is-ok';
+  return '';
+}
+
+function threadClass(status: string): string {
+  if (status === 'missed') return 'is-bad';
+  if (status === 'converging') return 'is-warn';
+  return '';
+}
 </script>
 
 <template>
   <div class="ew-page">
-    <div v-if="metrics.length > 0" class="ew-card">
-      <h3>宏观局势刻度（pressure / growth）</h3>
-      <div class="ew-grid">
-        <div v-for="m in metrics" :key="m.metric_id" class="ew-card" style="background: var(--ew-panel)">
-          <div class="ew-between">
-            <strong>{{ m.name }}</strong>
-            <span class="ew-pill" :class="m.kind === 'pressure' ? 'is-warn' : 'is-ok'">
-              {{ m.kind }} · {{ m.value }}/100
-            </span>
-          </div>
-          <div class="ew-bar" :class="{ 'is-growth': m.kind === 'growth' }">
-            <i :style="{ width: `${m.value}%` }"></i>
-          </div>
-          <div class="ew-muted" style="margin-top: 4px">{{ m.rationale || m.trend }}</div>
-        </div>
+    <header class="ew-head">
+      <div>
+        <h1>世界</h1>
+        <p class="ew-sub">地区、组织、局势刻度与正在流传的话。</p>
       </div>
-    </div>
+    </header>
 
-    <div class="ew-grid">
-      <div class="ew-card">
-        <h3>地区（{{ regions.length }}）</h3>
-        <div v-if="regions.length === 0" class="ew-muted">暂无地区档案</div>
-        <div v-for="r in regions" :key="r.entity_id" style="margin-bottom: 6px">
-          <strong>{{ r.name }}</strong>
-          <div class="ew-muted">{{ r.identity_anchor }}</div>
-        </div>
-      </div>
-      <div class="ew-card">
-        <h3>组织（{{ factions.length }}）</h3>
-        <div v-if="factions.length === 0" class="ew-muted">暂无组织档案</div>
-        <div v-for="f in factions" :key="f.entity_id" style="margin-bottom: 8px">
-          <strong>{{ f.name }}</strong>
-          <div class="ew-muted">{{ f.identity_anchor }}</div>
-          <div v-if="!immersive && (f.doctrine || f.leverage)" class="ew-muted">
-            底线：{{ f.doctrine || '—' }} ｜ 筹码：{{ f.leverage || '—' }}
+    <p v-if="!revision" class="ew-empty">尚未运行幕后推演。完成一轮推演后，这里会出现地区与局势。</p>
+
+    <template v-else>
+      <section v-if="metrics.length > 0" class="ew-card">
+        <h2 class="ew-h">宏观局势刻度</h2>
+        <div class="ew-meters">
+          <div v-for="m in metrics" :key="m.metric_id" class="ew-meter">
+            <div class="ew-meter-head">
+              <span>{{ m.name }}</span>
+              <span class="ew-meter-value">{{ m.value }}<small>/100</small></span>
+            </div>
+            <div
+              class="ew-bar"
+              :class="{ 'is-growth': m.kind === 'growth' }"
+              role="meter"
+              :aria-label="m.name"
+              :aria-valuenow="m.value"
+              aria-valuemin="0"
+              aria-valuemax="100"
+            >
+              <i :style="{ width: `${m.value}%` }"></i>
+            </div>
+            <div class="ew-meter-scale">
+              <span>{{ METRIC_KIND_LABEL[m.kind] }} · {{ TREND_LABEL[m.trend] }}</span>
+              <span>{{ m.visibility === 'secret' ? '保密' : '公开' }}</span>
+            </div>
+            <p v-if="m.rationale" class="ew-note">{{ m.rationale }}</p>
           </div>
         </div>
-      </div>
-    </div>
+      </section>
 
-    <div class="ew-card">
-      <h3>传闻流转（{{ rumors.length }}）</h3>
-      <div v-if="rumors.length === 0" class="ew-muted">暂无可见传闻</div>
-      <div v-for="rm in rumors" :key="rm.rumor_id" style="margin-bottom: 8px">
-        <span class="ew-pill" style="margin-right: 6px">{{ rm.status }}</span>
-        <span>{{ rm.mutated_text }}</span>
-        <div v-if="!immersive && rm.core_fact !== rm.mutated_text" class="ew-muted">
-          真相内核：{{ rm.core_fact }}
+      <div class="ew-columns">
+        <section class="ew-card">
+          <h2 class="ew-h">地区<span class="ew-count">{{ regions.length }}</span></h2>
+          <p v-if="regions.length === 0" class="ew-empty">暂无地区档案</p>
+          <div v-for="r in regions" :key="r.entity_id" class="ew-entry">
+            <b>{{ r.name }}</b>
+            <p>{{ r.identity_anchor || '—' }}</p>
+          </div>
+        </section>
+
+        <section class="ew-card">
+          <h2 class="ew-h">组织<span class="ew-count">{{ factions.length }}</span></h2>
+          <p v-if="factions.length === 0" class="ew-empty">暂无组织档案</p>
+          <div v-for="f in factions" :key="f.entity_id" class="ew-entry">
+            <b>{{ f.name }}</b>
+            <p>{{ f.identity_anchor || '—' }}</p>
+            <p v-if="!immersive && (f.doctrine || f.leverage)">
+              底线：{{ f.doctrine || '—' }}　筹码：{{ f.leverage || '—' }}
+            </p>
+          </div>
+        </section>
+      </div>
+
+      <section class="ew-card">
+        <h2 class="ew-h">传闻流转<span class="ew-count">{{ rumors.length }}</span></h2>
+        <p v-if="rumors.length === 0" class="ew-empty">暂无可见传闻</p>
+        <div v-for="rm in rumors" :key="rm.rumor_id" class="ew-entry">
+          <div class="ew-row">
+            <span class="ew-pill" :class="rumorClass(rm.status)">{{ RUMOR_STATUS_LABEL[rm.status] }}</span>
+            <span>{{ rm.mutated_text }}</span>
+          </div>
+          <p v-if="!immersive && rm.core_fact !== rm.mutated_text">真相内核：{{ rm.core_fact }}</p>
         </div>
-      </div>
-    </div>
+      </section>
 
-    <div v-if="worldThreads.length > 0" class="ew-card">
-      <h3>世界暗线与日程</h3>
-      <div v-for="t in worldThreads" :key="t.thread_id" style="margin-bottom: 6px">
-        <span class="ew-pill" style="margin-right: 6px">{{ t.status }}</span>
-        <strong>{{ t.title }}</strong> — {{ t.content }}
-        <span v-if="t.result" class="ew-muted">（结果：{{ t.result }}）</span>
-      </div>
-    </div>
+      <section v-if="worldThreads.length > 0" class="ew-card">
+        <h2 class="ew-h">世界暗线与日程</h2>
+        <div v-for="t in worldThreads" :key="t.thread_id" class="ew-entry">
+          <div class="ew-row">
+            <span class="ew-pill">{{ THREAD_KIND_LABEL[t.kind] }}</span>
+            <span class="ew-pill" :class="threadClass(t.status)">{{ THREAD_STATUS_LABEL[t.status] }}</span>
+            <span v-if="t.due_label" class="ew-pill">限 {{ t.due_label }}</span>
+            <b>{{ t.title }}</b>
+          </div>
+          <p>{{ t.content }}</p>
+          <p v-if="t.result">结果：{{ t.result }}</p>
+        </div>
+      </section>
+    </template>
   </div>
 </template>
