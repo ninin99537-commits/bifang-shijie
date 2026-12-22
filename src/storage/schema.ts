@@ -166,6 +166,8 @@ export const WorldMetricSchema = z.object({
   faction_id: z.string().nullable().default(null),
   visibility: VisibilitySchema.default('public'),
   rationale: z.string().default(''),
+  /** 上次高压阈值引爆的剧情日（用于冷却防连环爆） */
+  last_burst_day: z.number().nullable().optional(),
 });
 
 export const ThreadRecordSchema = z.object({

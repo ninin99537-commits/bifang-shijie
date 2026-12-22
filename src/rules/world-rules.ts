@@ -137,6 +137,329 @@ export function rollResistance(
   return { actor_id: actorId, action, risk_level: riskLevel, roll, outcome, friction_note };
 }
 
+// ── 机制 A：Concordia 式多方冲突裁决（代码仲裁 + 筹码修正 + 随机骰） ──
+export type ConflictEdgeLevel = 'advantage' | 'even' | 'disadvantage';
+
+export interface ConflictResolution {
+  ok: boolean;
+  error?: string;
+  initiator_id: string;
+  initiator_name: string;
+  target_id: string;
+  target_name: string;
+  stakes: string;
+  roll: number;
+  adjusted_score: number;
+  outcome: '发起方得手' | '两败俱伤' | '僵持受挫' | '目标反制';
+  consequence_directive: string;
+}
+
+export function resolveConflict(
+  snapshot: WorldSnapshot,
+  input: {
+    initiator_id: string;
+    target_id: string;
+    stakes: string;
+    initiator_edge?: ConflictEdgeLevel;
+    risk_level?: RiskLevel;
+  },
+  rng: () => number = Math.random,
+): ConflictResolution {
+  const initiator = findEntity(snapshot.entities, input.initiator_id);
+  const target = findEntity(snapshot.entities, input.target_id);
+  if (!initiator || !target || initiator.entity_id === target.entity_id) {
+    return {
+      ok: false,
+      error: '冲突双方必须是已建档的两个不同实体（严禁虚构幽灵实体）',
+      initiator_id: input.initiator_id,
+      initiator_name: initiator?.name ?? input.initiator_id,
+      target_id: input.target_id,
+      target_name: target?.name ?? input.target_id,
+      stakes: input.stakes,
+      roll: 0,
+      adjusted_score: 0,
+      outcome: '僵持受挫',
+      consequence_directive: '请仅使用已建档的实体 ID/名称重试。',
+    };
+  }
+  if (initiator.status === 'deceased' || target.status === 'deceased') {
+    return {
+      ok: false,
+      error: '已故角色不可参与现实冲突裁决',
+      initiator_id: initiator.entity_id,
+      initiator_name: initiator.name,
+      target_id: target.entity_id,
+      target_name: target.name,
+      stakes: input.stakes,
+      roll: 0,
+      adjusted_score: 0,
+      outcome: '僵持受挫',
+      consequence_directive: '已故实体已被拦截。',
+    };
+  }
+
+  const rawRoll = Math.floor(rng() * 100) + 1;
+  // 筹码/体量确定性修正：组织对单人天然占优，有明确 leverage/resources 加权
+  let bonus = 0;
+  if (input.initiator_edge === 'advantage') bonus += 15;
+  else if (input.initiator_edge === 'disadvantage') bonus -= 15;
+  if (initiator.kind === 'faction' && target.kind === 'npc') bonus += 10;
+  else if (initiator.kind === 'npc' && target.kind === 'faction') bonus -= 10;
+  const initPower = (initiator.leverage?.trim() || initiator.state.resources?.trim() || '').length;
+  const targPower = (target.leverage?.trim() || target.state.resources?.trim() || '').length;
+  if (initPower > targPower + 12) bonus += 6;
+  else if (targPower > initPower + 12) bonus -= 6;
+  if (input.risk_level === 'high') bonus -= 8;
+  else if (input.risk_level === 'low') bonus += 6;
+
+  // 数值越小越利于发起方（与 rollResistance 口径一致）
+  const adjusted = Math.max(1, Math.min(100, rawRoll - bonus));
+  let outcome: ConflictResolution['outcome'];
+  let consequence_directive: string;
+  if (adjusted <= 32) {
+    outcome = '发起方得手';
+    consequence_directive = `${initiator.name}压制${target.name}并拿到筹码/主导权；须在 entity_updates 写入双方实质得失，并记入负向 social_relation_ops 印记。`;
+  } else if (adjusted <= 60) {
+    outcome = '两败俱伤';
+    consequence_directive = `${initiator.name}勉强推进目标，但与${target.name}互有折损或留下公开把柄；须写入双方代价及至少一条场所痕迹或传闻。`;
+  } else if (adjusted <= 84) {
+    outcome = '僵持受挫';
+    consequence_directive = `${initiator.name}的行动被${target.name}挡回或半途搁浅，计划被迫改道或延期，且对方已生警觉。`;
+  } else {
+    outcome = '目标反制';
+    consequence_directive = `${target.name}抓准破绽强势反击，${initiator.name}不仅失败还暴露暗线或丧失部分资源/地盘，须写入明确反噬后果。`;
+  }
+  return {
+    ok: true,
+    initiator_id: initiator.entity_id,
+    initiator_name: initiator.name,
+    target_id: target.entity_id,
+    target_name: target.name,
+    stakes: input.stakes,
+    roll: rawRoll,
+    adjusted_score: adjusted,
+    outcome,
+    consequence_directive,
+  };
+}
+
+// ── 机制 B：Smallville 式时空与利益碰撞雷达（纯代码零 token） ──
+export interface CoLocationCollision {
+  place: string;
+  actors: Array<{ id: string; name: string; kind: EntityRecord['kind'] }>;
+  tension: string;
+}
+
+function extractPlaceTokens(entity: EntityRecord, regionNameById: Map<string, string>): string[] {
+  const tokens: string[] = [];
+  const detail = entity.state.location_detail.trim();
+  if (detail) {
+    // 取首段具体场所，切掉分号后的备选时段描述
+    const primary = detail.split(/[；;]/)[0]?.trim() ?? '';
+    for (const seg of primary.split(/\s*[/｜|、,，]\s*/)) {
+      const clean = seg.trim();
+      if (clean.length >= 2 && clean.length <= 24) tokens.push(clean);
+    }
+  }
+  if (tokens.length === 0 && entity.state.location_region_id) {
+    const rName = regionNameById.get(entity.state.location_region_id);
+    if (rName) tokens.push(rName);
+  }
+  return [...new Set(tokens)];
+}
+
+export function detectCoLocationCollisions(
+  snapshot: WorldSnapshot,
+  offscreenNpcIds: readonly string[],
+  maxItems = 4,
+): CoLocationCollision[] {
+  const offSet = new Set(offscreenNpcIds);
+  const regionNameById = new Map(
+    snapshot.entities.filter((e) => e.kind === 'region').map((e) => [e.entity_id, e.name]),
+  );
+  // 仅收集活跃幕后 NPC 与活跃组织（跳过泛用顶层大区避免全校所有人撞在一起）
+  const actors = snapshot.entities.filter(
+    (e) =>
+      e.status === 'active' &&
+      ((e.kind === 'npc' && offSet.has(e.entity_id)) || e.kind === 'faction'),
+  );
+  if (actors.length < 2) return [];
+
+  const parentRegionIds = new Set(
+    snapshot.entities
+      .filter((e) => e.kind === 'region' && e.parent_id)
+      .map((e) => e.parent_id as string),
+  );
+  const broadRegionNames = new Set(
+    snapshot.entities
+      .filter((e) => e.kind === 'region' && parentRegionIds.has(e.entity_id))
+      .map((e) => e.name),
+  );
+
+  const byPlace = new Map<string, EntityRecord[]>();
+  for (const actor of actors) {
+    const places = extractPlaceTokens(actor, regionNameById).filter((p) => !broadRegionNames.has(p));
+    for (const place of places) {
+      const list = byPlace.get(place) ?? [];
+      if (!list.some((x) => x.entity_id === actor.entity_id)) list.push(actor);
+      byPlace.set(place, list);
+    }
+  }
+
+  const findTension = (group: EntityRecord[]): string => {
+    const ids = new Set(group.map((e) => e.entity_id));
+    for (const rel of snapshot.relations) {
+      if (!ids.has(rel.from_id) || !ids.has(rel.to_id)) continue;
+      const negMod = (rel.modifiers ?? []).find((m) => m.unresolved && m.polarity !== 'positive');
+      if (negMod) return `存在未解心结「${negMod.label}」`;
+      if (rel.relation_type && /(对立|敌|死对头|竞争|利用|戒备|监视|调查|庇护)/.test(rel.relation_type)) {
+        return `关系张力：${rel.relation_type}${rel.summary ? `（${rel.summary.slice(0, 32)}）` : ''}`;
+      }
+      if (rel.relation_type) {
+        return `既有关系：${rel.relation_type}`;
+      }
+    }
+    return '同处一地，存在幕后偶遇、听闻风声或利益摩擦机会';
+  };
+
+  const results: Array<CoLocationCollision & { priority: number }> = [];
+  const seenPairs = new Set<string>();
+
+  for (const [place, group] of byPlace.entries()) {
+    if (group.length < 2) continue;
+    const picked = group.slice(0, 3);
+    const pairKey = picked
+      .map((e) => e.entity_id)
+      .sort()
+      .join('|');
+    if (seenPairs.has(pairKey)) continue;
+    seenPairs.add(pairKey);
+    const tension = findTension(picked);
+    const hasTension = /(心结|张力|对立|敌|竞争|利用)/.test(tension);
+    results.push({
+      place,
+      actors: picked.map((e) => ({ id: e.entity_id, name: e.name, kind: e.kind })),
+      tension,
+      priority: (hasTension ? 10 : 0) + picked.length,
+    });
+  }
+
+  // 补充：即使不在完全同一具体房间，若两个活跃幕后方存在强烈对立/未解负向心结，也列入碰撞雷达
+  for (const rel of snapshot.relations) {
+    const a = actors.find((e) => e.entity_id === rel.from_id);
+    const b = actors.find((e) => e.entity_id === rel.to_id);
+    if (!a || !b) continue;
+    const negMod = (rel.modifiers ?? []).find((m) => m.unresolved && m.polarity === 'negative');
+    const hostile = Boolean(rel.relation_type && /(对立|敌|死对头|竞争|冲突|调查)/.test(rel.relation_type));
+    if (!negMod && !hostile) continue;
+    const pairKey = [a.entity_id, b.entity_id].sort().join('|');
+    if (seenPairs.has(pairKey)) continue;
+    seenPairs.add(pairKey);
+    results.push({
+      place: '利益交锋面',
+      actors: [
+        { id: a.entity_id, name: a.name, kind: a.kind },
+        { id: b.entity_id, name: b.name, kind: b.kind },
+      ],
+      tension: negMod
+        ? `未解负向心结「${negMod.label}」`
+        : `${rel.relation_type}${rel.summary ? `：${rel.summary.slice(0, 36)}` : ''}`,
+      priority: 12,
+    });
+  }
+
+  return results
+    .sort((a, b) => b.priority - a.priority)
+    .slice(0, maxItems)
+    .map(({ place, actors: act, tension }) => ({ place, actors: act, tension }));
+}
+
+// ── 机制 C：Project Lunar 式信念结晶触发目标/暗线质变检测 ──────
+export interface BeliefInflectionCandidate {
+  entity_id: string;
+  name: string;
+  reflections: string[];
+  unresolvedStrongModifiers: string[];
+  current_goal: string;
+}
+
+export function detectBeliefInflections(
+  snapshot: WorldSnapshot,
+  visibleMemories: readonly MemoryRecord[],
+  focusNpcIds: readonly string[],
+): BeliefInflectionCandidate[] {
+  const focusSet = new Set(focusNpcIds);
+  const candidates: BeliefInflectionCandidate[] = [];
+
+  for (const npc of snapshot.entities) {
+    if (npc.kind !== 'npc' || npc.status !== 'active' || !focusSet.has(npc.entity_id)) continue;
+    const refs = visibleMemories
+      .filter(
+        (m) =>
+          m.kind === 'reflection' &&
+          !m.invalidated_rev_id &&
+          (m.owner_ids.includes(npc.entity_id) || m.focal_entity_ids.includes(npc.entity_id)),
+      )
+      .slice(-4)
+      .map((m) => m.summary);
+    const strongMods = snapshot.relations
+      .filter((r) => r.from_id === npc.entity_id)
+      .flatMap((r) =>
+        (r.modifiers ?? [])
+          .filter((m) => m.unresolved && (m.intensity === '中' || m.intensity === '大'))
+          .map((m) => `${m.label}(${m.polarity}/${m.intensity})`),
+      );
+    if (refs.length >= 2 || strongMods.length >= 2 || (refs.length >= 1 && strongMods.length >= 1)) {
+      candidates.push({
+        entity_id: npc.entity_id,
+        name: npc.name,
+        reflections: refs,
+        unresolvedStrongModifiers: strongMods.slice(0, 4),
+        current_goal: npc.state.current_goal || npc.state.next_intent || '',
+      });
+    }
+  }
+  return candidates;
+}
+
+// ── 机制 D：CK3/DF 式宏观高压阈值危机引爆器 ───────────────────
+export interface MetricCrisisAlert {
+  metric_id: string;
+  name: string;
+  value: number;
+  visibility: WorldMetric['visibility'];
+  rationale: string;
+}
+
+export function detectMetricCrises(
+  metrics: readonly WorldMetric[],
+  storyDay: number | null,
+  autonomy: 'calm' | 'living' | 'wild' = 'living',
+): MetricCrisisAlert[] {
+  const threshold = autonomy === 'calm' ? 90 : 80;
+  const cooldownDays = 3;
+  return metrics
+    .filter((m) => {
+      if (m.kind !== 'pressure' || m.value < threshold) return false;
+      if (
+        storyDay !== null &&
+        m.last_burst_day !== null &&
+        m.last_burst_day !== undefined &&
+        storyDay - m.last_burst_day < cooldownDays
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .map((m) => ({
+      metric_id: m.metric_id,
+      name: m.name,
+      value: m.value,
+      visibility: m.visibility,
+      rationale: m.rationale,
+    }));
+}
+
 // ── 过期暗线自动 [错过] 结算（sweepWorldLedger） ──────────────
 export function sweepExpiredThreads(
   threads: ThreadRecord[],
@@ -603,10 +926,15 @@ function nextThreadId(threads: ThreadRecord[]): string {
   return `T${max + 1}`;
 }
 
-function applyMetricChange(existing: WorldMetric | undefined, op: WorldDelta['metric_ops'][number]): WorldMetric {
+function applyMetricChange(
+  existing: WorldMetric | undefined,
+  op: WorldDelta['metric_ops'][number],
+  storyDay: number | null = null,
+): { metric: WorldMetric; burstResolved: boolean } {
   const kind = existing?.kind ?? op.kind;
-  const maxStep = kind === 'growth' ? 8 : 30;
-  let value = existing?.value ?? 50;
+  const maxStep = kind === 'growth' ? 8 : 35;
+  const prevValue = existing?.value ?? 50;
+  let value = prevValue;
   if (op.delta !== undefined) {
     const clampedDelta = Math.max(-maxStep, Math.min(maxStep, op.delta));
     value = Math.max(0, Math.min(100, value + clampedDelta));
@@ -615,25 +943,32 @@ function applyMetricChange(existing: WorldMetric | undefined, op: WorldDelta['me
     const clampedDiff = Math.max(-maxStep, Math.min(maxStep, diff));
     value = Math.max(0, Math.min(100, value + clampedDiff));
   }
+  const rounded = Math.round(value);
+  // 若该高压刻度原先已触及引爆线 (>=80) 且本轮明显泄压回落 (>=15)，记录引爆冷却日防连环爆
+  const burstResolved = kind === 'pressure' && prevValue >= 80 && prevValue - rounded >= 15;
   const trend =
     op.trend ??
     (existing
-      ? value > existing.value
+      ? rounded > existing.value
         ? 'rising'
-        : value < existing.value
+        : rounded < existing.value
           ? 'falling'
           : 'stable'
       : 'stable');
   return {
-    metric_id: existing?.metric_id ?? op.metric_id ?? makeId('met'),
-    name: op.name.trim() || existing?.name || '',
-    kind,
-    value: Math.round(value),
-    trend,
-    region_id: op.region_id ?? existing?.region_id ?? null,
-    faction_id: op.faction_id ?? existing?.faction_id ?? null,
-    visibility: op.visibility ?? existing?.visibility ?? 'public',
-    rationale: op.rationale || existing?.rationale || '',
+    burstResolved,
+    metric: {
+      metric_id: existing?.metric_id ?? op.metric_id ?? makeId('met'),
+      name: op.name.trim() || existing?.name || '',
+      kind,
+      value: rounded,
+      trend,
+      region_id: op.region_id ?? existing?.region_id ?? null,
+      faction_id: op.faction_id ?? existing?.faction_id ?? null,
+      visibility: op.visibility ?? existing?.visibility ?? 'public',
+      rationale: op.rationale || existing?.rationale || '',
+      last_burst_day: burstResolved ? storyDay : (existing?.last_burst_day ?? null),
+    },
   };
 }
 
@@ -1353,13 +1688,35 @@ export function applyWorldDelta(
     }
   }
 
-  // 4. 双类局势刻度（pressure/growth 幅度钳制）
+  // 4. 双类局势刻度（pressure/growth 幅度钳制 + 爆发泄压冷却记录 + 拦截单个 NPC 个人私事刻度）
+  const npcsForMetricGuard = snap.entities.filter((e) => e.kind === 'npc');
   for (const op of delta.metric_ops) {
     const idx = snap.metrics.findIndex(
       (m) => (op.metric_id && m.metric_id === op.metric_id) || m.name === op.name,
     );
-    if (idx < 0 && !op.name.trim()) continue;
-    const updated = applyMetricChange(idx >= 0 ? snap.metrics[idx] : undefined, op);
+    if (idx < 0) {
+      const cleanName = op.name.trim();
+      if (!cleanName) continue;
+      // 拦截新建个人级刻度（如「某人的房租/热度」），引导放进 personal_plot
+      const isPersonal = npcsForMetricGuard.some((n) =>
+        [n.name, ...n.aliases]
+          .filter((x) => x.trim().length >= 2)
+          .some((x) => cleanName.startsWith(`${x.trim()}的`) || cleanName.startsWith(`${x.trim()}·`)),
+      );
+      if (isPersonal) {
+        notes.push(`个人刻度拦截:${cleanName}`);
+        continue;
+      }
+    }
+    const { metric: updated, burstResolved } = applyMetricChange(
+      idx >= 0 ? snap.metrics[idx] : undefined,
+      op,
+      ctx.storyDay,
+    );
+    if (burstResolved) {
+      hadMajorWorldChange = true;
+      notes.push(`危机爆发泄压:${updated.name}(→${updated.value})`);
+    }
     if (idx >= 0) snap.metrics[idx] = updated;
     else snap.metrics.push(updated);
   }

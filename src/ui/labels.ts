@@ -172,6 +172,7 @@ const TOOL_LABEL: Record<string, string> = {
   query_memory: '查记忆',
   inspect_entity: '查人物',
   roll_resistance: '掷阻力签',
+  resolve_conflict: '冲突裁决',
   run_backstage_scene: '演小剧场',
   commit_world_delta: '提交变更',
 };

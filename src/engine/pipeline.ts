@@ -28,8 +28,12 @@ import {
   applyWorldDelta,
   clampStoryTime,
   classifySimulationLod,
+  detectBeliefInflections,
+  detectCoLocationCollisions,
+  detectMetricCrises,
   inferCommSpeed,
   parseStoryDay,
+  resolveConflict,
   rollResistance,
 } from '@/rules/world-rules';
 import { filterVisibleMemories } from '@/memory/retrieval';
@@ -85,7 +89,7 @@ export interface WorldEngineOptions {
 
 const PREVIEW_MAX_CHARS = 12_000;
 
-/** 内置始终剥离的常见酒馆元标签（大纲、选项、MVU 脚本、时间戳等），不依赖用户手动配置 */
+/** 内置始终剥离的常见酒馆元标签（大纲、选项、MVU 脚本等；保留 <time_start>/<time_end> 供精准提取时间与地点） */
 const BUILTIN_META_TAGS = [
   'ink_plan',
   'ink_draft',
@@ -93,8 +97,6 @@ const BUILTIN_META_TAGS = [
   'UpdateVariable',
   'Analysis',
   'StatusPlaceHolderImpl',
-  'time_start',
-  'time_end',
 ] as const;
 
 function mergedStripTags(userTags?: readonly string[]): string[] {
@@ -770,6 +772,19 @@ export class WorldEngine {
           trace.memory_mode = hotSearch.mode;
           trace.degrade_reasons.push(...hotSearch.degrade_reasons);
 
+          // 纯代码计算时空碰撞雷达、信念结晶拐点与宏观危机引爆令（0 额外 token 成本）
+          const collisions = detectCoLocationCollisions(s1Applied.snapshot, offscreenIds);
+          const beliefInflections = detectBeliefInflections(
+            s1Applied.snapshot,
+            allMemories,
+            lod.focusNpcIds,
+          );
+          const metricCrises = detectMetricCrises(
+            s1Applied.snapshot.metrics,
+            storyDay,
+            chat.switches.autonomy,
+          );
+
           // Turn 0 固定前缀（绝不传入 latestReply 与 userInput）
           const messages: LlmMessage[] = buildStage2Turn0Messages({
             chat,
@@ -782,6 +797,9 @@ export class WorldEngine {
             peripheralNpcIds: lod.peripheralNpcIds,
             hotMemories: hotSearch.hits.map((h) => h.memory),
             worldLore: effectiveWorldLore,
+            collisions,
+            beliefInflections,
+            metricCrises,
           });
           const tools = buildStage2Tools({ theaterEnabled: chat.switches.backstage_theater });
           const maxTurns = chat.switches.max_turns;
@@ -984,6 +1002,31 @@ export class WorldEngine {
                 );
                 resultText = JSON.stringify(rolled);
                 summary = `${rolled.outcome} (${rolled.roll})`;
+              } else if (fnName === 'resolve_conflict') {
+                const edge =
+                  parsedArgs.initiator_edge === 'advantage' ||
+                  parsedArgs.initiator_edge === 'disadvantage'
+                    ? parsedArgs.initiator_edge
+                    : 'even';
+                const risk =
+                  parsedArgs.risk_level === 'high' || parsedArgs.risk_level === 'low'
+                    ? parsedArgs.risk_level
+                    : 'mid';
+                const verdict = resolveConflict(
+                  s1Applied.snapshot,
+                  {
+                    initiator_id: String(parsedArgs.initiator_id ?? ''),
+                    target_id: String(parsedArgs.target_id ?? ''),
+                    stakes: String(parsedArgs.stakes ?? ''),
+                    initiator_edge: edge,
+                    risk_level: risk,
+                  },
+                  this.rng,
+                );
+                resultText = JSON.stringify(verdict);
+                summary = verdict.ok
+                  ? `${verdict.outcome} (${verdict.adjusted_score})`
+                  : `拦截:${verdict.error ?? '无效实体'}`;
               } else if (fnName === 'commit_world_delta') {
                 try {
                   committedDelta = WorldDeltaSchema.parse(parsedArgs);

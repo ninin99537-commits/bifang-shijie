@@ -1,5 +1,10 @@
 import type { ChatMeta, MemoryRecord, WorldSnapshot } from '@/storage/schema';
 import { collectStage1PluginPrompts, collectStage2PluginPrompts } from '@/rules/plugins';
+import type {
+  BeliefInflectionCandidate,
+  CoLocationCollision,
+  MetricCrisisAlert,
+} from '@/rules/world-rules';
 import type { LlmMessage, LlmToolDef } from './llm-client';
 
 const AUTONOMY_RULE: Record<ChatMeta['switches']['autonomy'], string> = {
@@ -126,6 +131,9 @@ export function buildStage2Turn0Messages(input: {
   peripheralNpcIds?: string[];
   hotMemories: MemoryRecord[];
   worldLore?: string;
+  collisions?: CoLocationCollision[];
+  beliefInflections?: BeliefInflectionCandidate[];
+  metricCrises?: MetricCrisisAlert[];
 }): LlmMessage[] {
   const focusSet = new Set(input.focusNpcIds);
   const peripheralSet = new Set(input.peripheralNpcIds ?? []);
@@ -234,11 +242,11 @@ export function buildStage2Turn0Messages(input: {
     '1. 零幽灵实体铁律：严禁凭空捏造实体名单之外的新人物或虚构 entity_id！所有 entity_updates、thread_ops.owner_id、memory_appends.owner_ids、place_traces.source_entity_id、social_relation_ops、knowledge_propagations 必须严格使用下方已建档的真实实体 ID 或名称；',
     '2. 三层 LOD 分层推演：Tier 1 焦点人物可细致推演其行动与意图；Tier 2 外围人物与组织仅在时间充分流逝时通过 thread_ops.clock_delta 推进 1 格进度时钟（或微调状态），切勿每轮让全图角色同时抢戏；',
     '3. 时间尺度铁律：严格匹配【当前权威时刻】与【本轮流逝时长】推演——若仅过去几分钟至半小时，绝不编造跨越半天的事件链；若当前时刻已进入后续时段（如从早间第一节课推进到第三节课前），先前时段人物必须同步进入当前时段的合理状态，不得停留在已结束的旧课堂/旧场次；无实质变化时保持克制，不要硬凑戏；',
-    '4. 高/中风险暗线推进前必须先调用 roll_resistance 掷阻力签，并尊重骰子结果；',
+    '4. 冲突与阻力裁决：个人高/中风险暗线推进前调用 roll_resistance 掷阻力签；若两个已建档人物/组织之间发生直接对抗、争夺或撞破秘密，必须调用 resolve_conflict 进行多方冲突裁决，并严格按裁决结果落实双方实质得失、关系印记与场所痕迹；',
     '5. 关系与知情联动：角色间态度变化、心结产生/化解写进 social_relation_ops；幕后消息沿关系边转述或传歪写进 knowledge_propagations；',
     '6. 幕后纪要定位：commit_world_delta.narrative_note 只写冷峻客观的【幕后变动台账】（3~5 条要点，格式：主体 → 动作/决策 → 客观结果或痕迹），严禁写成散文、心理描写或小说式正文；',
     '7. place_traces.place_key 必须使用中文可读具体地点名（如「学校侧门」「二楼走廊」），严禁使用英文下划线 ID；保密暗线若在主角所在地区有旁人可见的反常表象，可填 external_sign（只写表象，绝不泄底牌）；',
-    '8. 严禁复活已故角色，严禁篡改冻结的 promise.content，严禁写主角现场行为；某项状态未实质变化时原样照抄或省略，严禁换词润色；幕后非公开跨地传信须基于已有关系边，无既有关系的异地人物不得凭空瞬移情报。',
+    '8. 严禁复活已故角色，严禁篡改冻结的 promise.content，严禁写主角现场行为；某项状态未实质变化时原样照抄或省略，严禁换词润色；幕后非公开跨地传信须基于已有关系边，无既有关系的异地人物不得凭空瞬移情报；metric_ops 仅维护全图/地区/阵营级宏观刻度，严禁为单个普通人物新建个人私事刻度（个人困境用 personal_plot 时钟）。',
     pluginPrompt,
   ]
     .filter(Boolean)
@@ -302,13 +310,55 @@ export function buildStage2Turn0Messages(input: {
       ? `【近期已了结线索（只读，严禁重开）】\n${recentEndedLines.join('\n') || '（无近 30 日内了结项）'}${skippedEnded > 0 ? `\n（另有 ${skippedEnded} 条 30 日前已了结旧线索从略）` : ''}`
       : '';
 
+  const crisisBlock =
+    (input.metricCrises?.length ?? 0) > 0
+      ? `【宏观危机引爆令（高压触顶，本轮必须结算爆发）】\n` +
+        input.metricCrises!
+          .map(
+            (c) =>
+              `- ${c.name}（当前 ${c.value}/100，${c.visibility === 'secret' ? '暗流' : '公开'}）：${c.rationale || '压力已达临界点'} → 请在本轮将其转化为一次不可逆的实质事件（写入 world_plot/rumor_ops/entity_updates/place_traces），并在 metric_ops 中把该刻度主动回调 20~35 点泄压。`,
+          )
+          .join('\n')
+      : '';
+
+  const collisionBlock =
+    (input.collisions?.length ?? 0) > 0
+      ? `【时空碰撞雷达（同地/利益交锋机会）】\n` +
+        input.collisions!
+          .map(
+            (c) =>
+              `- [${c.place}] ${c.actors.map((a) => `${a.name}(${a.id})`).join(' × ')}｜${c.tension}`,
+          )
+          .join('\n') +
+        '\n（以上为本时段同地或利益对撞方；如有戏剧价值，可顺势推演幕后偶遇、撞破秘密或调用 resolve_conflict 裁决胜负）'
+      : '';
+
+  const inflectionBlock =
+    (input.beliefInflections?.length ?? 0) > 0
+      ? `【信念拐点·可触发人生/目标质变】\n` +
+        input.beliefInflections!
+          .map(
+            (b) =>
+              `- ${b.name}(${b.entity_id}) 当前目标：「${b.current_goal || '无'}」` +
+              (b.reflections.length ? `｜累计信念：${b.reflections.join('；')}` : '') +
+              (b.unresolvedStrongModifiers.length
+                ? `｜未解强印记：${b.unresolvedStrongModifiers.join('、')}`
+                : ''),
+          )
+          .join('\n') +
+        '\n（上述人物已积累足够心理转折，本轮可授权其发生不可逆的目标/暗线转向，正式改写 current_goal 或 secret_scheme 并记入反思结晶）'
+      : '';
+
   // 常驻世界观基线置顶，最大化跨轮与多跳前缀缓存命中
   const turn0User = [
     input.worldLore ? `【常驻世界观基线】\n${input.worldLore}` : '',
     `【当前权威时刻】${input.storyTime || '未知'}（剧情日:${input.storyDay ?? '未知'}｜剧情序:${input.storyOrder}｜本轮流逝时长:${spanLabel}）`,
     paceBlock,
+    crisisBlock,
     stagnantBlock,
     checkoutBlock,
+    collisionBlock,
+    inflectionBlock,
     `【Tier 1 · 焦点幕后 NPC（细推演，${focusNpcs.length} 人）】\n${focusNpcText || '无'}`,
     peripheralNpcText ? `【Tier 2 · 外围幕后 NPC（按时钟低频推进，${peripheralNpcs.length} 人）】\n${peripheralNpcText}` : '',
     factionText ? `【Tier 2 · 已知活跃组织/势力（${activeFactions.length} 个）】\n${factionText}` : '',
@@ -372,7 +422,7 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
       type: 'function',
       function: {
         name: 'roll_resistance',
-        description: '对中/高风险暗线或冲突行动进行代码随机阻力掷骰，决定成败与摩擦代价。',
+        description: '对单个主体的中/高风险暗线或行动进行代码随机阻力掷骰，决定成败与摩擦代价。',
         parameters: {
           type: 'object',
           properties: {
@@ -381,6 +431,29 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
             risk_level: { type: 'string', enum: ['low', 'mid', 'high'] },
           },
           required: ['actor_id', 'action', 'risk_level'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'resolve_conflict',
+        description:
+          'Concordia 式多方冲突裁决：当两名已建档人物/组织之间发生直接对抗、争夺地盘/筹码或撞破秘密时，按双方实力筹码与代码随机掷骰裁定胜负与现实代价。',
+        parameters: {
+          type: 'object',
+          properties: {
+            initiator_id: { type: 'string', description: '主动出击方的已建档实体 ID 或名称' },
+            target_id: { type: 'string', description: '对抗/防守方的已建档实体 ID 或名称' },
+            stakes: { type: 'string', description: '本次冲突争夺的具体赌注或事件' },
+            initiator_edge: {
+              type: 'string',
+              enum: ['advantage', 'even', 'disadvantage'],
+              description: '发起方当前局势相对优劣势',
+            },
+            risk_level: { type: 'string', enum: ['low', 'mid', 'high'] },
+          },
+          required: ['initiator_id', 'target_id', 'stakes'],
         },
       },
     },

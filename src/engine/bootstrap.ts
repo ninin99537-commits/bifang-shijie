@@ -245,7 +245,7 @@ function buildBootstrapMessages(input: {
     '   - 只登记有名字/明确身份定位的核心人物，绝不给一次性路人/群演（如“前排金发女生”“几个男生”）建档，绝不把玩家主角建档为 NPC；',
     '   - 若某人物只在世界书介绍、未在开场白现场出现，appeared_in_opening 必须为 false；在开场白现场出场则为 true；',
     '   - 不要只写 10 字干简介！为人物提炼驱动内核：identity_anchor（独立身份+日常作息+一句性格惯性）、current_goal（这段时间真正在推进的目标）、inner_burden（卡在心里的刺/纠结/执念，可给主AI看）、secret_scheme（没说出口的私下盘算/秘密/隐藏能力，仅幕后可见）、resources（外人可见的筹码/渠道）、speech_habit（腔调口癖）、region_name（常驻地区）；',
-    '5. 【开局活世界】：若本批设定中存在开局就正在酝酿/周期发生的公共日程、秘密活动或矛盾（如返校节、晋升派对、社团定期集会、帮派暗流），请提取 1~3 条 initial_threads（可附 clock_steps=4~8 与 visibility）及 1~2 个核心 initial_metrics，不要把外部世界建成一片静止空白；',
+    '5. 【开局活世界】：若本批设定中存在开局就正在酝酿/周期发生的公共日程、秘密活动或矛盾（如返校节、晋升派对、社团定期集会、帮派暗流），请提取 1~3 条 initial_threads（可附 clock_steps=4~8 与 visibility）；initial_metrics 仅限真正牵动全图/大地区/核心阵营的宏观大盘刻度（如治安巡查强度、黑市流通、群体暴露风险，本批无新宏观维度可留空数组，严禁给单个普通人物建“某人房租/某人热度”这类个人刻度——个人危机请放进 initial_threads 的 personal_plot）；',
     '6. world_baseline_fragment 用 100~260 字提炼本批设定中最核心的世界观、时代背景、权力格局与社会规则。',
   ].join('\n');
 
@@ -331,6 +331,53 @@ function wouldCreateParentCycle(
     cursor = byId.get(cursor)?.parent_id;
   }
   return false;
+}
+
+function metricNameSimilarity(a: string, b: string): number {
+  const norm = (s: string) =>
+    s
+      .replace(/（[^）]*）|\([^)]*\)/g, '')
+      .replace(/(压力|风险|热度|强度|程度|活跃度|紧张度|水平)$/g, '')
+      .replace(/[\s\p{P}\p{S}]+/gu, '')
+      .toLowerCase();
+  const na = norm(a);
+  const nb = norm(b);
+  if (!na || !nb) return 0;
+  if (na === nb || na.includes(nb) || nb.includes(na)) return 1;
+  const setOf = (x: string) => {
+    const s = new Set<string>();
+    for (let i = 0; i < x.length - 1; i++) s.add(x.slice(i, i + 2));
+    if (s.size === 0) s.add(x);
+    return s;
+  };
+  const sa = setOf(na);
+  const sb = setOf(nb);
+  let inter = 0;
+  for (const ch of sa) if (sb.has(ch)) inter++;
+  return inter / Math.min(sa.size, sb.size);
+}
+
+const MACRO_METRIC_LIMIT = 8;
+
+/**
+ * 识别误建到宏观刻度里的“单个普通人物私事刻度”（如「麦克斯的房租红线」「塞丽娜的话题热度」），
+ * 匹配到已建档 NPC 时自动降格为该角色的 personal_plot 进度时钟，不污染宏观大盘。
+ */
+function findPersonalMetricOwner(
+  metricName: string,
+  npcs: readonly EntityRecord[],
+): EntityRecord | undefined {
+  const clean = metricName.trim();
+  for (const npc of npcs) {
+    const names = [npc.name, ...npc.aliases].filter((n) => n.trim().length >= 2);
+    for (const raw of names) {
+      const n = raw.trim();
+      if (clean.startsWith(`${n}的`) || clean.startsWith(`${n}·`) || clean.startsWith(`${n} `)) {
+        return npc;
+      }
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -534,21 +581,7 @@ export function mergeBootstrapOutputs(
       });
     }
 
-    for (const m of b.initial_metrics ?? []) {
-      const name = m.name.trim();
-      if (!name || snap.metrics.some((x) => x.name === name)) continue;
-      snap.metrics.push({
-        metric_id: makeId('met'),
-        name,
-        kind: m.kind,
-        value: Math.max(0, Math.min(100, Math.round(m.value ?? 45))),
-        trend: m.trend,
-        region_id: null,
-        faction_id: null,
-        visibility: m.visibility,
-        rationale: m.rationale,
-      });
-    }
+    // initial_metrics 延后至全部批次实体聚合后统一收口（个人刻度自动降格为 personal_plot，宏观刻度去重收敛 ≤8 条）
   }
 
   // 所有批次实体聚合完毕后，统一解析跨批 parent_id、location_region_id、adjacent_region_ids 与 ruler_faction_id
@@ -654,6 +687,72 @@ export function mergeBootstrapOutputs(
       });
     }
   }
+
+  // 宏观局势刻度收口：个人级压力降格为该 NPC 的 personal_plot 时钟，同义宏观刻度合并，总量收敛 ≤ 8 条
+  const npcsOnly = snap.entities.filter((e) => e.kind === 'npc');
+  const rawMetrics = batches.flatMap((b) => b.initial_metrics ?? []);
+  const macroCandidates: typeof snap.metrics = [];
+  for (const m of rawMetrics) {
+    const name = m.name.trim();
+    if (!name) continue;
+    const val = Math.max(0, Math.min(100, Math.round(m.value ?? 45)));
+    const personalOwner = findPersonalMetricOwner(name, npcsOnly);
+    if (personalOwner) {
+      if (!snap.threads.some((t) => t.title === name)) {
+        snap.threads.push({
+          thread_id: makeId('T'),
+          kind: 'personal_plot',
+          owner_id: personalOwner.entity_id,
+          counterparty_ids: [],
+          location_region_id: personalOwner.state.location_region_id ?? null,
+          title: name,
+          content: m.rationale.trim() || `${personalOwner.name}面临的持续个人压力（${name}）`,
+          frozen: false,
+          visibility: m.visibility,
+          status: 'active',
+          due_day: null,
+          clock_steps: 6,
+          clock_progress: Math.max(1, Math.min(5, Math.round((val / 100) * 5))),
+          last_progress_time: storyTime,
+          stagnant_rounds: 0,
+        });
+      }
+      continue;
+    }
+    const dup = macroCandidates.find(
+      (x) =>
+        x.name === name ||
+        (x.kind === m.kind &&
+          x.visibility === m.visibility &&
+          (metricNameSimilarity(x.name, name) >= 0.5 ||
+            (/(暴露|失控|超自然|异类|魔法)/.test(x.name) &&
+              /(暴露|失控|超自然|异类|魔法)/.test(name)))),
+    );
+    if (dup) {
+      dup.value = Math.max(dup.value, val);
+      if (m.rationale.trim() && !dup.rationale.includes(m.rationale.trim())) {
+        dup.rationale = dup.rationale ? `${dup.rationale}；${m.rationale.trim()}` : m.rationale.trim();
+      }
+      continue;
+    }
+    macroCandidates.push({
+      metric_id: makeId('met'),
+      name,
+      kind: m.kind,
+      value: val,
+      trend: m.trend,
+      region_id: null,
+      faction_id: null,
+      visibility: m.visibility,
+      rationale: m.rationale,
+    });
+  }
+  macroCandidates.sort((a, b) => {
+    const pubDiff = (b.visibility === 'public' ? 1 : 0) - (a.visibility === 'public' ? 1 : 0);
+    if (pubDiff !== 0) return pubDiff;
+    return b.value - a.value;
+  });
+  snap.metrics.push(...macroCandidates.slice(0, MACRO_METRIC_LIMIT));
 
   const storyDay = parseStoryDay(storyTime, null);
   for (const rm of snap.rumors) {
