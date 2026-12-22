@@ -202,6 +202,12 @@ export function readCurrentChatContext(): HostChatContext | null {
   };
 }
 
+/** 只取当前聊天 id：轮询核对用，不映射整段消息 */
+export function currentChatId(): string | null {
+  const ctx = getSt()?.getContext?.();
+  return ctx?.chatId ?? null;
+}
+
 function isPluginGeneratedEntry(item: Record<string, unknown>, name: string): boolean {
   const extra = item.extra as Record<string, unknown> | undefined;
   if (extra && extra[WORLDBOOK_TAG] === true) return true;

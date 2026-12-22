@@ -22,6 +22,7 @@ import {
 } from '@/storage/schema';
 import {
   buildWorldLoreSourceFromCatalog,
+  currentChatId,
   fillChatInput,
   loadGlobalSettings,
   readCurrentChatContext,
@@ -841,13 +842,31 @@ function scheduleBootRetry(): void {
   }, 500);
 }
 
-// 打开工作台时如果还没读到聊天（比如刚切聊、或挂载时酒馆没准备好），补读一次
+/**
+ * 酒馆当前聊天与界面里载入的不一致就补读。
+ * 挂载时机不对、切聊事件没收到、关着面板时切了聊天——这些都会让界面停在空状态，
+ * 所以开着的时候定时核对一次（只比 id，不读消息）。
+ */
+let chatWatchTimer: ReturnType<typeof setInterval> | null = null;
+function syncWithHostChat(): void {
+  const id = currentChatId();
+  if (id && chat.value?.chat_id !== id) void refresh();
+}
+
 watch(open, (isOpen) => {
-  if (isOpen && !chat.value) void refresh();
+  if (isOpen) {
+    syncWithHostChat();
+    if (!chatWatchTimer) chatWatchTimer = window.setInterval(syncWithHostChat, 1500);
+  } else if (chatWatchTimer) {
+    clearInterval(chatWatchTimer);
+    chatWatchTimer = null;
+  }
 });
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown);
+  if (chatWatchTimer) clearInterval(chatWatchTimer);
+  chatWatchTimer = null;
   invalidateInFlight();
   disposeEvents?.();
   disposeEvents = null;
