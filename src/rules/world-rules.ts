@@ -546,12 +546,21 @@ export function applyStage1Output(
   const memories: MemoryRecord[] = [];
   const notes: string[] = [];
 
-  // 1. 解析/创建主角所在地区
+  // 1. 解析/创建主角所在地区（优先匹配最具体已有地区，避免把“国家 / 校园”建出国家级地区）
   let playerRegionId: string | null = null;
   if (out.player_location.trim()) {
-    const regionName = out.player_location.split(/\s*[/｜|]\s*/)[0].trim();
-    let region = snap.entities.find((e) => e.kind === 'region' && e.name === regionName);
-    if (!region) {
+    const segs = out.player_location
+      .split(/\s*[/｜|]\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const regionsOnly = snap.entities.filter((e) => e.kind === 'region');
+    let region: EntityRecord | undefined;
+    for (let idx = segs.length - 1; idx >= 0; idx--) {
+      region = findEntity(regionsOnly, segs[idx]);
+      if (region) break;
+    }
+    const regionName = segs[0] ?? out.player_location.trim();
+    if (!region && regionName) {
       region = {
         entity_id: makeId('reg'),
         kind: 'region',
@@ -574,10 +583,10 @@ export function applyStage1Output(
         },
       };
       snap.entities.push(region);
-    } else {
+    } else if (region && !region.state.location_detail) {
       region.state.location_detail = out.player_location;
     }
-    playerRegionId = region.entity_id;
+    playerRegionId = region?.entity_id ?? null;
   }
 
   // 1.5 暂代名揭晓真名自动合并（防止「黑衣女子」与「沈清」分裂双档）
@@ -610,27 +619,58 @@ export function applyStage1Output(
     }
   }
 
-  // 2. 新实体建档
+  // 2. 新实体建档（支持地区树/组织树 parent_name 与驱动内核字段）
   for (const ne of out.new_entities) {
     if (!ne.name.trim() || findEntity(snap.entities, ne.name)) continue;
+    const parentPool =
+      ne.kind === 'region'
+        ? snap.entities.filter((e) => e.kind === 'region')
+        : ne.kind === 'faction'
+          ? snap.entities.filter((e) => e.kind === 'faction' || e.kind === 'region')
+          : [];
+    const parentEnt = ne.parent_name ? findEntity(parentPool, ne.parent_name) : undefined;
+    const regEnt = ne.region_name
+      ? findEntity(
+          snap.entities.filter((e) => e.kind === 'region'),
+          ne.region_name,
+        )
+      : undefined;
+    const resolvedRegionId =
+      regEnt?.entity_id ??
+      (ne.kind === 'region' && parentEnt ? parentEnt.entity_id : null) ??
+      (ne.kind === 'faction' && parentEnt?.kind === 'region' ? parentEnt.entity_id : null) ??
+      (ne.kind === 'region' ? null : playerRegionId);
     snap.entities.push({
       entity_id: makeId(ne.kind),
       kind: ne.kind,
       name: ne.name.trim(),
       ...(ne.name_provisional ? { name_provisional: true } : {}),
+      ...(parentEnt ? { parent_id: parentEnt.entity_id } : {}),
+      ...(ne.visibility ? { visibility: ne.visibility } : {}),
       aliases: ne.aliases ?? [],
       identity_anchor: ne.identity_anchor,
       speech_habit: ne.speech_habit,
+      ...(ne.birth_date ? { birth_date: ne.birth_date } : {}),
+      ...(ne.situation ? { situation: ne.situation } : {}),
+      ...(ne.controller ? { controller: ne.controller } : {}),
+      ...(ne.faction_goal ? { faction_goal: ne.faction_goal } : {}),
+      ...(ne.doctrine ? { doctrine: ne.doctrine } : {}),
+      ...(ne.leverage ? { leverage: ne.leverage } : {}),
+      ...(ne.leader_name ? { leader_name: ne.leader_name } : {}),
+      ...(ne.territory ? { territory: ne.territory } : {}),
       locked_fields: [],
       status: 'active',
       last_mentioned_floor: ctx.floor,
       last_mentioned_day: ctx.storyDay,
       state: {
-        location_region_id: playerRegionId,
+        location_region_id: resolvedRegionId,
         location_detail: ne.location_detail ?? out.player_location,
         doing: '',
         mood_state: '',
         next_intent: '',
+        ...(ne.current_goal ? { current_goal: ne.current_goal } : {}),
+        ...(ne.inner_burden ? { inner_burden: ne.inner_burden } : {}),
+        ...(ne.resources ? { resources: ne.resources } : {}),
         core_changed_at_time: ctx.storyTime,
         core_stagnant_rounds: 0,
         changed_fields: ['新建'],
@@ -675,6 +715,10 @@ export function applyStage1Output(
     setField('doing', u.doing);
     setField('mood_state', u.mood_state);
     setField('next_intent', u.next_intent);
+    setField('current_goal', u.current_goal);
+    setField('inner_burden', u.inner_burden);
+    setField('anomaly_trace', u.anomaly_trace);
+    setField('resources', u.resources);
     setField('location_detail', u.location_detail);
     setField('attire_items', u.attire_items);
     setField('injury_stamina', u.injury_stamina);
@@ -948,6 +992,11 @@ export function applyWorldDelta(
     setState('doing', u.doing);
     setState('mood_state', u.mood_state);
     setState('next_intent', u.next_intent);
+    setState('current_goal', u.current_goal);
+    setState('inner_burden', u.inner_burden);
+    setState('secret_scheme', u.secret_scheme);
+    setState('anomaly_trace', u.anomaly_trace);
+    setState('resources', u.resources);
     setState('location_detail', u.location_detail);
     setState('location_region_id', u.location_region_id);
     setState('afterglow_note', u.afterglow_note);
@@ -965,13 +1014,26 @@ export function applyWorldDelta(
       });
     }
 
-    if (u.doctrine !== undefined && e.kind === 'faction' && !e.locked_fields.includes('doctrine')) {
-      e.doctrine = u.doctrine;
-      changed.push('doctrine');
-    }
-    if (u.leverage !== undefined && e.kind === 'faction' && !e.locked_fields.includes('leverage')) {
-      e.leverage = u.leverage;
-      changed.push('leverage');
+    const setTop = <K extends keyof EntityRecord>(key: K, val: EntityRecord[K] | undefined) => {
+      if (val === undefined || e.locked_fields.includes(key)) return;
+      if (e[key] !== val) {
+        e[key] = val;
+        changed.push(key);
+      }
+    };
+    if (e.kind === 'faction') {
+      setTop('doctrine', u.doctrine);
+      setTop('leverage', u.leverage);
+      setTop('faction_goal', u.faction_goal);
+      setTop('territory', u.territory);
+      setTop('leader_name', u.leader_name);
+      setTop('external_relations', u.external_relations);
+      setTop('visibility', u.visibility);
+    } else if (e.kind === 'region') {
+      setTop('situation', u.situation);
+      setTop('controller', u.controller);
+      setTop('external_relations', u.external_relations);
+      setTop('visibility', u.visibility);
     }
 
     if (changed.length > 0) {

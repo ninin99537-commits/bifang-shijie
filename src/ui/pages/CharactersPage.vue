@@ -61,6 +61,26 @@ watch(
 
 const selected = computed(() => npcs.value.find((n) => n.entity_id === selectedId.value) ?? null);
 
+const entityNameById = computed(
+  () => new Map((props.revision?.snapshot.entities ?? []).map((e) => [e.entity_id, e.name])),
+);
+
+function peerRelationsFor(entityId: string) {
+  return (props.revision?.snapshot.relations ?? [])
+    .filter((r) => r.from_id === entityId && r.to_id !== 'PLAYER' && (r.relation_type || r.summary))
+    .map((r) => ({
+      key: `${r.from_id}->${r.to_id}`,
+      target: entityNameById.value.get(r.to_id) ?? r.to_id,
+      type: r.relation_type ?? '',
+      summary: r.summary,
+    }));
+}
+
+function regionNameFor(regionId: string | null | undefined): string {
+  if (!regionId) return '';
+  return entityNameById.value.get(regionId) ?? '';
+}
+
 function select(npc: EntityRecord): void {
   selectedId.value = npc.entity_id;
   detailOpen.value = true;
@@ -211,7 +231,9 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
               <span v-if="npc.state.proactive_reach" class="ew-person-dot" aria-hidden="true" />
               <span v-if="npc.state.proactive_reach" class="ew-sr-only">有未读来信</span>
             </span>
-            <span class="ew-person-line">{{ npc.state.doing || npc.state.location_detail || '—' }}</span>
+            <span class="ew-person-line">
+              {{ npc.state.doing || npc.state.current_goal || npc.state.location_detail || '—' }}
+            </span>
           </span>
         </button>
       </div>
@@ -260,7 +282,12 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
 
         <dl class="ew-kv">
           <dt>位置</dt>
-          <dd>{{ selected.state.location_detail || '未知' }}</dd>
+          <dd>
+            <span v-if="regionNameFor(selected.state.location_region_id)" class="ew-pill">
+              {{ regionNameFor(selected.state.location_region_id) }}
+            </span>
+            {{ selected.state.location_detail || '未知' }}
+          </dd>
           <dt>在做</dt>
           <dd>
             {{ selected.state.doing || '—' }}
@@ -272,11 +299,62 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             <dt>打算</dt>
             <dd>{{ selected.state.next_intent }}</dd>
           </template>
+          <template v-if="selected.state.current_goal">
+            <dt>当前目标</dt>
+            <dd>{{ selected.state.current_goal }}</dd>
+          </template>
+          <template v-if="selected.state.inner_burden">
+            <dt>心事</dt>
+            <dd>{{ selected.state.inner_burden }}</dd>
+          </template>
+          <template v-if="!immersive && selected.state.secret_scheme">
+            <dt>暗线账本</dt>
+            <dd>{{ selected.state.secret_scheme }}</dd>
+          </template>
+          <template v-if="selected.state.anomaly_trace">
+            <dt>异常痕迹</dt>
+            <dd>{{ selected.state.anomaly_trace }}</dd>
+          </template>
+          <template v-if="selected.state.resources">
+            <dt>资源/筹码</dt>
+            <dd>{{ selected.state.resources }}</dd>
+          </template>
+          <template v-if="selected.speech_habit">
+            <dt>言行习惯</dt>
+            <dd>{{ selected.speech_habit }}</dd>
+          </template>
+          <template v-if="selected.birth_date">
+            <dt>出生日期</dt>
+            <dd>{{ selected.birth_date }}</dd>
+          </template>
+          <template v-if="selected.state.attire_items">
+            <dt>随身穿着</dt>
+            <dd>{{ selected.state.attire_items }}</dd>
+          </template>
+          <template v-if="selected.state.injury_stamina">
+            <dt>伤势体力</dt>
+            <dd>{{ selected.state.injury_stamina }}</dd>
+          </template>
+          <template v-if="selected.state.afterglow_note">
+            <dt>近况余波</dt>
+            <dd>{{ selected.state.afterglow_note }}</dd>
+          </template>
           <template v-if="selected.status === 'deceased'">
             <dt>已故</dt>
             <dd>{{ selected.deceased_at || '时间未记' }} · {{ selected.deceased_reason || '原因未记' }}</dd>
           </template>
         </dl>
+
+        <section v-if="peerRelationsFor(selected.entity_id).length > 0">
+          <h3 class="ew-block-title">人际与隶属</h3>
+          <div v-for="pr in peerRelationsFor(selected.entity_id)" :key="pr.key" class="ew-thread">
+            <div class="ew-row">
+              <b>{{ pr.target }}</b>
+              <span v-if="pr.type" class="ew-pill">{{ pr.type }}</span>
+            </div>
+            <p v-if="pr.summary">{{ pr.summary }}</p>
+          </div>
+        </section>
 
         <figure v-if="curvePoints(selected).length >= 2" class="ew-chart">
           <figcaption class="ew-chart-head">

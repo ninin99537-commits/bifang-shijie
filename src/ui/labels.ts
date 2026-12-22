@@ -180,19 +180,32 @@ export function toolLabel(name: string): string {
   return TOOL_LABEL[name] ?? name;
 }
 
-const STATE_FIELD_LABEL: Partial<Record<keyof EntityState, string>> = {
+const STATE_FIELD_LABEL: Record<string, string> = {
   location_detail: '位置',
   doing: '在做',
   mood_state: '状态',
   next_intent: '打算',
+  current_goal: '目标',
+  inner_burden: '心事',
+  secret_scheme: '暗线账本',
+  anomaly_trace: '异常痕迹',
+  resources: '筹码',
   attire_items: '随身',
   injury_stamina: '身体',
   afterglow_note: '余波',
   proactive_reach: '来信',
   last_voice_snippet: '心声',
+  doctrine: '底线',
+  leverage: '筹码',
+  faction_goal: '诉求',
+  territory: '范围',
+  leader_name: '负责人',
+  external_relations: '外部关系',
+  situation: '局势',
+  controller: '主事方',
 };
 
 /** 本轮变动字段名 → 人话；未登记的按原样显示 */
 export function stateFieldLabel(key: string): string {
-  return STATE_FIELD_LABEL[key as keyof EntityState] ?? key;
+  return STATE_FIELD_LABEL[key] ?? key;
 }

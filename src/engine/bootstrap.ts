@@ -227,63 +227,75 @@ function buildBootstrapMessages(input: {
   openingAppearedNames: readonly string[];
 }): LlmMessage[] {
   const system = [
-    '你是「彼方世界」的世界冷启动建档员。',
-    '职责：忠实阅读角色卡设定与原生世界书条目，提取本世界的固定世界观基线、地区骨架、真实组织/派系与已知关键人物。',
+    '你是「彼方世界」的世界冷启动建档员（兼顾微观 NPC 幕后驱动内核与宏观世界骨架）。',
+    '职责：忠实阅读角色卡设定与原生世界书条目，建立「能自己运转起来」的世界档案——不是干巴巴的名录，而是包含地区层级树、组织博弈树、人物驱动内核、开局暗线与局势刻度的活世界。',
     '铁律：',
-    '1. 只输出一个合法 JSON 对象，字段严格遵循下方契约；',
-    '2. 绝不编造设定中不存在的人物、派系或地名；',
-    '3. 只登记有名字/明确身份定位的核心人物，绝不给一次性路人或泛称群演（如“前排金发女生”“几个男生”“路人”）建档；',
-    '4. 不要把玩家主角本人建档为 NPC；',
-    '5. 若某关键人物只在设定/世界书中被介绍、未在开场白现场出现，appeared_in_opening 必须为 false；若开场白文本中确实在现场出场，appeared_in_opening 为 true；',
-    '6. world_baseline_fragment 用 100~260 字提炼本批设定中最核心的世界观、时代背景、权力格局与社会规则，供后续每轮稳定引用。',
+    '1. 只输出一个合法 JSON 对象，字段严格遵循下方契约，绝不编造设定中不存在的人物、组织或地名；',
+    '2. 【地区建档粒度与父子层级】：',
+    '   - 只给核心大区/城镇/校园/重要独立建筑或设施建 region 档，子区域必须用 parent_name 指明上级地区（如“主教学楼”→parent_name:“罗伯特·E·李高中”，“罗伯特·E·李高中”→parent_name:“斯特林镇”）；',
+    '   - 严禁把单个房间/教室/储物柜墙洞/围栏破口/停车位小分区建成独立地区（这些归入父建筑的 location_detail）；',
+    '   - 严禁把宏观国家/州名（如“美国德克萨斯州”）或人物遥远出身地（如“旧金山”“好莱坞”）建成地区（归入 world_baseline 或人物 identity_anchor）；',
+    '   - 每个地区尽量填 situation（当地人看得见的处境/社会潜规则）、controller（主事方）与 adjacent_names（邻近地区，供传闻扩散）；',
+    '3. 【组织建档粒度与父子层级】：',
+    '   - 只给有独立行动能力与诉求的真实组织/派系/社团/帮派/本地家族建 faction 档；',
+    '   - 同阵营无独立利益的普通下属并入母组织（下属名放 aliases）；有独立诉求或内部博弈的子派系单列并用 parent_name 标归属（如“香奈儿们”→parent_name:“逆者拉拉队”，“逆者拉拉队”→parent_name:“罗伯特·E·李高中”）；',
+    '   - 严禁把纯商业场所/建筑（夜店、水疗馆、俱乐部、医院、警局建筑）或个人自媒体账号建为 faction——场所应归 region，个人账号留人物身上；',
+    '   - 每个组织填好 faction_goal（核心诉求）、doing（近期动向）、mood_state（现状，如活跃/蛰伏/扩张）、doctrine（底线/潜规则）、leverage（筹码/实力）、territory（覆盖范围）、leader_name（具名负责人）、region_name（主要驻地地区）与 visibility（保密组织填 secret）；',
+    '4. 【人物建档与驱动内核】：',
+    '   - 只登记有名字/明确身份定位的核心人物，绝不给一次性路人/群演（如“前排金发女生”“几个男生”）建档，绝不把玩家主角建档为 NPC；',
+    '   - 若某人物只在世界书介绍、未在开场白现场出现，appeared_in_opening 必须为 false；在开场白现场出场则为 true；',
+    '   - 不要只写 10 字干简介！为人物提炼驱动内核：identity_anchor（独立身份+日常作息+一句性格惯性）、current_goal（这段时间真正在推进的目标）、inner_burden（卡在心里的刺/纠结/执念，可给主AI看）、secret_scheme（没说出口的私下盘算/秘密/隐藏能力，仅幕后可见）、resources（外人可见的筹码/渠道）、speech_habit（腔调口癖）、region_name（常驻地区）；',
+    '5. 【开局活世界】：若本批设定中存在开局就正在酝酿/周期发生的公共日程、秘密活动或矛盾（如返校节、晋升派对、社团定期集会、帮派暗流），请提取 1~3 条 initial_threads（可附 clock_steps=4~8 与 visibility）及 1~2 个核心 initial_metrics，不要把外部世界建成一片静止空白；',
+    '6. world_baseline_fragment 用 100~260 字提炼本批设定中最核心的世界观、时代背景、权力格局与社会规则。',
   ].join('\n');
 
-  const blocks: string[] = [];
-  blocks.push(`【冷启动批次】第 ${input.batchIndex + 1} / ${input.totalBatches} 批`);
-  if (input.existingNames.length > 0) {
-    blocks.push(`【前序批次已建档名称（勿重复新建，可补充）】${input.existingNames.join('、')}`);
-  }
-  if (input.openingAppearedNames.length > 0) {
-    blocks.push(`【开场白已确认出场人物】${input.openingAppearedNames.join('、')}`);
-  }
-  if (input.batchIndex === 0) {
-    if (input.charName) blocks.push(`【世界/角色卡名】${input.charName}`);
-    if (input.description) blocks.push(`【角色卡设定】\n${input.description}`);
-    if (input.scenario) blocks.push(`【初始场景】\n${input.scenario}`);
-  }
+  // 固定前缀置顶（所有批次字节级完全一致，最大化命中 LLM 前缀缓存）
+  const fixedBlocks: string[] = [];
+  if (input.charName) fixedBlocks.push(`【世界/角色卡名】${input.charName}`);
+  if (input.description) fixedBlocks.push(`【角色卡设定】\n${input.description}`);
+  if (input.scenario) fixedBlocks.push(`【初始场景】\n${input.scenario}`);
   if (input.openingText) {
-    blocks.push(
-      input.batchIndex === 0
-        ? `【开场白】\n${input.openingText}`
-        : `【开场白原文（仅用于核对本批人物 appeared_in_opening 是否已在现场出场）】\n${input.openingText}`,
+    fixedBlocks.push(
+      `【开场白原文（用于锚定初始时刻、地点与核对人物 appeared_in_opening 是否已在现场出场）】\n${input.openingText}`,
     );
   }
-  if (input.entries.length > 0) {
-    const loreText = input.entries
-      .map((e) => `### ${e.name}${e.keys.length ? `（关键词：${e.keys.join('、')}）` : ''}\n${e.content}`)
-      .join('\n\n');
-    blocks.push(`【原生世界书条目（完整未截断）】\n${loreText}`);
-  }
-
-  blocks.push(
+  fixedBlocks.push(
     [
       '【输出 JSON 契约】',
       '{',
       '  "world_baseline_fragment": "本批提炼的固定世界观要点（无新要点可空字符串）",',
       '  "initial_story_time": "初始时刻字符串（如 2018-09-03 07:30，未提可省略）",',
       '  "player_location": "大地区 / 具体细处（用 / 分隔，未提可省略）",',
-      '  "regions": [{"name":"","aliases":[],"identity_anchor":"","location_detail":""}],',
-      '  "factions": [{"name":"","aliases":[],"identity_anchor":"","doctrine":"","leverage":"","location_detail":""}],',
-      '  "npcs": [{"name":"","aliases":[],"identity_anchor":"","speech_habit":"","location_detail":"","appeared_in_opening":false}],',
-      '  "initial_relations": [{"from_name":"人物或组织名","to_name":"人物或组织名","relation_type":"隶属/首领/闺蜜/死对头/敌对势力等","summary":"一句话交代关系","bidirectional":false}],',
-      '  "initial_rumors": [{"core_fact":"","mutated_text":"","channels":[]}]',
+      '  "regions": [{"name":"","aliases":[],"parent_name":"所属上级地区名（顶层大区留空）","identity_anchor":"概况","situation":"当地人看得见的处境与潜规则","controller":"主事方","external_relations":"外部关系","adjacent_names":[],"location_detail":"具体方位与内部重要细处（含教室/暗道等）","visibility":"public"}],',
+      '  "factions": [{"name":"","aliases":[],"parent_name":"所属上级组织或所属机构/地区名（独立组织留空）","region_name":"主要驻地地区名","identity_anchor":"组织定位","faction_goal":"核心诉求/目标","doing":"当前动向","mood_state":"现状(活跃/蛰伏/扩张等)","doctrine":"底线/潜规则","leverage":"实力/筹码","territory":"覆盖范围","leader_name":"具名负责人","external_relations":"对外关系","location_detail":"","visibility":"public|secret"}],',
+      '  "npcs": [{"name":"","aliases":[],"identity_anchor":"独立身份、日常作息与一句性格惯性","speech_habit":"腔调口癖","birth_date":"YYYY-MM-DD或MM-DD(选填)","current_goal":"这段时间在推进的目标","inner_burden":"心里的刺/纠结/执念(公开可感知)","secret_scheme":"私下盘算/秘密/隐藏能力(仅幕后可见)","resources":"外人可见的资源/筹码","attire_items":"典型穿着或随身物","region_name":"常驻地区名","location_detail":"常去具体位置","appeared_in_opening":false}],',
+      '  "initial_relations": [{"from_name":"人物或组织名","to_name":"人物或组织名","relation_type":"隶属/首领/闺蜜/死对头/利用等","summary":"一句话交代关系","bidirectional":false}],',
+      '  "initial_threads": [{"kind":"world_plot|schedule|personal_plot","owner_name":"归属人物或组织名(公共可空)","title":"","content":"","visibility":"public|secret","catalyst":"引信/触发条件","due_label":"如9月下旬/每周三晚","clock_steps":6,"clock_progress":1}],',
+      '  "initial_metrics": [{"name":"","kind":"pressure|growth","value":45,"trend":"rising|stable|falling","visibility":"public|secret","rationale":""}],',
+      '  "initial_rumors": [{"core_fact":"","mutated_text":"","channels":[],"visibility":"public"}]',
       '}',
     ].join('\n'),
   );
 
+  // 动态批次段放末尾，不破坏前半段缓存前缀
+  const dynamicBlocks: string[] = [];
+  dynamicBlocks.push(`【冷启动批次】第 ${input.batchIndex + 1} / ${input.totalBatches} 批`);
+  if (input.existingNames.length > 0) {
+    dynamicBlocks.push(`【前序批次已建档名称（勿重复新建，可补充父子关系或细节）】${input.existingNames.join('、')}`);
+  }
+  if (input.openingAppearedNames.length > 0) {
+    dynamicBlocks.push(`【开场白已确认出场人物】${input.openingAppearedNames.join('、')}`);
+  }
+  if (input.entries.length > 0) {
+    const loreText = input.entries
+      .map((e) => `### ${e.name}${e.keys.length ? `（关键词：${e.keys.join('、')}）` : ''}\n${e.content}`)
+      .join('\n\n');
+    dynamicBlocks.push(`【本批原生世界书条目（完整未截断）】\n${loreText}`);
+  }
+
   return [
     { role: 'system', content: system },
-    { role: 'user', content: blocks.join('\n\n') },
+    { role: 'user', content: [...fixedBlocks, ...dynamicBlocks].join('\n\n') },
   ];
 }
 
@@ -304,6 +316,23 @@ function mergeAliases(existing: string[], extra: string[] | undefined, canonical
   return [...set];
 }
 
+function wouldCreateParentCycle(
+  entities: readonly EntityRecord[],
+  childId: string,
+  candidateParentId: string,
+): boolean {
+  if (childId === candidateParentId) return true;
+  const byId = new Map(entities.map((e) => [e.entity_id, e]));
+  let cursor: string | null | undefined = candidateParentId;
+  const visited = new Set<string>([childId]);
+  while (cursor) {
+    if (visited.has(cursor)) return true;
+    visited.add(cursor);
+    cursor = byId.get(cursor)?.parent_id;
+  }
+  return false;
+}
+
 /**
  * 纯函数：把一个或多个冷启动批次的提炼结果合并为不可变基准 WorldSnapshot。
  * 原设定预载但未在开场白出场的 NPC 默认标为 `unintroduced`（待登场），不污染主 AI 概览与幕后推演。
@@ -316,6 +345,10 @@ export function mergeBootstrapOutputs(
   const notes: string[] = [];
   let storyTime = '';
   let playerLocation = '';
+
+  const pendingParentLinks: Array<{ entityId: string; parentName: string; kind: EntityRecord['kind'] }> = [];
+  const pendingRegionLinks: Array<{ entityId: string; regionName: string }> = [];
+  const pendingAdjacentLinks: Array<{ entityId: string; adjacentNames: string[] }> = [];
 
   for (const b of batches) {
     if (b.world_baseline_fragment.trim()) {
@@ -335,14 +368,27 @@ export function mergeBootstrapOutputs(
       if (hit) {
         hit.aliases = mergeAliases(hit.aliases, r.aliases, hit.name);
         if (!hit.identity_anchor && r.identity_anchor) hit.identity_anchor = r.identity_anchor;
+        if (!hit.situation && r.situation) hit.situation = r.situation;
+        if (!hit.controller && r.controller) hit.controller = r.controller;
+        if (!hit.external_relations && r.external_relations) hit.external_relations = r.external_relations;
+        if (r.location_detail && (!hit.state.location_detail || hit.state.location_detail === hit.name)) {
+          hit.state.location_detail = r.location_detail;
+        }
+        if (r.parent_name) pendingParentLinks.push({ entityId: hit.entity_id, parentName: r.parent_name, kind: 'region' });
+        if (r.adjacent_names?.length) pendingAdjacentLinks.push({ entityId: hit.entity_id, adjacentNames: r.adjacent_names });
         continue;
       }
+      const id = makeId('reg');
       snap.entities.push({
-        entity_id: makeId('reg'),
+        entity_id: id,
         kind: 'region',
         name,
         aliases: mergeAliases([], r.aliases, name),
         identity_anchor: r.identity_anchor || name,
+        ...(r.situation ? { situation: r.situation } : {}),
+        ...(r.controller ? { controller: r.controller } : {}),
+        ...(r.external_relations ? { external_relations: r.external_relations } : {}),
+        ...(r.visibility ? { visibility: r.visibility } : {}),
         locked_fields: [],
         status: 'active',
         last_mentioned_floor: 0,
@@ -358,6 +404,8 @@ export function mergeBootstrapOutputs(
           changed_fields: [],
         },
       });
+      if (r.parent_name) pendingParentLinks.push({ entityId: id, parentName: r.parent_name, kind: 'region' });
+      if (r.adjacent_names?.length) pendingAdjacentLinks.push({ entityId: id, adjacentNames: r.adjacent_names });
     }
 
     for (const f of b.factions) {
@@ -369,16 +417,31 @@ export function mergeBootstrapOutputs(
         if (!hit.identity_anchor && f.identity_anchor) hit.identity_anchor = f.identity_anchor;
         if (!hit.doctrine && f.doctrine) hit.doctrine = f.doctrine;
         if (!hit.leverage && f.leverage) hit.leverage = f.leverage;
+        if (!hit.faction_goal && f.faction_goal) hit.faction_goal = f.faction_goal;
+        if (!hit.territory && f.territory) hit.territory = f.territory;
+        if (!hit.leader_name && f.leader_name) hit.leader_name = f.leader_name;
+        if (!hit.external_relations && f.external_relations) hit.external_relations = f.external_relations;
+        if (!hit.visibility && f.visibility) hit.visibility = f.visibility;
+        if (!hit.state.doing && f.doing) hit.state.doing = f.doing;
+        if (!hit.state.mood_state && f.mood_state) hit.state.mood_state = f.mood_state;
+        if (f.parent_name) pendingParentLinks.push({ entityId: hit.entity_id, parentName: f.parent_name, kind: 'faction' });
+        if (f.region_name) pendingRegionLinks.push({ entityId: hit.entity_id, regionName: f.region_name });
         continue;
       }
+      const id = makeId('faction');
       snap.entities.push({
-        entity_id: makeId('faction'),
+        entity_id: id,
         kind: 'faction',
         name,
         aliases: mergeAliases([], f.aliases, name),
         identity_anchor: f.identity_anchor,
         doctrine: f.doctrine,
         leverage: f.leverage,
+        ...(f.faction_goal ? { faction_goal: f.faction_goal } : {}),
+        ...(f.territory ? { territory: f.territory } : {}),
+        ...(f.leader_name ? { leader_name: f.leader_name } : {}),
+        ...(f.external_relations ? { external_relations: f.external_relations } : {}),
+        ...(f.visibility ? { visibility: f.visibility } : {}),
         locked_fields: [],
         status: 'active',
         last_mentioned_floor: 0,
@@ -386,14 +449,16 @@ export function mergeBootstrapOutputs(
         state: {
           location_region_id: null,
           location_detail: f.location_detail ?? '',
-          doing: '',
-          mood_state: '',
+          doing: f.doing ?? '',
+          mood_state: f.mood_state ?? '',
           next_intent: '',
           core_changed_at_time: storyTime,
           core_stagnant_rounds: 0,
           changed_fields: [],
         },
       });
+      if (f.parent_name) pendingParentLinks.push({ entityId: id, parentName: f.parent_name, kind: 'faction' });
+      if (f.region_name) pendingRegionLinks.push({ entityId: id, regionName: f.region_name });
     }
 
     for (const n of b.npcs) {
@@ -404,18 +469,27 @@ export function mergeBootstrapOutputs(
         hit.aliases = mergeAliases(hit.aliases, n.aliases, hit.name);
         if (!hit.identity_anchor && n.identity_anchor) hit.identity_anchor = n.identity_anchor;
         if (!hit.speech_habit && n.speech_habit) hit.speech_habit = n.speech_habit;
+        if (!hit.birth_date && n.birth_date) hit.birth_date = n.birth_date;
+        if (!hit.state.current_goal && n.current_goal) hit.state.current_goal = n.current_goal;
+        if (!hit.state.inner_burden && n.inner_burden) hit.state.inner_burden = n.inner_burden;
+        if (!hit.state.secret_scheme && n.secret_scheme) hit.state.secret_scheme = n.secret_scheme;
+        if (!hit.state.resources && n.resources) hit.state.resources = n.resources;
+        if (!hit.state.attire_items && n.attire_items) hit.state.attire_items = n.attire_items;
         if (n.appeared_in_opening && hit.status === 'unintroduced') {
           hit.status = 'active';
         }
+        if (n.region_name) pendingRegionLinks.push({ entityId: hit.entity_id, regionName: n.region_name });
         continue;
       }
+      const id = makeId('npc');
       snap.entities.push({
-        entity_id: makeId('npc'),
+        entity_id: id,
         kind: 'npc',
         name,
         aliases: mergeAliases([], n.aliases, name),
         identity_anchor: n.identity_anchor,
         speech_habit: n.speech_habit,
+        ...(n.birth_date ? { birth_date: n.birth_date } : {}),
         locked_fields: [],
         status: n.appeared_in_opening ? 'active' : 'unintroduced',
         last_mentioned_floor: 0,
@@ -426,11 +500,17 @@ export function mergeBootstrapOutputs(
           doing: '',
           mood_state: '',
           next_intent: '',
+          ...(n.current_goal ? { current_goal: n.current_goal } : {}),
+          ...(n.inner_burden ? { inner_burden: n.inner_burden } : {}),
+          ...(n.secret_scheme ? { secret_scheme: n.secret_scheme } : {}),
+          ...(n.resources ? { resources: n.resources } : {}),
+          ...(n.attire_items ? { attire_items: n.attire_items } : {}),
           core_changed_at_time: storyTime,
           core_stagnant_rounds: 0,
           changed_fields: [],
         },
       });
+      if (n.region_name) pendingRegionLinks.push({ entityId: id, regionName: n.region_name });
     }
 
     for (const rm of b.initial_rumors) {
@@ -448,12 +528,76 @@ export function mergeBootstrapOutputs(
         channels,
         earliest_reveal_day: 0,
         ttl_days: 14,
-        visibility: 'public',
+        visibility: rm.visibility ?? 'public',
+      });
+    }
+
+    for (const m of b.initial_metrics ?? []) {
+      const name = m.name.trim();
+      if (!name || snap.metrics.some((x) => x.name === name)) continue;
+      snap.metrics.push({
+        metric_id: makeId('met'),
+        name,
+        kind: m.kind,
+        value: Math.max(0, Math.min(100, Math.round(m.value ?? 45))),
+        trend: m.trend,
+        region_id: null,
+        faction_id: null,
+        visibility: m.visibility,
+        rationale: m.rationale,
       });
     }
   }
 
-  // 所有批次实体聚合完毕后再统一落盘初始关系边（支持跨批引用的人物/组织）
+  // 所有批次实体聚合完毕后，统一解析跨批 parent_id、location_region_id、adjacent_region_ids 与 ruler_faction_id
+  const byId = new Map(snap.entities.map((e) => [e.entity_id, e]));
+  for (const link of pendingParentLinks) {
+    const child = byId.get(link.entityId);
+    if (!child || child.parent_id) continue;
+    const candidates =
+      link.kind === 'region'
+        ? snap.entities.filter((e) => e.kind === 'region')
+        : snap.entities.filter((e) => e.kind === 'faction' || e.kind === 'region');
+    const parent = findEntityLoose(candidates, link.parentName);
+    if (parent && !wouldCreateParentCycle(snap.entities, child.entity_id, parent.entity_id)) {
+      child.parent_id = parent.entity_id;
+      if (child.kind === 'region' && !child.state.location_region_id) {
+        child.state.location_region_id = parent.entity_id;
+      }
+      if (child.kind === 'faction' && parent.kind === 'region' && !child.state.location_region_id) {
+        child.state.location_region_id = parent.entity_id;
+      }
+    }
+  }
+
+  const regionsOnly = snap.entities.filter((e) => e.kind === 'region');
+  const factionsOnly = snap.entities.filter((e) => e.kind === 'faction');
+  for (const link of pendingRegionLinks) {
+    const ent = byId.get(link.entityId);
+    if (!ent || ent.state.location_region_id) continue;
+    const reg = findEntityLoose(regionsOnly, link.regionName);
+    if (reg && reg.entity_id !== ent.entity_id) {
+      ent.state.location_region_id = reg.entity_id;
+    }
+  }
+  for (const link of pendingAdjacentLinks) {
+    const reg = byId.get(link.entityId);
+    if (!reg) continue;
+    const ids = new Set(reg.adjacent_region_ids ?? []);
+    for (const adjName of link.adjacentNames) {
+      const target = findEntityLoose(regionsOnly, adjName);
+      if (target && target.entity_id !== reg.entity_id) ids.add(target.entity_id);
+    }
+    if (ids.size > 0) reg.adjacent_region_ids = [...ids];
+  }
+  for (const reg of regionsOnly) {
+    if (reg.controller && !reg.ruler_faction_id) {
+      const fac = findEntityLoose(factionsOnly, reg.controller);
+      if (fac) reg.ruler_faction_id = fac.entity_id;
+    }
+  }
+
+  // 所有批次实体聚合完毕后再统一落盘初始关系边与开局暗线/日程
   for (const b of batches) {
     for (const rel of b.initial_relations ?? []) {
       const fromEnt = findEntityLoose(snap.entities, rel.from_name);
@@ -479,22 +623,55 @@ export function mergeBootstrapOutputs(
       upsertEdge(fromEnt.entity_id, toEnt.entity_id);
       if (rel.bidirectional) upsertEdge(toEnt.entity_id, fromEnt.entity_id);
     }
+
+    for (const th of b.initial_threads ?? []) {
+      const title = th.title.trim();
+      if (!title || snap.threads.some((t) => t.title === title)) continue;
+      const owner = th.owner_name ? findEntityLoose(snap.entities, th.owner_name) : undefined;
+      const steps = th.clock_steps;
+      const progress =
+        steps !== undefined ? Math.max(0, Math.min(steps, th.clock_progress ?? 0)) : undefined;
+      snap.threads.push({
+        thread_id: makeId('T'),
+        kind: th.kind,
+        owner_id: owner?.entity_id ?? null,
+        counterparty_ids: [],
+        location_region_id: owner?.kind === 'region' ? owner.entity_id : (owner?.state.location_region_id ?? null),
+        title,
+        content: th.content,
+        frozen: false,
+        visibility: th.visibility,
+        status: 'active',
+        ...(th.catalyst ? { catalyst: th.catalyst } : {}),
+        due_day: null,
+        ...(th.due_label ? { due_label: th.due_label } : {}),
+        ...(steps !== undefined ? { clock_steps: steps, clock_progress: progress } : {}),
+        last_progress_time: storyTime,
+        stagnant_rounds: 0,
+      });
+    }
   }
 
   const storyDay = parseStoryDay(storyTime, null);
   let playerRegionId: string | null = null;
   if (playerLocation) {
-    const regionName = playerLocation.split(/\s*[/｜|]\s*/)[0].trim();
-    let region = snap.entities.find(
-      (e) => e.kind === 'region' && (e.name === regionName || e.aliases.includes(regionName)),
-    );
-    if (!region && regionName) {
+    const segs = playerLocation
+      .split(/\s*[/｜|]\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    // 优先从最具体到最宏观匹配已有地区（避免把“美国德克萨斯州 / 李高中”错建出国家级地区）
+    let region: EntityRecord | undefined;
+    for (let idx = segs.length - 1; idx >= 0; idx--) {
+      region = findEntityLoose(regionsOnly, segs[idx]);
+      if (region) break;
+    }
+    if (!region && segs[0]) {
       region = {
         entity_id: makeId('reg'),
         kind: 'region',
-        name: regionName,
+        name: segs[0],
         aliases: [],
-        identity_anchor: regionName,
+        identity_anchor: segs[0],
         locked_fields: [],
         status: 'active',
         last_mentioned_floor: 0,
@@ -511,8 +688,6 @@ export function mergeBootstrapOutputs(
         },
       };
       snap.entities.push(region);
-    } else if (region) {
-      region.state.location_detail = playerLocation;
     }
     playerRegionId = region?.entity_id ?? null;
   }
@@ -525,11 +700,12 @@ export function mergeBootstrapOutputs(
   }
 
   const regCount = snap.entities.filter((e) => e.kind === 'region').length;
+  const subRegCount = snap.entities.filter((e) => e.kind === 'region' && Boolean(e.parent_id)).length;
   const facCount = snap.entities.filter((e) => e.kind === 'faction').length;
   const npcActive = snap.entities.filter((e) => e.kind === 'npc' && e.status === 'active').length;
   const npcPending = snap.entities.filter((e) => e.kind === 'npc' && e.status === 'unintroduced').length;
   notes.push(
-    `冷启动建档：地区 ${regCount}、组织 ${facCount}、出场人物 ${npcActive}、待登场人物 ${npcPending}、初始关系边 ${snap.relations.length}`,
+    `冷启动建档：地区 ${regCount}（子区 ${subRegCount}）、组织 ${facCount}、出场人物 ${npcActive}、待登场人物 ${npcPending}、初始关系边 ${snap.relations.length}、开局线索 ${snap.threads.length}、局势刻度 ${snap.metrics.length}`,
   );
 
   return {
@@ -548,6 +724,7 @@ export async function runWorldBootstrap(
   source: BootstrapSource,
   options?: {
     maxBatchChars?: number;
+    cacheKey?: string;
     signal?: AbortSignal;
     onProgress?: (stage: string) => void;
   },
@@ -591,6 +768,7 @@ export async function runWorldBootstrap(
     const resp = await llm({
       messages,
       temperature: 0.2,
+      cacheKey: options?.cacheKey,
       signal: options?.signal,
     });
     totalUsage.prompt += resp.usage.prompt;

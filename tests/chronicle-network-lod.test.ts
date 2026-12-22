@@ -175,6 +175,8 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
           { from_name: '凯特琳', to_name: '逆者拉拉队', relation_type: '首领', summary: '绝对核心' },
           { from_name: '艾米', to_name: '凯特琳', relation_type: '表面顺从', summary: '暗中嫉妒', bidirectional: false },
         ],
+        initial_threads: [],
+        initial_metrics: [],
         initial_rumors: [],
       },
     ]);

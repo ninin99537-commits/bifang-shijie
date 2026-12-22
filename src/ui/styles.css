@@ -2102,6 +2102,23 @@
   border-top: 1px solid var(--ew-rule);
 }
 
+/* 世界页地区/组织层级树缩进 */
+#elsewhere-world-root .ew-tree-entry.is-depth-1 {
+  margin-left: 16px;
+  padding-left: 12px;
+  border-left: 2px solid var(--ew-rule);
+}
+#elsewhere-world-root .ew-tree-entry.is-depth-2 {
+  margin-left: 32px;
+  padding-left: 12px;
+  border-left: 2px solid var(--ew-rule);
+}
+#elsewhere-world-root .ew-tree-entry.is-depth-3 {
+  margin-left: 48px;
+  padding-left: 12px;
+  border-left: 2px solid var(--ew-rule);
+}
+
 @media (prefers-reduced-motion: reduce) {
   #elsewhere-world-root *,
   #elsewhere-world-root *::before,

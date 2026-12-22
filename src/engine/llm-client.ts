@@ -33,6 +33,8 @@ export interface LlmRequest {
   tool_choice?: 'auto' | 'none';
   temperature?: number;
   maxTokens?: number;
+  /** 会话粘性与前缀缓存键（按 chatId 稳定派生，帮助中转站粘性路由命中缓存） */
+  cacheKey?: string;
   signal?: AbortSignal;
 }
 
@@ -189,8 +191,14 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         temperature: req.temperature ?? config.temperature ?? 0.3,
         max_tokens: req.maxTokens ?? config.maxTokens ?? 4096,
       };
+      if (req.cacheKey?.trim()) {
+        const key = req.cacheKey.trim();
+        body.prompt_cache_key = key;
+        body.user = key;
+      }
       if (req.tools?.length) {
-        body.tools = req.tools;
+        // 按工具名确定性排序，避免列表顺序抖动破坏前缀缓存
+        body.tools = [...req.tools].sort((a, b) => a.function.name.localeCompare(b.function.name));
         body.tool_choice = req.tool_choice ?? 'auto';
       }
       const res = await fetchFn(url, {
@@ -198,6 +206,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         headers: {
           'Content-Type': 'application/json',
           ...(config.apiKey.trim() ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
+          ...(req.cacheKey?.trim() ? { 'x-session-id': req.cacheKey.trim() } : {}),
         },
         body: JSON.stringify(body),
         signal: ctrl.signal,

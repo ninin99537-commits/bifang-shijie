@@ -19,10 +19,14 @@ export function buildStage1Messages(input: {
   recentContext?: string;
   worldLore?: string;
 }): LlmMessage[] {
+  const entityNameById = new Map(input.baseSnapshot.entities.map((e) => [e.entity_id, e.name]));
   const activeNames = input.baseSnapshot.entities
     .filter((e) => e.status !== 'archived' && e.status !== 'unintroduced')
     .map((e) => {
       const tags: string[] = [e.kind];
+      if (e.parent_id && entityNameById.has(e.parent_id)) {
+        tags.push(`隶属:${entityNameById.get(e.parent_id)}`);
+      }
       if (e.status === 'deceased') tags.push('已故');
       if (e.name_provisional) tags.push('暂代名');
       if (e.aliases.length) tags.push(`别名:${e.aliases.join('/')}`);
@@ -68,15 +72,9 @@ export function buildStage1Messages(input: {
     .filter(Boolean)
     .join('\n\n');
 
+  // 固定基线与契约置顶，动态本轮字段放后，最大化前缀缓存复用
   const user = [
-    `【上一轮权威时间】${input.previousStoryTime || '未知'}`,
-    `【已活跃实体】${activeNames || '无'}`,
-    pendingNames ? `【待登场设定实体（出场直接复用名称，勿重复建档）】\n${pendingNames}` : '',
-    activePromises ? `【进行中承诺】\n${activePromises}` : '',
     input.worldLore ? `【常驻世界观基线】\n${input.worldLore}` : '',
-    input.recentContext ? `【前情提要（仅供代词指代参考，勿重复提取旧事）】\n${input.recentContext}` : '',
-    input.userInput ? `【本轮玩家输入】\n${input.userInput}` : '',
-    `【本轮最新正文】\n${input.latestReply}`,
     [
       '【输出 JSON 契约】',
       '{',
@@ -84,9 +82,9 @@ export function buildStage1Messages(input: {
       '  "time_span_hours": 0,',
       '  "player_location": "大地区 / 具体细处（用 / 分隔，勿用 ·）",',
       '  "presence_map": [{"name":"","mode":"on_scene|mentioned|remote"}],',
-      '  "new_entities": [{"name":"","kind":"npc|faction|region","identity_anchor":"","speech_habit":"","location_detail":"","name_provisional":false}],',
+      '  "new_entities": [{"name":"","kind":"npc|faction|region","parent_name":"子地区/子组织所属上级名(选填)","region_name":"常驻地区名(选填)","identity_anchor":"","speech_habit":"","current_goal":"","inner_burden":"","resources":"","location_detail":"","name_provisional":false}],',
       '  "entity_renames": [{"from_name":"旧暂代名","to_name":"正式真名"}],',
-      '  "on_scene_updates": [{"name":"","doing":"","mood_state":"","next_intent":"","location_detail":"","afterglow_note":""}],',
+      '  "on_scene_updates": [{"name":"","doing":"","mood_state":"","next_intent":"","current_goal":"","inner_burden":"","anomaly_trace":"","resources":"","location_detail":"","afterglow_note":""}],',
       '  "chronicle_entry": {"location":"","summary":"一句话纪要概要（供时间线目录）","detail":"完整客观事件经过","key_dialogue":"最值得记住的一两句原话台词（选填）","focal_names":[],"entity_names":[],"concepts":[],"open_hooks":[],"salience":"normal"},',
       '  "new_promises": [{"owner_name":"","title":"","content":"","source_quote":"","due_label":"明天/周五/第5天（选填）"}],',
       '  "resolved_promise_ids": [{"thread_id":"T1","status":"completed|cancelled","result":""}],',
@@ -99,6 +97,13 @@ export function buildStage1Messages(input: {
       '  "deceased_reports": [{"name":"","deceased_at":"","reason":""}]',
       '}',
     ].join('\n'),
+    `【上一轮权威时间】${input.previousStoryTime || '未知'}`,
+    `【已活跃实体】${activeNames || '无'}`,
+    pendingNames ? `【待登场设定实体（出场直接复用名称，勿重复建档）】\n${pendingNames}` : '',
+    activePromises ? `【进行中承诺】\n${activePromises}` : '',
+    input.recentContext ? `【前情提要（仅供代词指代参考，勿重复提取旧事）】\n${input.recentContext}` : '',
+    input.userInput ? `【本轮玩家输入】\n${input.userInput}` : '',
+    `【本轮最新正文】\n${input.latestReply}`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -157,18 +162,31 @@ export function buildStage2Turn0Messages(input: {
       (e) =>
         `- ${e.name}(id=${e.entity_id})｜${e.identity_anchor}` +
         (e.speech_habit ? `｜腔调:${e.speech_habit}` : '') +
-        `｜位置:${e.state.location_detail || '未知'}｜在做:${e.state.doing || '未知'}｜意图:${e.state.next_intent || '无'}`,
+        `｜位置:${e.state.location_detail || '未知'}｜在做:${e.state.doing || '未知'}｜意图:${e.state.next_intent || '无'}` +
+        (e.state.current_goal ? `｜目标:${e.state.current_goal}` : '') +
+        (e.state.inner_burden ? `｜心事:${e.state.inner_burden}` : '') +
+        (e.state.secret_scheme ? `｜暗线账本:${e.state.secret_scheme}` : '') +
+        (e.state.anomaly_trace ? `｜异常痕迹:${e.state.anomaly_trace}` : '') +
+        (e.state.resources ? `｜筹码:${e.state.resources}` : ''),
     )
     .join('\n');
   const peripheralNpcText = peripheralNpcs
-    .map((e) => `- ${e.name}(id=${e.entity_id})｜位置:${e.state.location_detail || '未知'}｜在做:${e.state.doing || '静处'}`)
+    .map(
+      (e) =>
+        `- ${e.name}(id=${e.entity_id})｜位置:${e.state.location_detail || '未知'}｜在做:${e.state.doing || '静处'}` +
+        (e.state.current_goal ? `｜目标:${e.state.current_goal}` : ''),
+    )
     .join('\n');
   const factionText = activeFactions
     .map(
       (e) =>
-        `- ${e.name}(id=${e.entity_id})｜${e.identity_anchor}` +
-        (e.doctrine ? `｜纲领:${e.doctrine}` : '') +
-        (e.leverage ? `｜筹码:${e.leverage}` : ''),
+        `- ${e.name}(id=${e.entity_id}${e.visibility === 'secret' ? ',保密' : ''}${e.parent_id ? `,隶属:${nameOf(e.parent_id)}` : ''})｜${e.identity_anchor}` +
+        (e.faction_goal ? `｜目标:${e.faction_goal}` : '') +
+        (e.state.doing ? `｜动向:${e.state.doing}` : '') +
+        (e.state.mood_state ? `｜现状:${e.state.mood_state}` : '') +
+        (e.doctrine ? `｜底线:${e.doctrine}` : '') +
+        (e.leverage ? `｜筹码:${e.leverage}` : '') +
+        (e.leader_name ? `｜负责人:${e.leader_name}` : ''),
     )
     .join('\n');
   const socialRelText = input.snapshot.relations
@@ -182,7 +200,14 @@ export function buildStage2Turn0Messages(input: {
       return `- ${nameOf(r.from_id)} → ${nameOf(r.to_id)}${r.relation_type ? `[${r.relation_type}]` : ''}：${r.summary || '—'}${mods ? `｜印记:${mods}` : ''}`;
     })
     .join('\n');
-  const regionText = regions.map((r) => `${r.name}(id=${r.entity_id})`).join('、');
+  const regionText = regions
+    .map(
+      (r) =>
+        `- ${r.name}(id=${r.entity_id}${r.parent_id ? `,隶属:${nameOf(r.parent_id)}` : ''})` +
+        (r.controller ? `｜主事:${r.controller}` : '') +
+        (r.situation ? `｜局势:${r.situation}` : r.identity_anchor ? `｜${r.identity_anchor}` : ''),
+    )
+    .join('\n');
   const memText = input.hotMemories
     .slice(0, 12)
     .map(
@@ -219,19 +244,20 @@ export function buildStage2Turn0Messages(input: {
     .filter(Boolean)
     .join('\n\n');
 
+  // 常驻世界观基线置顶，最大化跨轮与多跳前缀缓存命中
   const turn0User = [
-    `【当前权威时刻】${input.storyTime || '未知'}（剧情日:${input.storyDay ?? '未知'}｜剧情序:${input.storyOrder}｜本轮流逝时长:${spanLabel}）`,
     input.worldLore ? `【常驻世界观基线】\n${input.worldLore}` : '',
+    `【当前权威时刻】${input.storyTime || '未知'}（剧情日:${input.storyDay ?? '未知'}｜剧情序:${input.storyOrder}｜本轮流逝时长:${spanLabel}）`,
     `【Tier 1 · 焦点幕后 NPC（细推演，${focusNpcs.length} 人）】\n${focusNpcText || '无'}`,
     peripheralNpcText ? `【Tier 2 · 外围幕后 NPC（按时钟低频推进，${peripheralNpcs.length} 人）】\n${peripheralNpcText}` : '',
     factionText ? `【Tier 2 · 已知活跃组织/势力（${activeFactions.length} 个）】\n${factionText}` : '',
     socialRelText ? `【当前关键关系网与未解印记】\n${socialRelText}` : '',
-    regionText ? `【已知地区】${regionText}` : '',
+    regionText ? `【已知地区层级与局势】\n${regionText}` : '',
     metricsText ? `【宏观局势刻度】\n${metricsText}` : '',
     threadsText ? `【活跃推进项与进度时钟】\n${threadsText}` : '',
     rumorText ? `【活跃传闻】\n${rumorText}` : '',
     memText ? `【预筛热记忆】\n${memText}` : '',
-    '请开始推演：如已掌握全部信息，可直接调用 commit_world_delta 提交本轮实质变化；否则先调用查询或阻力工具。若本轮确实没有值得发生的幕后变化，可直接提交空的变更集并在 narrative_note 中写明「本轮镜头外无实质变动」。',
+    '请开始推演：结合各人物的目标/心事/暗线账本与组织的诉求/动向推进实质变化；暗线行动在外留下可观察伏笔时可写入 anomaly_trace 或 place_traces（绝不向公开字段泄底牌）。如已掌握全部信息，可直接调用 commit_world_delta；若本轮确实无实质幕后变动，提交空变更集即可。',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -358,11 +384,23 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
                 doing: { type: 'string' },
                 mood_state: { type: 'string' },
                 next_intent: { type: 'string' },
+                current_goal: { type: 'string', description: '这段时间在推进的实质目标' },
+                inner_burden: { type: 'string', description: '卡在心里的刺/纠结（公开可感知）' },
+                secret_scheme: { type: 'string', description: '私下盘算与暗线计划（仅幕后可见，不入主AI）' },
+                anomaly_trace: { type: 'string', description: '暗线在外留下的可观察异常痕迹（不泄底牌）' },
+                resources: { type: 'string', description: '此刻能调动且外人可见的人力/财力/渠道/把柄' },
                 location_detail: { type: 'string' },
                 location_region_id: { type: 'string' },
                 afterglow_note: { type: 'string' },
                 doctrine: { type: 'string' },
                 leverage: { type: 'string' },
+                faction_goal: { type: 'string', description: '组织核心诉求/目标' },
+                territory: { type: 'string', description: '组织覆盖范围' },
+                leader_name: { type: 'string', description: '组织负责人' },
+                external_relations: { type: 'string', description: '地区或组织的对外关系' },
+                situation: { type: 'string', description: '地区当前局势/社会氛围' },
+                controller: { type: 'string', description: '地区主事方' },
+                visibility: { type: 'string', enum: ['public', 'secret'] },
                 proactive_reach: {
                   type: 'object',
                   properties: {

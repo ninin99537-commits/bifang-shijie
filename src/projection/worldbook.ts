@@ -46,8 +46,22 @@ export function projectWorldbookEntries(
   const snap = rev.snapshot;
   const entries: WorldbookEntrySpec[] = [];
 
+  const entityById = new Map(snap.entities.map((e) => [e.entity_id, e]));
   const activeNpcs = snap.entities.filter((e) => e.kind === 'npc' && e.status === 'active');
-  const playerRegion = snap.entities.find((e) => e.entity_id === rev.player_region_id);
+  const playerRegion = rev.player_region_id ? entityById.get(rev.player_region_id) : undefined;
+
+  // 沿 parent_id 向上收集玩家所在地区及全部祖先地区（用于完整路径显示与父大区传闻可达性）
+  const playerRegionChain: EntityRecord[] = [];
+  {
+    let cur: EntityRecord | undefined = playerRegion;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur.entity_id)) {
+      seen.add(cur.entity_id);
+      playerRegionChain.unshift(cur);
+      cur = cur.parent_id ? entityById.get(cur.parent_id) : undefined;
+    }
+  }
+  const playerRegionIdSet = new Set(playerRegionChain.map((r) => r.entity_id));
 
   // 1. 蓝灯总览：仅公开、地域可达、极低 token
   const reachableRumors = snap.rumors.filter(
@@ -55,22 +69,40 @@ export function projectWorldbookEntries(
       r.visibility === 'public' &&
       r.status === 'ripe' &&
       (r.channels.length === 0 ||
-        (rev.player_region_id !== null && r.channels.includes(rev.player_region_id)) ||
-        (playerRegion !== undefined &&
+        r.channels.some((c) => playerRegionIdSet.has(c)) ||
+        playerRegionChain.some((reg) =>
           r.channels.some(
             (c) =>
-              c === playerRegion.name ||
-              playerRegion.state.location_detail.includes(c) ||
-              c.includes(playerRegion.name),
-          ))),
+              c === reg.name ||
+              reg.state.location_detail.includes(c) ||
+              c.includes(reg.name),
+          ),
+        )),
   );
   const publicMetrics = snap.metrics.filter((m) => m.visibility === 'public');
   const overviewLines: string[] = [];
   if (rev.story_time) overviewLines.push(`时刻：${rev.story_time}`);
-  if (playerRegion) overviewLines.push(`所在：${playerRegion.name}`);
+  if (playerRegionChain.length > 0) {
+    overviewLines.push(`所在：${playerRegionChain.map((r) => r.name).join(' / ')}`);
+    if (playerRegion?.situation) {
+      overviewLines.push(`此地局势：${playerRegion.situation}`);
+    }
+  }
   if (publicMetrics.length > 0) {
     overviewLines.push(
       '局势：' + publicMetrics.map((m) => `${m.name}(${m.value}/${m.trend})`).join('；'),
+    );
+  }
+  const publicMovingFactions = snap.entities.filter(
+    (e) => e.kind === 'faction' && e.status === 'active' && e.visibility !== 'secret' && e.state.doing,
+  );
+  if (publicMovingFactions.length > 0) {
+    overviewLines.push(
+      '组织动向：' +
+        publicMovingFactions
+          .slice(0, 6)
+          .map((f) => `${f.name}(${f.state.doing})`)
+          .join('；'),
     );
   }
   if (reachableRumors.length > 0) {
@@ -130,6 +162,10 @@ export function projectWorldbookEntries(
       `在做：${npc.state.doing || '未记录'}`,
       `状态：${npc.state.mood_state || '平静'}`,
       npc.state.next_intent ? `打算：${npc.state.next_intent}` : '',
+      npc.state.current_goal ? `目标：${npc.state.current_goal}` : '',
+      npc.state.inner_burden ? `心事：${npc.state.inner_burden}` : '',
+      npc.state.anomaly_trace ? `异常痕迹：${npc.state.anomaly_trace}` : '',
+      npc.state.resources ? `筹码：${npc.state.resources}` : '',
       npc.state.injury_stamina ? `身体：${npc.state.injury_stamina}` : '',
       npc.state.attire_items ? `随身：${npc.state.attire_items}` : '',
       npc.romance_enabled && rel?.affection_stage
@@ -186,6 +222,50 @@ export function projectWorldbookEntries(
         role: 'reunion',
       });
     }
+  }
+
+  // 2.5 绿灯公开组织与活跃地区动态明细（严禁泄出 visibility==='secret' 的保密组织/隐秘据点）
+  for (const fac of snap.entities) {
+    if (fac.kind !== 'faction' || fac.status !== 'active' || fac.visibility === 'secret') continue;
+    const lines = [
+      `【组织·${fac.name}】${fac.identity_anchor || ''}`,
+      fac.parent_id ? `隶属：${nameOf(fac.parent_id)}` : '',
+      fac.leader_name ? `负责人：${fac.leader_name}` : '',
+      fac.faction_goal ? `诉求：${fac.faction_goal}` : '',
+      fac.state.doing ? `近期动向：${fac.state.doing}` : '',
+      fac.state.mood_state ? `现状：${fac.state.mood_state}` : '',
+      fac.territory ? `范围：${fac.territory}` : '',
+      fac.external_relations ? `外部关系：${fac.external_relations}` : '',
+    ].filter(Boolean);
+    if (lines.length <= 1) continue;
+    entries.push({
+      id: `detail:${fac.entity_id}`,
+      comment: `${WORLDBOOK_PREFIX}组织动态·${fac.name}`,
+      keys: visibleAliasesForEntity(fac, rev),
+      constant: false,
+      content: lines.join('\n'),
+      role: 'detail',
+    });
+  }
+
+  for (const reg of snap.entities) {
+    if (reg.kind !== 'region' || reg.status !== 'active' || reg.visibility === 'secret') continue;
+    if (!reg.situation && !reg.controller && !reg.external_relations) continue;
+    const lines = [
+      `【地区·${reg.name}】${reg.identity_anchor || ''}`,
+      reg.parent_id ? `所属：${nameOf(reg.parent_id)}` : '',
+      reg.controller ? `主事方：${reg.controller}` : '',
+      reg.situation ? `当前局势：${reg.situation}` : '',
+      reg.external_relations ? `外部关系：${reg.external_relations}` : '',
+    ].filter(Boolean);
+    entries.push({
+      id: `detail:${reg.entity_id}`,
+      comment: `${WORLDBOOK_PREFIX}地区动态·${reg.name}`,
+      keys: visibleAliasesForEntity(reg, rev),
+      constant: false,
+      content: lines.join('\n'),
+      role: 'detail',
+    });
   }
 
   // 3. 绿灯 0-token 场所痕迹（按场所聚合成条，不唤醒不在场人物整卡）

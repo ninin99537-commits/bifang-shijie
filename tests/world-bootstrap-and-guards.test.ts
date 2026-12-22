@@ -73,6 +73,8 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
           { name: '凯特琳', identity_anchor: '拉拉队长', appeared_in_opening: false },
         ],
         initial_relations: [],
+        initial_threads: [],
+        initial_metrics: [],
         initial_rumors: [],
       },
     ]);
@@ -690,5 +692,180 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
     const agnes = booted.snapshot.entities.find((e) => e.name === '阿格尼丝');
     expect(maria?.status).toBe('active');
     expect(agnes?.status).toBe('unintroduced');
+    // 校验冷启动两批共享固定前缀（角色卡+开场白+契约置于变化批次段之前）
+    const p1Prefix = batchPrompts[0].split('【冷启动批次】')[0];
+    const p2Prefix = batchPrompts[1].split('【冷启动批次】')[0];
+    expect(p1Prefix.length).toBeGreaterThan(100);
+    expect(p1Prefix).toBe(p2Prefix);
+  });
+
+  it('地区树/组织树跨批解析 + 驱动内核防剧透投影（严禁泄漏暗线账本与保密组织）+ 祖先地区传闻可达', () => {
+    const merged = mergeBootstrapOutputs([
+      {
+        world_baseline_fragment: '德州小镇校园生态',
+        initial_story_time: '2018-09-03 08:00',
+        player_location: '斯特林镇 / 罗伯特·E·李高中 / 主教学楼',
+        regions: [
+          {
+            name: '罗伯特·E·李高中',
+            aliases: ['李高中'],
+            parent_name: '斯特林镇',
+            identity_anchor: '小镇公立高中',
+            situation: '开学日新生筛选氛围紧绷',
+            controller: '校方与学生会',
+            location_detail: '镇中心偏北',
+          },
+          {
+            name: '主教学楼',
+            aliases: ['教学楼'],
+            parent_name: '罗伯特·E·李高中',
+            identity_anchor: '四层核心教学区',
+            situation: '走廊按年级圈子划分地盘',
+            location_detail: '含二楼英语教室与储物柜走廊',
+          },
+        ],
+        factions: [
+          {
+            name: '逆者拉拉队',
+            parent_name: '罗伯特·E·李高中',
+            region_name: '罗伯特·E·李高中',
+            identity_anchor: '校园顶层富家女社团',
+            faction_goal: '巩固全校社交霸权',
+            doing: '筹备九月秘密晋升派对',
+            mood_state: '活跃',
+            doctrine: '排斥外圈层',
+            leverage: '校园舆论与富商家庭背景',
+            leader_name: '玛丽亚·布伦南',
+            visibility: 'public',
+          },
+          {
+            name: '香奈儿们',
+            parent_name: '逆者拉拉队',
+            region_name: '罗伯特·E·李高中',
+            identity_anchor: '拉拉队内部铁杆小圈子',
+            visibility: 'public',
+          },
+          {
+            name: '超自然结界议会',
+            parent_name: '罗伯特·E·李高中',
+            identity_anchor: '隐秘女巫核心',
+            faction_goal: '秘密监控校内异类波动',
+            doing: '周三晚开启地下结界',
+            visibility: 'secret',
+          },
+        ],
+        npcs: [
+          {
+            name: '玛丽亚·布伦南',
+            aliases: ['玛丽亚'],
+            identity_anchor: '11年级拉拉队长，作息围绕训练与派对',
+            current_goal: '拿下本届返校节皇后',
+            inner_burden: '担心高年级换届后失去绝对控制权',
+            secret_scheme: '暗中联合校外渠道收集竞争对手黑料',
+            resources: '拉拉队核心圈与校园八卦账号渠道',
+            region_name: '罗伯特·E·李高中',
+            location_detail: '综合体育馆',
+            appeared_in_opening: true,
+          },
+        ],
+        initial_relations: [],
+        initial_threads: [
+          {
+            kind: 'world_plot',
+            owner_name: '逆者拉拉队',
+            title: '九月秘密晋升派对',
+            content: '拉拉队准备在新学年首月举办内部筛选派对',
+            visibility: 'secret',
+            due_label: '9月下旬',
+            clock_steps: 6,
+            clock_progress: 1,
+          },
+        ],
+        initial_metrics: [
+          {
+            name: '校园阶级张力',
+            kind: 'pressure',
+            value: 58,
+            trend: 'rising',
+            visibility: 'public',
+            rationale: '新学年新生涌入引发老圈子试探',
+          },
+        ],
+        initial_rumors: [
+          {
+            core_fact: '镇上废弃仓库本周末将办地下派对',
+            mutated_text: '听说镇北铁盒仓库周五夜里有大局',
+            channels: ['斯特林镇'],
+            visibility: 'public',
+          },
+        ],
+      },
+      {
+        world_baseline_fragment: '',
+        regions: [
+          {
+            name: '斯特林镇',
+            aliases: ['镇上'],
+            identity_anchor: '休斯顿西北边缘的锈带通勤小镇',
+            situation: '贫富分区明显，老工业区治安松散',
+            adjacent_names: ['罗伯特·E·李高中'],
+          },
+        ],
+        factions: [],
+        npcs: [],
+        initial_relations: [],
+        initial_threads: [],
+        initial_metrics: [],
+        initial_rumors: [],
+      },
+    ]);
+
+    const town = merged.snapshot.entities.find((e) => e.name === '斯特林镇')!;
+    const school = merged.snapshot.entities.find((e) => e.name === '罗伯特·E·李高中')!;
+    const building = merged.snapshot.entities.find((e) => e.name === '主教学楼')!;
+    const cheer = merged.snapshot.entities.find((e) => e.name === '逆者拉拉队')!;
+    const chanels = merged.snapshot.entities.find((e) => e.name === '香奈儿们')!;
+    const maria = merged.snapshot.entities.find((e) => e.name === '玛丽亚·布伦南')!;
+
+    expect(school.parent_id).toBe(town.entity_id);
+    expect(building.parent_id).toBe(school.entity_id);
+    expect(cheer.parent_id).toBe(school.entity_id);
+    expect(chanels.parent_id).toBe(cheer.entity_id);
+    expect(merged.playerRegionId).toBe(building.entity_id);
+    expect(merged.snapshot.threads).toHaveLength(1);
+    expect(merged.snapshot.threads[0].owner_id).toBe(cheer.entity_id);
+    expect(merged.snapshot.metrics).toHaveLength(1);
+    expect(maria.state.secret_scheme).toContain('收集竞争对手黑料');
+
+    const wb = projectWorldbookEntries({
+      rev_id: 'rev0',
+      chat_id: 'c1',
+      floor: 0,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: merged.storyTime,
+      story_day: merged.storyDay,
+      story_order: 0,
+      floor_content_hash: 'h0',
+      player_region_id: merged.playerRegionId,
+      stage1_ok: true,
+      stage2_status: 'skipped',
+      created_at: 1,
+      snapshot: merged.snapshot,
+    });
+
+    const overview = wb.find((e) => e.role === 'overview')!;
+    expect(overview.content).toContain('斯特林镇 / 罗伯特·E·李高中 / 主教学楼');
+    expect(overview.content).toContain('听说镇北铁盒仓库周五夜里有大局'); // 祖先地区传闻穿透
+    expect(overview.content).toContain('逆者拉拉队');
+    expect(overview.content).not.toContain('超自然结界议会'); // 保密组织绝不泄出
+
+    const mariaDetail = wb.find((e) => e.id === `detail:${maria.entity_id}`)!;
+    expect(mariaDetail.content).toContain('拿下本届返校节皇后');
+    expect(mariaDetail.content).toContain('担心高年级换届后失去绝对控制权');
+    expect(mariaDetail.content).not.toContain('收集竞争对手黑料'); // 暗线账本绝不泄给主 AI
+
+    expect(wb.some((e) => e.comment.includes('超自然结界议会'))).toBe(false);
+    expect(wb.some((e) => e.comment.includes('组织动态·逆者拉拉队'))).toBe(true);
   });
 });

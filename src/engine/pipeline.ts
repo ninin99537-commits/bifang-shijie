@@ -200,6 +200,7 @@ export class WorldEngine {
     const started = Date.now();
     const chat = await this.ensureChat(req.chatId, req.title ?? req.source.charName);
     const result = await runWorldBootstrap(this.llm, req.source, {
+      cacheKey: `ew:${hashText(req.chatId)}:boot`,
       signal: req.signal,
       onProgress: req.onProgress,
     });
@@ -515,6 +516,7 @@ export class WorldEngine {
       const s1Resp = await this.llm({
         messages: stage1Messages,
         temperature: 0.2,
+        cacheKey: `ew:${hashText(req.chatId)}:s1`,
         signal: req.signal,
       });
       trace.stage1_usage = s1Resp.usage;
@@ -685,6 +687,7 @@ export class WorldEngine {
               tools,
               tool_choice: isLast ? 'none' : 'auto',
               temperature: 0.45,
+              cacheKey: `ew:${hashText(req.chatId)}:s2`,
               signal: req.signal,
             });
             const llmMs = Date.now() - tReq;
