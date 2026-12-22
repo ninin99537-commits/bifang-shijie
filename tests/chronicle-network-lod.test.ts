@@ -126,7 +126,7 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
     expect(idxEntry?.content).toContain('储物柜发现匿名纸条');
     expect(memEntry?.content).toContain('重要原话：「“别编故事，我要听真事。”」');
 
-    // 2) >250 条场景：写入 260 条纪要，测试按混合召回精选 250 条并按 reveal_order 升序返回
+    // 2) >250 条场景：写入 260 条纪要，测试最近 50 条固定保底（chr_211..chr_260）+ 早年高相关精选（chr_50）
     const bulk: MemoryRecord[] = [];
     for (let i = 4; i <= 260; i++) {
       bulk.push(
@@ -134,8 +134,8 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
           chatId,
           'rev_head',
           i,
-          i === 258 ? '体育馆地下室查明匿名纸条幕后黑手' : `校园日常记录第 ${i} 段平淡琐事`,
-          i === 258 ? { open_hooks: ['匿名纸条'], salience: 'milestone' } : undefined,
+          i === 50 ? '体育馆地下室查明匿名纸条幕后黑手' : `校园日常记录第 ${i} 段平淡琐事`,
+          i === 50 ? { open_hooks: ['匿名纸条'], salience: 'milestone' } : undefined,
         ),
       );
     }
@@ -145,7 +145,14 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
       indexLimit: 250,
     });
     expect(ctxLarge.chronicleIndex.length).toBeLessThanOrEqual(250);
-    expect(ctxLarge.chronicleIndex.some((m) => m.memory_id === 'chr_258')).toBe(true);
+    // 早年高相关纪要 chr_50 被召回精选
+    expect(ctxLarge.chronicleIndex.some((m) => m.memory_id === 'chr_50')).toBe(true);
+    // 最近 50 条（chr_211..chr_260）全部保底在目录中
+    expect(ctxLarge.chronicleIndex.some((m) => m.memory_id === 'chr_211')).toBe(true);
+    expect(ctxLarge.chronicleIndex.some((m) => m.memory_id === 'chr_260')).toBe(true);
+    // 详情回溯跳过最新 1 条（chr_260），固定保底倒数第 2~3 条（chr_258, chr_259）
+    expect(ctxLarge.recalledMemories.some((m) => m.memory_id === 'chr_258')).toBe(true);
+    expect(ctxLarge.recalledMemories.some((m) => m.memory_id === 'chr_259')).toBe(true);
     // 严格按剧情序升序输出
     for (let i = 1; i < ctxLarge.chronicleIndex.length; i++) {
       expect(ctxLarge.chronicleIndex[i].reveal_order).toBeGreaterThanOrEqual(

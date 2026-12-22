@@ -220,14 +220,22 @@ export class WorldEngine {
   }
 
   /**
-   * 为主 AI 装配双轨记忆上下文（零二次压缩）：
-   * - 轨道 A（宏观时间线目录）：正面剧情纪要 <=250 条全量按序返回；>250 条走混合召回精选 250 条再按序排好；
-   * - 轨道 B（详情原貌回溯）：按近期对话混合召回 Top-K 完整记忆（含重要原话台词，纯寒暄自动 0 命中）。
+   * 为主 AI 装配双轨记忆上下文（对齐 shujuku 双轨、零二次压缩）：
+   * - 轨道 A（宏观时间线目录）：正面剧情纪要 <=250 条全量按序返回；>250 条时固定保底最近 50 条，
+   *   其余 200 个名额从更早纪要中走混合召回精选，合并后按剧情序升序排好；
+   * - 轨道 B（详情原貌回溯）：跳过最新 1 条（已在聊天底部）、固定保底倒数第 2~3 条正面纪要，
+   *   其余名额走混合召回补齐完整详情与重要原话台词（纯寒暄自动 0 命中不硬塞）。
    */
   async prepareMainAiContext(
     chatId: string,
     recentText: string,
-    options?: { detailLimit?: number; indexLimit?: number; signal?: AbortSignal },
+    options?: {
+      detailLimit?: number;
+      indexLimit?: number;
+      recentIndexFixed?: number;
+      recentDetailFixed?: number;
+      signal?: AbortSignal;
+    },
   ): Promise<{ chronicleIndex: MemoryRecord[]; recalledMemories: MemoryRecord[] }> {
     const chat = await this.repo.getChat(chatId);
     if (!chat?.head_rev_id) return { chronicleIndex: [], recalledMemories: [] };
@@ -243,44 +251,61 @@ export class WorldEngine {
     if (allMemories.length === 0) return { chronicleIndex: [], recalledMemories: [] };
 
     const indexLimit = Math.max(1, options?.indexLimit ?? CHRONICLE_INDEX_LIMIT);
-    const detailLimit = Math.max(1, options?.detailLimit ?? 6);
+    const recentIndexFixed = Math.max(0, Math.min(indexLimit, options?.recentIndexFixed ?? 50));
+    const detailLimit = Math.max(1, options?.detailLimit ?? 12);
+    const recentDetailFixed = Math.max(0, Math.min(detailLimit, options?.recentDetailFixed ?? 2));
     const query = recentText.trim();
 
-    // 轨道 A：正面剧情纪要目录索引
+    // 轨道 A：正面剧情纪要目录索引（<=250 全量；>250 时最近 50 条保底 + 200 条早年混合精选）
     const visibleChronicles = filterVisibleMemories(allMemories, ancestorIds, head.story_order, ['chronicle']).sort(
       (a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at,
     );
     let chronicleIndex: MemoryRecord[];
     if (visibleChronicles.length <= indexLimit) {
       chronicleIndex = visibleChronicles;
-    } else if (query) {
-      const picked = await searchMemoriesHybrid({
-        chatId,
-        repo: this.repo,
-        allMemories: visibleChronicles,
-        disclosureEdges: head.snapshot.disclosure_edges,
-        request: {
-          query,
-          entities: head.snapshot.entities,
-          kinds: ['chronicle'],
-          limit: indexLimit,
-          max_order: head.story_order,
-          ancestor_rev_ids: ancestorIds,
-        },
-        config: this.memoryConfig,
-        minDecisionScore: 0,
-        fetchFn: this.fetchFn,
-        signal: options?.signal,
-      });
-      chronicleIndex = picked.hits
-        .map((h) => h.memory)
-        .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
     } else {
-      chronicleIndex = visibleChronicles.slice(-indexLimit);
+      const fixedRecent = recentIndexFixed > 0 ? visibleChronicles.slice(-recentIndexFixed) : [];
+      const olderPool = recentIndexFixed > 0 ? visibleChronicles.slice(0, -recentIndexFixed) : visibleChronicles;
+      const olderBudget = Math.max(0, indexLimit - fixedRecent.length);
+      let pickedOlder: MemoryRecord[] = [];
+      if (olderBudget > 0 && olderPool.length > 0) {
+        if (query) {
+          const picked = await searchMemoriesHybrid({
+            chatId,
+            repo: this.repo,
+            allMemories: olderPool,
+            disclosureEdges: head.snapshot.disclosure_edges,
+            request: {
+              query,
+              entities: head.snapshot.entities,
+              kinds: ['chronicle'],
+              limit: olderBudget,
+              max_order: head.story_order,
+              ancestor_rev_ids: ancestorIds,
+            },
+            config: this.memoryConfig,
+            minDecisionScore: 0,
+            fetchFn: this.fetchFn,
+            signal: options?.signal,
+          });
+          pickedOlder = picked.hits.map((h) => h.memory);
+        } else {
+          pickedOlder = olderPool.slice(-olderBudget);
+        }
+      }
+      chronicleIndex = [...pickedOlder, ...fixedRecent].sort(
+        (a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at,
+      );
     }
 
-    // 轨道 B：按近期正文召回 Top-K 完整记忆详情（含原话台词）
-    let recalledMemories: MemoryRecord[] = [];
+    // 轨道 B：详情原貌回溯（跳过最新 1 条，保底倒数第 2~3 条正面纪要 + 混合召回补齐）
+    const fixedDetail =
+      recentDetailFixed > 0 && visibleChronicles.length > 1
+        ? visibleChronicles.slice(Math.max(0, visibleChronicles.length - 1 - recentDetailFixed), visibleChronicles.length - 1)
+        : [];
+    const fixedDetailIds = new Set(fixedDetail.map((m) => m.memory_id));
+
+    let rankedDetail: MemoryRecord[] = [];
     if (query) {
       const detailRes = await searchMemoriesHybrid({
         chatId,
@@ -300,8 +325,15 @@ export class WorldEngine {
         fetchFn: this.fetchFn,
         signal: options?.signal,
       });
-      recalledMemories = detailRes.hits.map((h) => h.memory);
+      rankedDetail = detailRes.hits
+        .map((h) => h.memory)
+        .filter((m) => !fixedDetailIds.has(m.memory_id))
+        .slice(0, Math.max(0, detailLimit - fixedDetail.length));
     }
+
+    const recalledMemories = [...fixedDetail, ...rankedDetail].sort(
+      (a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at,
+    );
 
     return { chronicleIndex, recalledMemories };
   }
