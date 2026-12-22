@@ -268,8 +268,12 @@ function onFileChange(ev: Event): void {
 }
 
 function cacheRate(t: RunTrace): string {
-  const prompt = t.stage2_turns.reduce((s, x) => s + x.usage.prompt, 0);
-  const cached = t.stage2_turns.reduce((s, x) => s + x.usage.cached, 0);
+  const s1Prompt = t.stage1_usage?.prompt ?? 0;
+  const s1Cached = t.stage1_usage?.cached ?? 0;
+  const s2Prompt = t.stage2_turns.reduce((s, x) => s + x.usage.prompt, 0);
+  const s2Cached = t.stage2_turns.reduce((s, x) => s + x.usage.cached, 0);
+  const prompt = s1Prompt + s2Prompt;
+  const cached = s1Cached + s2Cached;
   if (!prompt) return '—';
   return `${Math.round((cached / prompt) * 100)}%`;
 }
@@ -1183,9 +1187,12 @@ function stage2Class(t: RunTrace): string {
                   ｜幕后主脑 {{ t.stage2_model }}</template>
               </p>
               <div class="ew-turn-log">
-                <b>现场书记员</b>
+                <b>{{ t.floor === 0 && t.stage2_turns.length === 0 ? '冷启动建档' : '现场书记员' }}</b>
                 输入 {{ t.stage1_usage.prompt }} · 输出 {{ t.stage1_usage.completion }} · 命中缓存
-                {{ t.stage1_usage.cached }}
+                {{ t.stage1_usage.cached }}/{{ t.stage1_usage.prompt }}
+                <template v-if="t.stage1_usage.prompt > 0">
+                  （{{ Math.round((t.stage1_usage.cached / t.stage1_usage.prompt) * 100) }}%）
+                </template>
               </div>
               <div v-for="turn in t.stage2_turns" :key="turn.turn" class="ew-turn-log">
                 <b>主脑第 {{ turn.turn }} 轮</b>

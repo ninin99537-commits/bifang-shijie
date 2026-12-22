@@ -282,11 +282,21 @@ export class WorldEngine {
   }): Promise<{ revision: Revision; result: BootstrapResult }> {
     const started = Date.now();
     const chat = await this.ensureChat(req.chatId, req.title ?? req.source.charName);
-    const result = await runWorldBootstrap(this.llm, req.source, {
-      cacheKey: `ew:${hashText(req.chatId)}:boot`,
-      signal: req.signal,
-      onProgress: req.onProgress,
-    });
+    const cleanOpening = stripReplyTags(req.source.openingText, [
+      ...chat.switches.strip_tags,
+      'UpdateVariable',
+      'Analysis',
+      'StatusPlaceHolderImpl',
+    ]);
+    const result = await runWorldBootstrap(
+      this.llm,
+      { ...req.source, openingText: cleanOpening || req.source.openingText },
+      {
+        cacheKey: `ew:${hashText(req.chatId)}`,
+        signal: req.signal,
+        onProgress: req.onProgress,
+      },
+    );
     const revId = makeId('rev');
     const rev: Revision = {
       rev_id: revId,
@@ -602,7 +612,7 @@ export class WorldEngine {
       const s1Resp = await this.llm({
         messages: stage1Messages,
         temperature: 0.2,
-        cacheKey: `ew:${hashText(req.chatId)}:s1`,
+        cacheKey: `ew:${hashText(req.chatId)}`,
         signal: req.signal,
       });
       trace.stage1_usage = s1Resp.usage;
@@ -773,7 +783,7 @@ export class WorldEngine {
               tools,
               tool_choice: isLast ? 'none' : 'auto',
               temperature: 0.45,
-              cacheKey: `ew:${hashText(req.chatId)}:s2`,
+              cacheKey: `ew:${hashText(req.chatId)}`,
               signal: req.signal,
             });
             const llmMs = Date.now() - tReq;
@@ -798,10 +808,16 @@ export class WorldEngine {
               break;
             }
 
+            // 实测多数 OpenAI 兼容网关/反代回传 reasoning_content 会打断或归零多轮前缀缓存并重复计费，
+            // 仅对官方强制校验 reasoning_content 的 deepseek-reasoner 保留该字段；空正文按规范填 null。
+            const activeStage2Model = this.stage2ModelName || this.modelName;
+            const keepReasoning = /deepseek-reasoner/i.test(activeStage2Model);
             messages.push({
               role: 'assistant',
-              content: resp.content ?? '',
-              ...(resp.reasoning_content ? { reasoning_content: resp.reasoning_content } : {}),
+              content: resp.content || null,
+              ...(keepReasoning && resp.reasoning_content
+                ? { reasoning_content: resp.reasoning_content }
+                : {}),
               tool_calls: resp.tool_calls,
             });
 

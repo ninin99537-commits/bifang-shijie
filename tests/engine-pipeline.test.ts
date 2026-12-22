@@ -65,10 +65,11 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
         };
       }
 
-      // Call 2: Stage 2 Turn 1 -> 先查记忆
+      // Call 2: Stage 2 Turn 1 -> 先查记忆（模拟模型返回 reasoning_content，验证不会破坏性地塞回历史）
       if (callCount === 2) {
         return {
           content: '',
+          reasoning_content: '内部思考：先查一下旧案相关的历史记录',
           tool_calls: [
             {
               id: 'tc_1',
@@ -141,10 +142,16 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     expect(stage2Turn2Serialized).not.toContain(SECRET_PHRASE);
     expect(stage2Turn2Serialized).not.toContain(USER_PHRASE);
 
-    // 2. 前缀缓存一致性校验：Turn 2 的前 2 条消息（Turn 0 底座）必须与 Turn 1 逐字节完全相等
+    // 2. 前缀缓存一致性校验：Turn 2 的前 2 条消息（Turn 0 底座）必须与 Turn 1 逐字节完全相等，
+    //    且默认模型不把 reasoning_content 回传塞进历史消息（防止打断/归零多轮缓存），空正文遵循 OpenAI 规范填 null
     expect(capturedRequests[2].messages.slice(0, 2)).toEqual(
       capturedRequests[1].messages.slice(0, 2),
     );
+    const turn2Assistant = capturedRequests[2].messages[2];
+    expect(turn2Assistant.role).toBe('assistant');
+    expect(turn2Assistant.content).toBeNull();
+    expect(turn2Assistant.reasoning_content).toBeUndefined();
+    expect(capturedRequests[0].cacheKey).toBe(capturedRequests[1].cacheKey);
 
     // 3. 轨迹与 cached_tokens 记录校验
     expect(result.trace.stage2_turns.length).toBe(2);
@@ -174,6 +181,7 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
 
     const engine = new WorldEngine({
       repo,
+      modelName: 'deepseek-reasoner',
       llm: async (req) => {
         seenToolChoices.push(req.tool_choice);
         call++;
@@ -225,7 +233,7 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     expect(res.trace.stage2_turns[1].kind).toBe('final_forced');
   });
 
-  it('extractTokenUsage 兼容多厂商缓存字段，Claude 多轮注入 cache_control 断点', () => {
+  it('extractTokenUsage 兼容多厂商缓存字段，Claude 多轮注入 cache_control 断点', async () => {
     expect(
       extractTokenUsage({
         prompt_tokens: 1000,
@@ -248,6 +256,32 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
 
     const deepseekMsgs = formatMessagesForModel('deepseek-chat', msgs);
     expect(deepseekMsgs[0].content).toBe('sys');
+
+    // createOpenAiCaller：cacheKey 仅发无侵入 x-session-id 请求头，不污染 body 的 prompt_cache_key/user
+    let sentBody: Record<string, unknown> = {};
+    let sentHeaders: Record<string, string> = {};
+    const caller = createOpenAiCaller(
+      { baseUrl: 'https://example.com/v1', apiKey: 'sk-test', model: 'intl-deepseek-v4.1-flash' },
+      async (_input, init) => {
+        sentBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentHeaders = (init?.headers ?? {}) as Record<string, string>;
+        return new Response(
+          JSON.stringify({
+            choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+            usage: { prompt_tokens: 100, completion_tokens: 10, prompt_cache_hit_tokens: 80 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    );
+    const callRes = await caller({
+      messages: [{ role: 'user', content: 'hi' }],
+      cacheKey: 'ew:chat1',
+    });
+    expect(callRes.usage.cached).toBe(80);
+    expect(sentHeaders['x-session-id']).toBe('ew:chat1');
+    expect(sentBody.prompt_cache_key).toBeUndefined();
+    expect(sentBody.user).toBeUndefined();
   });
 
   it('shouldAutoRun 屏蔽开场白、过滤标签后的字数闸、每 N 条频率闸、重复楼层与非最新楼层', async () => {
@@ -453,6 +487,7 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     let turn = 0;
     const engine = new WorldEngine({
       repo,
+      modelName: 'deepseek-reasoner',
       llm: async (req) => {
         seenMessages.push(structuredClone(req.messages));
         turn++;
@@ -493,7 +528,7 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     await engine.runRound({ chatId: 'c_reason', floor: 1, swipeId: 0, latestReply: '正文' });
     const turn2Assistant = seenMessages[2].find((m) => m.role === 'assistant');
     expect(turn2Assistant?.reasoning_content).toBe('推理轨迹_KEEP_ME');
-    expect(turn2Assistant?.content).toBe('');
+    expect(turn2Assistant?.content).toBeNull();
   });
 
   it('switchSwipe 未命中回退父节点、删楼回退至 null 清世界书、checkout/gc/clear/trace 预览', async () => {

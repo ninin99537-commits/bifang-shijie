@@ -191,11 +191,6 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         temperature: req.temperature ?? config.temperature ?? 0.3,
         max_tokens: req.maxTokens ?? config.maxTokens ?? 4096,
       };
-      if (req.cacheKey?.trim()) {
-        const key = req.cacheKey.trim();
-        body.prompt_cache_key = key;
-        body.user = key;
-      }
       if (req.tools?.length) {
         // 按工具名确定性排序，避免列表顺序抖动破坏前缀缓存
         body.tools = [...req.tools].sort((a, b) => a.function.name.localeCompare(b.function.name));
