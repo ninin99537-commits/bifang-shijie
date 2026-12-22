@@ -1,6 +1,9 @@
 import { renderMemoryPrompt, type WorldbookEntrySpec } from '@/projection/worldbook';
 import {
   GlobalSettingsSchema,
+  type BootstrapLoreCandidate,
+  type BootstrapLoreCatalog,
+  type BootstrapLoreSourceKind,
   type GlobalSettings,
   type LlmConfig,
   type MemoryRuntimeConfig,
@@ -89,6 +92,7 @@ interface TavernHelperGlobal {
   getCurrentCharPrimaryLorebook?: () => string | null;
   getCharWorldbookNames?: (charName: 'current') => { primary: string | null; additional: string[] };
   getChatWorldbookName?: (chatName: 'current') => string | null;
+  getGlobalWorldbookNames?: () => string[];
   getOrCreateChatWorldbook?: (chatName: 'current', worldbookName?: string) => Promise<string>;
   getWorldbook?: (name: string) => Promise<Array<Record<string, unknown>>>;
   replaceWorldbook?: (name: string, entries: Array<Record<string, unknown>>) => Promise<void>;
@@ -194,73 +198,106 @@ export function readCurrentChatContext(): HostChatContext | null {
   };
 }
 
-const NON_WORLD_ENTRY_NAME_RE =
-  /(\[mvu|mvu_|状态栏|提示词|格式规范|写作指导|写作规则|文风|nsfw|性爱|高潮|快感|伤病常识|系统指令|变量更新|初始化变量|cot|思维链|破限)/i;
+function isPluginGeneratedEntry(item: Record<string, unknown>, name: string): boolean {
+  const extra = item.extra as Record<string, unknown> | undefined;
+  if (extra && extra[WORLDBOOK_TAG] === true) return true;
+  const normalized = name.replace(/^ACU-\[[^\]]+\]-/, '').trim();
+  if (normalized.startsWith('外部导入-')) return false;
+  return (
+    normalized.startsWith('TavernDB-ACU-') ||
+    normalized.startsWith('【彼方世界】')
+  );
+}
 
-function isNonWorldLoreEntry(name: string, content: string): boolean {
-  const cleanName = name.trim();
-  const cleanContent = content.trim();
-  if (!cleanContent) return true;
-  if (NON_WORLD_ENTRY_NAME_RE.test(cleanName)) return true;
-  // EJS / MVU 脚本逻辑条目（非世界观叙事）
-  if (/<%[_=-]?[\s\S]*?%>/.test(cleanContent) && /\b(getvar|setvar|stat_data)\b/i.test(cleanContent)) {
-    return true;
-  }
-  // 纯 XML 写作约束块
-  if (/^<(?:SexualReaction|WritingCore|SystemPrompt|FormatRule)/i.test(cleanContent)) {
-    return true;
-  }
-  return false;
+function buildEntryPreview(content: string): { hasScript: boolean; plainLen: number; preview: string } {
+  const hasScript = /<%[\s\S]*?%>|\{\{\s*(?:setvar|getvar|addvar|incvar)\b/i.test(content);
+  const stripped = content
+    .replace(/<%[\s\S]*?%>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return {
+    hasScript,
+    plainLen: stripped.length,
+    preview: stripped.slice(0, 80),
+  };
 }
 
 /**
- * 读取当前角色卡设定与绑定的原生世界书条目（供首次世界冷启动使用）：
- * - 自动排除本扩展写入的条目、停用条目与纯脚本/写作约束条目；
- * - 严格保留每条完整原文，绝不做字符截断。
+ * 无偏见读取当前角色卡设定与全部来源世界书条目目录（不硬编码黑名单、绝不截断原文）：
+ * - 覆盖角色主世界书、角色附加世界书、聊天世界书、全局启用世界书；
+ * - 仅跳过空内容与插件自生成条目；停用条目与全局世界书条目一并列出（默认不勾选，允许用户手动勾回）；
+ * - 保留完整原文 `content` 供后续无损建档。
  */
-export async function readWorldLoreSource(): Promise<WorldLoreSource | null> {
+export async function readWorldLoreCatalog(): Promise<BootstrapLoreCatalog | null> {
   const ctx = getSt()?.getContext?.();
   if (!ctx?.chatId) return null;
 
   const charObj =
     ctx.characterId !== undefined && ctx.characters ? ctx.characters[ctx.characterId] : undefined;
   const charName = String(charObj?.name ?? ctx.name2 ?? '').trim();
+  const charKey = charName || String(ctx.characterId ?? ctx.chatId);
   const description = String(charObj?.description ?? '').trim();
   const scenario = String(charObj?.scenario ?? '').trim();
   const firstMsg = Array.isArray(ctx.chat) ? ctx.chat[0] : undefined;
   const openingText = firstMsg && !firstMsg.is_user ? String(firstMsg.mes ?? '').trim() : '';
 
-  const entries: WorldLoreEntry[] = [];
+  const entries: BootstrapLoreCandidate[] = [];
   const th = getTh();
   if (th?.getWorldbook) {
-    const names = new Set<string>();
-    const bound = th.getCharWorldbookNames?.('current');
-    if (bound?.primary) names.add(bound.primary);
-    for (const extra of bound?.additional ?? []) {
-      if (extra) names.add(extra);
-    }
-    const fallbackPrimary = th.getCurrentCharPrimaryLorebook?.();
-    if (fallbackPrimary) names.add(fallbackPrimary);
+    const books: Array<{ name: string; sourceKind: BootstrapLoreSourceKind }> = [];
+    const seenBooks = new Set<string>();
+    const addBook = (name: string | null | undefined, sourceKind: BootstrapLoreSourceKind) => {
+      const clean = String(name ?? '').trim();
+      if (!clean || seenBooks.has(clean)) return;
+      seenBooks.add(clean);
+      books.push({ name: clean, sourceKind });
+    };
 
-    for (const bookName of names) {
+    const bound = th.getCharWorldbookNames?.('current');
+    addBook(bound?.primary ?? th.getCurrentCharPrimaryLorebook?.(), 'char_primary');
+    for (const extra of bound?.additional ?? []) {
+      addBook(extra, 'char_additional');
+    }
+    addBook(th.getChatWorldbookName?.('current'), 'chat');
+    for (const globalBook of th.getGlobalWorldbookNames?.() ?? []) {
+      addBook(globalBook, 'global');
+    }
+
+    for (const book of books) {
       try {
-        const rawList = await th.getWorldbook(bookName);
-        for (const item of rawList) {
-          if (item.enabled === false) continue;
-          const extra = item.extra as Record<string, unknown> | undefined;
-          if (extra && extra[WORLDBOOK_TAG] === true) continue;
-          const name = String(item.name ?? item.comment ?? '').trim();
+        const rawList = await th.getWorldbook(book.name);
+        for (let idx = 0; idx < rawList.length; idx++) {
+          const item = rawList[idx];
+          if (!item || typeof item !== 'object') continue;
+          const name = String(item.name ?? item.comment ?? '').trim() || `未命名条目 #${idx + 1}`;
           const content = String(item.content ?? '').trim();
-          if (isNonWorldLoreEntry(name, content)) continue;
+          if (!content) continue;
+          if (isPluginGeneratedEntry(item, name)) continue;
+
+          const uid = String(item.uid ?? idx);
+          const enabled = item.enabled !== false;
           const strategy = item.strategy as { type?: string; keys?: unknown[] } | undefined;
           const keys = Array.isArray(strategy?.keys)
             ? strategy.keys.map((k) => String(k ?? '').trim()).filter(Boolean)
             : [];
+          const { hasScript, plainLen, preview } = buildEntryPreview(content);
+          const isPureScript = hasScript && plainLen < 20;
+          const defaultSelected = book.sourceKind !== 'global' && enabled && !isPureScript;
+
           entries.push({
-            name: name || '未命名条目',
+            entry_key: `${book.name}::${uid}`,
+            book_name: book.name,
+            source_kind: book.sourceKind,
+            uid,
+            name,
             content,
             keys,
             constant: strategy?.type === 'constant',
+            enabled,
+            has_script: hasScript,
+            char_count: content.length,
+            preview,
+            default_selected: defaultSelected,
           });
         }
       } catch {
@@ -269,7 +306,49 @@ export async function readWorldLoreSource(): Promise<WorldLoreSource | null> {
     }
   }
 
-  return { charName, description, scenario, openingText, entries };
+  return {
+    char_key: charKey,
+    char_name: charName,
+    description,
+    scenario,
+    opening_text: openingText,
+    entries,
+  };
+}
+
+/** 将目录与用户/AI勾选的 entry_key 集合转为无截断建档输入 */
+export function buildWorldLoreSourceFromCatalog(
+  catalog: BootstrapLoreCatalog,
+  selectedKeys?: ReadonlySet<string>,
+): WorldLoreSource {
+  const picked = catalog.entries.filter((e) =>
+    selectedKeys ? selectedKeys.has(e.entry_key) : e.default_selected,
+  );
+  return {
+    charName: catalog.char_name,
+    description: catalog.description,
+    scenario: catalog.scenario,
+    openingText: catalog.opening_text,
+    entries: picked.map((e) => ({
+      name: e.name,
+      content: e.content,
+      keys: e.keys,
+      constant: e.constant,
+    })),
+  };
+}
+
+/**
+ * 读取当前角色卡设定与绑定的原生世界书条目（供首次世界冷启动使用）：
+ * - 若传入 selectedKeys 则严格按勾选读取，否则按 default_selected 读取；
+ * - 严格保留每条完整原文，绝不做字符截断。
+ */
+export async function readWorldLoreSource(
+  selectedKeys?: ReadonlySet<string>,
+): Promise<WorldLoreSource | null> {
+  const catalog = await readWorldLoreCatalog();
+  if (!catalog) return null;
+  return buildWorldLoreSourceFromCatalog(catalog, selectedKeys);
 }
 
 export function fillChatInput(text: string): boolean {

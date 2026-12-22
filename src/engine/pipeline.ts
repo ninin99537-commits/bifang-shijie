@@ -13,6 +13,7 @@ import {
   createEmptySnapshot,
   hashText,
   makeId,
+  type BootstrapLoreCandidate,
   type MemoryRecord,
   type Revision,
   type RunTrace,
@@ -36,7 +37,13 @@ import { CHRONICLE_INDEX_LIMIT } from '@/projection/worldbook';
 import type { MemoryRuntimeConfig } from '@/storage/schema';
 import { extractJsonObject, type LlmCaller, type LlmMessage } from './llm-client';
 import { buildStage1Messages, buildStage2Tools, buildStage2Turn0Messages } from './prompts';
-import { runWorldBootstrap, type BootstrapResult, type BootstrapSource } from './bootstrap';
+import {
+  runWorldBootstrap,
+  selectWorldLoreEntriesWithAi,
+  type BootstrapLoreAutoSelectResult,
+  type BootstrapResult,
+  type BootstrapSource,
+} from './bootstrap';
 import { runIsolatedBackstageScene } from './theater';
 
 export interface RunRoundRequest {
@@ -169,6 +176,14 @@ export class WorldEngine {
     const fresh = createDefaultChatMeta(chatId, title ?? chatId);
     await this.repo.saveChat(fresh);
     return fresh;
+  }
+
+  /** 使用当前 Stage 1 模型智能筛选世界书有效设定条目，剔除文风/格式/脚本等杂音 */
+  async selectBootstrapLoreWithAi(
+    candidates: readonly BootstrapLoreCandidate[],
+    signal?: AbortSignal,
+  ): Promise<BootstrapLoreAutoSelectResult> {
+    return selectWorldLoreEntriesWithAi(this.llm, candidates, { signal });
   }
 
   /**

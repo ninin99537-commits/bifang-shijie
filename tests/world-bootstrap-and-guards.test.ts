@@ -9,7 +9,14 @@ import {
   type MemoryRecord,
 } from '@/storage/schema';
 import { applyStage1Output, applyWorldDelta } from '@/rules/world-rules';
-import { partitionLoreEntries, mergeBootstrapOutputs } from '@/engine/bootstrap';
+import {
+  partitionLoreEntries,
+  mergeBootstrapOutputs,
+  parseLoreAutoSelectResponse,
+  runWorldBootstrap,
+  selectWorldLoreEntriesWithAi,
+} from '@/engine/bootstrap';
+import { buildWorldLoreSourceFromCatalog } from '@/host/st-host';
 import { WorldEngine } from '@/engine/pipeline';
 import { searchMemoriesL1 } from '@/memory/retrieval';
 import { clearDecisionScoreCache, searchMemoriesHybrid } from '@/memory/hybrid-retriever';
@@ -492,5 +499,196 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
     expect(r2.trace.model).toBe('deepseek-flash');
     expect(r2.trace.stage2_model).toBe('claude-sonnet');
     expect(r2.revision.stage2_status).toBe('ok');
+  });
+
+  it('AI 世界书智能筛选：保留带 [mvu_plot] 前缀的真实事件设定，剔除变量更新/文风并标注理由，非法 JSON 严格抛错', async () => {
+    const candidates = [
+      {
+        entry_key: '美高新版::1',
+        book_name: '美高新版',
+        source_kind: 'char_primary' as const,
+        uid: '1',
+        name: '学校概览',
+        content: '# 学校概览 罗伯特·E·李高中位于德州斯特林镇。',
+        keys: ['李高中'],
+        constant: true,
+        enabled: true,
+        has_script: false,
+        char_count: 25,
+        preview: '# 学校概览 罗伯特·E·李高中位于德州斯特林镇。',
+        default_selected: true,
+      },
+      {
+        entry_key: '美高新版::11',
+        book_name: '美高新版',
+        source_kind: 'char_primary' as const,
+        uid: '11',
+        name: '[mvu_plot]晋升派对',
+        content: '# 事件档案: 晋升派对 拉拉队内部在新学年针对新生举办的秘密派对。',
+        keys: ['晋升派对'],
+        constant: true,
+        enabled: true,
+        has_script: false,
+        char_count: 34,
+        preview: '# 事件档案: 晋升派对 拉拉队内部在新学年针对新生举办的秘密派对。',
+        default_selected: true,
+      },
+      {
+        entry_key: '美高新版::51',
+        book_name: '美高新版',
+        source_kind: 'char_primary' as const,
+        uid: '51',
+        name: '[mvu_update]变量更新',
+        content: '在每次回复的绝对末尾，你必须执行变量更新程序。',
+        keys: [],
+        constant: true,
+        enabled: true,
+        has_script: false,
+        char_count: 22,
+        preview: '在每次回复的绝对末尾，你必须执行变量更新程序。',
+        default_selected: true,
+      },
+      {
+        entry_key: '美高新版::96',
+        book_name: '美高新版',
+        source_kind: 'char_primary' as const,
+        uid: '96',
+        name: '[mvu_plot]测试文风',
+        content: '<writing_style> 生成内容严格遵循德州青春剧文体指导 </writing_style>',
+        keys: [],
+        constant: true,
+        enabled: true,
+        has_script: false,
+        char_count: 38,
+        preview: '<writing_style> 生成内容严格遵循德州青春剧文体指导 </writing_style>',
+        default_selected: true,
+      },
+    ];
+
+    let capturedUserPrompt = '';
+    const mockLlm: LlmCaller = async ({ messages }) => {
+      capturedUserPrompt = messages[1]?.content ?? '';
+      return {
+        content: JSON.stringify({
+          selectedIds: [1, 2],
+          excludedReasons: { '3': 'MVU变量更新指令', '4': '正文文风指导' },
+        }),
+        tool_calls: [],
+        usage: { prompt: 300, completion: 40, cached: 0 },
+      };
+    };
+
+    const res = await selectWorldLoreEntriesWithAi(mockLlm, candidates);
+    expect(capturedUserPrompt).toContain('[mvu_plot]晋升派对');
+    expect(capturedUserPrompt).toContain('线索：# 事件档案: 晋升派对');
+    expect(res.selectedKeys).toEqual(['美高新版::1', '美高新版::11']);
+    expect(res.keptCount).toBe(2);
+    expect(res.totalCount).toBe(4);
+    expect(res.excludedReasonsByKey['美高新版::51']).toBe('MVU变量更新指令');
+    expect(res.excludedReasonsByKey['美高新版::96']).toBe('正文文风指导');
+
+    expect(() => parseLoreAutoSelectResponse('not json', candidates)).toThrow();
+    expect(() =>
+      parseLoreAutoSelectResponse(JSON.stringify({ selectedIds: [999] }), candidates),
+    ).toThrow();
+  });
+
+  it('冷启动跨批保留开场白原文与已出场名单，且按目录勾选输出绝不截断原文', async () => {
+    const longContent = '阿格尼丝是李高中的十五岁转校生，' + '背景详述。'.repeat(120);
+    const catalog = {
+      char_key: '美高之路',
+      char_name: '美高之路',
+      description: '德州小镇高中物语',
+      scenario: '开学第一天',
+      opening_text: '玛丽亚·布伦南坐在教室前排回过头来打招呼。',
+      entries: [
+        {
+          entry_key: '美高新版::1',
+          book_name: '美高新版',
+          source_kind: 'char_primary' as const,
+          uid: '1',
+          name: '玛丽亚·布伦南',
+          content: '玛丽亚是拉拉队核心成员。'.repeat(20),
+          keys: ['玛丽亚'],
+          constant: false,
+          enabled: true,
+          has_script: false,
+          char_count: 240,
+          preview: '玛丽亚是拉拉队核心成员。',
+          default_selected: true,
+        },
+        {
+          entry_key: '美高新版::2',
+          book_name: '美高新版',
+          source_kind: 'char_primary' as const,
+          uid: '2',
+          name: '阿格尼丝',
+          content: longContent,
+          keys: ['阿格尼丝'],
+          constant: false,
+          enabled: true,
+          has_script: false,
+          char_count: longContent.length,
+          preview: '阿格尼丝是李高中的十五岁转校生',
+          default_selected: true,
+        },
+        {
+          entry_key: '全局书::9',
+          book_name: '全局书',
+          source_kind: 'global' as const,
+          uid: '9',
+          name: 'NSFW指导',
+          content: '文风说明',
+          keys: [],
+          constant: true,
+          enabled: true,
+          has_script: false,
+          char_count: 4,
+          preview: '文风说明',
+          default_selected: false,
+        },
+      ],
+    };
+
+    const source = buildWorldLoreSourceFromCatalog(
+      catalog,
+      new Set(['美高新版::1', '美高新版::2']),
+    );
+    expect(source.entries).toHaveLength(2);
+    expect(source.entries[1].content).toBe(longContent);
+
+    const batchPrompts: string[] = [];
+    let callIdx = 0;
+    const mockLlm: LlmCaller = async ({ messages }) => {
+      batchPrompts.push(messages[1]?.content ?? '');
+      callIdx++;
+      if (callIdx === 1) {
+        return {
+          content: JSON.stringify({
+            world_baseline_fragment: '德州斯特林镇李高中。',
+            npcs: [{ name: '玛丽亚·布伦南', identity_anchor: '拉拉队核心', appeared_in_opening: true }],
+          }),
+          tool_calls: [],
+          usage: { prompt: 100, completion: 30, cached: 0 },
+        };
+      }
+      return {
+        content: JSON.stringify({
+          world_baseline_fragment: '',
+          npcs: [{ name: '阿格尼丝', identity_anchor: '转校生', appeared_in_opening: false }],
+        }),
+        tool_calls: [],
+        usage: { prompt: 100, completion: 30, cached: 0 },
+      };
+    };
+
+    const booted = await runWorldBootstrap(mockLlm, source, { maxBatchChars: 300 });
+    expect(booted.batchCount).toBe(2);
+    expect(batchPrompts[1]).toContain('玛丽亚·布伦南坐在教室前排回过头来打招呼');
+    expect(batchPrompts[1]).toContain('【开场白已确认出场人物】玛丽亚·布伦南');
+    const maria = booted.snapshot.entities.find((e) => e.name === '玛丽亚·布伦南');
+    const agnes = booted.snapshot.entities.find((e) => e.name === '阿格尼丝');
+    expect(maria?.status).toBe('active');
+    expect(agnes?.status).toBe('unintroduced');
   });
 });

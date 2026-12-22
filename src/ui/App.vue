@@ -8,6 +8,7 @@ import { createStFilesTransport, syncChatPull, syncChatPush } from '@/storage/sy
 import {
   ChatBackupSchema,
   hashText,
+  type BootstrapLoreCatalog,
   type ChatMeta,
   type EntityRecord,
   type GlobalSettings,
@@ -20,10 +21,11 @@ import {
   type WorldbookTarget,
 } from '@/storage/schema';
 import {
+  buildWorldLoreSourceFromCatalog,
   fillChatInput,
   loadGlobalSettings,
   readCurrentChatContext,
-  readWorldLoreSource,
+  readWorldLoreCatalog,
   saveGlobalSettings,
   subscribeHostEvents,
   syncWorldbookEntries,
@@ -66,6 +68,11 @@ const fetchingBackstageModels = ref(false);
 const lastSkip = ref<{ time: number; floor?: number; reason: string } | null>(null);
 const syncStatusText = ref('');
 const syncConflict = ref<{ local_head: string | null; remote_head: string | null } | null>(null);
+const bootstrapCatalog = ref<BootstrapLoreCatalog | null>(null);
+const bootstrapSelectedKeys = ref<string[]>([]);
+const bootstrapExcludedReasons = ref<Record<string, string>>({});
+const bootstrapAiBusy = ref(false);
+const bootstrapHasSavedSelection = ref(false);
 
 const chat = ref<ChatMeta | null>(null);
 const revisions = ref<Revision[]>([]);
@@ -205,7 +212,6 @@ async function runUpdate(manual = true): Promise<void> {
     .map((m) => `${m.isUser ? '玩家' : '正文'}（第 ${m.floor} 楼）：${m.text}`)
     .join('\n\n');
   const needBootstrap = !meta.head_rev_id && !meta.bootstrapped_at;
-  const bootstrapSource = needBootstrap ? ((await readWorldLoreSource()) ?? undefined) : undefined;
   const ticket = epoch;
   const startedChatId = ctx.chatId;
 
@@ -215,6 +221,44 @@ async function runUpdate(manual = true): Promise<void> {
   syncEngineLlmCallers(globalSettings.value);
 
   try {
+    let bootstrapSource = undefined;
+    if (needBootstrap) {
+      const catalog = await readWorldLoreCatalog();
+      if (catalog) {
+        const saved = globalSettings.value.bootstrap_lore_selection[catalog.char_key];
+        if (Array.isArray(saved)) {
+          bootstrapSource = buildWorldLoreSourceFromCatalog(catalog, new Set(saved));
+        } else {
+          const defaultCandidates = catalog.entries.filter((e) => e.default_selected);
+          if (defaultCandidates.length > 0) {
+            progressText.value = '首次建档 · 正在用 AI 剔除非设定世界书条目…';
+            try {
+              const filtered = await props.engine.selectBootstrapLoreWithAi(
+                defaultCandidates,
+                abortCtrl.signal,
+              );
+              persistSettings({
+                ...globalSettings.value,
+                bootstrap_lore_selection: {
+                  ...globalSettings.value.bootstrap_lore_selection,
+                  [catalog.char_key]: filtered.selectedKeys,
+                },
+              });
+              bootstrapSource = buildWorldLoreSourceFromCatalog(
+                catalog,
+                new Set(filtered.selectedKeys),
+              );
+            } catch (filterErr) {
+              if (abortCtrl.signal.aborted) throw filterErr;
+              console.warn('[彼方世界] 自动 AI 筛选世界书条目失败，已回退默认勾选:', filterErr);
+              bootstrapSource = buildWorldLoreSourceFromCatalog(catalog);
+            }
+          } else {
+            bootstrapSource = buildWorldLoreSourceFromCatalog(catalog);
+          }
+        }
+      }
+    }
     await props.engine.runRound({
       chatId: startedChatId,
       floor: latestAi.floor,
@@ -250,8 +294,75 @@ async function runUpdate(manual = true): Promise<void> {
   }
 }
 
-async function runBootstrap(): Promise<void> {
-  if (busy.value) return;
+async function onOpenBootstrapPicker(): Promise<void> {
+  if (busy.value || bootstrapAiBusy.value) return;
+  const catalog = await readWorldLoreCatalog();
+  if (!catalog) {
+    progressText.value = '未检测到当前聊天上下文';
+    return;
+  }
+  const saved = globalSettings.value.bootstrap_lore_selection[catalog.char_key];
+  const validKeys = new Set(catalog.entries.map((e) => e.entry_key));
+  if (Array.isArray(saved)) {
+    bootstrapSelectedKeys.value = saved.filter((k) => validKeys.has(k));
+    bootstrapHasSavedSelection.value = true;
+  } else {
+    bootstrapSelectedKeys.value = catalog.entries
+      .filter((e) => e.default_selected)
+      .map((e) => e.entry_key);
+    bootstrapHasSavedSelection.value = false;
+  }
+  bootstrapExcludedReasons.value = {};
+  bootstrapCatalog.value = catalog;
+}
+
+function onCloseBootstrapPicker(): void {
+  bootstrapCatalog.value = null;
+  bootstrapExcludedReasons.value = {};
+}
+
+function onUpdateBootstrapSelection(keys: string[]): void {
+  bootstrapSelectedKeys.value = [...new Set(keys)];
+}
+
+async function onAiFilterBootstrap(targetKeys: string[]): Promise<void> {
+  if (busy.value || bootstrapAiBusy.value || !bootstrapCatalog.value) return;
+  if (!llmConfig.value.baseUrl.trim() || !llmConfig.value.model.trim()) {
+    progressText.value = '请先在「轨迹与设置」填写主接口地址与模型名';
+    activeTab.value = 'trace';
+    return;
+  }
+  const targetSet = new Set(targetKeys);
+  const candidates = bootstrapCatalog.value.entries.filter((e) => targetSet.has(e.entry_key));
+  if (candidates.length === 0) return;
+
+  const ticket = epoch;
+  bootstrapAiBusy.value = true;
+  progressText.value = `正在调用 AI 筛选 ${candidates.length} 条世界书设定…`;
+  abortCtrl = new AbortController();
+  syncEngineLlmCallers(globalSettings.value);
+  try {
+    const res = await props.engine.selectBootstrapLoreWithAi(candidates, abortCtrl.signal);
+    if (ticket !== epoch || !bootstrapCatalog.value) return;
+    const nextSelected = new Set(bootstrapSelectedKeys.value.filter((k) => !targetSet.has(k)));
+    for (const k of res.selectedKeys) nextSelected.add(k);
+    bootstrapSelectedKeys.value = [...nextSelected];
+    bootstrapExcludedReasons.value = {
+      ...bootstrapExcludedReasons.value,
+      ...res.excludedReasonsByKey,
+    };
+    progressText.value = `AI 智能筛选完成：保留 ${res.keptCount} / ${res.totalCount} 条（仅在插件内生效，未改动酒馆世界书，请确认后建档）`;
+  } catch (err) {
+    if (ticket !== epoch) return;
+    progressText.value = `AI 筛选失败（原勾选未改动）：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    bootstrapAiBusy.value = false;
+    abortCtrl = null;
+  }
+}
+
+async function onConfirmBootstrap(): Promise<void> {
+  if (busy.value || bootstrapAiBusy.value || !bootstrapCatalog.value) return;
   const ctx = readCurrentChatContext();
   if (!ctx) return;
   if (!llmConfig.value.baseUrl.trim() || !llmConfig.value.model.trim()) {
@@ -259,15 +370,22 @@ async function runBootstrap(): Promise<void> {
     activeTab.value = 'trace';
     return;
   }
-  const source = await readWorldLoreSource();
-  if (!source) {
-    progressText.value = '未检测到当前聊天上下文';
-    return;
-  }
+  const catalog = bootstrapCatalog.value;
+  const pickedKeys = [...bootstrapSelectedKeys.value];
+  persistSettings({
+    ...globalSettings.value,
+    bootstrap_lore_selection: {
+      ...globalSettings.value.bootstrap_lore_selection,
+      [catalog.char_key]: pickedKeys,
+    },
+  });
+  const source = buildWorldLoreSourceFromCatalog(catalog, new Set(pickedKeys));
+  bootstrapCatalog.value = null;
+
   const ticket = epoch;
   const startedChatId = ctx.chatId;
   busy.value = true;
-  progressText.value = '正在读取角色卡与世界书初始化世界…';
+  progressText.value = `正在读取角色卡与 ${source.entries.length} 条世界书初始化世界…`;
   abortCtrl = new AbortController();
   syncEngineLlmCallers(globalSettings.value);
   try {
@@ -703,6 +821,8 @@ onMounted(() => {
     onChatChanged: async (chatId) => {
       invalidateInFlight();
       lastSkip.value = null;
+      bootstrapCatalog.value = null;
+      bootstrapExcludedReasons.value = {};
       await refresh();
       await props.engine.syncWorldbookForChat(chatId);
     },
@@ -823,8 +943,17 @@ onUnmounted(() => {
           :immersive="immersive"
           :busy="busy"
           :theater-enabled="Boolean(chat?.switches.backstage_theater)"
+          :bootstrap-catalog="bootstrapCatalog"
+          :bootstrap-selected-keys="bootstrapSelectedKeys"
+          :bootstrap-excluded-reasons="bootstrapExcludedReasons"
+          :bootstrap-ai-busy="bootstrapAiBusy"
+          :bootstrap-has-saved-selection="bootstrapHasSavedSelection"
           @run-update="runUpdate(true)"
-          @run-bootstrap="runBootstrap"
+          @open-bootstrap-picker="onOpenBootstrapPicker"
+          @close-bootstrap-picker="onCloseBootstrapPicker"
+          @update-bootstrap-selection="onUpdateBootstrapSelection"
+          @ai-filter-bootstrap="onAiFilterBootstrap"
+          @confirm-bootstrap="onConfirmBootstrap"
           @abort="abortCtrl?.abort()"
           @fill-input="fillChatInput"
           @clear-reach="onClearReach"

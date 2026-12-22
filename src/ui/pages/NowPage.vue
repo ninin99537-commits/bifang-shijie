@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import type { EntityRecord, Revision, SceneRecord } from '@/storage/schema';
+import type {
+  BootstrapLoreCandidate,
+  BootstrapLoreCatalog,
+  EntityRecord,
+  Revision,
+  SceneRecord,
+} from '@/storage/schema';
 import {
   REACH_ESCALATED,
   REACH_STAGE_LABEL,
@@ -14,11 +20,20 @@ const props = defineProps<{
   immersive: boolean;
   busy: boolean;
   theaterEnabled: boolean;
+  bootstrapCatalog: BootstrapLoreCatalog | null;
+  bootstrapSelectedKeys: string[];
+  bootstrapExcludedReasons: Record<string, string>;
+  bootstrapAiBusy: boolean;
+  bootstrapHasSavedSelection: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'run-update'): void;
-  (e: 'run-bootstrap'): void;
+  (e: 'open-bootstrap-picker'): void;
+  (e: 'close-bootstrap-picker'): void;
+  (e: 'update-bootstrap-selection', keys: string[]): void;
+  (e: 'ai-filter-bootstrap', targetKeys: string[]): void;
+  (e: 'confirm-bootstrap'): void;
   (e: 'abort'): void;
   (e: 'fill-input', text: string): void;
   (e: 'clear-reach', entityId: string): void;
@@ -31,6 +46,110 @@ const expandOpen = ref(false);
 const selectedCast = ref<string[]>([]);
 const sceneLoc = ref('');
 const scenePremise = ref('');
+const loreSearch = ref('');
+const showDisabledLore = ref(false);
+const showGlobalLore = ref(false);
+
+const selectedLoreSet = computed(() => new Set(props.bootstrapSelectedKeys));
+
+const disabledLoreCount = computed(
+  () => (props.bootstrapCatalog?.entries ?? []).filter((e) => !e.enabled).length,
+);
+const globalLoreCount = computed(
+  () => (props.bootstrapCatalog?.entries ?? []).filter((e) => e.source_kind === 'global').length,
+);
+
+const visibleLoreEntries = computed(() => {
+  const entries = props.bootstrapCatalog?.entries ?? [];
+  const q = loreSearch.value.trim().toLowerCase();
+  return entries.filter((e) => {
+    if (!showDisabledLore.value && !e.enabled && !selectedLoreSet.value.has(e.entry_key)) {
+      return false;
+    }
+    if (!showGlobalLore.value && e.source_kind === 'global' && !selectedLoreSet.value.has(e.entry_key)) {
+      return false;
+    }
+    if (!q) return true;
+    return (
+      e.name.toLowerCase().includes(q) ||
+      e.book_name.toLowerCase().includes(q) ||
+      e.preview.toLowerCase().includes(q) ||
+      e.keys.some((k) => k.toLowerCase().includes(q))
+    );
+  });
+});
+
+const groupedVisibleLore = computed(() => {
+  const groups = new Map<
+    string,
+    { bookName: string; sourceKind: BootstrapLoreCandidate['source_kind']; items: BootstrapLoreCandidate[] }
+  >();
+  for (const item of visibleLoreEntries.value) {
+    const g = groups.get(item.book_name);
+    if (g) g.items.push(item);
+    else groups.set(item.book_name, { bookName: item.book_name, sourceKind: item.source_kind, items: [item] });
+  }
+  return [...groups.values()];
+});
+
+const selectedLoreStats = computed(() => {
+  const entries = props.bootstrapCatalog?.entries ?? [];
+  const picked = entries.filter((e) => selectedLoreSet.value.has(e.entry_key));
+  const totalChars = picked.reduce((acc, e) => acc + e.char_count, 0);
+  const estBatches = Math.max(1, Math.ceil(totalChars / 10_000));
+  return {
+    selectedCount: picked.length,
+    totalCount: entries.length,
+    totalChars,
+    estBatches,
+  };
+});
+
+function sourceKindLabel(kind: BootstrapLoreCandidate['source_kind']): string {
+  if (kind === 'char_primary') return '角色主书';
+  if (kind === 'char_additional') return '角色附加书';
+  if (kind === 'chat') return '聊天书';
+  return '全局书';
+}
+
+function toggleLoreEntry(key: string): void {
+  const next = new Set(props.bootstrapSelectedKeys);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  emit('update-bootstrap-selection', [...next]);
+}
+
+function toggleBookAll(items: BootstrapLoreCandidate[]): void {
+  const allSelected = items.every((e) => selectedLoreSet.value.has(e.entry_key));
+  const next = new Set(props.bootstrapSelectedKeys);
+  for (const e of items) {
+    if (allSelected) next.delete(e.entry_key);
+    else next.add(e.entry_key);
+  }
+  emit('update-bootstrap-selection', [...next]);
+}
+
+function selectAllVisibleLore(): void {
+  const next = new Set(props.bootstrapSelectedKeys);
+  for (const e of visibleLoreEntries.value) next.add(e.entry_key);
+  emit('update-bootstrap-selection', [...next]);
+}
+
+function resetDefaultLore(): void {
+  const defaults = (props.bootstrapCatalog?.entries ?? [])
+    .filter((e) => e.default_selected)
+    .map((e) => e.entry_key);
+  emit('update-bootstrap-selection', defaults);
+}
+
+function clearAllLore(): void {
+  emit('update-bootstrap-selection', []);
+}
+
+function triggerAiFilter(): void {
+  const targetKeys = visibleLoreEntries.value.map((e) => e.entry_key);
+  emit('ai-filter-bootstrap', targetKeys);
+}
 
 const highlights = computed(() => props.revision?.snapshot.last_round_highlights ?? []);
 const activeNpcs = computed(() =>
@@ -115,20 +234,152 @@ function submitExpand(): void {
       </div>
     </header>
 
-    <section v-if="!revision" class="ew-card ew-firstrun">
+    <section v-if="!revision && !bootstrapCatalog" class="ew-card ew-firstrun">
       <h2 class="ew-h">这个世界还没有被推演过</h2>
       <p class="ew-note">
-        每收到一条 AI 回复，彼方世界会在幕后做两件事：先由现场书记员从正文里提取事实，再由幕后主脑推演镜头之外的人与世界。推演结果会出现在这里。
+        首次初始化前可先预览全部世界书条目，支持调用 AI 一键剔除文风、格式、MVU 变量脚本等无关条目，由你确认后再无截断建档（按角色卡记忆，绝不修改酒馆原世界书）。
       </p>
       <ol class="ew-steps">
         <li>在「轨迹与设置」里填好主接口地址与模型名。</li>
-        <li>回到「此刻」，点「立即推演本楼」，或等下一条回复自动触发。</li>
+        <li>点下方「读取世界书初始化世界」挑选设定条目并建档，或直接点「立即推演本楼」自动筛选建档。</li>
       </ol>
       <div class="ew-row">
-        <button type="button" class="ew-btn ew-btn-primary" :disabled="busy" @click="emit('run-bootstrap')">
+        <button
+          type="button"
+          class="ew-btn ew-btn-primary"
+          :disabled="busy || bootstrapAiBusy"
+          @click="emit('open-bootstrap-picker')"
+        >
           {{ busy ? '初始化中…' : '读取世界书初始化世界' }}
         </button>
         <button type="button" class="ew-btn" @click="emit('go-settings')">去配置接口</button>
+      </div>
+    </section>
+
+    <section v-if="bootstrapCatalog" class="ew-card ew-lore-picker" aria-label="世界冷启动条目预检清单">
+      <div class="ew-lore-head">
+        <div>
+          <h2 class="ew-h">
+            世界冷启动 · 设定条目预检
+            <span v-if="bootstrapHasSavedSelection" class="ew-pill is-accent">已加载本卡记忆</span>
+          </h2>
+          <p class="ew-note">
+            角色卡「{{ bootstrapCatalog.char_name || bootstrapCatalog.char_key }}」：设定
+            {{ bootstrapCatalog.description.length }} 字 · 场景 {{ bootstrapCatalog.scenario.length }} 字 ·
+            开场白 {{ bootstrapCatalog.opening_text.length }} 字
+          </p>
+          <p class="ew-note">
+            世界书已选 <strong>{{ selectedLoreStats.selectedCount }}</strong> / {{ selectedLoreStats.totalCount }} 条（共
+            {{ selectedLoreStats.totalChars }} 字，预计 {{ selectedLoreStats.estBatches }} 批无截断建档；仅在插件内部生效，不改动酒馆原世界书）
+          </p>
+        </div>
+      </div>
+
+      <div class="ew-lore-toolbar">
+        <button
+          type="button"
+          class="ew-btn ew-btn-primary"
+          :disabled="busy || bootstrapAiBusy || visibleLoreEntries.length === 0"
+          @click="triggerAiFilter"
+        >
+          {{ bootstrapAiBusy ? 'AI 筛选中…' : 'AI 智能剔除杂音' }}
+        </button>
+        <button type="button" class="ew-btn ew-btn-sm" :disabled="busy || bootstrapAiBusy" @click="selectAllVisibleLore">
+          全选可见
+        </button>
+        <button type="button" class="ew-btn ew-btn-sm" :disabled="busy || bootstrapAiBusy" @click="resetDefaultLore">
+          恢复默认
+        </button>
+        <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy || bootstrapAiBusy" @click="clearAllLore">
+          全不选
+        </button>
+        <input
+          v-model="loreSearch"
+          type="search"
+          class="ew-input ew-lore-search"
+          placeholder="搜索条目名 / 关键词 / 书名…"
+          aria-label="搜索世界书条目"
+        />
+      </div>
+
+      <div class="ew-lore-toggles">
+        <label v-if="disabledLoreCount > 0" class="ew-check-inline">
+          <input v-model="showDisabledLore" type="checkbox" />
+          <span>显示酒馆已停用条目（{{ disabledLoreCount }}）</span>
+        </label>
+        <label v-if="globalLoreCount > 0" class="ew-check-inline">
+          <input v-model="showGlobalLore" type="checkbox" />
+          <span>显示全局启用世界书（{{ globalLoreCount }}，通常为文风/常识）</span>
+        </label>
+      </div>
+
+      <p v-if="groupedVisibleLore.length === 0" class="ew-empty">
+        当前条件下无可显示的世界书条目（仍可直接基于角色卡设定与开场白建档）。
+      </p>
+
+      <div v-else class="ew-lore-list">
+        <div v-for="group in groupedVisibleLore" :key="group.bookName" class="ew-lore-group">
+          <div class="ew-lore-group-head">
+            <span class="ew-lore-book">{{ group.bookName }}</span>
+            <span class="ew-pill">{{ sourceKindLabel(group.sourceKind) }}</span>
+            <span class="ew-muted">
+              {{ group.items.filter((e) => selectedLoreSet.has(e.entry_key)).length }} / {{ group.items.length }}
+            </span>
+            <button
+              type="button"
+              class="ew-btn ew-btn-sm ew-btn-ghost"
+              :disabled="busy || bootstrapAiBusy"
+              @click="toggleBookAll(group.items)"
+            >
+              {{ group.items.every((e) => selectedLoreSet.has(e.entry_key)) ? '取消本组' : '全选本组' }}
+            </button>
+          </div>
+          <label
+            v-for="item in group.items"
+            :key="item.entry_key"
+            class="ew-lore-item"
+            :class="{ 'is-unchecked': !selectedLoreSet.has(item.entry_key) }"
+          >
+            <input
+              type="checkbox"
+              :checked="selectedLoreSet.has(item.entry_key)"
+              :disabled="busy || bootstrapAiBusy"
+              @change="toggleLoreEntry(item.entry_key)"
+            />
+            <div class="ew-lore-item-body">
+              <div class="ew-lore-item-top">
+                <strong class="ew-lore-name">{{ item.name }}</strong>
+                <span v-if="item.constant" class="ew-pill">常驻</span>
+                <span v-if="item.has_script" class="ew-pill is-warn">含脚本</span>
+                <span v-if="!item.enabled" class="ew-pill">已停用</span>
+                <span v-if="bootstrapExcludedReasons[item.entry_key] && !selectedLoreSet.has(item.entry_key)" class="ew-pill is-warn">
+                  AI 排除：{{ bootstrapExcludedReasons[item.entry_key] }}
+                </span>
+                <span class="ew-lore-len">{{ item.char_count }} 字</span>
+              </div>
+              <p v-if="item.preview" class="ew-lore-preview">{{ item.preview }}</p>
+            </div>
+          </label>
+        </div>
+      </div>
+
+      <div class="ew-row ew-lore-foot">
+        <button
+          type="button"
+          class="ew-btn ew-btn-primary"
+          :disabled="busy || bootstrapAiBusy"
+          @click="emit('confirm-bootstrap')"
+        >
+          {{ busy ? '建档中…' : '确认勾选并建立世界' }}
+        </button>
+        <button
+          type="button"
+          class="ew-btn ew-btn-ghost"
+          :disabled="busy || bootstrapAiBusy"
+          @click="emit('close-bootstrap-picker')"
+        >
+          取消
+        </button>
       </div>
     </section>
 

@@ -433,6 +433,39 @@ export const MemoryConfigSchema = z.object({
   decisions: DecisionsConfigSchema.optional(),
 });
 
+export const BootstrapLoreSourceKindSchema = z.enum([
+  'char_primary',
+  'char_additional',
+  'chat',
+  'global',
+]);
+
+export const BootstrapLoreCandidateSchema = z.object({
+  entry_key: z.string(),
+  book_name: z.string(),
+  source_kind: BootstrapLoreSourceKindSchema,
+  uid: z.string(),
+  name: z.string(),
+  content: z.string(),
+  keys: z.array(z.string()).default([]),
+  constant: z.boolean().default(false),
+  enabled: z.boolean().default(true),
+  has_script: z.boolean().default(false),
+  char_count: z.number().int().min(0).default(0),
+  /** 仅用于清单预览与 AI 智能筛选的短线索，严禁替代 content 参与冷启动建档 */
+  preview: z.string().default(''),
+  default_selected: z.boolean().default(true),
+});
+
+export const BootstrapLoreCatalogSchema = z.object({
+  char_key: z.string(),
+  char_name: z.string(),
+  description: z.string(),
+  scenario: z.string(),
+  opening_text: z.string(),
+  entries: z.array(BootstrapLoreCandidateSchema).default([]),
+});
+
 export const GlobalSettingsSchema = z.object({
   llm: LlmPresetSchema.default(() => LlmPresetSchema.parse({})),
   /** 可选独立幕后推演模型（Stage 2 主脑与小剧场）；未配置时自动沿用主接口 llm */
@@ -440,6 +473,8 @@ export const GlobalSettingsSchema = z.object({
   presets: z.record(z.string(), LlmPresetSchema).default({}),
   worldbook_target: WorldbookTargetSchema.default('memory'),
   memory: MemoryConfigSchema.default({}),
+  /** 按角色卡记忆的冷启动世界书勾选键（entry_key = book_name::uid），绝不修改酒馆原世界书 */
+  bootstrap_lore_selection: z.record(z.string(), z.array(z.string())).default({}),
 });
 
 export const ChatBackupSchema = z.object({
@@ -1103,6 +1138,9 @@ export type SceneTurn = z.infer<typeof SceneTurnSchema>;
 export type TokenUsage = z.infer<typeof TokenUsageSchema>;
 export type RunTrace = z.infer<typeof RunTraceSchema>;
 export type WorldbookTarget = z.infer<typeof WorldbookTargetSchema>;
+export type BootstrapLoreSourceKind = z.infer<typeof BootstrapLoreSourceKindSchema>;
+export type BootstrapLoreCandidate = z.infer<typeof BootstrapLoreCandidateSchema>;
+export type BootstrapLoreCatalog = z.infer<typeof BootstrapLoreCatalogSchema>;
 export type LlmPreset = z.infer<typeof LlmPresetSchema>;
 export type LlmConfig = Omit<LlmPreset, 'temperature' | 'maxTokens'> & {
   temperature?: number;
