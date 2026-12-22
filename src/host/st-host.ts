@@ -160,8 +160,17 @@ export function subscribeHostEvents(handlers: HostEvents): void {
   const types = ctx?.event_types;
   if (!bus || !types) return;
 
+  // 切聊/进聊天时的加载静音窗，避免 ST 载入旧楼层或渲染开场白时误发自动推演
+  const CHAT_LOAD_MUTE_MS = 1500;
+  let chatLoadedAt = 0;
+
   if (types.MESSAGE_RECEIVED && handlers.onMessageReceived) {
-    bus.on(types.MESSAGE_RECEIVED, (id) => handlers.onMessageReceived?.(Number(id ?? 0)));
+    bus.on(types.MESSAGE_RECEIVED, (id) => {
+      const floor = Number(id ?? -1);
+      if (floor <= 0) return;
+      if (chatLoadedAt > 0 && Date.now() - chatLoadedAt < CHAT_LOAD_MUTE_MS) return;
+      handlers.onMessageReceived?.(floor);
+    });
   }
   if (types.MESSAGE_DELETED && handlers.onMessageDeleted) {
     bus.on(types.MESSAGE_DELETED, () => {
@@ -185,8 +194,9 @@ export function subscribeHostEvents(handlers: HostEvents): void {
       if (msg) handlers.onMessageEdited?.(idx, msg.text);
     });
   }
-  if (types.CHAT_CHANGED && handlers.onChatChanged) {
+  if (types.CHAT_CHANGED) {
     bus.on(types.CHAT_CHANGED, () => {
+      chatLoadedAt = Date.now();
       const c = readCurrentChatContext();
       if (c) handlers.onChatChanged?.(c.chatId);
     });

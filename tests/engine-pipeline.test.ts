@@ -244,4 +244,38 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     const deepseekMsgs = formatMessagesForModel('deepseek-chat', msgs);
     expect(deepseekMsgs[0].content).toBe('sys');
   });
+
+  it('shouldAutoRun 屏蔽开场白、重复楼层与非最新楼层，放行新楼层/新 swipe/编辑', async () => {
+    const repo = new MemoryWorldRepository();
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => ({
+        content: JSON.stringify({ story_time: '第1天', new_entities: [], presence_map: [] }),
+        tool_calls: [],
+        usage: { prompt: 10, completion: 10, cached: 0 },
+      }),
+    });
+    const chatId = 'c_guard';
+    const longText = '这是一段足够长的正文回复内容，用于验证幂等守卫是否正常工作。';
+
+    // 0 楼开场白拒绝
+    expect((await engine.shouldAutoRun({ chatId, floor: 0, swipeId: 0, text: longText })).ok).toBe(false);
+    // 过短文本拒绝
+    expect((await engine.shouldAutoRun({ chatId, floor: 2, swipeId: 0, text: '太短' })).ok).toBe(false);
+    // 正常新楼层放行
+    expect((await engine.shouldAutoRun({ chatId, floor: 2, swipeId: 0, text: longText })).ok).toBe(true);
+
+    // 跑完第 2 楼 swipe 0 后：同楼同 swipe 同文本拒绝重复推演
+    await engine.runRound({ chatId, floor: 2, swipeId: 0, latestReply: longText });
+    expect((await engine.shouldAutoRun({ chatId, floor: 2, swipeId: 0, text: longText })).ok).toBe(false);
+
+    // 同楼层重 roll（swipe 1）放行
+    expect((await engine.shouldAutoRun({ chatId, floor: 2, swipeId: 1, text: longText })).ok).toBe(true);
+    // 同楼层文本被编辑（哈希变化）放行
+    expect((await engine.shouldAutoRun({ chatId, floor: 2, swipeId: 0, text: `${longText}补充` })).ok).toBe(true);
+    // 旧楼层（1 < head.floor 2）拒绝
+    expect((await engine.shouldAutoRun({ chatId, floor: 1, swipeId: 0, text: longText })).ok).toBe(false);
+    // 更高新楼层放行
+    expect((await engine.shouldAutoRun({ chatId, floor: 4, swipeId: 0, text: longText })).ok).toBe(true);
+  });
 });

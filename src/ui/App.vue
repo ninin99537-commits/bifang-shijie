@@ -87,6 +87,18 @@ async function runUpdate(manual = true): Promise<void> {
     !manual && meta.switches.lag_one_floor ? aiMessages.slice(0, -1) : aiMessages;
   const latestAi = targetList[targetList.length - 1];
   if (!latestAi) return;
+
+  // 自动触发走严格幂等守卫（屏蔽开场白、重复楼层与非最新楼层）
+  if (!manual) {
+    const guard = await props.engine.shouldAutoRun({
+      chatId: ctx.chatId,
+      floor: latestAi.floor,
+      swipeId: latestAi.swipeId,
+      text: latestAi.text,
+    });
+    if (!guard.ok) return;
+  }
+
   const prevUser = [...ctx.messages].reverse().find((m) => m.isUser && m.floor < latestAi.floor);
 
   busy.value = true;
@@ -239,10 +251,20 @@ async function onClearReach(entityId: string): Promise<void> {
   await refresh();
 }
 
+let autoTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleAutoRun(): void {
+  if (autoTimer) clearTimeout(autoTimer);
+  autoTimer = setTimeout(() => {
+    autoTimer = null;
+    void runUpdate(false);
+  }, 600);
+}
+
 onMounted(() => {
   void refresh();
   subscribeHostEvents({
-    onMessageReceived: () => void runUpdate(false),
+    onMessageReceived: () => scheduleAutoRun(),
     onMessageDeleted: async (maxFloor) => {
       const ctx = readCurrentChatContext();
       if (!ctx) return;
@@ -255,7 +277,13 @@ onMounted(() => {
       await props.engine.switchSwipe(ctx.chatId, floor, swipeId);
       await refresh();
     },
-    onChatChanged: () => void refresh(),
+    onChatChanged: () => {
+      if (autoTimer) {
+        clearTimeout(autoTimer);
+        autoTimer = null;
+      }
+      void refresh();
+    },
   });
 });
 </script>

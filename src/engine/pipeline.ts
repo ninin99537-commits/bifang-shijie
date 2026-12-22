@@ -116,6 +116,39 @@ export class WorldEngine {
     return fresh;
   }
 
+  /**
+   * 自动触发幂等守卫：
+   * - 屏蔽 0 楼开场白与过短回复
+   * - 屏蔽已推演过的同 (floor, swipeId, content_hash)
+   * - 屏蔽非最新楼层
+   * - 放行新楼层、重 roll（新 swipeId）或正文被编辑（哈希变化）
+   */
+  async shouldAutoRun(req: {
+    chatId: string;
+    floor: number;
+    swipeId: number;
+    text: string;
+  }): Promise<{ ok: true } | { ok: false; reason: string }> {
+    if (req.floor <= 0) return { ok: false, reason: '开场白不自动触发' };
+    if (req.text.trim().length < 20) return { ok: false, reason: '回复过短跳过' };
+    const chat = await this.repo.getChat(req.chatId);
+    if (chat && !chat.switches.auto_update) return { ok: false, reason: '自动更新已关闭' };
+    if (chat?.cleared_after_floor != null && req.floor <= chat.cleared_after_floor) {
+      return { ok: false, reason: '处于清空锚点之前' };
+    }
+    const existing = await this.repo.findRevisionByFloorSwipe(req.chatId, req.floor, req.swipeId);
+    if (existing && existing.floor_content_hash === hashText(req.text)) {
+      return { ok: false, reason: '该楼层与当前分支已推演过' };
+    }
+    if (chat?.head_rev_id) {
+      const head = await this.repo.getRevision(chat.head_rev_id);
+      if (head && head.floor > req.floor) {
+        return { ok: false, reason: '非最新楼层' };
+      }
+    }
+    return { ok: true };
+  }
+
   async runRound(req: RunRoundRequest): Promise<RunRoundResult> {
     const started = Date.now();
     const notes: string[] = [];
