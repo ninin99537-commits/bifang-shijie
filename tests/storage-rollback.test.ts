@@ -104,13 +104,26 @@ describe('IndexedDB 6 表存储与指针回滚', () => {
     expect(editRes.target?.rev_id).toBe('r1');
 
     // GC 仅保留 r1, r2：r3a/r3b 被清理，但 pinned 记忆保留
-    await repo.gcOrphans(chatId, new Set(['r1', 'r2']));
+    const gcRes = await repo.gcOrphans(chatId, new Set(['r1', 'r2']));
+    expect(gcRes.deletedRevisions).toBe(2);
+    expect(gcRes.deletedMemories).toBe(2);
     const leftRevs = await repo.listRevisions(chatId);
     expect(leftRevs.map((r) => r.rev_id)).toEqual(['r1', 'r2']);
     const leftMems = await repo.listMemories(chatId);
     expect(leftMems.map((m) => m.memory_id).sort()).toEqual(['m1', 'mpin']);
 
-    // run_traces 自动滚动保留最近 30 条
+    // export / reset / import 闭环
+    const bundle = await repo.exportChatBundle(chatId);
+    expect(bundle).not.toBeNull();
+    expect(bundle!.revisions).toHaveLength(2);
+    await repo.resetChatData(chatId, 4);
+    expect(await repo.listRevisions(chatId)).toHaveLength(0);
+    expect((await repo.getChat(chatId))?.cleared_after_floor).toBe(4);
+    await repo.importChatBundle(bundle!);
+    expect(await repo.listRevisions(chatId)).toHaveLength(2);
+    expect((await repo.getChat(chatId))?.head_rev_id).toBe('r3b');
+
+    // run_traces 自动滚动保留最近 30 条，支持清空
     for (let i = 0; i < 35; i++) {
       await repo.saveRunTrace({
         run_id: `run_${i}`,
@@ -123,11 +136,14 @@ describe('IndexedDB 6 表存储与指针回滚', () => {
         stage2_turns: [],
         memory_mode: 'fallback_local',
         degrade_reasons: [],
+        notes: [],
       });
     }
     const traces = await repo.listRunTraces(chatId, 50);
     expect(traces.length).toBe(30);
     expect(traces[0].run_id).toBe('run_34');
+    await repo.clearRunTraces(chatId);
+    expect(await repo.listRunTraces(chatId, 50)).toHaveLength(0);
 
     await repo.close();
   });

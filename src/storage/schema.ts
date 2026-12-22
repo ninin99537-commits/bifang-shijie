@@ -37,6 +37,9 @@ export const ChatSwitchesSchema = z.object({
   sync_enabled: z.boolean().default(false),
   sync_vectors: z.boolean().default(false),
   max_turns: z.number().int().min(2).max(12).default(8),
+  min_reply_chars: z.number().int().min(0).max(5000).default(100),
+  update_every_n: z.number().int().min(1).max(20).default(1),
+  strip_tags: z.array(z.string()).default(['think', 'thought', 'aftertalk']),
   autonomy: AutonomyModeSchema.default('living'),
 });
 
@@ -333,6 +336,8 @@ export const RunTraceSchema = z.object({
   chat_id: z.string(),
   rev_id: z.string().nullable().default(null),
   floor: z.number().int(),
+  swipe_id: z.number().int().optional(),
+  model: z.string().optional(),
   created_at: z.number(),
   duration_ms: z.number(),
   stage1_usage: TokenUsageSchema,
@@ -341,7 +346,55 @@ export const RunTraceSchema = z.object({
     .enum(['full', 'degraded_no_l3', 'degraded_no_l2', 'fallback_local'])
     .default('fallback_local'),
   degrade_reasons: z.array(z.string()).default([]),
+  notes: z.array(z.string()).default([]),
+  stage1_preview: z.object({ request: z.string(), response: z.string() }).optional(),
+  stage2_preview: z.object({ turn0_request: z.string(), final_delta: z.string() }).optional(),
   error: z.string().optional(),
+});
+
+// ── 全局设置与单聊备份契约（Zod SSOT） ───────────────────────
+export const WorldbookTargetSchema = z.enum(['chat', 'char_primary', 'off']);
+
+export const LlmPresetSchema = z.object({
+  baseUrl: z.string().default(''),
+  apiKey: z.string().default(''),
+  model: z.string().default(''),
+  temperature: z.number().min(0).max(2).default(0.3),
+  maxTokens: z.number().int().min(256).max(32768).default(4096),
+  timeoutMs: z.number().int().min(5000).max(300000).optional(),
+});
+
+export const MemoryConfigSchema = z.object({
+  embedding: z
+    .object({
+      baseUrl: z.string(),
+      apiKey: z.string(),
+      model: z.string(),
+    })
+    .optional(),
+  decisions: z
+    .object({
+      baseUrl: z.string(),
+      keysRaw: z.string(),
+      model: z.string(),
+    })
+    .optional(),
+});
+
+export const GlobalSettingsSchema = z.object({
+  llm: LlmPresetSchema.default(() => LlmPresetSchema.parse({})),
+  presets: z.record(z.string(), LlmPresetSchema).default({}),
+  worldbook_target: WorldbookTargetSchema.default('chat'),
+  memory: MemoryConfigSchema.default({}),
+});
+
+export const ChatBackupSchema = z.object({
+  version: z.literal(1),
+  exported_at: z.number(),
+  chat: ChatMetaSchema,
+  revisions: z.array(RevisionSchema),
+  memories: z.array(MemoryRecordSchema),
+  scenes: z.array(SceneRecordSchema),
 });
 
 // ── LLM 边界宽松原语（仅用于 AI 输出解析，6 张存储表保持 100% 严格） ──
@@ -871,6 +924,10 @@ export type SceneRecord = z.infer<typeof SceneRecordSchema>;
 export type SceneTurn = z.infer<typeof SceneTurnSchema>;
 export type TokenUsage = z.infer<typeof TokenUsageSchema>;
 export type RunTrace = z.infer<typeof RunTraceSchema>;
+export type WorldbookTarget = z.infer<typeof WorldbookTargetSchema>;
+export type LlmPreset = z.infer<typeof LlmPresetSchema>;
+export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
+export type ChatBackup = z.infer<typeof ChatBackupSchema>;
 export type StanceEventInput = z.infer<typeof StanceEventInputSchema>;
 export type RomanceEventInput = z.infer<typeof RomanceEventInputSchema>;
 export type PhysiologyEventInput = z.infer<typeof PhysiologyEventInputSchema>;

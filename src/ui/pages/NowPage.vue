@@ -7,6 +7,7 @@ const props = defineProps<{
   scenes: SceneRecord[];
   immersive: boolean;
   busy: boolean;
+  theaterEnabled: boolean;
   progressText: string;
 }>();
 
@@ -80,7 +81,7 @@ function submitExpand(): void {
       </div>
       <div class="ew-row">
         <button
-          v-if="activeNpcs.length >= 2"
+          v-if="theaterEnabled && activeNpcs.length >= 2"
           class="ew-btn"
           :disabled="busy"
           @click="expandOpen = !expandOpen"
@@ -94,7 +95,7 @@ function submitExpand(): void {
       </div>
     </div>
 
-    <div v-if="expandOpen" class="ew-card">
+    <div v-if="theaterEnabled && expandOpen" class="ew-card">
       <h3>按需触发 · 隔离幕间小剧场（选 2~3 人）</h3>
       <div class="ew-row" style="margin-bottom: 8px">
         <button
@@ -170,16 +171,16 @@ function submitExpand(): void {
     </div>
 
     <div class="ew-card">
-      <h3>幕后暗流手记与小剧场</h3>
+      <h3>{{ theaterEnabled ? '幕后纪要与小剧场' : '幕后纪要' }}</h3>
       <p v-if="visibleScenes.length === 0" class="ew-muted" style="margin: 0">
-        暂无幕后手记。完成一轮推演或点击「展开这一幕」后，这里会记录镜头之外发生了什么。
+        {{ theaterEnabled ? '暂无幕后纪要。完成一轮推演或点击「展开这一幕」后，这里会记录镜头之外发生了什么。' : '暂无幕后纪要。完成一轮推演后，这里会简明记录镜头之外发生了什么。' }}
       </p>
       <div v-else style="display: flex; flex-direction: column; gap: 10px">
         <article v-for="sc in visibleScenes" :key="sc.scene_id" class="ew-card" style="background: var(--ew-panel)">
           <div class="ew-between" style="margin-bottom: 8px">
             <strong>{{ sc.title }}</strong>
             <span class="ew-pill" :class="sc.kind !== 'round_note' ? 'is-accent' : ''">
-              {{ sc.kind === 'round_note' ? '暗流手记' : sc.kind === 'backstage_theater' ? '自动小剧场' : '按需小剧场' }}
+              {{ sc.kind === 'round_note' ? '纪要' : sc.kind === 'backstage_theater' ? '自动小剧场' : '按需小剧场' }}
             </span>
           </div>
           <div v-if="sc.turns && sc.turns.length > 0" class="ew-theater-turns">

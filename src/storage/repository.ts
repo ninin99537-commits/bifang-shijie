@@ -1,4 +1,5 @@
 import type {
+  ChatBackup,
   ChatMeta,
   MemoryRecord,
   MemoryVector,
@@ -8,6 +9,12 @@ import type {
 } from './schema';
 
 export const MAX_RUN_TRACES_PER_CHAT = 30;
+
+export interface GcResult {
+  deletedRevisions: number;
+  deletedMemories: number;
+  deletedScenes: number;
+}
 
 export interface WorldRepository {
   getChat(chatId: string): Promise<ChatMeta | null>;
@@ -33,7 +40,11 @@ export interface WorldRepository {
   listScenes(chatId: string, revId?: string, limit?: number): Promise<SceneRecord[]>;
   saveRunTrace(trace: RunTrace): Promise<void>;
   listRunTraces(chatId: string, limit?: number): Promise<RunTrace[]>;
-  gcOrphans(chatId: string, keepRevIds: Set<string>): Promise<void>;
+  clearRunTraces(chatId: string): Promise<void>;
+  gcOrphans(chatId: string, keepRevIds: Set<string>): Promise<GcResult>;
+  resetChatData(chatId: string, clearedAfterFloor: number | null): Promise<void>;
+  exportChatBundle(chatId: string): Promise<ChatBackup | null>;
+  importChatBundle(bundle: ChatBackup): Promise<void>;
 }
 
 // ── 版本树纯函数工具（所有 Repository 实现共用） ─────────────
@@ -221,22 +232,88 @@ export class MemoryWorldRepository implements WorldRepository {
       .map((t) => structuredClone(t));
   }
 
-  async gcOrphans(chatId: string, keepRevIds: Set<string>): Promise<void> {
+  async clearRunTraces(chatId: string): Promise<void> {
+    for (const [id, t] of this.traces) {
+      if (t.chat_id === chatId) this.traces.delete(id);
+    }
+  }
+
+  async gcOrphans(chatId: string, keepRevIds: Set<string>): Promise<GcResult> {
+    let deletedRevisions = 0;
+    let deletedMemories = 0;
+    let deletedScenes = 0;
     for (const [id, r] of this.revisions) {
-      if (r.chat_id === chatId && !keepRevIds.has(id)) this.revisions.delete(id);
+      if (r.chat_id === chatId && !keepRevIds.has(id)) {
+        this.revisions.delete(id);
+        deletedRevisions++;
+      }
     }
     const deadMemIds = new Set<string>();
     for (const [id, m] of this.memories) {
       if (m.chat_id === chatId && !keepRevIds.has(m.created_rev_id) && !m.pinned) {
         this.memories.delete(id);
         deadMemIds.add(id);
+        deletedMemories++;
       }
     }
     for (const [key, v] of this.vectors) {
       if (v.chat_id === chatId && deadMemIds.has(v.memory_id)) this.vectors.delete(key);
     }
     for (const [id, s] of this.scenes) {
-      if (s.chat_id === chatId && !keepRevIds.has(s.rev_id)) this.scenes.delete(id);
+      if (s.chat_id === chatId && !keepRevIds.has(s.rev_id)) {
+        this.scenes.delete(id);
+        deletedScenes++;
+      }
     }
+    return { deletedRevisions, deletedMemories, deletedScenes };
+  }
+
+  async resetChatData(chatId: string, clearedAfterFloor: number | null): Promise<void> {
+    for (const [id, r] of this.revisions) {
+      if (r.chat_id === chatId) this.revisions.delete(id);
+    }
+    for (const [id, m] of this.memories) {
+      if (m.chat_id === chatId) this.memories.delete(id);
+    }
+    for (const [k, v] of this.vectors) {
+      if (v.chat_id === chatId) this.vectors.delete(k);
+    }
+    for (const [id, s] of this.scenes) {
+      if (s.chat_id === chatId) this.scenes.delete(id);
+    }
+    for (const [id, t] of this.traces) {
+      if (t.chat_id === chatId) this.traces.delete(id);
+    }
+    const existing = this.chats.get(chatId);
+    if (existing) {
+      existing.head_rev_id = null;
+      existing.cleared_after_floor = clearedAfterFloor;
+      existing.updated_at = Date.now();
+    }
+  }
+
+  async exportChatBundle(chatId: string): Promise<ChatBackup | null> {
+    const chat = await this.getChat(chatId);
+    if (!chat) return null;
+    const revisions = await this.listRevisions(chatId);
+    const memories = await this.listMemories(chatId);
+    const scenes = await this.listScenes(chatId);
+    return {
+      version: 1,
+      exported_at: Date.now(),
+      chat,
+      revisions,
+      memories,
+      scenes,
+    };
+  }
+
+  async importChatBundle(bundle: ChatBackup): Promise<void> {
+    const chatId = bundle.chat.chat_id;
+    await this.resetChatData(chatId, bundle.chat.cleared_after_floor ?? null);
+    this.chats.set(chatId, structuredClone(bundle.chat));
+    for (const r of bundle.revisions) this.revisions.set(r.rev_id, structuredClone(r));
+    for (const m of bundle.memories) this.memories.set(m.memory_id, structuredClone(m));
+    for (const s of bundle.scenes) this.scenes.set(s.scene_id, structuredClone(s));
   }
 }

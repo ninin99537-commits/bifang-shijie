@@ -62,6 +62,48 @@ export function normalizeEndpoint(baseUrl: string): string {
   return `${clean}/v1/chat/completions`;
 }
 
+export function normalizeModelsEndpoint(baseUrl: string): string {
+  const clean = baseUrl.trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  if (/\/models$/i.test(clean)) return clean;
+  if (/\/chat\/completions$/i.test(clean)) {
+    return clean.replace(/\/chat\/completions$/i, '/models');
+  }
+  if (/\/v\d+$/i.test(clean)) return `${clean}/models`;
+  return `${clean}/v1/models`;
+}
+
+export async function fetchModelList(
+  config: { baseUrl: string; apiKey?: string; timeoutMs?: number },
+  fetchFn: typeof fetch = fetch,
+): Promise<string[]> {
+  const url = normalizeModelsEndpoint(config.baseUrl);
+  if (!url) throw new Error('接口地址为空');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error('拉取模型超时')), config.timeoutMs ?? 15_000);
+  try {
+    const res = await fetchFn(url, {
+      method: 'GET',
+      headers: {
+        ...(config.apiKey?.trim() ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
+      },
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`HTTP ${res.status}: ${text.slice(0, 180)}`);
+    }
+    const data = (await res.json()) as { data?: Array<{ id?: unknown }> };
+    const list = Array.isArray(data?.data) ? data.data : [];
+    const ids = list
+      .map((item) => (typeof item?.id === 'string' ? item.id.trim() : ''))
+      .filter(Boolean);
+    return [...new Set(ids)].sort((a, b) => a.localeCompare(b));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** 归一化提取多厂商前缀缓存命中 token（OpenAI / DeepSeek / Anthropic / Gemini / 代理兼容） */
 export function extractTokenUsage(rawUsage: unknown): TokenUsage {
   const u = (rawUsage ?? {}) as Record<string, unknown>;

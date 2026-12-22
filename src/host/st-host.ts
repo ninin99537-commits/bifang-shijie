@@ -1,9 +1,15 @@
 import type { LlmConfig } from '@/engine/llm-client';
 import type { MemoryRuntimeConfig } from '@/memory/hybrid-retriever';
 import type { WorldbookEntrySpec } from '@/projection/worldbook';
+import {
+  GlobalSettingsSchema,
+  type GlobalSettings,
+  type WorldbookTarget,
+} from '@/storage/schema';
 
-const CONFIG_KEY = 'elsewhere_world_llm_config_v1';
-const MEMORY_CFG_KEY = 'elsewhere_world_memory_config_v1';
+const SETTINGS_V2_KEY = 'elsewhere_world_settings_v2';
+const LEGACY_CONFIG_KEY = 'elsewhere_world_llm_config_v1';
+const LEGACY_MEMORY_CFG_KEY = 'elsewhere_world_memory_config_v1';
 const WORLDBOOK_TAG = 'elsewhere_world_entry';
 
 export interface HostChatContext {
@@ -22,6 +28,7 @@ export interface HostEvents {
   onMessageDeleted?: (maxFloor: number) => void;
   onMessageSwiped?: (floor: number, swipeId: number) => void;
   onMessageEdited?: (floor: number, newText: string) => void;
+  onBeforeGenerate?: () => void;
   onChatChanged?: (chatId: string) => void;
 }
 
@@ -35,7 +42,10 @@ interface SillyTavernGlobal {
       swipe_id?: number;
       swipes?: string[];
     }>;
-    eventSource?: { on: (event: string, fn: (...args: unknown[]) => void) => void };
+    eventSource?: {
+      on: (event: string, fn: (...args: unknown[]) => void) => void;
+      removeListener?: (event: string, fn: (...args: unknown[]) => void) => void;
+    };
     event_types?: Record<string, string>;
   };
 }
@@ -57,49 +67,81 @@ function getTh(): TavernHelperGlobal | undefined {
   return (globalThis as unknown as { TavernHelper?: TavernHelperGlobal }).TavernHelper;
 }
 
-export function loadLlmConfig(): LlmConfig {
+export function loadGlobalSettings(): GlobalSettings {
   try {
-    const raw = localStorage.getItem(CONFIG_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<LlmConfig>;
-      return {
-        baseUrl: String(parsed.baseUrl ?? ''),
-        apiKey: String(parsed.apiKey ?? ''),
-        model: String(parsed.model ?? ''),
-        temperature: typeof parsed.temperature === 'number' ? parsed.temperature : 0.3,
-        maxTokens: typeof parsed.maxTokens === 'number' ? parsed.maxTokens : 4096,
-      };
+    const rawV2 = localStorage.getItem(SETTINGS_V2_KEY);
+    if (rawV2) {
+      return GlobalSettingsSchema.parse(JSON.parse(rawV2));
     }
   } catch {
-    // ignore corrupted config
+    // fallback to legacy keys
   }
-  return { baseUrl: '', apiKey: '', model: '', temperature: 0.3, maxTokens: 4096 };
+  let llm: Partial<LlmConfig> = {};
+  let memory: MemoryRuntimeConfig = {};
+  try {
+    const rawLlm = localStorage.getItem(LEGACY_CONFIG_KEY);
+    if (rawLlm) llm = JSON.parse(rawLlm) as Partial<LlmConfig>;
+  } catch {
+    // ignore corrupted legacy config
+  }
+  try {
+    const rawMem = localStorage.getItem(LEGACY_MEMORY_CFG_KEY);
+    if (rawMem) memory = JSON.parse(rawMem) as MemoryRuntimeConfig;
+  } catch {
+    // ignore corrupted legacy memory config
+  }
+  const migrated = GlobalSettingsSchema.parse({
+    llm: {
+      baseUrl: String(llm.baseUrl ?? ''),
+      apiKey: String(llm.apiKey ?? ''),
+      model: String(llm.model ?? ''),
+      temperature: typeof llm.temperature === 'number' ? llm.temperature : 0.3,
+      maxTokens: typeof llm.maxTokens === 'number' ? llm.maxTokens : 4096,
+      ...(typeof llm.timeoutMs === 'number' ? { timeoutMs: llm.timeoutMs } : {}),
+    },
+    memory,
+  });
+  saveGlobalSettings(migrated);
+  return migrated;
+}
+
+export function saveGlobalSettings(settings: GlobalSettings): void {
+  try {
+    localStorage.setItem(SETTINGS_V2_KEY, JSON.stringify(GlobalSettingsSchema.parse(settings)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadLlmConfig(): LlmConfig {
+  return { ...loadGlobalSettings().llm };
 }
 
 export function saveLlmConfig(cfg: LlmConfig): void {
-  try {
-    localStorage.setItem(CONFIG_KEY, JSON.stringify(cfg));
-  } catch {
-    // ignore storage quota errors
-  }
+  const cur = loadGlobalSettings();
+  saveGlobalSettings({
+    ...cur,
+    llm: {
+      baseUrl: cfg.baseUrl,
+      apiKey: cfg.apiKey,
+      model: cfg.model,
+      temperature: cfg.temperature ?? 0.3,
+      maxTokens: cfg.maxTokens ?? 4096,
+      ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
+    },
+  });
 }
 
 export function loadMemoryConfig(): MemoryRuntimeConfig {
-  try {
-    const raw = localStorage.getItem(MEMORY_CFG_KEY);
-    if (raw) return JSON.parse(raw) as MemoryRuntimeConfig;
-  } catch {
-    // ignore corrupted config
-  }
-  return {};
+  return { ...loadGlobalSettings().memory };
 }
 
 export function saveMemoryConfig(cfg: MemoryRuntimeConfig): void {
-  try {
-    localStorage.setItem(MEMORY_CFG_KEY, JSON.stringify(cfg));
-  } catch {
-    // ignore storage quota errors
-  }
+  const cur = loadGlobalSettings();
+  saveGlobalSettings({
+    ...cur,
+    memory: cfg,
+  });
 }
 
 export function readCurrentChatContext(): HostChatContext | null {
@@ -126,19 +168,32 @@ export function fillChatInput(text: string): boolean {
   return true;
 }
 
-/** 将世界书投影写入聊天世界书（优先）或角色卡主世界书；仅替换本扩展专属标记条目 */
-export async function syncWorldbookEntries(entries: WorldbookEntrySpec[]): Promise<boolean> {
+/** 将世界书投影写入指定目标世界书；仅替换本扩展专属标记条目；entries 为空时只清理不新建 */
+export async function syncWorldbookEntries(
+  entries: WorldbookEntrySpec[],
+  target: WorldbookTarget = 'chat',
+): Promise<boolean> {
+  if (target === 'off') return false;
   const th = getTh();
   if (!th?.getWorldbook || !th?.replaceWorldbook) return false;
-  let bookName = th.getChatWorldbookName?.('current') ?? null;
-  if (!bookName && entries.length > 0 && th.getOrCreateChatWorldbook) {
-    bookName = await th.getOrCreateChatWorldbook('current');
-  }
-  if (!bookName) {
+
+  let bookName: string | null = null;
+  if (target === 'char_primary') {
     bookName =
       th.getCharWorldbookNames?.('current')?.primary ??
       th.getCurrentCharPrimaryLorebook?.() ??
       null;
+  } else {
+    bookName = th.getChatWorldbookName?.('current') ?? null;
+    if (!bookName && entries.length > 0 && th.getOrCreateChatWorldbook) {
+      bookName = await th.getOrCreateChatWorldbook('current');
+    }
+    if (!bookName) {
+      bookName =
+        th.getCharWorldbookNames?.('current')?.primary ??
+        th.getCurrentCharPrimaryLorebook?.() ??
+        null;
+    }
   }
   if (!bookName) return false;
 
@@ -164,51 +219,71 @@ export async function syncWorldbookEntries(entries: WorldbookEntrySpec[]): Promi
   return true;
 }
 
-export function subscribeHostEvents(handlers: HostEvents): void {
+export function subscribeHostEvents(handlers: HostEvents): () => void {
   const ctx = getSt()?.getContext?.();
   const bus = ctx?.eventSource;
   const types = ctx?.event_types;
-  if (!bus || !types) return;
+  if (!bus || !types) return () => {};
+
+  const bindings: Array<[string, (...args: unknown[]) => void]> = [];
+  const bind = (event: string | undefined, fn: (...args: unknown[]) => void) => {
+    if (!event) return;
+    bus.on(event, fn);
+    bindings.push([event, fn]);
+  };
 
   // 切聊/进聊天时的加载静音窗，避免 ST 载入旧楼层或渲染开场白时误发自动推演
   const CHAT_LOAD_MUTE_MS = 1500;
   let chatLoadedAt = 0;
 
-  if (types.MESSAGE_RECEIVED && handlers.onMessageReceived) {
-    bus.on(types.MESSAGE_RECEIVED, (id) => {
+  if (handlers.onMessageReceived) {
+    bind(types.MESSAGE_RECEIVED, (id) => {
       const floor = Number(id ?? -1);
       if (floor <= 0) return;
       if (chatLoadedAt > 0 && Date.now() - chatLoadedAt < CHAT_LOAD_MUTE_MS) return;
       handlers.onMessageReceived?.(floor);
     });
   }
-  if (types.MESSAGE_DELETED && handlers.onMessageDeleted) {
-    bus.on(types.MESSAGE_DELETED, () => {
+  if (handlers.onMessageDeleted) {
+    bind(types.MESSAGE_DELETED, () => {
       const c = readCurrentChatContext();
       handlers.onMessageDeleted?.(c ? Math.max(-1, c.messages.length - 1) : -1);
     });
   }
-  if (types.MESSAGE_SWIPED && handlers.onMessageSwiped) {
-    bus.on(types.MESSAGE_SWIPED, (floor) => {
+  if (handlers.onMessageSwiped) {
+    bind(types.MESSAGE_SWIPED, (floor) => {
       const c = readCurrentChatContext();
       const idx = Number(floor ?? 0);
       const msg = c?.messages.find((m) => m.floor === idx);
       handlers.onMessageSwiped?.(idx, msg?.swipeId ?? 0);
     });
   }
-  if (types.MESSAGE_EDITED && handlers.onMessageEdited) {
-    bus.on(types.MESSAGE_EDITED, (floor) => {
+  if (handlers.onMessageEdited) {
+    bind(types.MESSAGE_EDITED, (floor) => {
       const c = readCurrentChatContext();
       const idx = Number(floor ?? 0);
       const msg = c?.messages.find((m) => m.floor === idx);
       if (msg) handlers.onMessageEdited?.(idx, msg.text);
     });
   }
-  if (types.CHAT_CHANGED) {
-    bus.on(types.CHAT_CHANGED, () => {
-      chatLoadedAt = Date.now();
-      const c = readCurrentChatContext();
-      if (c) handlers.onChatChanged?.(c.chatId);
+  if (handlers.onBeforeGenerate) {
+    bind(types.GENERATION_AFTER_COMMANDS, () => {
+      handlers.onBeforeGenerate?.();
     });
   }
+  bind(types.CHAT_CHANGED, () => {
+    chatLoadedAt = Date.now();
+    const c = readCurrentChatContext();
+    if (c) handlers.onChatChanged?.(c.chatId);
+  });
+
+  return () => {
+    for (const [event, fn] of bindings) {
+      try {
+        bus.removeListener?.(event, fn);
+      } catch {
+        // ignore unbind errors
+      }
+    }
+  };
 }

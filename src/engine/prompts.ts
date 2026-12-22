@@ -256,7 +256,10 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
       parameters: {
         type: 'object',
         properties: {
-          narrative_note: { type: 'string', description: '简明《幕后暗流手记》（给玩家看）' },
+          narrative_note: {
+            type: 'string',
+            description: '简明《幕后纪要》（3~6 句客观要点，交代镜头外实质变化，不写长篇散文）',
+          },
           focal_highlights: {
             type: 'array',
             items: { type: 'string' },

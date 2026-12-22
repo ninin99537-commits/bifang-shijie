@@ -1,18 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryWorldRepository } from '@/storage/repository';
-import { WorldEngine } from '@/engine/pipeline';
+import { WorldEngine, stripReplyTags } from '@/engine/pipeline';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 import { createWorldReadAPI } from '@/director-bridge/api';
 import {
   createOpenAiCaller,
   extractTokenUsage,
+  fetchModelList,
   formatMessagesForModel,
   type LlmRequest,
   type LlmResponse,
 } from '@/engine/llm-client';
 import { buildStage2Tools } from '@/engine/prompts';
 import { syncWorldbookEntries } from '@/host/st-host';
-import { createEmptySnapshot } from '@/storage/schema';
+import { GlobalSettingsSchema, createEmptySnapshot } from '@/storage/schema';
 
 describe('双阶段缓存 Agent 管线与防全知投影', () => {
   it('验证物理隔离、前缀缓存一致、tool_calls 循环、cached_tokens 统计与世界书防剧透', async () => {
@@ -249,7 +250,7 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     expect(deepseekMsgs[0].content).toBe('sys');
   });
 
-  it('shouldAutoRun 屏蔽开场白、重复楼层与非最新楼层，放行新楼层/新 swipe/编辑', async () => {
+  it('shouldAutoRun 屏蔽开场白、过滤标签后的字数闸、每 N 条频率闸、重复楼层与非最新楼层', async () => {
     const repo = new MemoryWorldRepository();
     const engine = new WorldEngine({
       repo,
@@ -260,14 +261,40 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
       }),
     });
     const chatId = 'c_guard';
-    const longText = '这是一段足够长的正文回复内容，用于验证幂等守卫是否正常工作。';
+    const longText =
+      '这是一段足够长的正文回复内容，用于验证幂等守卫在默认一百字最小字数闸下的真实行为表现，确保不会被短文本误判，也能在剥离思考块与附言标签之后准确衡量有效正文的字数长度，让自动推演逻辑稳定可靠。再多补充一段文字以确保总长度稳稳超过一百字阈值，测试覆盖完整无误。';
+
+    expect(stripReplyTags('<think>很多废话</think>正文<aftertalk>附言</aftertalk>', ['think', 'aftertalk'])).toBe('正文');
 
     // 0 楼开场白拒绝
     expect((await engine.shouldAutoRun({ chatId, floor: 0, swipeId: 0, text: longText })).ok).toBe(false);
-    // 过短文本拒绝
+    // 过短文本 / 剥离思考标签后过短拒绝
     expect((await engine.shouldAutoRun({ chatId, floor: 2, swipeId: 0, text: '太短' })).ok).toBe(false);
+    expect(
+      (
+        await engine.shouldAutoRun({
+          chatId,
+          floor: 2,
+          swipeId: 0,
+          text: `<think>${longText}</think>只有几个字`,
+        })
+      ).ok,
+    ).toBe(false);
     // 正常新楼层放行
     expect((await engine.shouldAutoRun({ chatId, floor: 2, swipeId: 0, text: longText })).ok).toBe(true);
+
+    // 频率闸：update_every_n = 2
+    const meta = await engine.ensureChat(chatId);
+    meta.switches.update_every_n = 2;
+    await repo.saveChat(meta);
+    expect(
+      (await engine.shouldAutoRun({ chatId, floor: 2, swipeId: 0, text: longText, unprocessedAiCount: 1 })).ok,
+    ).toBe(false);
+    expect(
+      (await engine.shouldAutoRun({ chatId, floor: 2, swipeId: 0, text: longText, unprocessedAiCount: 2 })).ok,
+    ).toBe(true);
+    meta.switches.update_every_n = 1;
+    await repo.saveChat(meta);
 
     // 跑完第 2 楼 swipe 0 后：同楼同 swipe 同文本拒绝重复推演
     await engine.runRound({ chatId, floor: 2, swipeId: 0, latestReply: longText });
@@ -467,5 +494,109 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     const turn2Assistant = seenMessages[2].find((m) => m.role === 'assistant');
     expect(turn2Assistant?.reasoning_content).toBe('推理轨迹_KEEP_ME');
     expect(turn2Assistant?.content).toBe('');
+  });
+
+  it('switchSwipe 未命中回退父节点、删楼回退至 null 清世界书、checkout/gc/clear/trace 预览', async () => {
+    const repo = new MemoryWorldRepository();
+    const committed: Array<string | null> = [];
+    const engine = new WorldEngine({
+      repo,
+      modelName: 'test-model',
+      onWorldCommitted: (rev) => {
+        committed.push(rev?.rev_id ?? null);
+      },
+      llm: async () => ({
+        content: JSON.stringify({
+          story_time: '第1天',
+          new_entities: [],
+          presence_map: [],
+        }),
+        tool_calls: [],
+        usage: { prompt: 12, completion: 8, cached: 0 },
+      }),
+    });
+
+    const r2 = await engine.runRound({ chatId: 'c_sw', floor: 2, swipeId: 0, latestReply: '第2楼原文' });
+    const r4 = await engine.runRound({ chatId: 'c_sw', floor: 4, swipeId: 0, latestReply: '第4楼原文' });
+    expect(r4.trace.model).toBe('test-model');
+    expect(r4.trace.swipe_id).toBe(0);
+    expect(r4.trace.stage1_preview?.request).toContain('第4楼原文');
+    expect(r4.trace.stage1_preview?.response).toContain('第1天');
+
+    // 切到第 4 楼未推演的新 swipe 1 -> 自动回退到第 2 楼祖先
+    const missRes = await engine.switchSwipe('c_sw', 4, 1);
+    expect(missRes.matched).toBe(false);
+    expect(missRes.revision?.rev_id).toBe(r2.revision.rev_id);
+
+    // 切回第 4 楼旧 swipe 0 -> 精准命中
+    const hitRes = await engine.switchSwipe('c_sw', 4, 0);
+    expect(hitRes.matched).toBe(true);
+    expect(hitRes.revision?.rev_id).toBe(r4.revision.rev_id);
+
+    // checkout 到 r2 后 GC 清理 r4
+    await engine.checkoutRevision('c_sw', r2.revision.rev_id);
+    const gc = await engine.gcChatOrphans('c_sw');
+    expect(gc.deletedRevisions).toBe(1);
+
+    // 删楼至 0 -> 回退为 null 并通知清空世界书
+    const afterDel = await engine.rollbackFloorDelete('c_sw', 0);
+    expect(afterDel).toBeNull();
+    expect(committed[committed.length - 1]).toBeNull();
+
+    // clearChatData 重置并记录清空锚点
+    await engine.clearChatData('c_sw', 2);
+    expect((await repo.getChat('c_sw'))?.cleared_after_floor).toBe(2);
+  });
+
+  it('fetchModelList 解析模型列表；syncWorldbookEntries 支持 chat/char_primary/off 三目标；GlobalSettings 默认值完整', async () => {
+    const models = await fetchModelList(
+      { baseUrl: 'https://example.com/v1/chat/completions', apiKey: 'sk-1' },
+      async () =>
+        new Response(
+          JSON.stringify({ data: [{ id: 'model-b' }, { id: 'model-a' }, { id: 'model-a' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    );
+    expect(models).toEqual(['model-a', 'model-b']);
+
+    const defaults = GlobalSettingsSchema.parse({});
+    expect(defaults.worldbook_target).toBe('chat');
+    expect(defaults.presets).toEqual({});
+
+    const prev = (globalThis as Record<string, unknown>).TavernHelper;
+    const calledBooks: string[] = [];
+    let created = false;
+    (globalThis as Record<string, unknown>).TavernHelper = {
+      getChatWorldbookName: () => null,
+      getOrCreateChatWorldbook: async () => {
+        created = true;
+        return 'should_not_create';
+      },
+      getCharWorldbookNames: () => ({ primary: 'char_main_wb', additional: [] }),
+      getWorldbook: async (name: string) => {
+        calledBooks.push(`get:${name}`);
+        return [];
+      },
+      replaceWorldbook: async (name: string) => {
+        calledBooks.push(`set:${name}`);
+      },
+    };
+    try {
+      expect(await syncWorldbookEntries([], 'off')).toBe(false);
+      // chat 目标且 entries 为空时不得新建空白聊天世界书，仅清理已有目标
+      await syncWorldbookEntries([], 'chat');
+      expect(created).toBe(false);
+      expect(calledBooks).toEqual(['get:char_main_wb', 'set:char_main_wb']);
+
+      calledBooks.length = 0;
+      const okPrimary = await syncWorldbookEntries(
+        [{ id: 'ov', comment: '【彼方世界】概览', keys: [], constant: true, content: 'x', role: 'overview' }],
+        'char_primary',
+      );
+      expect(okPrimary).toBe(true);
+      expect(calledBooks).toEqual(['get:char_main_wb', 'set:char_main_wb']);
+    } finally {
+      (globalThis as Record<string, unknown>).TavernHelper = prev;
+    }
   });
 });

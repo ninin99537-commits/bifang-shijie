@@ -1,5 +1,6 @@
-import { MAX_RUN_TRACES_PER_CHAT, type WorldRepository } from './repository';
+import { MAX_RUN_TRACES_PER_CHAT, type GcResult, type WorldRepository } from './repository';
 import type {
+  ChatBackup,
   ChatMeta,
   MemoryRecord,
   MemoryVector,
@@ -244,14 +245,29 @@ export class IndexedDbWorldRepository implements WorldRepository {
     return all.sort((a, b) => b.created_at - a.created_at).slice(0, limit);
   }
 
-  async gcOrphans(chatId: string, keepRevIds: Set<string>): Promise<void> {
+  async clearRunTraces(chatId: string): Promise<void> {
+    const db = await this.open();
+    const tx = db.transaction('run_traces', 'readwrite');
+    const store = tx.objectStore('run_traces');
+    const all = (await reqToPromise(store.index('chat_id').getAll(chatId))) as RunTrace[];
+    for (const t of all) store.delete(t.run_id);
+    await txDone(tx);
+  }
+
+  async gcOrphans(chatId: string, keepRevIds: Set<string>): Promise<GcResult> {
     const db = await this.open();
     const tx = db.transaction(['revisions', 'memories', 'memory_vectors', 'scenes'], 'readwrite');
+    let deletedRevisions = 0;
+    let deletedMemories = 0;
+    let deletedScenes = 0;
 
     const revStore = tx.objectStore('revisions');
     const revs = (await reqToPromise(revStore.index('chat_id').getAll(chatId))) as Revision[];
     for (const r of revs) {
-      if (!keepRevIds.has(r.rev_id)) revStore.delete(r.rev_id);
+      if (!keepRevIds.has(r.rev_id)) {
+        revStore.delete(r.rev_id);
+        deletedRevisions++;
+      }
     }
 
     const memStore = tx.objectStore('memories');
@@ -261,6 +277,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
       if (!keepRevIds.has(m.created_rev_id) && !m.pinned) {
         memStore.delete(m.memory_id);
         deadMemIds.add(m.memory_id);
+        deletedMemories++;
       }
     }
 
@@ -287,8 +304,125 @@ export class IndexedDbWorldRepository implements WorldRepository {
       sceneStore.index('chat_created').getAll(range),
     )) as SceneRecord[];
     for (const s of scenes) {
-      if (!keepRevIds.has(s.rev_id)) sceneStore.delete(s.scene_id);
+      if (!keepRevIds.has(s.rev_id)) {
+        sceneStore.delete(s.scene_id);
+        deletedScenes++;
+      }
     }
+
+    await txDone(tx);
+    return { deletedRevisions, deletedMemories, deletedScenes };
+  }
+
+  async resetChatData(chatId: string, clearedAfterFloor: number | null): Promise<void> {
+    const db = await this.open();
+    const tx = db.transaction(
+      ['chats', 'revisions', 'memories', 'memory_vectors', 'scenes', 'run_traces'],
+      'readwrite',
+    );
+
+    const revStore = tx.objectStore('revisions');
+    const revs = (await reqToPromise(revStore.index('chat_id').getAll(chatId))) as Revision[];
+    for (const r of revs) revStore.delete(r.rev_id);
+
+    const memStore = tx.objectStore('memories');
+    const mems = (await reqToPromise(memStore.index('chat_id').getAll(chatId))) as MemoryRecord[];
+    for (const m of mems) memStore.delete(m.memory_id);
+
+    const vecStore = tx.objectStore('memory_vectors');
+    await new Promise<void>((resolve, reject) => {
+      const req = vecStore.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return resolve();
+        const v = cursor.value as MemoryVector;
+        if (v.chat_id === chatId) cursor.delete();
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error ?? new Error('Vector reset cursor failed'));
+    });
+
+    const sceneStore = tx.objectStore('scenes');
+    const range = IDBKeyRange.bound([chatId, 0], [chatId, Number.MAX_SAFE_INTEGER]);
+    const scenes = (await reqToPromise(
+      sceneStore.index('chat_created').getAll(range),
+    )) as SceneRecord[];
+    for (const s of scenes) sceneStore.delete(s.scene_id);
+
+    const traceStore = tx.objectStore('run_traces');
+    const traces = (await reqToPromise(traceStore.index('chat_id').getAll(chatId))) as RunTrace[];
+    for (const t of traces) traceStore.delete(t.run_id);
+
+    const chatStore = tx.objectStore('chats');
+    const existing = (await reqToPromise(chatStore.get(chatId))) as ChatMeta | undefined;
+    if (existing) {
+      existing.head_rev_id = null;
+      existing.cleared_after_floor = clearedAfterFloor;
+      existing.updated_at = Date.now();
+      chatStore.put(existing);
+    }
+
+    await txDone(tx);
+  }
+
+  async exportChatBundle(chatId: string): Promise<ChatBackup | null> {
+    const chat = await this.getChat(chatId);
+    if (!chat) return null;
+    const [revisions, memories, scenes] = await Promise.all([
+      this.listRevisions(chatId),
+      this.listMemories(chatId),
+      this.listScenes(chatId),
+    ]);
+    return {
+      version: 1,
+      exported_at: Date.now(),
+      chat,
+      revisions,
+      memories,
+      scenes,
+    };
+  }
+
+  async importChatBundle(bundle: ChatBackup): Promise<void> {
+    const chatId = bundle.chat.chat_id;
+    const db = await this.open();
+    const tx = db.transaction(
+      ['chats', 'revisions', 'memories', 'memory_vectors', 'scenes'],
+      'readwrite',
+    );
+
+    const revStore = tx.objectStore('revisions');
+    const oldRevs = (await reqToPromise(revStore.index('chat_id').getAll(chatId))) as Revision[];
+    for (const r of oldRevs) revStore.delete(r.rev_id);
+
+    const memStore = tx.objectStore('memories');
+    const oldMems = (await reqToPromise(memStore.index('chat_id').getAll(chatId))) as MemoryRecord[];
+    for (const m of oldMems) memStore.delete(m.memory_id);
+
+    const vecStore = tx.objectStore('memory_vectors');
+    await new Promise<void>((resolve, reject) => {
+      const req = vecStore.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return resolve();
+        const v = cursor.value as MemoryVector;
+        if (v.chat_id === chatId) cursor.delete();
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error ?? new Error('Vector cleanup cursor failed'));
+    });
+
+    const sceneStore = tx.objectStore('scenes');
+    const range = IDBKeyRange.bound([chatId, 0], [chatId, Number.MAX_SAFE_INTEGER]);
+    const oldScenes = (await reqToPromise(
+      sceneStore.index('chat_created').getAll(range),
+    )) as SceneRecord[];
+    for (const s of oldScenes) sceneStore.delete(s.scene_id);
+
+    tx.objectStore('chats').put(structuredClone(bundle.chat));
+    for (const r of bundle.revisions) revStore.put(structuredClone(r));
+    for (const m of bundle.memories) memStore.put(structuredClone(m));
+    for (const s of bundle.scenes) sceneStore.put(structuredClone(s));
 
     await txDone(tx);
   }

@@ -1,18 +1,28 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 import type { WorldEngine } from '@/engine/pipeline';
-import { createOpenAiCaller, type LlmConfig } from '@/engine/llm-client';
+import { createOpenAiCaller, fetchModelList, type LlmConfig } from '@/engine/llm-client';
 import type { MemoryRuntimeConfig } from '@/memory/hybrid-retriever';
+import { projectWorldbookEntries } from '@/projection/worldbook';
 import { collectAncestorRevIds } from '@/storage/repository';
 import { createStFilesTransport, syncChatPull, syncChatPush } from '@/storage/sync';
-import type { ChatMeta, EntityRecord, MemoryRecord, Revision, RunTrace, SceneRecord } from '@/storage/schema';
+import {
+  ChatBackupSchema,
+  hashText,
+  type ChatMeta,
+  type EntityRecord,
+  type GlobalSettings,
+  type MemoryRecord,
+  type Revision,
+  type RunTrace,
+  type SceneRecord,
+  type WorldbookTarget,
+} from '@/storage/schema';
 import {
   fillChatInput,
-  loadLlmConfig,
-  loadMemoryConfig,
+  loadGlobalSettings,
   readCurrentChatContext,
-  saveLlmConfig,
-  saveMemoryConfig,
+  saveGlobalSettings,
   subscribeHostEvents,
 } from '@/host/st-host';
 import NowPage from './pages/NowPage.vue';
@@ -29,18 +39,27 @@ const activeTab = ref<TabId>('now');
 const immersive = ref(true);
 const busy = ref(false);
 const progressText = ref('');
-const llmConfig = ref<LlmConfig>(loadLlmConfig());
-const memoryConfig = ref<MemoryRuntimeConfig>(loadMemoryConfig());
+const globalSettings = ref<GlobalSettings>(loadGlobalSettings());
+const llmConfig = computed<LlmConfig>(() => globalSettings.value.llm);
+const memoryConfig = computed<MemoryRuntimeConfig>(() => globalSettings.value.memory);
+const modelCandidates = ref<string[]>([]);
+const fetchingModels = ref(false);
+const lastSkip = ref<{ time: number; floor?: number; reason: string } | null>(null);
 const syncStatusText = ref('');
 const syncConflict = ref<{ local_head: string | null; remote_head: string | null } | null>(null);
 
 const chat = ref<ChatMeta | null>(null);
+const revisions = ref<Revision[]>([]);
 const revision = ref<Revision | null>(null);
 const memories = ref<MemoryRecord[]>([]);
 const scenes = ref<SceneRecord[]>([]);
 const traces = ref<RunTrace[]>([]);
 
+let epoch = 0;
+let pendingAutoRun = false;
 let abortCtrl: AbortController | null = null;
+let autoTimer: ReturnType<typeof setTimeout> | null = null;
+let disposeEvents: (() => void) | null = null;
 const syncTransport = createStFilesTransport();
 
 const hasUnreadReach = computed(() =>
@@ -49,12 +68,39 @@ const hasUnreadReach = computed(() =>
   ),
 );
 
+const worldbookPreview = computed(() =>
+  revision.value
+    ? projectWorldbookEntries(revision.value, {
+        physiologyEnabled: Boolean(chat.value?.switches.physiology),
+      })
+    : [],
+);
+
+function invalidateInFlight(): void {
+  epoch++;
+  pendingAutoRun = false;
+  if (autoTimer) {
+    clearTimeout(autoTimer);
+    autoTimer = null;
+  }
+  abortCtrl?.abort();
+}
+
+function persistSettings(next: GlobalSettings): void {
+  globalSettings.value = next;
+  saveGlobalSettings(next);
+  props.engine.setLlmCaller(createOpenAiCaller(next.llm));
+  props.engine.setModelName(next.llm.model);
+  props.engine.setMemoryConfig(next.memory);
+}
+
 async function refresh(): Promise<void> {
   const ctx = readCurrentChatContext();
   if (!ctx) return;
   const meta = await props.engine.ensureChat(ctx.chatId, ctx.title);
   chat.value = meta;
   const revs = await props.engine.repo.listRevisions(ctx.chatId);
+  revisions.value = [...revs].sort((a, b) => b.floor - a.floor || b.created_at - a.created_at);
   const head = meta.head_rev_id ? (revs.find((r) => r.rev_id === meta.head_rev_id) ?? null) : null;
   revision.value = head;
   if (head) {
@@ -67,18 +113,21 @@ async function refresh(): Promise<void> {
     memories.value = [];
   }
   scenes.value = await props.engine.repo.listScenes(ctx.chatId, undefined, 25);
-  traces.value = await props.engine.repo.listRunTraces(ctx.chatId, 25);
+  traces.value = await props.engine.repo.listRunTraces(ctx.chatId, 30);
 }
 
 async function runUpdate(manual = true): Promise<void> {
-  if (busy.value) return;
+  if (busy.value) {
+    if (!manual) pendingAutoRun = true;
+    return;
+  }
   const ctx = readCurrentChatContext();
   if (!ctx || ctx.messages.length === 0) return;
   const meta = await props.engine.ensureChat(ctx.chatId, ctx.title);
   if (!manual && !meta.switches.auto_update) return;
   if (!llmConfig.value.baseUrl.trim() || !llmConfig.value.model.trim()) {
     progressText.value = '请先在「轨迹与设置」填写主接口地址与模型名';
-    activeTab.value = 'trace';
+    if (manual) activeTab.value = 'trace';
     return;
   }
 
@@ -88,44 +137,67 @@ async function runUpdate(manual = true): Promise<void> {
   const latestAi = targetList[targetList.length - 1];
   if (!latestAi) return;
 
-  // 自动触发走严格幂等守卫（屏蔽开场白、重复楼层与非最新楼层）
+  // 自动触发走严格幂等守卫（开场白 / 字数闸 / 频率闸 / 重复楼层 / 非最新楼层）
   if (!manual) {
+    const headRev = meta.head_rev_id ? await props.engine.repo.getRevision(meta.head_rev_id) : null;
+    const baseFloor = Math.max(headRev?.floor ?? 0, meta.cleared_after_floor ?? 0);
+    const unprocessedAiCount = targetList.filter((m) => m.floor > baseFloor).length;
     const guard = await props.engine.shouldAutoRun({
       chatId: ctx.chatId,
       floor: latestAi.floor,
       swipeId: latestAi.swipeId,
       text: latestAi.text,
+      unprocessedAiCount,
     });
-    if (!guard.ok) return;
+    if (!guard.ok) {
+      lastSkip.value = { time: Date.now(), floor: latestAi.floor, reason: guard.reason };
+      return;
+    }
+    lastSkip.value = null;
   }
 
   const prevUser = [...ctx.messages].reverse().find((m) => m.isUser && m.floor < latestAi.floor);
+  const ticket = epoch;
+  const startedChatId = ctx.chatId;
 
   busy.value = true;
   progressText.value = '正在准备推演…';
   abortCtrl = new AbortController();
   props.engine.setLlmCaller(createOpenAiCaller(llmConfig.value));
+  props.engine.setModelName(llmConfig.value.model);
   props.engine.setMemoryConfig(memoryConfig.value);
 
   try {
     await props.engine.runRound({
-      chatId: ctx.chatId,
+      chatId: startedChatId,
       floor: latestAi.floor,
       swipeId: latestAi.swipeId,
       latestReply: latestAi.text,
       userInput: prevUser?.text ?? '',
       signal: abortCtrl.signal,
       onProgress: (stage) => {
-        progressText.value = stage;
+        if (ticket === epoch) progressText.value = stage;
       },
     });
+    if (ticket !== epoch || readCurrentChatContext()?.chatId !== startedChatId) return;
     progressText.value = '本轮推演已完成';
     await refresh();
   } catch (err) {
+    if (ticket !== epoch) return;
     progressText.value = `推演失败：${err instanceof Error ? err.message : String(err)}`;
+    await refresh();
   } finally {
-    busy.value = false;
-    abortCtrl = null;
+    if (ticket === epoch) {
+      busy.value = false;
+      abortCtrl = null;
+      if (pendingAutoRun) {
+        pendingAutoRun = false;
+        scheduleAutoRun();
+      }
+    } else {
+      busy.value = false;
+      abortCtrl = null;
+    }
   }
 }
 
@@ -155,17 +227,75 @@ async function onExpandScene(payload: {
 }
 
 function onSaveLlm(cfg: LlmConfig): void {
-  llmConfig.value = cfg;
-  saveLlmConfig(cfg);
-  props.engine.setLlmCaller(createOpenAiCaller(cfg));
+  persistSettings({
+    ...globalSettings.value,
+    llm: {
+      baseUrl: cfg.baseUrl,
+      apiKey: cfg.apiKey,
+      model: cfg.model,
+      temperature: cfg.temperature ?? 0.3,
+      maxTokens: cfg.maxTokens ?? 4096,
+      ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
+    },
+  });
   progressText.value = '主接口配置已保存';
 }
 
 function onSaveMemoryCfg(cfg: MemoryRuntimeConfig): void {
-  memoryConfig.value = cfg;
-  saveMemoryConfig(cfg);
-  props.engine.setMemoryConfig(cfg);
+  persistSettings({ ...globalSettings.value, memory: cfg });
   progressText.value = '记忆增强配置已保存';
+}
+
+function onSaveWorldbookTarget(target: WorldbookTarget): void {
+  persistSettings({ ...globalSettings.value, worldbook_target: target });
+  progressText.value = `世界书写入目标已切至：${target === 'chat' ? '当前聊天世界书' : target === 'char_primary' ? '角色卡主世界书' : '关闭'}`;
+  if (chat.value && target !== 'off') void props.engine.syncWorldbookForChat(chat.value.chat_id);
+}
+
+function onSavePreset(name: string, cfg: LlmConfig): void {
+  persistSettings({
+    ...globalSettings.value,
+    presets: {
+      ...globalSettings.value.presets,
+      [name]: {
+        baseUrl: cfg.baseUrl,
+        apiKey: cfg.apiKey,
+        model: cfg.model,
+        temperature: cfg.temperature ?? 0.3,
+        maxTokens: cfg.maxTokens ?? 4096,
+        ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
+      },
+    },
+  });
+  progressText.value = `已保存预设「${name}」`;
+}
+
+function onLoadPreset(name: string): void {
+  const preset = globalSettings.value.presets[name];
+  if (!preset) return;
+  persistSettings({ ...globalSettings.value, llm: { ...preset } });
+  progressText.value = `已加载预设「${name}」`;
+}
+
+function onDeletePreset(name: string): void {
+  const nextPresets = { ...globalSettings.value.presets };
+  delete nextPresets[name];
+  persistSettings({ ...globalSettings.value, presets: nextPresets });
+  progressText.value = `已删除预设「${name}」`;
+}
+
+async function onFetchModels(cfg: LlmConfig): Promise<void> {
+  if (fetchingModels.value) return;
+  fetchingModels.value = true;
+  try {
+    const list = await fetchModelList({ baseUrl: cfg.baseUrl, apiKey: cfg.apiKey });
+    modelCandidates.value = list;
+    progressText.value = list.length ? `获取到 ${list.length} 个模型` : '接口未返回模型列表';
+  } catch (err) {
+    progressText.value = `拉取模型失败：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    fetchingModels.value = false;
+  }
 }
 
 async function onTestLlm(cfg: LlmConfig): Promise<void> {
@@ -188,16 +318,108 @@ async function onSaveSwitches(switches: ChatMeta['switches']): Promise<void> {
   chat.value = next;
 }
 
+async function onCheckoutRev(revId: string): Promise<void> {
+  if (!chat.value) return;
+  invalidateInFlight();
+  await props.engine.checkoutRevision(chat.value.chat_id, revId);
+  progressText.value = '已切换到所选快照并重刷世界书';
+  await refresh();
+}
+
+async function onGcOrphans(): Promise<void> {
+  if (!chat.value) return;
+  const res = await props.engine.gcChatOrphans(chat.value.chat_id);
+  progressText.value = `已清理：${res.deletedRevisions} 快照 / ${res.deletedMemories} 记忆 / ${res.deletedScenes} 纪要`;
+  await refresh();
+}
+
+async function onExportChat(): Promise<void> {
+  if (!chat.value) return;
+  const bundle = await props.engine.repo.exportChatBundle(chat.value.chat_id);
+  if (!bundle) return;
+  const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `elsewhere-${chat.value.title.replace(/[\\/:*?"<>|]/g, '_')}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+  progressText.value = '已导出当前聊快照 JSON';
+}
+
+async function onImportChat(file: File): Promise<void> {
+  try {
+    const raw = JSON.parse(await file.text());
+    const bundle = ChatBackupSchema.parse(raw);
+    invalidateInFlight();
+    await props.engine.repo.importChatBundle(bundle);
+    await props.engine.syncWorldbookForChat(bundle.chat.chat_id);
+    progressText.value = `已导入 ${bundle.revisions.length} 个快照 / ${bundle.memories.length} 条记忆`;
+    await refresh();
+  } catch (err) {
+    progressText.value = `导入失败：${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
+async function onClearChat(): Promise<void> {
+  const ctx = readCurrentChatContext();
+  if (!chat.value) return;
+  invalidateInFlight();
+  const maxFloor = ctx ? Math.max(-1, ctx.messages.length - 1) : null;
+  await props.engine.clearChatData(chat.value.chat_id, maxFloor);
+  lastSkip.value = null;
+  progressText.value = '已清空本聊世界数据';
+  await refresh();
+}
+
+async function onClearTraces(): Promise<void> {
+  if (!chat.value) return;
+  await props.engine.repo.clearRunTraces(chat.value.chat_id);
+  lastSkip.value = null;
+  traces.value = [];
+  progressText.value = '已清空运行日志';
+}
+
+async function onCopyReport(): Promise<void> {
+  const latest = traces.value[0] ?? null;
+  const report = [
+    `[彼方世界排障报告] ${new Date().toISOString()}`,
+    `chat=${chat.value?.chat_id ?? 'none'} head=${chat.value?.head_rev_id ?? 'none'} revCount=${revisions.value.length}`,
+    `model=${llmConfig.value.model || '未填'} wbTarget=${globalSettings.value.worldbook_target}`,
+    lastSkip.value ? `lastSkip=${lastSkip.value.reason} (floor=${lastSkip.value.floor ?? '-'})` : '',
+    latest
+      ? `latestTrace: floor=${latest.floor} ms=${latest.duration_ms} mode=${latest.memory_mode} turns=${latest.stage2_turns.length} error=${latest.error ?? 'none'} degrades=${latest.degrade_reasons.join('; ')}`
+      : 'latestTrace: none',
+    latest?.notes?.length ? `notes: ${latest.notes.join('; ')}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  try {
+    await navigator.clipboard.writeText(report);
+    progressText.value = '已复制排障报告到剪贴板';
+  } catch {
+    progressText.value = '剪贴板不可用，请手动复制日志';
+  }
+}
+
 async function onUpdateEntity(
   entityId: string,
-  patch: Partial<Pick<EntityRecord, 'avatar_ref' | 'romance_enabled' | 'romance_temperament' | 'locked_fields' | 'status'>>,
+  patch: Partial<
+    Pick<
+      EntityRecord,
+      'avatar_ref' | 'romance_enabled' | 'romance_temperament' | 'locked_fields' | 'status'
+    >
+  >,
 ): Promise<void> {
   if (!chat.value) return;
   await props.engine.updateEntityPatch(chat.value.chat_id, entityId, patch);
   await refresh();
 }
 
-async function onToggleMemory(memoryId: string, patch: { pinned?: boolean; locked?: boolean }): Promise<void> {
+async function onToggleMemory(
+  memoryId: string,
+  patch: { pinned?: boolean; locked?: boolean },
+): Promise<void> {
   if (!chat.value) return;
   await props.engine.toggleMemoryFlag(chat.value.chat_id, memoryId, patch);
   await refresh();
@@ -251,40 +473,66 @@ async function onClearReach(entityId: string): Promise<void> {
   await refresh();
 }
 
-let autoTimer: ReturnType<typeof setTimeout> | null = null;
-
 function scheduleAutoRun(): void {
   if (autoTimer) clearTimeout(autoTimer);
+  const ticket = epoch;
   autoTimer = setTimeout(() => {
     autoTimer = null;
-    void runUpdate(false);
+    if (ticket === epoch) void runUpdate(false);
   }, 600);
 }
 
 onMounted(() => {
   void refresh();
-  subscribeHostEvents({
+  disposeEvents = subscribeHostEvents({
     onMessageReceived: () => scheduleAutoRun(),
     onMessageDeleted: async (maxFloor) => {
       const ctx = readCurrentChatContext();
       if (!ctx) return;
+      invalidateInFlight();
       await props.engine.rollbackFloorDelete(ctx.chatId, maxFloor);
       await refresh();
     },
     onMessageSwiped: async (floor, swipeId) => {
       const ctx = readCurrentChatContext();
       if (!ctx) return;
-      await props.engine.switchSwipe(ctx.chatId, floor, swipeId);
+      const meta = await props.engine.ensureChat(ctx.chatId, ctx.title);
+      const latestAiFloor = [...ctx.messages].reverse().find((m) => !m.isUser)?.floor ?? -1;
+      if (meta.switches.lag_one_floor && floor === latestAiFloor) return;
+      invalidateInFlight();
+      const res = await props.engine.switchSwipe(ctx.chatId, floor, swipeId);
       await refresh();
-    },
-    onChatChanged: () => {
-      if (autoTimer) {
-        clearTimeout(autoTimer);
-        autoTimer = null;
+      const swipedMsg = ctx.messages.find((m) => m.floor === floor && !m.isUser);
+      if (!res.matched && swipedMsg && swipedMsg.text.trim() && meta.switches.auto_update) {
+        scheduleAutoRun();
       }
-      void refresh();
+    },
+    onMessageEdited: async (floor, newText) => {
+      const ctx = readCurrentChatContext();
+      if (!ctx) return;
+      const res = await props.engine.invalidateEditedFloor(ctx.chatId, floor, hashText(newText));
+      if (res.invalidated) {
+        invalidateInFlight();
+        await refresh();
+      }
+    },
+    onBeforeGenerate: () => {
+      const ctx = readCurrentChatContext();
+      if (ctx) void props.engine.syncWorldbookForChat(ctx.chatId);
+    },
+    onChatChanged: async (chatId) => {
+      invalidateInFlight();
+      lastSkip.value = null;
+      await refresh();
+      await props.engine.syncWorldbookForChat(chatId);
     },
   });
+});
+
+onUnmounted(() => {
+  invalidateInFlight();
+  disposeEvents?.();
+  disposeEvents = null;
 });
 </script>
 
@@ -340,6 +588,7 @@ onMounted(() => {
           :scenes="scenes"
           :immersive="immersive"
           :busy="busy"
+          :theater-enabled="Boolean(chat?.switches.backstage_theater)"
           :progress-text="progressText"
           @run-update="runUpdate(true)"
           @abort="abortCtrl?.abort()"
@@ -368,14 +617,33 @@ onMounted(() => {
         <TraceSettingsPage
           v-else
           :chat="chat"
+          :revisions="revisions"
           :traces="traces"
+          :global-settings="globalSettings"
           :llm-config="llmConfig"
           :memory-config="memoryConfig"
+          :worldbook-preview="worldbookPreview"
+          :last-skip="lastSkip"
+          :model-candidates="modelCandidates"
+          :fetching-models="fetchingModels"
           :sync-status-text="syncStatusText"
           :sync-conflict="syncConflict"
+          :busy="busy"
           @save-llm="onSaveLlm"
           @save-memory-cfg="onSaveMemoryCfg"
+          @save-worldbook-target="onSaveWorldbookTarget"
+          @save-preset="onSavePreset"
+          @load-preset="onLoadPreset"
+          @delete-preset="onDeletePreset"
+          @fetch-models="onFetchModels"
           @save-switches="onSaveSwitches"
+          @checkout-rev="onCheckoutRev"
+          @gc-orphans="onGcOrphans"
+          @export-chat="onExportChat"
+          @import-chat="onImportChat"
+          @clear-chat="onClearChat"
+          @clear-traces="onClearTraces"
+          @copy-report="onCopyReport"
           @sync-pull="onSyncPull"
           @sync-push="onSyncPush"
           @test-llm="onTestLlm"
