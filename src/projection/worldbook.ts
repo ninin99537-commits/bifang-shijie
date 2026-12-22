@@ -218,3 +218,25 @@ export function projectWorldbookEntries(
 
   return entries;
 }
+
+/** 纯函数：将投影条目按常驻蓝灯 + 最近正文关键词命中拼装为原生内存注入文本 */
+export function renderMemoryPrompt(entries: WorldbookEntrySpec[], recentText: string): string {
+  if (!entries.length) return '';
+  const haystack = String(recentText ?? '').toLowerCase();
+  const picked: string[] = [];
+  for (const entry of entries) {
+    if (entry.constant) {
+      if (entry.content.trim()) picked.push(`### ${entry.comment}\n${entry.content.trim()}`);
+      continue;
+    }
+    const matched = entry.keys.some((k) => {
+      const needle = k.trim().toLowerCase();
+      return needle.length > 0 && haystack.includes(needle);
+    });
+    if (matched && entry.content.trim()) {
+      picked.push(`### ${entry.comment}\n${entry.content.trim()}`);
+    }
+  }
+  if (!picked.length) return '';
+  return `[彼方世界·幕后状态]\n${picked.join('\n\n')}`;
+}

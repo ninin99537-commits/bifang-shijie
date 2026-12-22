@@ -6,7 +6,11 @@ import { WorldEngine } from './engine/pipeline';
 import { createOpenAiCaller } from './engine/llm-client';
 import { createWorldReadAPI } from './director-bridge/api';
 import { projectWorldbookEntries } from './projection/worldbook';
-import { loadGlobalSettings, syncWorldbookEntries } from './host/st-host';
+import {
+  applyWorldInjection,
+  loadGlobalSettings,
+  readCurrentChatContext,
+} from './host/st-host';
 
 function bootstrap(): void {
   if (document.getElementById('elsewhere-world-root')) return;
@@ -21,20 +25,27 @@ function bootstrap(): void {
     onWorldCommitted: async (rev, chatId) => {
       try {
         const target = loadGlobalSettings().worldbook_target;
-        if (target === 'off') return;
+        const ctx = readCurrentChatContext();
+        const recentText = ctx
+          ? ctx.messages
+              .slice(-4)
+              .map((m) => m.text)
+              .join('\n')
+          : '';
         if (!rev) {
-          await syncWorldbookEntries([], target);
+          await applyWorldInjection([], target, recentText);
           return;
         }
         const chat = await repo.getChat(chatId);
-        await syncWorldbookEntries(
+        await applyWorldInjection(
           projectWorldbookEntries(rev, {
             physiologyEnabled: chat?.switches.physiology ?? false,
           }),
           target,
+          recentText,
         );
       } catch (err) {
-        console.warn('[彼方世界] 写入世界书失败（已跳过）:', err);
+        console.warn('[彼方世界] 注入世界状态失败（已跳过）:', err);
       }
     },
   });

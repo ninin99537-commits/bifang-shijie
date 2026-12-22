@@ -353,7 +353,7 @@ export const RunTraceSchema = z.object({
 });
 
 // ── 全局设置与单聊备份契约（Zod SSOT） ───────────────────────
-export const WorldbookTargetSchema = z.enum(['chat', 'char_primary', 'off']);
+export const WorldbookTargetSchema = z.enum(['memory', 'chat', 'char_primary', 'off']);
 
 export const LlmPresetSchema = z.object({
   baseUrl: z.string().default(''),
@@ -384,7 +384,7 @@ export const MemoryConfigSchema = z.object({
 export const GlobalSettingsSchema = z.object({
   llm: LlmPresetSchema.default(() => LlmPresetSchema.parse({})),
   presets: z.record(z.string(), LlmPresetSchema).default({}),
-  worldbook_target: WorldbookTargetSchema.default('chat'),
+  worldbook_target: WorldbookTargetSchema.default('memory'),
   memory: MemoryConfigSchema.default({}),
 });
 

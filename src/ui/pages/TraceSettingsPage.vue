@@ -348,15 +348,16 @@ function confirmClearChat(): void {
           />
         </label>
         <label>
-          <span class="ew-muted">世界书写入目标</span>
+          <span class="ew-muted">世界信息注入方式</span>
           <select
             class="ew-input"
             :value="globalSettings.worldbook_target"
             @change="emit('save-worldbook-target', ($event.target as HTMLSelectElement).value as WorldbookTarget)"
           >
-            <option value="chat">当前聊天世界书</option>
-            <option value="char_primary">角色卡主世界书</option>
-            <option value="off">关闭写入</option>
+            <option value="memory">原生内存注入（推荐，不写世界书文件）</option>
+            <option value="chat">当前聊天世界书（供第三方插件读取）</option>
+            <option value="char_primary">角色卡主世界书（供第三方插件读取）</option>
+            <option value="off">关闭注入</option>
           </select>
         </label>
         <label>
@@ -507,7 +508,7 @@ function confirmClearChat(): void {
 
       <details class="ew-card" style="background: var(--ew-panel); margin-bottom: 8px">
         <summary style="cursor: pointer">
-          当前世界书注入预览（{{ worldbookPreview.length }} 条 · {{ wbTotalChars }} 字）
+          当前注入预览（{{ worldbookPreview.length }} 条 · {{ wbTotalChars }} 字）
         </summary>
         <div v-if="worldbookPreview.length === 0" class="ew-muted" style="margin-top: 6px">当前无世界书条目。</div>
         <div v-else style="margin-top: 6px; display: flex; flex-direction: column; gap: 6px">

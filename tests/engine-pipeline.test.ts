@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryWorldRepository } from '@/storage/repository';
 import { WorldEngine, stripReplyTags } from '@/engine/pipeline';
-import { projectWorldbookEntries } from '@/projection/worldbook';
+import { projectWorldbookEntries, renderMemoryPrompt } from '@/projection/worldbook';
 import { createWorldReadAPI } from '@/director-bridge/api';
 import {
   createOpenAiCaller,
@@ -12,7 +12,7 @@ import {
   type LlmResponse,
 } from '@/engine/llm-client';
 import { buildStage2Tools } from '@/engine/prompts';
-import { syncWorldbookEntries } from '@/host/st-host';
+import { applyWorldInjection, syncWorldbookEntries } from '@/host/st-host';
 import { GlobalSettingsSchema, createEmptySnapshot } from '@/storage/schema';
 
 describe('双阶段缓存 Agent 管线与防全知投影', () => {
@@ -560,43 +560,86 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     expect(models).toEqual(['model-a', 'model-b']);
 
     const defaults = GlobalSettingsSchema.parse({});
-    expect(defaults.worldbook_target).toBe('chat');
+    expect(defaults.worldbook_target).toBe('memory');
     expect(defaults.presets).toEqual({});
 
-    const prev = (globalThis as Record<string, unknown>).TavernHelper;
+    // renderMemoryPrompt：蓝灯常驻 + 绿灯按关键词命中
+    const rendered = renderMemoryPrompt(
+      [
+        { id: 'ov', comment: '【彼方世界】概览', keys: [], constant: true, content: '世界概览', role: 'overview' },
+        { id: 'd1', comment: '【彼方世界】玛丽亚', keys: ['玛丽亚'], constant: false, content: '玛丽亚近况', role: 'detail' },
+        { id: 'd2', comment: '【彼方世界】哈里斯', keys: ['哈里斯'], constant: false, content: '哈里斯近况', role: 'detail' },
+      ],
+      '走廊里又遇到了玛丽亚。',
+    );
+    expect(rendered).toContain('世界概览');
+    expect(rendered).toContain('玛丽亚近况');
+    expect(rendered).not.toContain('哈里斯近况');
+
+    const prevTh = (globalThis as Record<string, unknown>).TavernHelper;
+    const prevSt = (globalThis as Record<string, unknown>).SillyTavern;
     const calledBooks: string[] = [];
+    const promptCalls: Array<{ key: string; value: string }> = [];
+    const bookStore: Record<string, Array<Record<string, unknown>>> = {
+      card_A_wb: [{ name: '原设定A', extra: {} }],
+      card_B_wb: [{ name: '原设定B', extra: {} }],
+    };
+    let activePrimary = 'card_A_wb';
     let created = false;
+    (globalThis as Record<string, unknown>).SillyTavern = {
+      getContext: () => ({
+        setExtensionPrompt: (key: string, value: string) => {
+          promptCalls.push({ key, value });
+        },
+      }),
+    };
     (globalThis as Record<string, unknown>).TavernHelper = {
       getChatWorldbookName: () => null,
       getOrCreateChatWorldbook: async () => {
         created = true;
         return 'should_not_create';
       },
-      getCharWorldbookNames: () => ({ primary: 'char_main_wb', additional: [] }),
+      getCharWorldbookNames: () => ({ primary: activePrimary, additional: [] }),
       getWorldbook: async (name: string) => {
         calledBooks.push(`get:${name}`);
-        return [];
+        return bookStore[name] ?? [];
       },
-      replaceWorldbook: async (name: string) => {
+      replaceWorldbook: async (name: string, entries: Array<Record<string, unknown>>) => {
         calledBooks.push(`set:${name}`);
+        bookStore[name] = entries;
       },
     };
     try {
-      expect(await syncWorldbookEntries([], 'off')).toBe(false);
-      // chat 目标且 entries 为空时不得新建空白聊天世界书，仅清理已有目标
-      await syncWorldbookEntries([], 'chat');
-      expect(created).toBe(false);
-      expect(calledBooks).toEqual(['get:char_main_wb', 'set:char_main_wb']);
+      const sample = [{ id: 'ov', comment: '【彼方世界】概览', keys: [], constant: true, content: 'x', role: 'overview' as const }];
 
-      calledBooks.length = 0;
-      const okPrimary = await syncWorldbookEntries(
-        [{ id: 'ov', comment: '【彼方世界】概览', keys: [], constant: true, content: 'x', role: 'overview' }],
-        'char_primary',
-      );
-      expect(okPrimary).toBe(true);
-      expect(calledBooks).toEqual(['get:char_main_wb', 'set:char_main_wb']);
+      // memory 模式：写内存提示词，不碰世界书
+      expect(await applyWorldInjection(sample, 'memory', '')).toBe(true);
+      expect(promptCalls[promptCalls.length - 1].value).toContain('x');
+      expect(calledBooks).toEqual([]);
+
+      // off 模式：清空内存提示词，不碰世界书
+      expect(await applyWorldInjection([], 'off', '')).toBe(false);
+      expect(promptCalls[promptCalls.length - 1].value).toBe('');
+      expect(await syncWorldbookEntries([], 'off')).toBe(false);
+
+      // chat 模式空条目：既不新建空白聊天世界书，也不误碰角色卡主世界书
+      expect(await syncWorldbookEntries([], 'chat')).toBe(false);
+      expect(created).toBe(false);
+      expect(calledBooks).toEqual([]);
+
+      // char_primary 模式：清空内存提示词，写入卡A主世界书
+      expect(await applyWorldInjection(sample, 'char_primary', '')).toBe(true);
+      expect(promptCalls[promptCalls.length - 1].value).toBe('');
+      expect(bookStore.card_A_wb).toHaveLength(2);
+
+      // 切到卡B主世界书：应自动清掉卡A主世界书里带标记的旧条目
+      activePrimary = 'card_B_wb';
+      expect(await syncWorldbookEntries(sample, 'char_primary')).toBe(true);
+      expect(bookStore.card_A_wb).toEqual([{ name: '原设定A', extra: {} }]);
+      expect(bookStore.card_B_wb).toHaveLength(2);
     } finally {
-      (globalThis as Record<string, unknown>).TavernHelper = prev;
+      (globalThis as Record<string, unknown>).TavernHelper = prevTh;
+      (globalThis as Record<string, unknown>).SillyTavern = prevSt;
     }
   });
 });

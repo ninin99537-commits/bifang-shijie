@@ -1,6 +1,6 @@
 import type { LlmConfig } from '@/engine/llm-client';
 import type { MemoryRuntimeConfig } from '@/memory/hybrid-retriever';
-import type { WorldbookEntrySpec } from '@/projection/worldbook';
+import { renderMemoryPrompt, type WorldbookEntrySpec } from '@/projection/worldbook';
 import {
   GlobalSettingsSchema,
   type GlobalSettings,
@@ -11,6 +11,9 @@ const SETTINGS_V2_KEY = 'elsewhere_world_settings_v2';
 const LEGACY_CONFIG_KEY = 'elsewhere_world_llm_config_v1';
 const LEGACY_MEMORY_CFG_KEY = 'elsewhere_world_memory_config_v1';
 const WORLDBOOK_TAG = 'elsewhere_world_entry';
+const MEMORY_PROMPT_KEY = 'elsewhere_world_context';
+
+let lastCharPrimaryBook: string | null = null;
 
 export interface HostChatContext {
   chatId: string;
@@ -47,6 +50,14 @@ interface SillyTavernGlobal {
       removeListener?: (event: string, fn: (...args: unknown[]) => void) => void;
     };
     event_types?: Record<string, string>;
+    setExtensionPrompt?: (
+      key: string,
+      value: string,
+      position: number,
+      depth: number,
+      scan?: boolean,
+      role?: number,
+    ) => void;
   };
 }
 
@@ -168,12 +179,36 @@ export function fillChatInput(text: string): boolean {
   return true;
 }
 
+/** 写入或清空 SillyTavern 原生内存提示词（零世界书文件污染） */
+export function syncMemoryPrompt(text: string): boolean {
+  const ctx = getSt()?.getContext?.();
+  if (typeof ctx?.setExtensionPrompt !== 'function') return false;
+  // position=0 (IN_PROMPT), depth=0, scan=false (防递归), role=0 (SYSTEM)
+  ctx.setExtensionPrompt(MEMORY_PROMPT_KEY, text, 0, 0, false, 0);
+  return true;
+}
+
+async function clearTaggedEntriesInBook(
+  th: TavernHelperGlobal,
+  bookName: string,
+): Promise<void> {
+  if (!th.getWorldbook || !th.replaceWorldbook) return;
+  const existing = await th.getWorldbook(bookName);
+  const kept = existing.filter((e) => {
+    const extra = e.extra as Record<string, unknown> | undefined;
+    return !(extra && extra[WORLDBOOK_TAG] === true);
+  });
+  if (kept.length !== existing.length) {
+    await th.replaceWorldbook(bookName, kept);
+  }
+}
+
 /** 将世界书投影写入指定目标世界书；仅替换本扩展专属标记条目；entries 为空时只清理不新建 */
 export async function syncWorldbookEntries(
   entries: WorldbookEntrySpec[],
   target: WorldbookTarget = 'chat',
 ): Promise<boolean> {
-  if (target === 'off') return false;
+  if (target === 'off' || target === 'memory') return false;
   const th = getTh();
   if (!th?.getWorldbook || !th?.replaceWorldbook) return false;
 
@@ -183,16 +218,16 @@ export async function syncWorldbookEntries(
       th.getCharWorldbookNames?.('current')?.primary ??
       th.getCurrentCharPrimaryLorebook?.() ??
       null;
+    // 切换角色卡时，主动清理上一张卡主世界书中本扩展留下的条目
+    if (lastCharPrimaryBook && lastCharPrimaryBook !== bookName) {
+      await clearTaggedEntriesInBook(th, lastCharPrimaryBook).catch(() => {});
+    }
+    lastCharPrimaryBook = bookName;
   } else {
+    // chat 模式严格只操作聊天世界书，绝不回退去碰角色卡主世界书
     bookName = th.getChatWorldbookName?.('current') ?? null;
     if (!bookName && entries.length > 0 && th.getOrCreateChatWorldbook) {
       bookName = await th.getOrCreateChatWorldbook('current');
-    }
-    if (!bookName) {
-      bookName =
-        th.getCharWorldbookNames?.('current')?.primary ??
-        th.getCurrentCharPrimaryLorebook?.() ??
-        null;
     }
   }
   if (!bookName) return false;
@@ -217,6 +252,23 @@ export async function syncWorldbookEntries(
 
   await th.replaceWorldbook(bookName, [...kept, ...mapped]);
   return true;
+}
+
+/** 统一注入入口：原生内存注入 / 聊天世界书 / 角色卡主世界书 / 关闭（互斥防双重注入） */
+export async function applyWorldInjection(
+  entries: WorldbookEntrySpec[],
+  target: WorldbookTarget,
+  recentText = '',
+): Promise<boolean> {
+  if (target === 'memory') {
+    return syncMemoryPrompt(renderMemoryPrompt(entries, recentText));
+  }
+  // 非内存模式一律先清空内存注入，避免双重注入
+  syncMemoryPrompt('');
+  if (target === 'off') {
+    return false;
+  }
+  return syncWorldbookEntries(entries, target);
 }
 
 export function subscribeHostEvents(handlers: HostEvents): () => void {

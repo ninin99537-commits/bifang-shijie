@@ -24,6 +24,7 @@ import {
   readCurrentChatContext,
   saveGlobalSettings,
   subscribeHostEvents,
+  syncWorldbookEntries,
 } from '@/host/st-host';
 import NowPage from './pages/NowPage.vue';
 import CharactersPage from './pages/CharactersPage.vue';
@@ -246,10 +247,20 @@ function onSaveMemoryCfg(cfg: MemoryRuntimeConfig): void {
   progressText.value = '记忆增强配置已保存';
 }
 
-function onSaveWorldbookTarget(target: WorldbookTarget): void {
+async function onSaveWorldbookTarget(target: WorldbookTarget): Promise<void> {
+  const prevTarget = globalSettings.value.worldbook_target;
   persistSettings({ ...globalSettings.value, worldbook_target: target });
-  progressText.value = `世界书写入目标已切至：${target === 'chat' ? '当前聊天世界书' : target === 'char_primary' ? '角色卡主世界书' : '关闭'}`;
-  if (chat.value && target !== 'off') void props.engine.syncWorldbookForChat(chat.value.chat_id);
+  const labelMap: Record<WorldbookTarget, string> = {
+    memory: '原生内存注入',
+    chat: '当前聊天世界书',
+    char_primary: '角色卡主世界书',
+    off: '关闭注入',
+  };
+  progressText.value = `注入方式已切至：${labelMap[target]}`;
+  if ((prevTarget === 'chat' || prevTarget === 'char_primary') && prevTarget !== target) {
+    await syncWorldbookEntries([], prevTarget).catch(() => {});
+  }
+  if (chat.value) await props.engine.syncWorldbookForChat(chat.value.chat_id);
 }
 
 function onSavePreset(name: string, cfg: LlmConfig): void {
