@@ -567,6 +567,44 @@
   color: var(--ew-muted);
   font-size: var(--ew-fs-small);
 }
+#elsewhere-world-root .ew-status-text {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+#elsewhere-world-root .ew-status-x {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--ew-faint);
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  outline: none;
+  box-shadow: none;
+}
+#elsewhere-world-root .ew-status-x:hover {
+  background: var(--ew-raised);
+  color: var(--ew-text);
+}
+#elsewhere-world-root .ew-status-x:focus-visible {
+  outline: 2px solid var(--ew-text);
+  outline-offset: 1px;
+}
+#elsewhere-world-root .ew-status-x::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+}
 #elsewhere-world-root .ew-status::before {
   content: '';
   flex: none;
@@ -1273,102 +1311,229 @@
   color: var(--ew-muted);
 }
 
-/* ── 关系网与记忆 ───────────────────────────────────────────── */
-#elsewhere-world-root .ew-graph {
-  position: relative;
-  width: 100%;
-  max-width: 480px;
-  aspect-ratio: 480 / 280;
-}
-#elsewhere-world-root .ew-graph-wrap {
+/* ── 关系网：你在正中，人物按远近排一圈，连线带方向 ─────────── */
+#elsewhere-world-root .ew-net-wrap {
   display: grid;
-  grid-template-columns: minmax(0, 480px) minmax(0, 1fr);
-  gap: 32px;
-  align-items: center;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 28px;
+  align-items: start;
 }
-#elsewhere-world-root .ew-graph-side {
+/* 人物多到一圈放不下时在容器内横向滚动；用 auto 外边距居中，溢出时左端仍能滚到 */
+#elsewhere-world-root .ew-net {
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ew-control) transparent;
+}
+#elsewhere-world-root .ew-net-canvas {
+  position: relative;
+  flex: none;
+  margin: 0 auto;
+}
+#elsewhere-world-root .ew-net-canvas svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+#elsewhere-world-root .ew-net-ring {
+  fill: none;
+  stroke: var(--ew-rule);
+  stroke-width: 1;
+}
+#elsewhere-world-root .ew-net-edge {
+  stroke: var(--ew-control);
+  stroke-width: 1;
+  transition:
+    stroke 0.15s ease-out,
+    opacity 0.15s ease-out;
+}
+#elsewhere-world-root .ew-net-edge.is-hot {
+  stroke: var(--ew-text);
+  stroke-width: 1.5;
+}
+#elsewhere-world-root .ew-net-edge.is-dim {
+  opacity: 0.3;
+}
+#elsewhere-world-root .ew-net-canvas marker path {
+  fill: var(--ew-control);
+}
+#elsewhere-world-root .ew-net-node {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 72px;
+  margin: 0;
+  padding: 0;
+  transform: translate(-50%, -50%);
+  border: 0;
+  border-radius: var(--ew-r-field);
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  outline: none;
+  box-shadow: none;
+  transition: opacity 0.15s ease-out;
+}
+#elsewhere-world-root .ew-net-node.is-me {
+  cursor: default;
+}
+#elsewhere-world-root .ew-net-node .ew-avatar {
+  width: 40px;
+  height: 40px;
+}
+#elsewhere-world-root .ew-net-node.is-me .ew-avatar {
+  box-shadow: 0 0 0 1px var(--ew-accent);
+  color: var(--ew-accent);
+}
+#elsewhere-world-root .ew-net-name {
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ew-muted);
+  font-size: var(--ew-fs-small);
+  line-height: 1.4;
+}
+#elsewhere-world-root .ew-net-node:hover .ew-net-name,
+#elsewhere-world-root .ew-net-node[aria-pressed='true'] .ew-net-name {
+  color: var(--ew-text);
+}
+#elsewhere-world-root .ew-net-node[aria-pressed='true'] .ew-avatar {
+  box-shadow: 0 0 0 2px var(--ew-text);
+}
+#elsewhere-world-root .ew-net-node:focus-visible {
+  outline: 2px solid var(--ew-text);
+  outline-offset: 4px;
+}
+#elsewhere-world-root .ew-net-node.is-dim {
+  opacity: 0.35;
+}
+#elsewhere-world-root .ew-net-node.is-away .ew-avatar {
+  opacity: 0.55;
+}
+#elsewhere-world-root .ew-net-panel {
   display: flex;
   flex-direction: column;
   gap: 14px;
   min-width: 0;
 }
-#elsewhere-world-root .ew-graph-side .ew-legend {
-  margin-top: 0;
+#elsewhere-world-root .ew-net-title {
+  margin: 0;
+  font-family: var(--ew-voice);
+  font-size: var(--ew-fs-section);
+  font-weight: 600;
+  line-height: 1.4;
 }
-#elsewhere-world-root .ew-graph svg {
-  position: absolute;
-  inset: 0;
+#elsewhere-world-root .ew-net-mem {
+  display: block;
   width: 100%;
-  height: 100%;
+  margin: 0;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--ew-r-field);
+  background: none;
+  color: inherit;
+  font: inherit;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  outline: none;
+  box-shadow: none;
+  transition: background-color 0.12s ease-out;
 }
-#elsewhere-world-root .ew-graph line {
-  stroke: var(--ew-control);
-  stroke-width: 1.5;
-}
-#elsewhere-world-root .ew-node {
-  position: absolute;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 40px;
-  height: 40px;
-  transform: translate(-50%, -50%);
-  border: 1.5px solid var(--ew-control);
-  border-radius: 50%;
+#elsewhere-world-root .ew-net-mem:hover {
   background: var(--ew-raised);
-  font-size: var(--ew-fs-small);
-  font-weight: 500;
-  line-height: 14px;
-  text-align: center;
 }
-#elsewhere-world-root .ew-node.is-owner {
-  border-color: var(--ew-positive);
-  background: var(--ew-pill-positive-bg);
+#elsewhere-world-root .ew-net-mem[aria-current='true'] {
+  background: var(--ew-raised);
+  box-shadow: inset 0 0 0 1px var(--ew-control);
 }
-#elsewhere-world-root .ew-node.is-fallible {
-  border-color: var(--ew-warning);
-  border-style: dashed;
-  background: var(--ew-pill-warning-bg);
+#elsewhere-world-root .ew-net-mem:focus-visible {
+  outline: 2px solid var(--ew-text);
+  outline-offset: -2px;
 }
-#elsewhere-world-root .ew-node.is-mentioned {
-  border-color: var(--ew-accent);
-  border-width: 2.5px;
-  background: var(--ew-ground);
+#elsewhere-world-root .ew-net-meta {
+  margin-top: 10px;
 }
-#elsewhere-world-root .ew-legend {
+
+/* ── 知情泳道：一条记忆下，谁在哪一档 ───────────────────────── */
+#elsewhere-world-root .ew-lanes {
+  margin-top: 16px;
+  border-top: 1px solid var(--ew-rule);
+}
+#elsewhere-world-root .ew-lane {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--ew-rule);
+}
+#elsewhere-world-root .ew-lane-head {
   display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 14px;
-  margin-top: 14px;
+  align-items: baseline;
+  gap: 8px;
+  padding-top: 8px;
   color: var(--ew-muted);
-  font-size: var(--ew-fs-small);
 }
-#elsewhere-world-root .ew-legend span {
+#elsewhere-world-root .ew-lane-label {
+  white-space: nowrap;
+}
+#elsewhere-world-root .ew-lane-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+}
+#elsewhere-world-root .ew-chip-person {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-}
-#elsewhere-world-root .ew-legend i {
-  width: 10px;
-  height: 10px;
-  border: 1.5px solid var(--ew-control);
-  border-radius: 50%;
+  gap: 8px;
+  min-height: 36px;
+  margin: 0;
+  padding: 4px 14px 4px 4px;
+  border: 1px solid transparent;
+  border-radius: var(--ew-r-pill);
   background: var(--ew-raised);
+  color: var(--ew-text);
+  font: inherit;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  outline: none;
+  box-shadow: none;
+  transition:
+    background-color 0.12s ease-out,
+    border-color 0.12s ease-out;
 }
-#elsewhere-world-root .ew-legend i.is-owner {
-  border-color: var(--ew-positive);
-  background: var(--ew-pill-positive-bg);
+#elsewhere-world-root .ew-chip-person:hover {
+  background: var(--ew-hover);
 }
-#elsewhere-world-root .ew-legend i.is-fallible {
-  border-color: var(--ew-warning);
-  border-style: dashed;
-  background: var(--ew-pill-warning-bg);
+#elsewhere-world-root .ew-chip-person[aria-pressed='true'] {
+  border-color: var(--ew-text);
+  background: none;
 }
-#elsewhere-world-root .ew-legend i.is-mentioned {
-  border-color: var(--ew-accent);
-  border-width: 2px;
-  background: var(--ew-ground);
+#elsewhere-world-root .ew-chip-person:focus-visible {
+  outline: 2px solid var(--ew-text);
+  outline-offset: 2px;
+}
+#elsewhere-world-root .ew-chip-person.is-away {
+  color: var(--ew-muted);
+}
+#elsewhere-world-root .ew-avatar-sm {
+  width: 28px;
+  height: 28px;
+  font-size: var(--ew-fs-small);
 }
 #elsewhere-world-root .ew-toolbar {
   display: flex;
@@ -1387,17 +1552,18 @@
 }
 #elsewhere-world-root .ew-search .ew-input {
   width: 100%;
-  padding-right: 34px;
+  padding-right: 40px;
 }
-#elsewhere-world-root .ew-clear {
+/* 框内图标按钮：搜索清除与密钥眼睛共用一套底子 */
+#elsewhere-world-root .ew-infield {
   position: absolute;
   top: 50%;
   right: 4px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   margin: 0;
   padding: 0;
   transform: translateY(-50%);
@@ -1411,13 +1577,33 @@
   outline: none;
   box-shadow: none;
 }
-#elsewhere-world-root .ew-clear:not(.is-on) {
-  pointer-events: none;
+#elsewhere-world-root .ew-infield:hover {
+  background: var(--ew-raised);
+  color: var(--ew-text);
 }
-#elsewhere-world-root .ew-clear::after {
+#elsewhere-world-root .ew-infield:focus-visible {
+  outline: 2px solid var(--ew-text);
+  outline-offset: 1px;
+}
+#elsewhere-world-root .ew-infield::after {
   content: '';
   position: absolute;
   inset: -4px;
+}
+#elsewhere-world-root .ew-secret {
+  position: relative;
+}
+#elsewhere-world-root .ew-secret .ew-input {
+  padding-right: 40px;
+}
+/* Edge 自带的密码显示按钮会和我们的眼睛叠在一起，去掉 */
+#elsewhere-world-root input[type='password']::-ms-reveal,
+#elsewhere-world-root input[type='password']::-ms-clear {
+  display: none;
+}
+/* 搜索清除：没内容时不可点，图标淡入淡出 */
+#elsewhere-world-root .ew-clear:not(.is-on) {
+  pointer-events: none;
 }
 #elsewhere-world-root .ew-clear .ew-icon {
   opacity: 0;
@@ -1433,13 +1619,13 @@
   scale: 1;
   filter: blur(0);
 }
-#elsewhere-world-root .ew-clear:hover {
-  background: var(--ew-raised);
-  color: var(--ew-text);
+/* 密钥眼睛：默认睁眼（点一下显示），明文时补一道斜线（点一下隐藏） */
+#elsewhere-world-root .ew-eye-slash {
+  opacity: 0;
+  transition: opacity 0.15s ease-out;
 }
-#elsewhere-world-root .ew-clear:focus-visible {
-  outline: 2px solid var(--ew-text);
-  outline-offset: 1px;
+#elsewhere-world-root .is-revealed .ew-eye-slash {
+  opacity: 1;
 }
 #elsewhere-world-root .ew-toolbar .ew-select {
   width: 128px;
@@ -1763,9 +1949,16 @@
   #elsewhere-world-root .ew-people {
     grid-template-columns: minmax(0, 1fr);
   }
-  #elsewhere-world-root .ew-graph-wrap {
+  #elsewhere-world-root .ew-net-wrap {
     grid-template-columns: minmax(0, 1fr);
-    gap: 16px;
+    gap: 18px;
+  }
+  #elsewhere-world-root .ew-lane {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  #elsewhere-world-root .ew-lane-head {
+    padding-top: 0;
   }
   #elsewhere-world-root .ew-people.is-detail .ew-people-list {
     display: none;
@@ -1793,7 +1986,7 @@
   #elsewhere-world-root .ew-seg-btn {
     min-height: 36px;
   }
-  #elsewhere-world-root .ew-clear::after {
+  #elsewhere-world-root .ew-infield::after {
     inset: -8px;
   }
   #elsewhere-world-root .ew-icon-btn {

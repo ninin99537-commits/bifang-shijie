@@ -9,10 +9,12 @@ import type {
 } from '@/storage/schema';
 import {
   AWARENESS_CONFIRMED,
+  ENTITY_STATUS_CLASS,
   ENTITY_STATUS_LABEL,
   ROMANCE_TEMPERAMENT_OPTIONS,
   THREAD_KIND_LABEL,
   THREAD_STATUS_LABEL,
+  relationLabel,
 } from '../labels';
 
 const props = defineProps<{
@@ -69,20 +71,6 @@ function relFor(npc: EntityRecord) {
   );
 }
 
-function relationLabel(npc: EntityRecord): string {
-  const rel = relFor(npc);
-  if (!rel) return '';
-  if (npc.romance_enabled && rel.affection_stage) {
-    const val = props.immersive ? '' : ` (${rel.affection_value ?? 0})`;
-    return `${rel.formal_title ? rel.formal_title + ' · ' : ''}${rel.affection_stage}${val}`;
-  }
-  if (rel.stance_stage) {
-    const val = props.immersive ? '' : ` (${rel.stance_value ?? 50})`;
-    return `立场：${rel.stance_stage}${val}`;
-  }
-  return '';
-}
-
 const AXIS_LABEL = { stance: '立场', affection: '好感' } as const;
 
 function curveAxis(npc: EntityRecord): 'stance' | 'affection' {
@@ -96,15 +84,24 @@ function curvePoints(npc: EntityRecord): RelationPoint[] {
 }
 
 /** viewBox 固定 220×100、y = 100 - 值；容器拉伸时用 non-scaling-stroke 保持线宽 */
+/** 横轴按楼层等比排布；同一楼里有多个点（楼层跨度为 0）时才退回按序号等分 */
 function polylineFor(pts: RelationPoint[]): string {
   if (pts.length < 2) return '';
+  const { min, max } = floorRange(pts);
+  const span = max - min;
   return pts
     .map((p, i) => {
-      const x = 4 + (i / (pts.length - 1)) * 212;
+      const t = span > 0 ? (p.floor - min) / span : i / (pts.length - 1);
+      const x = 4 + t * 212;
       const y = 100 - p.value;
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     })
     .join(' ');
+}
+
+function floorRange(pts: RelationPoint[]): { min: number; max: number } {
+  const floors = pts.map((p) => p.floor);
+  return { min: Math.min(...floors), max: Math.max(...floors) };
 }
 
 function curveHead(npc: EntityRecord, pts: RelationPoint[]): string {
@@ -139,12 +136,6 @@ function physioDisplay(npc: EntityRecord): string {
   const unconfirmed = p.conception_day != null && p.awareness !== AWARENESS_CONFIRMED;
   if (unconfirmed && props.immersive) return '';
   return p.phase + (unconfirmed ? `（本人${p.awareness}）` : '');
-}
-
-function statusClass(npc: EntityRecord): string {
-  if (npc.status === 'active') return 'is-ok';
-  if (npc.status === 'deceased') return 'is-bad';
-  return '';
 }
 
 function toggleLock(npc: EntityRecord, field: string): void {
@@ -249,11 +240,14 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             <h2>{{ selected.name }}</h2>
             <p class="ew-note">{{ selected.identity_anchor || '暂无身份锚点' }}</p>
             <div class="ew-row">
-              <span class="ew-pill" :class="statusClass(selected)">
+              <span class="ew-pill" :class="ENTITY_STATUS_CLASS[selected.status]">
                 {{ ENTITY_STATUS_LABEL[selected.status] }}
               </span>
-              <span v-if="relationLabel(selected)" class="ew-pill is-accent">
-                {{ relationLabel(selected) }}
+              <span
+                v-if="relationLabel(relFor(selected), Boolean(selected.romance_enabled), immersive)"
+                class="ew-pill is-accent"
+              >
+                {{ relationLabel(relFor(selected), Boolean(selected.romance_enabled), immersive) }}
               </span>
               <span v-if="physioDisplay(selected)" class="ew-pill">{{ physioDisplay(selected) }}</span>
             </div>
@@ -299,8 +293,8 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             </svg>
           </div>
           <div class="ew-plot-x" aria-hidden="true">
-            <span>第 {{ curvePoints(selected)[0].floor }} 楼</span>
-            <span>第 {{ curvePoints(selected)[curvePoints(selected).length - 1].floor }} 楼</span>
+            <span>第 {{ floorRange(curvePoints(selected)).min }} 楼</span>
+            <span>第 {{ floorRange(curvePoints(selected)).max }} 楼</span>
           </div>
         </figure>
 

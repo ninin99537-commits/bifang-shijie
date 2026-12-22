@@ -15,7 +15,8 @@ const STEPS = [
   { name: 'trace-logs', q: 'tab=trace&open=1&immersive=0', click: '.ew-areas button:nth-child(4)' },
   { name: 'trace-logs-open', q: 'tab=trace&open=1&immersive=0', click: '.ew-areas button:nth-child(4)', then: '.ew-trace > summary' },
   { name: 'trace-preview-open', q: 'tab=trace&open=1&immersive=0', click: '.ew-areas button:nth-child(4)', then: '.ew-preview > summary' },
-  { name: 'graph-selected', q: 'tab=graph&open=1&immersive=0', click: '.ew-mem-toggle' },
+  { name: 'graph-person', q: 'tab=graph&open=1&immersive=0', click: '.ew-net-node:not(.is-me)' },
+  { name: 'graph-memory', q: 'tab=graph&open=1&immersive=0', click: '.ew-mem-toggle', scroll: '.ew-lanes' },
   { name: 'characters-detail', q: 'tab=characters&open=1&immersive=0', click: '.ew-person:nth-child(2)' },
   { name: 'now-expand', q: 'tab=now&open=1&immersive=0', click: '.ew-head .ew-btn-ghost' },
 ];
@@ -36,7 +37,8 @@ try {
         ok = (await hit(page, step.then)) ? 'ok' : 'miss:' + step.then;
       }
       await sleep(220);
-      await page.eval(`document.querySelector('.ew-main')?.scrollTo(0, 0)`);
+      if (step.scroll) await page.eval(`document.querySelector(${JSON.stringify(step.scroll)})?.scrollIntoView({ block: 'start' })`);
+      else await page.eval(`document.querySelector('.ew-main')?.scrollTo(0, 0)`);
       await sleep(120);
       await page.screenshot({ path: resolve(out, `${step.name}-${w}.jpg`), quality: 82 });
       if (ok !== 'ok') errors.push(`${step.name}@${w}: ${ok}`);

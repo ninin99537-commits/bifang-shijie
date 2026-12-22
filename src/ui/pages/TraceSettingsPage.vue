@@ -72,7 +72,8 @@ const form = reactive<LlmConfig>({
   timeoutMs: props.llmConfig.timeoutMs ?? 120_000,
 });
 const timeoutSeconds = ref(Math.round((form.timeoutMs ?? 120_000) / 1000));
-const showKey = ref(false);
+const showLlmKey = ref(false);
+const showEmbKey = ref(false);
 const presetName = ref('');
 const selectedPreset = ref('');
 
@@ -85,6 +86,7 @@ const memForm = reactive({
   decModel: props.memoryConfig.decisions?.model ?? '',
 });
 const confirmClear = ref(false);
+const confirmGc = ref(false);
 const confirmForce = ref(false);
 const importInput = ref<HTMLInputElement | null>(null);
 const previewTabByRun = reactive<Record<string, 's1req' | 's1res' | 's2req' | 's2delta' | ''>>({});
@@ -118,6 +120,13 @@ watch(
     confirmForce.value = false;
   },
 );
+
+// 换分区时把危险操作的确认态清掉，避免切回来时按钮已经处于「再点一次就执行」的状态
+watch(activeArea, () => {
+  confirmClear.value = false;
+  confirmGc.value = false;
+  confirmForce.value = false;
+});
 
 watch(
   () => props.llmConfig,
@@ -323,19 +332,29 @@ function stage2Class(t: RunTrace): string {
             </div>
             <div class="ew-field">
               <label for="ew-llm-key">密钥</label>
-              <div class="ew-inline">
+              <div class="ew-secret">
                 <input
                   id="ew-llm-key"
                   v-model="form.apiKey"
-                  :type="showKey ? 'text' : 'password'"
+                  :type="showLlmKey ? 'text' : 'password'"
                   class="ew-input"
                   name="llm-api-key"
                   autocomplete="off"
                   spellcheck="false"
                   placeholder="sk-…"
                 />
-                <button type="button" class="ew-btn" @click="showKey = !showKey">
-                  {{ showKey ? '隐藏' : '显示' }}
+                <button
+                  type="button"
+                  class="ew-infield"
+                  :class="{ 'is-revealed': showLlmKey }"
+                  :aria-label="showLlmKey ? '隐藏密钥' : '显示密钥'"
+                  @click="showLlmKey = !showLlmKey"
+                >
+                  <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z" />
+                    <circle cx="8" cy="8" r="2" />
+                    <path class="ew-eye-slash" d="M2.5 13.5 13.5 2.5" />
+                  </svg>
                 </button>
               </div>
             </div>
@@ -451,16 +470,31 @@ function stage2Class(t: RunTrace): string {
             </div>
             <div class="ew-field">
               <label for="ew-emb-key">向量接口密钥</label>
-              <input
-                id="ew-emb-key"
-                v-model="memForm.embApiKey"
-                type="password"
-                class="ew-input"
-                name="embedding-api-key"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="sk-…"
-              />
+              <div class="ew-secret">
+                <input
+                  id="ew-emb-key"
+                  v-model="memForm.embApiKey"
+                  :type="showEmbKey ? 'text' : 'password'"
+                  class="ew-input"
+                  name="embedding-api-key"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="sk-…"
+                />
+                <button
+                  type="button"
+                  class="ew-infield"
+                  :class="{ 'is-revealed': showEmbKey }"
+                  :aria-label="showEmbKey ? '隐藏向量接口密钥' : '显示向量接口密钥'"
+                  @click="showEmbKey = !showEmbKey"
+                >
+                  <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z" />
+                    <circle cx="8" cy="8" r="2" />
+                    <path class="ew-eye-slash" d="M2.5 13.5 13.5 2.5" />
+                  </svg>
+                </button>
+              </div>
             </div>
             <div class="ew-field">
               <label for="ew-emb-model">向量模型</label>
@@ -813,7 +847,26 @@ function stage2Class(t: RunTrace): string {
           <div class="ew-set-body">
             <div class="ew-danger">
               <p>清理孤儿分支会删掉当前指针之外的快照、记忆与纪要，铭刻的记忆会保留。</p>
-              <button type="button" class="ew-btn" :disabled="busy" @click="emit('gc-orphans')">清理孤儿分支</button>
+              <button
+                v-if="!confirmGc"
+                type="button"
+                class="ew-btn"
+                :disabled="busy"
+                @click="confirmGc = true"
+              >
+                清理孤儿分支
+              </button>
+              <template v-else>
+                <button
+                  type="button"
+                  class="ew-btn ew-btn-danger"
+                  :disabled="busy"
+                  @click="confirmGc = false; emit('gc-orphans')"
+                >
+                  确认清理
+                </button>
+                <button type="button" class="ew-btn ew-btn-ghost" @click="confirmGc = false">取消</button>
+              </template>
             </div>
             <div class="ew-danger">
               <p>清空本聊会删除当前聊天的全部世界数据，并停止后续自动推演直到你重新开启。</p>

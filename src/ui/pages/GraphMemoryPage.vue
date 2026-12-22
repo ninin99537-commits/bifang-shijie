@@ -1,7 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
-import type { MemoryKind, MemoryRecord, Revision } from '@/storage/schema';
-import { MEMORY_KIND_LABEL, MEMORY_SOURCE_LABEL } from '../labels';
+import { computed, nextTick, ref, watch } from 'vue';
+import type { EntityRecord, MemoryKind, MemoryRecord, RelationEdge, Revision } from '@/storage/schema';
+import {
+  ENTITY_STATUS_CLASS,
+  ENTITY_STATUS_LABEL,
+  MEMORY_KIND_LABEL,
+  MEMORY_SOURCE_LABEL,
+  relationLabel,
+} from '../labels';
 
 const props = defineProps<{
   revision: Revision | null;
@@ -17,6 +23,9 @@ const emit = defineEmits<{
 const query = ref('');
 const kindFilter = ref<'all' | MemoryKind>('all');
 const selectedMemoryId = ref<string | null>(null);
+const focusedId = ref<string | null>(null);
+const knowCardEl = ref<HTMLElement | null>(null);
+const panelEl = ref<HTMLElement | null>(null);
 
 // 沉浸见闻下看不到「信念结晶」：切视角时把筛选退回「全部」，避免留下一条永远空白的筛选
 watch(
@@ -26,66 +35,45 @@ watch(
   },
 );
 
-const npcs = computed(() =>
-  (props.revision?.snapshot.entities ?? []).filter((e) => e.kind === 'npc'),
-);
-
-const selectedMemory = computed(() =>
-  props.memories.find((m) => m.memory_id === selectedMemoryId.value) ?? null,
-);
-
-type Highlight = 'none' | 'owner' | 'mentioned' | 'fallible';
-
-/** 知情状态 → 人话。图例、节点提示、右侧名单共用这一份。 */
-const HIGHLIGHT_LABEL: Record<Highlight, string> = {
-  owner: '亲历或知情',
-  fallible: '可能误会',
-  mentioned: '被提及',
-  none: '蒙在鼓里',
-};
-
-// 环形确定性布局：坐标用百分比，节点是带提示的名字，边是 SVG
-const nodes = computed(() => {
-  const list = npcs.value;
-  const cx = 240;
-  const cy = 140;
-  const r = Math.min(105, Math.max(60, list.length * 16));
-  return list.map((npc, i) => {
-    const angle = (Math.PI * 2 * i) / Math.max(1, list.length) - Math.PI / 2;
-    const x = cx + r * Math.cos(angle);
-    const y = cy + r * Math.sin(angle);
-    let highlight: Highlight = 'none';
-    const mem = selectedMemory.value;
-    if (mem) {
-      if (mem.owner_ids.includes(npc.entity_id)) {
-        highlight = mem.is_fallible ? 'fallible' : 'owner';
-      } else if (mem.entity_ids.includes(npc.entity_id)) {
-        highlight = 'mentioned';
-      }
-    }
-    return { npc, x, y, highlight };
+/** 结果都出现在页面上方的卡片里：点选后把结果滚进视野，免得手机上点了没反应 */
+function reveal(el: HTMLElement | null): void {
+  if (!el) return;
+  el.scrollIntoView({
+    block: 'nearest',
+    behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
   });
+}
+
+watch(selectedMemoryId, async () => {
+  await nextTick();
+  reveal(knowCardEl.value);
 });
 
-const nodeById = computed(() => new Map(nodes.value.map((n) => [n.npc.entity_id, n])));
-
-const graphEdges = computed(() => {
-  const list = props.revision?.snapshot.relations ?? [];
-  return list
-    .map((rel) => {
-      const a = nodeById.value.get(rel.from_id);
-      const b = nodeById.value.get(rel.to_id);
-      if (!a || !b) return null;
-      return { key: `${rel.from_id}-${rel.to_id}`, x1: a.x, y1: a.y, x2: b.x, y2: b.y, label: rel.summary };
-    })
-    .filter((x): x is NonNullable<typeof x> => Boolean(x));
+watch(focusedId, async () => {
+  await nextTick();
+  reveal(panelEl.value);
 });
+
+const npcs = computed(() =>
+  (props.revision?.snapshot.entities ?? []).filter((e): e is EntityRecord => e.kind === 'npc'),
+);
+const relations = computed(() => props.revision?.snapshot.relations ?? []);
+
+/** 与主角的那条关系：关系网的排序、连线与人物面板都用它 */
+function relToPlayer(npc: EntityRecord): RelationEdge | undefined {
+  return relations.value.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
+}
+
+/** 沉浸见闻下不给玩家看信念结晶 */
+function playerCanSee(m: MemoryRecord): boolean {
+  return !props.immersive || m.kind !== 'reflection';
+}
 
 const visibleMemories = computed(() => {
   const q = query.value.trim().toLowerCase();
   return props.memories
     .filter((m) => {
-      if (props.immersive && m.kind === 'reflection') return false;
+      if (!playerCanSee(m)) return false;
       if (kindFilter.value !== 'all' && m.kind !== kindFilter.value) return false;
       if (!q) return true;
       return (
@@ -98,6 +86,230 @@ const visibleMemories = computed(() => {
     .reverse();
 });
 
+/** 当前这条记忆：点过的那条；没点过就是最新的一条，页面一进来就有内容可看 */
+const activeMemory = computed(
+  () =>
+    visibleMemories.value.find((m) => m.memory_id === selectedMemoryId.value) ??
+    visibleMemories.value[0] ??
+    null,
+);
+
+// ── 知情：四档泳道 ────────────────────────────────────────────
+type Know = 'owner' | 'fallible' | 'mentioned' | 'none';
+
+const KNOW_LABEL: Record<Know, string> = {
+  owner: '亲历或知情',
+  fallible: '可能误会',
+  mentioned: '被提及',
+  none: '蒙在鼓里',
+};
+const KNOW_ORDER: Know[] = ['owner', 'fallible', 'mentioned', 'none'];
+
+function knowOf(npc: EntityRecord, mem: MemoryRecord | null): Know {
+  if (!mem) return 'none';
+  if (mem.owner_ids.includes(npc.entity_id)) return mem.is_fallible ? 'fallible' : 'owner';
+  if (mem.entity_ids.includes(npc.entity_id)) return 'mentioned';
+  return 'none';
+}
+
+const lanes = computed(() =>
+  KNOW_ORDER.map((key) => ({
+    key,
+    label: KNOW_LABEL[key],
+    people: npcs.value.filter((n) => knowOf(n, activeMemory.value) === key),
+  })),
+);
+
+// ── 关系网：你在正中，人物按与你的远近顺时针排一圈 ──────────────
+const NODE_W = 72; // 人物按钮宽（头像加名字）
+const NODE_H = 61; // 人物按钮高
+const CHORD = Math.ceil(Math.hypot(NODE_W, NODE_H)) + 2; // 相邻圆心距下限：大于按钮对角线，头像框才不会互相压住
+const NODE_BOX = 96; // 画布四周留的余量
+
+/** 远近用关系值衡量：恋爱轴优先，否则立场轴；没有关系的人排到最后 */
+function closeness(npc: EntityRecord): number {
+  const rel = relToPlayer(npc);
+  if (!rel) return -1;
+  return npc.romance_enabled ? (rel.affection_value ?? 0) : (rel.stance_value ?? 50);
+}
+
+const ringed = computed(() =>
+  [...npcs.value].sort(
+    (a, b) => closeness(b) - closeness(a) || a.name.localeCompare(b.name, 'zh-Hans-CN'),
+  ),
+);
+
+/** 半径按「相邻圆心距 ≥ CHORD」反推；圆心与环上的人也不能压住，所以再兜一个下限 */
+const radius = computed(() => {
+  const n = ringed.value.length;
+  if (n <= 1) return CHORD;
+  return Math.max(CHORD, CHORD / (2 * Math.sin(Math.PI / n)));
+});
+const side = computed(() => Math.round(radius.value * 2 + NODE_BOX));
+const center = computed(() => side.value / 2);
+
+const nodes = computed(() =>
+  ringed.value.map((npc, i) => {
+    const angle = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, ringed.value.length);
+    return {
+      npc,
+      x: center.value + radius.value * Math.cos(angle),
+      y: center.value + radius.value * Math.sin(angle),
+    };
+  }),
+);
+
+const nodeById = computed(() => new Map(nodes.value.map((n) => [n.npc.entity_id, n])));
+
+interface NetEdge {
+  key: string;
+  a: string;
+  b: string;
+  label: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+/** 连线两端各缩进一个头像半径，不压在头像上；箭头指向关系里的 to 方 */
+const edges = computed<NetEdge[]>(() => {
+  const out: NetEdge[] = [];
+  const pad = 26;
+  const link = (
+    ax: number,
+    ay: number,
+    bx: number,
+    by: number,
+    a: string,
+    b: string,
+    label: string,
+  ) => {
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len = Math.hypot(dx, dy);
+    if (len <= pad * 2) return;
+    const ux = dx / len;
+    const uy = dy / len;
+    out.push({
+      key: `${a}->${b}#${out.length}`,
+      a,
+      b,
+      label,
+      x1: ax + ux * pad,
+      y1: ay + uy * pad,
+      x2: bx - ux * pad,
+      y2: by - uy * pad,
+    });
+  };
+  const me = { x: center.value, y: center.value };
+  for (const rel of relations.value) {
+    const fromMe = rel.from_id === 'PLAYER';
+    const toMe = rel.to_id === 'PLAYER';
+    if (fromMe || toMe) {
+      const other = nodeById.value.get(fromMe ? rel.to_id : rel.from_id);
+      if (!other) continue;
+      if (fromMe) link(me.x, me.y, other.x, other.y, rel.from_id, rel.to_id, rel.summary);
+      else link(other.x, other.y, me.x, me.y, rel.from_id, rel.to_id, rel.summary);
+      continue;
+    }
+    const a = nodeById.value.get(rel.from_id);
+    const b = nodeById.value.get(rel.to_id);
+    if (!a || !b) continue;
+    link(a.x, a.y, b.x, b.y, rel.from_id, rel.to_id, rel.summary);
+  }
+  return out;
+});
+
+function nameOf(id: string): string {
+  if (id === 'PLAYER') return '你';
+  return props.revision?.snapshot.entities.find((e) => e.entity_id === id)?.name ?? id;
+}
+
+/** 图上每条线的文字版：没人被点中时，右侧就列这份往来一览 */
+const relationRows = computed(() =>
+  edges.value.map((e) => ({ key: e.key, from: nameOf(e.a), to: nameOf(e.b), summary: e.label })),
+);
+
+const focused = computed(() => npcs.value.find((n) => n.entity_id === focusedId.value) ?? null);
+
+/** 聚焦某个人时，与他有往来的人保持醒目，其余退后 */
+const linkedIds = computed(() => {
+  const set = new Set<string>();
+  const me = focused.value;
+  if (!me) return set;
+  set.add(me.entity_id);
+  for (const e of edges.value) {
+    if (e.a === me.entity_id) set.add(e.b);
+    if (e.b === me.entity_id) set.add(e.a);
+  }
+  return set;
+});
+
+function nodeClass(npc: EntityRecord): Record<string, boolean> {
+  return {
+    'is-away': npc.status !== 'active',
+    'is-dim': Boolean(focused.value) && !linkedIds.value.has(npc.entity_id),
+  };
+}
+
+function edgeClass(e: NetEdge): Record<string, boolean> {
+  const hot = Boolean(focused.value) && (e.a === focusedId.value || e.b === focusedId.value);
+  return { 'is-hot': hot, 'is-dim': Boolean(focused.value) && !hot };
+}
+
+function toggleFocus(entityId: string): void {
+  focusedId.value = focusedId.value === entityId ? null : entityId;
+}
+
+// ── 人物面板 ──────────────────────────────────────────────────
+const focusedPlayerRel = computed(() => (focused.value ? relToPlayer(focused.value) : undefined));
+const focusedLabel = computed(() =>
+  focused.value
+    ? relationLabel(focusedPlayerRel.value, Boolean(focused.value.romance_enabled), props.immersive)
+    : '',
+);
+
+const focusedPeers = computed(() => {
+  const me = focused.value;
+  if (!me) return [];
+  return relations.value
+    .filter(
+      (r) =>
+        (r.from_id === me.entity_id && r.to_id !== 'PLAYER') ||
+        (r.to_id === me.entity_id && r.from_id !== 'PLAYER'),
+    )
+    .map((r) => {
+      const otherId = r.from_id === me.entity_id ? r.to_id : r.from_id;
+      return {
+        key: `${r.from_id}->${r.to_id}`,
+        name: npcs.value.find((n) => n.entity_id === otherId)?.name ?? otherId,
+        summary: r.summary,
+      };
+    });
+});
+
+const focusedOwned = computed(() => {
+  const me = focused.value;
+  if (!me) return [];
+  return props.memories
+    .filter((m) => playerCanSee(m) && m.owner_ids.includes(me.entity_id))
+    .slice()
+    .reverse();
+});
+
+const focusedMentioned = computed(() => {
+  const me = focused.value;
+  if (!me) return [];
+  return props.memories
+    .filter(
+      (m) =>
+        playerCanSee(m) && !m.owner_ids.includes(me.entity_id) && m.entity_ids.includes(me.entity_id),
+    )
+    .slice()
+    .reverse();
+});
+
 const disclosures = computed(() => {
   const order = props.revision?.story_order ?? 0;
   return (props.revision?.snapshot.disclosure_edges ?? []).filter(
@@ -105,24 +317,12 @@ const disclosures = computed(() => {
   );
 });
 
-function entityName(id: string): string {
-  return props.revision?.snapshot.entities.find((e) => e.entity_id === id)?.name ?? id;
-}
-
-const KNOW_GROUPS = (Object.keys(HIGHLIGHT_LABEL) as Highlight[]).map((key) => ({
-  key,
-  label: HIGHLIGHT_LABEL[key],
-}));
-
-const knowGroups = computed(() =>
-  KNOW_GROUPS.map((g) => ({
-    ...g,
-    names: nodes.value.filter((n) => n.highlight === g.key).map((n) => n.npc.name),
-  })),
-);
-
-function toggleMemory(id: string): void {
-  selectedMemoryId.value = selectedMemoryId.value === id ? null : id;
+/** 来源里若已经带着时刻，就不重复显示一遍 */
+function sourceText(m: MemoryRecord): string {
+  const detail = m.source_detail.trim();
+  const time = m.story_time.trim();
+  if (!detail) return '';
+  return time && detail.startsWith(time) ? detail.slice(time.length).trim() : detail;
 }
 </script>
 
@@ -131,59 +331,230 @@ function toggleMemory(id: string): void {
     <header class="ew-head">
       <div>
         <h1>关系与记忆</h1>
-        <p class="ew-sub">点一条记忆，看谁知道、谁误会、谁还蒙在鼓里。</p>
+        <p class="ew-sub">你在正中，人物按与你的远近排开；点一个人或一条记忆，看谁和谁有往来、谁知道什么。</p>
       </div>
     </header>
 
+    <!-- 关系网 -->
     <section class="ew-card">
-      <h2 class="ew-h">关系与知情传播网</h2>
-      <p v-if="nodes.length === 0" class="ew-empty">暂无人物节点</p>
-      <div v-else class="ew-graph-wrap">
-        <div class="ew-graph" role="group" aria-label="人物关系网">
-          <svg viewBox="0 0 480 280" preserveAspectRatio="none" aria-hidden="true">
-            <line
-              v-for="edge in graphEdges"
-              :key="edge.key"
-              :x1="edge.x1"
-              :y1="edge.y1"
-              :x2="edge.x2"
-              :y2="edge.y2"
+      <h2 class="ew-h">关系网</h2>
+      <p v-if="nodes.length === 0" class="ew-empty">
+        暂无人物。跑一轮推演后，这里会出现人物与他们的往来。
+      </p>
+      <div v-else class="ew-net-wrap">
+        <div class="ew-net">
+          <div class="ew-net-canvas" :style="{ width: `${side}px`, height: `${side}px` }">
+            <svg :viewBox="`0 0 ${side} ${side}`" aria-hidden="true">
+              <defs>
+                <marker
+                  id="ew-net-arrow"
+                  viewBox="0 0 8 8"
+                  refX="7"
+                  refY="4"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M0 0.5 7 4 0 7.5z" />
+                </marker>
+              </defs>
+              <circle class="ew-net-ring" :cx="center" :cy="center" :r="radius" />
+              <line
+                v-for="e in edges"
+                :key="e.key"
+                class="ew-net-edge"
+                :class="edgeClass(e)"
+                :x1="e.x1"
+                :y1="e.y1"
+                :x2="e.x2"
+                :y2="e.y2"
+                marker-end="url(#ew-net-arrow)"
+              >
+                <title>{{ e.label || '关系' }}</title>
+              </line>
+            </svg>
+
+            <div class="ew-net-node is-me" :style="{ left: `${center}px`, top: `${center}px` }">
+              <span class="ew-avatar ew-avatar-fallback" aria-hidden="true">你</span>
+              <span class="ew-net-name">你</span>
+            </div>
+
+            <button
+              v-for="n in nodes"
+              :key="n.npc.entity_id"
+              type="button"
+              class="ew-net-node"
+              :class="nodeClass(n.npc)"
+              :style="{ left: `${n.x}px`, top: `${n.y}px` }"
+              :title="n.npc.name"
+              :aria-pressed="focusedId === n.npc.entity_id"
+              @click="toggleFocus(n.npc.entity_id)"
             >
-              <title>{{ edge.label || '关系' }}</title>
-            </line>
-          </svg>
-          <span
-            v-for="n in nodes"
-            :key="n.npc.entity_id"
-            class="ew-node"
-            :class="n.highlight === 'none' ? '' : `is-${n.highlight}`"
-            :style="{ left: `${(n.x / 480) * 100}%`, top: `${(n.y / 280) * 100}%` }"
-            :title="`${n.npc.name} · ${HIGHLIGHT_LABEL[n.highlight]}`"
-          >
-            {{ n.npc.name.slice(0, 3) }}
-          </span>
-        </div>
-        <div class="ew-graph-side">
-          <template v-if="selectedMemory">
-            <p class="ew-lead">{{ selectedMemory.summary }}</p>
-            <dl class="ew-kv">
-              <template v-for="g in knowGroups" :key="g.key">
-                <dt>{{ g.label }}</dt>
-                <dd>{{ g.names.length ? g.names.join('、') : '—' }}</dd>
-              </template>
-            </dl>
-          </template>
-          <p v-else class="ew-note">
-            点下方任意一条记忆，这里会列出谁亲历、谁误会、谁只是被提到、谁还蒙在鼓里。
-          </p>
-          <div class="ew-legend">
-            <span><i class="is-owner" />亲历或知情</span>
-            <span><i class="is-fallible" />可能误会</span>
-            <span><i class="is-mentioned" />被提及</span>
-            <span><i />蒙在鼓里</span>
+              <img
+                v-if="n.npc.avatar_ref"
+                :src="n.npc.avatar_ref"
+                class="ew-avatar"
+                width="40"
+                height="40"
+                alt=""
+              />
+              <span v-else class="ew-avatar ew-avatar-fallback" aria-hidden="true">
+                {{ n.npc.name.slice(0, 1) }}
+              </span>
+              <span class="ew-net-name">{{ n.npc.name }}</span>
+            </button>
           </div>
         </div>
+
+        <aside
+          ref="panelEl"
+          class="ew-net-panel"
+          :aria-label="focused ? `${focused.name} 的关系与知情` : '人物详情'"
+        >
+          <template v-if="focused">
+            <div class="ew-person-head">
+              <img
+                v-if="focused.avatar_ref"
+                :src="focused.avatar_ref"
+                class="ew-avatar ew-avatar-lg"
+                width="56"
+                height="56"
+                alt=""
+              />
+              <span v-else class="ew-avatar ew-avatar-lg ew-avatar-fallback" aria-hidden="true">
+                {{ focused.name.slice(0, 1) }}
+              </span>
+              <div>
+                <h3 class="ew-net-title">{{ focused.name }}</h3>
+                <p class="ew-note">{{ focused.identity_anchor || '暂无身份锚点' }}</p>
+                <div class="ew-row">
+                  <span class="ew-pill" :class="ENTITY_STATUS_CLASS[focused.status]">
+                    {{ ENTITY_STATUS_LABEL[focused.status] }}
+                  </span>
+                  <span v-if="focusedLabel" class="ew-pill is-accent">{{ focusedLabel }}</span>
+                </div>
+              </div>
+            </div>
+
+            <dl class="ew-kv">
+              <dt>与你</dt>
+              <dd>{{ focusedPlayerRel?.summary || '暂无往来记录' }}</dd>
+            </dl>
+
+            <div v-if="focusedPeers.length > 0">
+              <h4 class="ew-block-title">与其他人的往来</h4>
+              <div v-for="p in focusedPeers" :key="p.key" class="ew-thread">
+                <b>{{ p.name }}</b>
+                <p>{{ p.summary || '—' }}</p>
+              </div>
+            </div>
+
+            <div v-if="focusedOwned.length > 0">
+              <h4 class="ew-block-title">他知道的事<span class="ew-count">{{ focusedOwned.length }}</span></h4>
+              <button
+                v-for="m in focusedOwned"
+                :key="m.memory_id"
+                type="button"
+                class="ew-net-mem"
+                :aria-current="activeMemory?.memory_id === m.memory_id ? 'true' : undefined"
+                @click="selectedMemoryId = m.memory_id"
+              >
+                {{ m.summary }}
+                <span class="ew-mem-source">{{ MEMORY_KIND_LABEL[m.kind] }} · {{ m.story_time }}</span>
+              </button>
+            </div>
+
+            <div v-if="focusedMentioned.length > 0">
+              <h4 class="ew-block-title">
+                只是被提到<span class="ew-count">{{ focusedMentioned.length }}</span>
+              </h4>
+              <button
+                v-for="m in focusedMentioned"
+                :key="m.memory_id"
+                type="button"
+                class="ew-net-mem"
+                :aria-current="activeMemory?.memory_id === m.memory_id ? 'true' : undefined"
+                @click="selectedMemoryId = m.memory_id"
+              >
+                {{ m.summary }}
+                <span class="ew-mem-source">{{ MEMORY_KIND_LABEL[m.kind] }} · {{ m.story_time }}</span>
+              </button>
+            </div>
+
+            <p v-if="focusedOwned.length === 0 && focusedMentioned.length === 0" class="ew-note">
+              他还没被任何记忆提到。
+            </p>
+          </template>
+          <template v-else>
+            <div>
+              <h3 class="ew-block-title">往来一览<span class="ew-count">{{ relationRows.length }}</span></h3>
+              <p v-if="relationRows.length === 0" class="ew-note">还没有记录到任何往来。</p>
+              <div v-for="r in relationRows" :key="r.key" class="ew-thread">
+                <b>{{ r.from }} → {{ r.to }}</b>
+                <p>{{ r.summary || '—' }}</p>
+              </div>
+            </div>
+            <p class="ew-note">点图上任意一个人，看他与你的关系、他和谁有往来、他知道什么。</p>
+          </template>
+        </aside>
       </div>
+    </section>
+
+    <!-- 知情 -->
+    <section ref="knowCardEl" class="ew-card">
+      <h2 class="ew-h">谁知道这条记忆</h2>
+      <template v-if="activeMemory">
+        <p class="ew-lead">{{ activeMemory.summary }}</p>
+        <div class="ew-row ew-net-meta">
+          <span class="ew-pill" :class="activeMemory.pinned ? 'is-accent' : ''">
+            {{ MEMORY_KIND_LABEL[activeMemory.kind] }}
+          </span>
+          <span class="ew-pill">{{ MEMORY_SOURCE_LABEL[activeMemory.source_type] }}</span>
+          <span v-if="activeMemory.is_fallible" class="ew-pill is-warn">可能带偏见</span>
+          <span class="ew-muted">{{ activeMemory.story_time }}</span>
+          <span v-if="sourceText(activeMemory)" class="ew-muted">{{ sourceText(activeMemory) }}</span>
+        </div>
+        <div class="ew-lanes">
+          <div v-for="lane in lanes" :key="lane.key" class="ew-lane">
+            <div class="ew-lane-head">
+              <span class="ew-lane-label">{{ lane.label }}</span>
+              <span class="ew-count">{{ lane.people.length }}</span>
+            </div>
+            <div class="ew-lane-body" role="group" :aria-label="lane.label">
+              <button
+                v-for="p in lane.people"
+                :key="p.entity_id"
+                type="button"
+                class="ew-chip-person"
+                :class="{ 'is-away': p.status !== 'active' }"
+                :aria-pressed="focusedId === p.entity_id"
+                @click="toggleFocus(p.entity_id)"
+              >
+                <img
+                  v-if="p.avatar_ref"
+                  :src="p.avatar_ref"
+                  class="ew-avatar ew-avatar-sm"
+                  width="28"
+                  height="28"
+                  alt=""
+                />
+                <span v-else class="ew-avatar ew-avatar-sm ew-avatar-fallback" aria-hidden="true">
+                  {{ p.name.slice(0, 1) }}
+                </span>
+                <span>{{ p.name }}</span>
+              </button>
+              <span v-if="lane.people.length === 0" class="ew-muted">—</span>
+            </div>
+          </div>
+        </div>
+      </template>
+      <p v-else class="ew-empty">
+        {{
+          memories.length === 0
+            ? '还没有记忆。跑一轮推演后，这里会分出谁亲历、谁误会、谁只是被提到、谁还蒙在鼓里。'
+            : '当前筛选下没有可看的记忆，换个搜索词或类型试试。'
+        }}
+      </p>
     </section>
 
     <section v-if="disclosures.length > 0" class="ew-card">
@@ -191,9 +562,9 @@ function toggleMemory(id: string): void {
       <p class="ew-note">到达揭晓序之前，关联的两端互不串名。</p>
       <div v-for="d in disclosures" :key="d.edge_id" class="ew-change">
         <div class="ew-row">
-          <strong>{{ entityName(d.subject_id) }}</strong>
+          <strong>{{ nameOf(d.subject_id) }}</strong>
           <span class="ew-pill is-accent">{{ d.relation }}</span>
-          <strong>{{ entityName(d.object_id) }}</strong>
+          <strong>{{ nameOf(d.object_id) }}</strong>
           <span class="ew-muted">揭晓序 ≥ {{ d.reveal_order }}</span>
         </div>
         <button
@@ -223,7 +594,7 @@ function toggleMemory(id: string): void {
             />
             <button
               type="button"
-              class="ew-clear"
+              class="ew-clear ew-infield"
               :class="{ 'is-on': query }"
               :tabindex="query ? 0 : -1"
               aria-label="清空搜索"
@@ -254,7 +625,7 @@ function toggleMemory(id: string): void {
           v-for="m in visibleMemories"
           :key="m.memory_id"
           class="ew-mem"
-          :class="{ 'is-active': selectedMemoryId === m.memory_id }"
+          :class="{ 'is-active': activeMemory?.memory_id === m.memory_id }"
         >
           <div class="ew-mem-head">
             <span class="ew-pill" :class="m.pinned ? 'is-accent' : ''">{{ MEMORY_KIND_LABEL[m.kind] }}</span>
@@ -284,11 +655,11 @@ function toggleMemory(id: string): void {
           <button
             type="button"
             class="ew-mem-toggle"
-            :aria-pressed="selectedMemoryId === m.memory_id"
-            @click="toggleMemory(m.memory_id)"
+            :aria-current="activeMemory?.memory_id === m.memory_id ? 'true' : undefined"
+            @click="selectedMemoryId = m.memory_id"
           >
             {{ m.summary }}
-            <span v-if="m.source_detail" class="ew-mem-source">来源：{{ m.source_detail }}</span>
+            <span v-if="sourceText(m)" class="ew-mem-source">来源：{{ sourceText(m) }}</span>
           </button>
         </article>
       </div>

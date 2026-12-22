@@ -65,10 +65,17 @@ const DOM_CHECK = `(() => {
 
   // 5. 横向溢出（只看工作台内部；宿主页面的横向滚动不算）
   const shellRect = shell.getBoundingClientRect();
+  const inScroller = (el) => {
+    for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
+      if (/auto|scroll/.test(getComputedStyle(p).overflowX)) return true;
+    }
+    return false;
+  };
   for (const el of shell.querySelectorAll('*')) {
     if (el.getClientRects().length === 0) continue;
     const r = el.getBoundingClientRect();
     if (r.width === 0) continue;
+    if (inScroller(el)) continue; // 放在可横向滚动的容器里，本来就允许超宽
     if (r.right > shellRect.right + 1 || r.left < shellRect.left - 1) {
       const cs = getComputedStyle(el);
       if (cs.position === 'fixed' || cs.overflow === 'hidden' || cs.overflowX === 'hidden') continue;
@@ -110,10 +117,10 @@ const DOM_CHECK = `(() => {
     if (bottom - top < 1 || right - left < 1) continue; // 已被滚动容器完全裁掉，点不到
     boxes.push({ el, top, bottom, left, right });
   }
-  // 搜索框的清除按钮本来就压在输入框右侧留白上，属于设计内的叠放
+  // 框内图标按钮（搜索清除、密钥眼睛）本来就压在输入框右侧留白上，属于设计内的叠放
   const intended = (a, b) =>
-    (a.classList.contains('ew-clear') && b.classList.contains('ew-input') && a.parentElement === b.parentElement) ||
-    (b.classList.contains('ew-clear') && a.classList.contains('ew-input') && a.parentElement === b.parentElement);
+    (a.classList.contains('ew-infield') || b.classList.contains('ew-infield')) &&
+    a.parentElement === b.parentElement;
   for (let i = 0; i < boxes.length; i++) {
     for (let j = i + 1; j < boxes.length; j++) {
       const A = boxes[i], B = boxes[j];

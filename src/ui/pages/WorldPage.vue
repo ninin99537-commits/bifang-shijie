@@ -113,9 +113,12 @@ function threadClass(status: string): string {
           <div v-for="f in factions" :key="f.entity_id" class="ew-entry">
             <b>{{ f.name }}</b>
             <p>{{ f.identity_anchor || '—' }}</p>
-            <p v-if="!immersive && (f.doctrine || f.leverage)">
-              底线：{{ f.doctrine || '—' }}　筹码：{{ f.leverage || '—' }}
-            </p>
+            <dl v-if="!immersive && (f.doctrine || f.leverage)" class="ew-kv">
+              <dt>底线</dt>
+              <dd>{{ f.doctrine || '—' }}</dd>
+              <dt>筹码</dt>
+              <dd>{{ f.leverage || '—' }}</dd>
+            </dl>
           </div>
         </section>
       </div>

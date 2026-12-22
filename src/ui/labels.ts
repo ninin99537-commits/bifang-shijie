@@ -6,6 +6,7 @@ import type {
   MemoryKind,
   MemorySourceType,
   PhysiologyMeta,
+  RelationEdge,
   Revision,
   RumorStatus,
   RunTrace,
@@ -27,6 +28,32 @@ export const ENTITY_STATUS_LABEL: Record<EntityStatus, string> = {
   deceased: '已故',
   archived: '已归档',
 };
+
+/** 状态标签的配色档：只有在场与已故需要被看见，其余保持中性 */
+export const ENTITY_STATUS_CLASS: Record<EntityStatus, string> = {
+  active: 'is-ok',
+  sleeping_auto: '',
+  sleeping_manual: '',
+  deceased: 'is-bad',
+  archived: '',
+};
+
+/** 一段关系的人话标签：恋爱轴优先，否则立场轴；沉浸见闻下不露数值。人物页与关系网共用。 */
+export function relationLabel(
+  rel: RelationEdge | undefined,
+  romanceEnabled: boolean,
+  immersive: boolean,
+): string {
+  if (!rel) return '';
+  const title = rel.formal_title ? `${rel.formal_title} · ` : '';
+  if (romanceEnabled && rel.affection_stage) {
+    return `${title}${rel.affection_stage}${immersive ? '' : ` (${rel.affection_value ?? 0})`}`;
+  }
+  if (rel.stance_stage) {
+    return `立场：${rel.stance_stage}${immersive ? '' : ` (${rel.stance_value ?? 50})`}`;
+  }
+  return '';
+}
 
 export const MEMORY_KIND_LABEL: Record<MemoryKind, string> = {
   episodic: '亲历',

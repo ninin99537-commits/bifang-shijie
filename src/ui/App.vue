@@ -47,6 +47,8 @@ type TabId = (typeof TABS)[number]['id'];
 const open = ref(false);
 const orbEl = ref<HTMLButtonElement | null>(null);
 const shellEl = ref<HTMLElement | null>(null);
+const mainEl = ref<HTMLElement | null>(null);
+const ready = ref(false);
 const activeTab = ref<TabId>('now');
 const immersive = ref(true);
 const busy = ref(false);
@@ -107,25 +109,32 @@ function persistSettings(next: GlobalSettings): void {
 }
 
 async function refresh(): Promise<void> {
-  const ctx = readCurrentChatContext();
-  if (!ctx) return;
-  const meta = await props.engine.ensureChat(ctx.chatId, ctx.title);
-  chat.value = meta;
-  const revs = await props.engine.repo.listRevisions(ctx.chatId);
-  revisions.value = [...revs].sort((a, b) => b.floor - a.floor || b.created_at - a.created_at);
-  const head = meta.head_rev_id ? (revs.find((r) => r.rev_id === meta.head_rev_id) ?? null) : null;
-  revision.value = head;
-  if (head) {
-    const ancestors = collectAncestorRevIds(revs, head.rev_id);
-    memories.value = await props.engine.repo.listMemories(ctx.chatId, {
-      revIds: ancestors,
-      maxRevealOrder: head.story_order,
-    });
-  } else {
-    memories.value = [];
+  try {
+    const ctx = readCurrentChatContext();
+    if (!ctx) return;
+    const meta = await props.engine.ensureChat(ctx.chatId, ctx.title);
+    chat.value = meta;
+    const revs = await props.engine.repo.listRevisions(ctx.chatId);
+    revisions.value = [...revs].sort((a, b) => b.floor - a.floor || b.created_at - a.created_at);
+    const head = meta.head_rev_id ? (revs.find((r) => r.rev_id === meta.head_rev_id) ?? null) : null;
+    revision.value = head;
+    if (head) {
+      const ancestors = collectAncestorRevIds(revs, head.rev_id);
+      memories.value = await props.engine.repo.listMemories(ctx.chatId, {
+        revIds: ancestors,
+        maxRevealOrder: head.story_order,
+      });
+    } else {
+      memories.value = [];
+    }
+    scenes.value = await props.engine.repo.listScenes(ctx.chatId, undefined, 25);
+    traces.value = await props.engine.repo.listRunTraces(ctx.chatId, 30);
+  } catch (err) {
+    // 读不出来时要说出来，而不是让界面一直停在空状态
+    progressText.value = `读取世界数据失败：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    ready.value = true;
   }
-  scenes.value = await props.engine.repo.listScenes(ctx.chatId, undefined, 25);
-  traces.value = await props.engine.repo.listRunTraces(ctx.chatId, 30);
 }
 
 async function runUpdate(manual = true): Promise<void> {
@@ -539,6 +548,12 @@ watch(open, async (isOpen) => {
   else orbEl.value?.focus();
 });
 
+// 换页从页首开始：主区是同一个滚动容器，不归零就会带着上一页的滚动位置落到新页面中间
+watch(activeTab, async () => {
+  await nextTick();
+  if (mainEl.value) mainEl.value.scrollTop = 0;
+});
+
 onMounted(() => {
   window.addEventListener('keydown', onKeydown);
   void refresh();
@@ -678,18 +693,24 @@ onUnmounted(() => {
       </header>
 
       <div class="ew-body">
-        <p
-          v-if="progressText"
-          class="ew-status"
-          :class="{ 'is-busy': busy }"
-          role="status"
-          aria-live="polite"
-        >
-          {{ progressText }}
-        </p>
-        <main class="ew-main">
+        <div v-if="progressText" class="ew-status" :class="{ 'is-busy': busy }">
+          <p class="ew-status-text" role="status" aria-live="polite">{{ progressText }}</p>
+          <button
+            v-if="!busy"
+            type="button"
+            class="ew-status-x"
+            aria-label="关闭提示"
+            @click="progressText = ''"
+          >
+            <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M5 5l6 6M11 5l-6 6" />
+            </svg>
+          </button>
+        </div>
+        <main ref="mainEl" class="ew-main">
+        <p v-if="!ready" class="ew-empty">正在读取世界数据…</p>
         <NowPage
-          v-if="activeTab === 'now'"
+          v-else-if="activeTab === 'now'"
           :revision="revision"
           :scenes="scenes"
           :immersive="immersive"

@@ -48,25 +48,53 @@ try {
     ok(h1 === title, `导航「${title}」→ 主区标题是「${h1}」`);
   }
 
-  // ── 关系与记忆：选中、筛选、清除 ──────────────────────────
+  // ── 关系与记忆：关系网、知情泳道、选中、筛选、清除 ──────────
   await page.goto(`${base}?tab=graph&open=1&immersive=0`, { settleMs: 400 });
   const before = await page.eval(`document.querySelectorAll('.ew-mem').length`);
-  await page.eval(`document.querySelector('.ew-mem-toggle').click()`);
+
+  ok(
+    await page.eval(`document.querySelector('.ew-net-node.is-me .ew-net-name')?.textContent.trim() === '你'`),
+    '关系网：正中是你',
+  );
+  const net = await page.eval(`(() => ({
+    nodes: document.querySelectorAll('.ew-net-node:not(.is-me)').length,
+    edges: document.querySelectorAll('.ew-net-edge').length,
+    lanes: document.querySelectorAll('.ew-lane').length,
+    active: document.querySelector('.ew-mem-toggle[aria-current="true"]')?.textContent.trim() ?? '',
+  }))()`);
+  ok(net.nodes === 6, `关系网：6 个人物都在图上（${net.nodes}）`);
+  ok(net.edges >= 7, `关系网：连线与关系一一对应（${net.edges} 条）`);
+  ok(net.lanes === 4, '知情：四条泳道');
+  ok(net.active.length > 0, '知情：一进来就选中最新一条记忆');
+
+  // 点一个人：面板出现与你的关系，相关连线点亮
+  await page.eval(`document.querySelectorAll('.ew-net-node:not(.is-me)')[1].click()`);
+  await sleep(180);
+  ok(
+    await page.eval(`!!document.querySelector('.ew-net-panel .ew-kv')`),
+    '点一个人：面板出现「与你」的关系',
+  );
+  ok(
+    await page.eval(`document.querySelectorAll('.ew-net-edge.is-hot').length > 0`),
+    '点一个人：与他有关的连线被点亮',
+  );
+  await page.eval(`document.querySelectorAll('.ew-net-node:not(.is-me)')[1].click()`);
   await sleep(150);
   ok(
-    await page.eval(`!!document.querySelector('.ew-graph-side .ew-kv')`),
-    '点一条记忆：右侧出现知情名单',
+    await page.eval(`!document.querySelector('.ew-net-panel .ew-kv')`),
+    '再点同一个人：面板收起',
   );
-  ok(
-    await page.eval(`document.querySelectorAll('.ew-node.is-owner, .ew-node.is-fallible, .ew-node.is-mentioned').length > 0`),
-    '点一条记忆：关系网有节点被高亮',
-  );
-  await page.eval(`document.querySelector('.ew-mem-toggle').click()`);
-  await sleep(120);
-  ok(
-    await page.eval(`!document.querySelector('.ew-graph-side .ew-kv')`),
-    '再点同一条：取消选中',
-  );
+
+  // 点另一条记忆：当前记忆与知情分组跟着换
+  const laneText = () =>
+    page.eval(`[...document.querySelectorAll('.ew-lane')].map((l) => l.querySelector('.ew-lane-body').textContent.replace(/\\s+/g, '')).join('|')`);
+  const firstActive = await page.eval(`document.querySelector('.ew-mem-toggle[aria-current="true"]')?.textContent.trim()`);
+  const laneBefore = await laneText();
+  await page.eval(`document.querySelectorAll('.ew-mem-toggle')[2].click()`);
+  await sleep(220);
+  const secondActive = await page.eval(`document.querySelector('.ew-mem-toggle[aria-current="true"]')?.textContent.trim()`);
+  ok(secondActive !== firstActive, '点另一条记忆：当前记忆切换');
+  ok((await laneText()) !== laneBefore, '点另一条记忆：知情分组跟着变');
 
   const typeSearch = (word) =>
     page.eval(`(() => { const i = document.querySelector('.ew-search .ew-input'); i.value = ${JSON.stringify(word)}; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
@@ -82,8 +110,12 @@ try {
   await sleep(180);
   ok((await page.eval(`document.querySelectorAll('.ew-mem').length`)) === 0, '搜索不存在的词：0 条');
   ok(
-    await page.eval(`document.querySelector('.ew-main .ew-empty')?.textContent.includes('暂无匹配记忆')`),
+    await page.eval(`document.querySelector('.ew-main').textContent.includes('暂无匹配记忆')`),
     '搜索无结果：给出空状态而不是空白',
+  );
+  ok(
+    await page.eval(`document.querySelector('.ew-main').textContent.includes('当前筛选下没有可看的记忆')`),
+    '搜索无结果：知情卡片说的是「筛选下没有」而不是「还没有记忆」',
   );
   await typeSearch('残账');
   await sleep(180);
@@ -121,17 +153,22 @@ try {
   );
 
   // ── 人物：列表 → 详情 ───────────────────────────────────
-  // ── 记忆卡片上的操作按钮：只改标记，不该顺带选中这条记忆 ──────
+  // ── 记忆卡片上的操作按钮：只改标记，不该顺带切换当前记忆 ──────
   await page.goto(`${base}?tab=graph&open=1&immersive=0`, { settleMs: 400 });
-  await page.eval(`[...document.querySelectorAll('.ew-mem-actions .ew-btn')].find((b) => b.textContent.trim() === '铭刻').click()`);
+  await page.eval(`document.querySelectorAll('.ew-mem-toggle')[2].click()`);
+  await sleep(160);
+  const activeBefore = await page.eval(`document.querySelector('.ew-mem-toggle[aria-current="true"]')?.textContent.trim()`);
+  const pinnedBefore = await page.eval(`[...document.querySelectorAll('.ew-mem-actions .ew-btn')].filter((b) => b.textContent.trim() === '已铭刻').length`);
+  await page.eval(`document.querySelectorAll('.ew-mem')[0].querySelector('.ew-mem-actions .ew-btn').click()`);
   await sleep(400);
   ok(
-    await page.eval(`!document.querySelector('.ew-graph-side .ew-kv')`),
-    '点「铭刻」：不会顺带选中这条记忆',
+    (await page.eval(`document.querySelector('.ew-mem-toggle[aria-current="true"]')?.textContent.trim()`)) === activeBefore,
+    '点记忆上的「铭刻」：不会顺带切换当前记忆',
   );
+  const pinnedAfter = await page.eval(`[...document.querySelectorAll('.ew-mem-actions .ew-btn')].filter((b) => b.textContent.trim() === '已铭刻').length`);
   ok(
-    await page.eval(`[...document.querySelectorAll('.ew-mem-actions .ew-btn')].some((b) => b.textContent.trim() === '已铭刻')`),
-    '点「铭刻」：按钮变成「已铭刻」',
+    pinnedAfter !== pinnedBefore,
+    `点「铭刻」：铭刻数量变化（${pinnedBefore} → ${pinnedAfter}）`,
   );
 
   await page.goto(`${base}?tab=characters&open=1&immersive=0`, { settleMs: 400 });
@@ -148,6 +185,54 @@ try {
 
   // ── 设置：分区、开关、二次确认 ───────────────────────────
   await page.goto(`${base}?tab=trace&open=1&immersive=0`, { settleMs: 400 });
+
+  // 密钥眼睛：框内图标按钮，点了切换明文
+  ok(
+    await page.eval(`document.querySelectorAll('.ew-secret').length === 2`),
+    '密钥：主接口与向量接口各有一个框内眼睛',
+  );
+  ok(await page.eval(`document.querySelector('#ew-llm-key').type === 'password'`), '密钥：默认遮蔽');
+  const eye = await page.eval(`(() => {
+    const b = document.querySelector('.ew-secret .ew-infield');
+    const r = b.getBoundingClientRect();
+    const i = document.querySelector('#ew-llm-key').getBoundingClientRect();
+    return {
+      inside: r.left >= i.left && r.right <= i.right + 1 && r.top >= i.top - 1 && r.bottom <= i.bottom + 1,
+      label: b.getAttribute('aria-label'),
+    };
+  })()`);
+  ok(eye.inside, '密钥眼睛：整个按钮落在输入框内');
+  ok(eye.label === '显示密钥', '密钥眼睛：默认提示「显示密钥」');
+  await page.eval(`document.querySelector('.ew-secret .ew-infield').click()`);
+  await sleep(160);
+  ok(await page.eval(`document.querySelector('#ew-llm-key').type === 'text'`), '点眼睛：密钥变成明文');
+  ok(
+    await page.eval(`document.querySelector('.ew-secret .ew-infield').getAttribute('aria-label') === '隐藏密钥'`),
+    '点眼睛：提示变成「隐藏密钥」',
+  );
+  ok(
+    await page.eval(`document.querySelector('.ew-secret .ew-infield').classList.contains('is-revealed')`),
+    '点眼睛：图标补上斜线',
+  );
+  ok(
+    await page.eval(`document.querySelector('#ew-emb-key').type === 'password'`),
+    '两个眼睛互相独立：向量密钥仍遮蔽',
+  );
+  await page.eval(`document.querySelector('.ew-secret .ew-infield').click()`);
+  await sleep(160);
+  ok(await page.eval(`document.querySelector('#ew-llm-key').type === 'password'`), '再点眼睛：密钥重新遮蔽');
+
+  // 状态栏：提示可以关掉
+  await page.eval(`[...document.querySelectorAll('.ew-btn')].find((b) => b.textContent.trim() === '保存主接口').click()`);
+  await sleep(220);
+  ok(
+    await page.eval(`document.querySelector('.ew-status-text')?.textContent.includes('已保存')`),
+    '保存后：状态栏出现结果提示',
+  );
+  await page.eval(`document.querySelector('.ew-status-x').click()`);
+  await sleep(200);
+  ok(await page.eval(`!document.querySelector('.ew-status')`), '点关闭：状态栏消失');
+
   for (const [idx, head] of [[1, '主接口'], [2, '更新规则'], [3, '快照'], [4, '运行记录']]) {
     await page.eval(`document.querySelectorAll('.ew-areas button')[${idx - 1}].click()`);
     await sleep(180);
@@ -167,6 +252,16 @@ try {
   const dangerLabels = () =>
     page.eval(`[...document.querySelectorAll('.ew-danger button')].map((b) => b.textContent.trim())`);
   const dangerBefore = await dangerLabels();
+  await page.eval(`[...document.querySelectorAll('.ew-danger button')].find((b) => b.textContent.trim() === '清理孤儿分支').click()`);
+  await sleep(160);
+  const gcLabels = await dangerLabels();
+  ok(
+    gcLabels.includes('确认清理') && gcLabels.includes('取消') && !gcLabels.includes('清理孤儿分支'),
+    `清理孤儿分支：第一次点击只出确认与取消（${gcLabels.join(' / ')}）`,
+  );
+  await page.eval(`[...document.querySelectorAll('.ew-danger button')].find((b) => b.textContent.trim() === '取消').click()`);
+  await sleep(160);
+  ok((await dangerLabels()).join('|') === dangerBefore.join('|'), '清理孤儿分支：取消后回到原样');
   await page.eval(`[...document.querySelectorAll('.ew-danger button')].find((b) => b.textContent.trim() === '清空本聊').click()`);
   await sleep(160);
   const dangerAfter = await dangerLabels();
@@ -184,7 +279,16 @@ try {
     '危险操作：取消后回到原样',
   );
 
+  // 换页从页首开始
+  await page.goto(`${base}?tab=graph&open=1&immersive=0`, { settleMs: 400 });
+  await page.eval(`(() => { const m = document.querySelector('.ew-main'); m.scrollTop = 600; })()`);
+  await sleep(120);
+  await page.eval(`[...document.querySelectorAll('.ew-nav-btn')].find((b) => b.getAttribute('aria-label').startsWith('世界')).click()`);
+  await sleep(250);
+  ok((await page.eval(`document.querySelector('.ew-main').scrollTop`)) === 0, '换页：主区滚动位置归零');
+
   // 轨迹：展开一条记录，预览按钮切换内容
+  await page.goto(`${base}?tab=trace&open=1&immersive=0`, { settleMs: 400 });
   await page.eval(`document.querySelectorAll('.ew-areas button')[3].click()`);
   await sleep(180);
   await page.eval(`document.querySelector('.ew-trace > summary').click()`);
@@ -194,6 +298,51 @@ try {
   await sleep(160);
   const pre = await page.eval(`document.querySelector('.ew-trace-body pre')?.textContent ?? ''`);
   ok(pre.length > 20, '轨迹：点预览按钮后出现请求内容');
+  // ── 人物：锁定、休眠 ───────────────────────────────────
+  const ctl = (label) =>
+    page.eval(`(() => { const b = [...document.querySelectorAll('.ew-controls .ew-btn')].find((x) => x.textContent.trim() === ${JSON.stringify(label)}); if (!b) return false; b.click(); return true; })()`);
+  await page.goto(`${base}?tab=characters&open=1&immersive=0`, { settleMs: 400 });
+  ok(await ctl('锁定在做'), '人物：点「锁定在做」');
+  await sleep(450);
+  ok(
+    await page.eval(`[...document.querySelectorAll('.ew-kv .ew-pill')].some((p) => p.textContent.trim() === '已锁定')`),
+    '人物：锁定后「在做」一行出现「已锁定」',
+  );
+  ok(await ctl('解除锁定'), '人物：按钮变成「解除锁定」');
+  await sleep(450);
+  ok(
+    await page.eval(`![...document.querySelectorAll('.ew-kv .ew-pill')].some((p) => p.textContent.trim() === '已锁定')`),
+    '人物：解除后标记消失',
+  );
+  ok(await ctl('休眠'), '人物：点「休眠」');
+  await sleep(450);
+  ok(
+    await page.eval(`document.querySelector('.ew-person-head .ew-pill')?.textContent.trim() === '手动休眠'`),
+    '人物：状态标签变成「手动休眠」',
+  );
+  ok(await ctl('唤醒'), '人物：按钮变成「唤醒」');
+  await sleep(450);
+  ok(
+    await page.eval(`document.querySelector('.ew-person-head .ew-pill')?.textContent.trim() === '在场'`),
+    '人物：唤醒后回到「在场」',
+  );
+
+  // ── 真的跑一轮推演 ───────────────────────────────────────
+  await page.goto(`${base}?tab=now&open=1&immersive=0`, { settleMs: 400 });
+  await page.eval(`[...document.querySelectorAll('.ew-btn')].find((b) => b.textContent.trim() === '立即推演本楼').click()`);
+  await sleep(200);
+  ok(
+    await page.eval(`!!document.querySelector('.ew-head .ew-btn-danger') && document.querySelector('.ew-head .ew-btn-primary').textContent.includes('推演中')`),
+    '推演中：主按钮变成「推演中…」并出现「中断」',
+  );
+  let runStatus = '';
+  for (let i = 0; i < 80; i++) {
+    await sleep(250);
+    runStatus = await page.eval(`document.querySelector('.ew-status-text')?.textContent.trim() ?? ''`);
+    if (/已完成|失败/.test(runStatus)) break;
+  }
+  ok(/已完成/.test(runStatus), `推演跑完：状态栏显示「${runStatus}」`);
+  ok(await page.eval(`!!document.querySelector('.ew-focus .ew-lead')`), '推演跑完：此刻页有焦点句');
   await page.close();
 
   // ── 手机：列表与详情二选一 ───────────────────────────────
