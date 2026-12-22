@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed } from 'vue';
-import type { EntityRecord, Revision } from '@/storage/schema';
+import { computed, ref, type Ref } from 'vue';
+import type { EntityRecord, Revision, RumorStatus, WorldMetric } from '@/storage/schema';
 import {
   METRIC_KIND_LABEL,
   RUMOR_STATUS_LABEL,
@@ -17,6 +17,7 @@ const props = defineProps<{
 interface TreeRow {
   entity: EntityRecord;
   depth: number;
+  parentId: string | null;
   parentName: string;
   regionName: string;
   childCount: number;
@@ -47,6 +48,7 @@ function buildHierarchyRows(items: EntityRecord[]): TreeRow[] {
     rows.push({
       entity: node,
       depth: Math.min(depth, 3),
+      parentId: node.parent_id && inSet.has(node.parent_id) ? node.parent_id : null,
       parentName: node.parent_id ? (nameById.value.get(node.parent_id) ?? '') : '',
       regionName: node.state.location_region_id
         ? (nameById.value.get(node.state.location_region_id) ?? '')
@@ -76,11 +78,61 @@ const factions = computed(() =>
 );
 const factionRows = computed(() => buildHierarchyRows(factions.value));
 
+// ── 树：默认全收起，只看名字与关键标签；点开才看详情与下级 ──────
+const openRegions = ref<Set<string>>(new Set());
+const openFactions = ref<Set<string>>(new Set());
+
+function toggleOpen(set: Ref<Set<string>>, id: string): void {
+  const next = new Set(set.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  set.value = next;
+}
+
+function setAll(set: Ref<Set<string>>, rows: TreeRow[], open: boolean): void {
+  set.value = open ? new Set(rows.filter((r) => r.childCount > 0).map((r) => r.entity.entity_id)) : new Set();
+}
+
+/** 收起的节点连同它的后代一起隐藏（行是深度优先排的，父节点一定在子节点前面） */
+function visibleRows(rows: TreeRow[], open: Set<string>): TreeRow[] {
+  const out: TreeRow[] = [];
+  const hidden = new Set<string>();
+  for (const row of rows) {
+    const id = row.entity.entity_id;
+    if (row.parentId && hidden.has(row.parentId)) {
+      hidden.add(id);
+      continue;
+    }
+    out.push(row);
+    if (!open.has(id)) hidden.add(id);
+  }
+  return out;
+}
+
+const visibleRegionRows = computed(() => visibleRows(regionRows.value, openRegions.value));
+const visibleFactionRows = computed(() => visibleRows(factionRows.value, openFactions.value));
+
+// ── 局势刻度：按压力 / 积累分组，组内从高到低；说明点开才看 ────────
 const metrics = computed(() =>
   (props.revision?.snapshot.metrics ?? []).filter(
     (m) => !props.immersive || m.visibility === 'public',
   ),
 );
+
+const metricGroups = computed(() => {
+  const order: Array<WorldMetric['kind']> = ['pressure', 'growth'];
+  return order
+    .map((kind) => ({
+      kind,
+      label: METRIC_KIND_LABEL[kind],
+      items: metrics.value
+        .filter((m) => m.kind === kind)
+        .sort((a, b) => b.value - a.value || a.name.localeCompare(b.name, 'zh-Hans-CN')),
+    }))
+    .filter((g) => g.items.length > 0);
+});
+
+const openMetricId = ref<string | null>(null);
 
 const playerRegionChainIds = computed(() => {
   const byId = new Map(allEntities.value.map((e) => [e.entity_id, e]));
@@ -93,6 +145,7 @@ const playerRegionChainIds = computed(() => {
   return ids;
 });
 
+// ── 传闻：按状态分组，正在流传的排最前 ──────────────────────────
 const rumors = computed(() =>
   (props.revision?.snapshot.rumors ?? []).filter((r) => {
     if (!props.immersive) return true;
@@ -101,6 +154,16 @@ const rumors = computed(() =>
       r.channels.length === 0 || r.channels.some((ch) => playerRegionChainIds.value.has(ch))
     );
   }),
+);
+
+const RUMOR_ORDER: RumorStatus[] = ['ripe', 'adopted', 'latent', 'dead'];
+
+const rumorGroups = computed(() =>
+  RUMOR_ORDER.map((status) => ({
+    status,
+    label: RUMOR_STATUS_LABEL[status],
+    items: rumors.value.filter((r) => r.status === status),
+  })).filter((g) => g.items.length > 0),
 );
 
 const worldThreads = computed(() =>
@@ -117,12 +180,6 @@ function adjacentLabels(r: EntityRecord): string {
     .map((id) => nameById.value.get(id) ?? id)
     .filter(Boolean)
     .join('、');
-}
-
-function rumorClass(status: string): string {
-  if (status === 'ripe') return 'is-warn';
-  if (status === 'adopted') return 'is-ok';
-  return '';
 }
 
 function threadClass(status: string): string {
@@ -142,7 +199,7 @@ function clockDots(progress: number | undefined, steps: number): string {
     <header class="ew-head">
       <div>
         <h1>世界</h1>
-        <p class="ew-sub">地区层级、组织博弈、局势刻度与正在流传的话。</p>
+        <p class="ew-sub">地区层级、组织博弈、局势刻度与正在流传的话。默认只看骨架，点开才看细节。</p>
       </div>
     </header>
 
@@ -150,142 +207,205 @@ function clockDots(progress: number | undefined, steps: number): string {
 
     <template v-else>
       <section v-if="metrics.length > 0" class="ew-card">
-        <h2 class="ew-h">宏观局势刻度</h2>
-        <div class="ew-meters">
-          <div v-for="m in metrics" :key="m.metric_id" class="ew-meter">
-            <div class="ew-meter-head">
-              <span>{{ m.name }}</span>
-              <span class="ew-meter-value">{{ m.value }}<small>/100</small></span>
+        <h2 class="ew-h">宏观局势刻度<span class="ew-count">{{ metrics.length }}</span></h2>
+        <div v-for="g in metricGroups" :key="g.kind" class="ew-metric-group">
+          <h3 class="ew-block-title">{{ g.label }}<span class="ew-count">{{ g.items.length }}</span></h3>
+          <div class="ew-meters">
+            <div v-for="m in g.items" :key="m.metric_id" class="ew-meter">
+              <button
+                type="button"
+                class="ew-meter-head"
+                :aria-expanded="openMetricId === m.metric_id"
+                @click="openMetricId = openMetricId === m.metric_id ? null : m.metric_id"
+              >
+                <span class="ew-meter-name">{{ m.name }}</span>
+                <span class="ew-meter-meta">
+                  {{ TREND_LABEL[m.trend] }}<template v-if="m.visibility === 'secret'"> · 保密</template>
+                </span>
+                <span class="ew-meter-value">{{ m.value }}<small>/100</small></span>
+              </button>
+              <div
+                class="ew-bar"
+                :class="{ 'is-growth': m.kind === 'growth' }"
+                role="meter"
+                :aria-label="`${m.name}（${g.label}）`"
+                :aria-valuenow="m.value"
+                aria-valuemin="0"
+                aria-valuemax="100"
+              >
+                <i :style="{ width: `${m.value}%` }"></i>
+              </div>
+              <p v-if="openMetricId === m.metric_id" class="ew-note">
+                {{ m.rationale || '这条刻度还没有说明。' }}
+              </p>
             </div>
-            <div
-              class="ew-bar"
-              :class="{ 'is-growth': m.kind === 'growth' }"
-              role="meter"
-              :aria-label="m.name"
-              :aria-valuenow="m.value"
-              aria-valuemin="0"
-              aria-valuemax="100"
-            >
-              <i :style="{ width: `${m.value}%` }"></i>
-            </div>
-            <div class="ew-meter-scale">
-              <span>{{ METRIC_KIND_LABEL[m.kind] }} · {{ TREND_LABEL[m.trend] }}</span>
-              <span>{{ m.visibility === 'secret' ? '保密' : '公开' }}</span>
-            </div>
-            <p v-if="m.rationale" class="ew-note">{{ m.rationale }}</p>
           </div>
         </div>
       </section>
 
       <div class="ew-columns">
         <section class="ew-card">
-          <h2 class="ew-h">地区层级<span class="ew-count">{{ regions.length }}</span></h2>
+          <div class="ew-head-row">
+            <h2 class="ew-h">地区层级<span class="ew-count">{{ regions.length }}</span></h2>
+            <button
+              v-if="regionRows.length > 1"
+              type="button"
+              class="ew-btn ew-btn-sm ew-btn-ghost"
+              @click="setAll(openRegions, regionRows, openRegions.size === 0)"
+            >
+              {{ openRegions.size > 0 ? '全部收起' : '全部展开' }}
+            </button>
+          </div>
           <p v-if="regionRows.length === 0" class="ew-empty">暂无地区档案</p>
           <div
-            v-for="row in regionRows"
+            v-for="row in visibleRegionRows"
             :key="row.entity.entity_id"
-            class="ew-entry ew-tree-entry"
+            class="ew-tree-row"
             :class="`is-depth-${row.depth}`"
           >
-            <div class="ew-row">
-              <b>{{ row.entity.name }}</b>
-              <span v-if="row.entity.visibility === 'secret'" class="ew-pill is-warn">隐秘</span>
-              <span v-if="row.parentName" class="ew-pill">属 {{ row.parentName }}</span>
-              <span v-if="row.entity.controller" class="ew-pill">主事：{{ row.entity.controller }}</span>
-              <span v-if="row.childCount > 0" class="ew-pill">含 {{ row.childCount }} 子区</span>
-            </div>
-            <p>{{ row.entity.identity_anchor || '—' }}</p>
-            <dl
-              v-if="row.entity.situation || row.entity.external_relations || adjacentLabels(row.entity)"
-              class="ew-kv"
+            <button
+              type="button"
+              class="ew-tree-head"
+              :aria-expanded="openRegions.has(row.entity.entity_id)"
+              @click="toggleOpen(openRegions, row.entity.entity_id)"
             >
-              <template v-if="row.entity.situation">
-                <dt>局势</dt>
-                <dd>{{ row.entity.situation }}</dd>
-              </template>
-              <template v-if="row.entity.external_relations">
-                <dt>外部关系</dt>
-                <dd>{{ row.entity.external_relations }}</dd>
-              </template>
-              <template v-if="adjacentLabels(row.entity)">
-                <dt>邻近地区</dt>
-                <dd>{{ adjacentLabels(row.entity) }}</dd>
-              </template>
-            </dl>
+              <span
+                class="ew-tree-caret"
+                :class="{ 'is-open': openRegions.has(row.entity.entity_id) }"
+                aria-hidden="true"
+              ></span>
+              <span class="ew-tree-name">{{ row.entity.name }}</span>
+              <span v-if="row.childCount > 0" class="ew-pill">含 {{ row.childCount }} 子区</span>
+              <span v-if="row.entity.visibility === 'secret'" class="ew-pill is-warn">隐秘</span>
+            </button>
+            <div v-if="openRegions.has(row.entity.entity_id)" class="ew-tree-body">
+              <div v-if="row.parentName || row.entity.controller" class="ew-row">
+                <span v-if="row.parentName" class="ew-pill">属 {{ row.parentName }}</span>
+                <span v-if="row.entity.controller" class="ew-pill">主事：{{ row.entity.controller }}</span>
+              </div>
+              <p v-if="row.entity.identity_anchor">{{ row.entity.identity_anchor }}</p>
+              <dl
+                v-if="row.entity.situation || row.entity.external_relations || adjacentLabels(row.entity)"
+                class="ew-kv"
+              >
+                <template v-if="row.entity.situation">
+                  <dt>局势</dt>
+                  <dd>{{ row.entity.situation }}</dd>
+                </template>
+                <template v-if="row.entity.external_relations">
+                  <dt>外部关系</dt>
+                  <dd>{{ row.entity.external_relations }}</dd>
+                </template>
+                <template v-if="adjacentLabels(row.entity)">
+                  <dt>邻近地区</dt>
+                  <dd>{{ adjacentLabels(row.entity) }}</dd>
+                </template>
+              </dl>
+            </div>
           </div>
         </section>
 
         <section class="ew-card">
-          <h2 class="ew-h">组织势力<span class="ew-count">{{ factions.length }}</span></h2>
+          <div class="ew-head-row">
+            <h2 class="ew-h">组织势力<span class="ew-count">{{ factions.length }}</span></h2>
+            <button
+              v-if="factionRows.length > 1"
+              type="button"
+              class="ew-btn ew-btn-sm ew-btn-ghost"
+              @click="setAll(openFactions, factionRows, openFactions.size === 0)"
+            >
+              {{ openFactions.size > 0 ? '全部收起' : '全部展开' }}
+            </button>
+          </div>
           <p v-if="factionRows.length === 0" class="ew-empty">暂无组织档案</p>
           <div
-            v-for="row in factionRows"
+            v-for="row in visibleFactionRows"
             :key="row.entity.entity_id"
-            class="ew-entry ew-tree-entry"
+            class="ew-tree-row"
             :class="`is-depth-${row.depth}`"
           >
-            <div class="ew-row">
-              <b>{{ row.entity.name }}</b>
-              <span v-if="row.entity.visibility === 'secret'" class="ew-pill is-warn">保密</span>
-              <span v-if="row.parentName" class="ew-pill">隶属 {{ row.parentName }}</span>
-              <span v-else-if="row.regionName" class="ew-pill">驻 {{ row.regionName }}</span>
-              <span v-if="row.entity.state.mood_state" class="ew-pill">{{ row.entity.state.mood_state }}</span>
-              <span v-if="row.entity.leader_name" class="ew-pill">首领：{{ row.entity.leader_name }}</span>
-            </div>
-            <p>{{ row.entity.identity_anchor || '—' }}</p>
-            <dl
-              v-if="
-                row.entity.faction_goal ||
-                row.entity.state.doing ||
-                row.entity.territory ||
-                row.entity.external_relations ||
-                (!immersive && (row.entity.doctrine || row.entity.leverage))
-              "
-              class="ew-kv"
+            <button
+              type="button"
+              class="ew-tree-head"
+              :aria-expanded="openFactions.has(row.entity.entity_id)"
+              @click="toggleOpen(openFactions, row.entity.entity_id)"
             >
-              <template v-if="row.entity.faction_goal">
-                <dt>诉求</dt>
-                <dd>{{ row.entity.faction_goal }}</dd>
-              </template>
-              <template v-if="row.entity.state.doing">
-                <dt>动向</dt>
-                <dd>{{ row.entity.state.doing }}</dd>
-              </template>
-              <template v-if="row.entity.territory">
-                <dt>范围</dt>
-                <dd>{{ row.entity.territory }}</dd>
-              </template>
-              <template v-if="row.entity.external_relations">
-                <dt>对外关系</dt>
-                <dd>{{ row.entity.external_relations }}</dd>
-              </template>
-              <template v-if="!immersive && row.entity.doctrine">
-                <dt>底线</dt>
-                <dd>{{ row.entity.doctrine }}</dd>
-              </template>
-              <template v-if="!immersive && row.entity.leverage">
-                <dt>筹码</dt>
-                <dd>{{ row.entity.leverage }}</dd>
-              </template>
-            </dl>
+              <span
+                class="ew-tree-caret"
+                :class="{ 'is-open': openFactions.has(row.entity.entity_id) }"
+                aria-hidden="true"
+              ></span>
+              <span class="ew-tree-name">{{ row.entity.name }}</span>
+              <span v-if="row.childCount > 0" class="ew-pill">下辖 {{ row.childCount }}</span>
+              <span v-if="row.entity.visibility === 'secret'" class="ew-pill is-warn">保密</span>
+            </button>
+            <div v-if="openFactions.has(row.entity.entity_id)" class="ew-tree-body">
+              <div
+                v-if="row.parentName || row.regionName || row.entity.state.mood_state || row.entity.leader_name"
+                class="ew-row"
+              >
+                <span v-if="row.parentName" class="ew-pill">隶属 {{ row.parentName }}</span>
+                <span v-else-if="row.regionName" class="ew-pill">驻 {{ row.regionName }}</span>
+                <span v-if="row.entity.state.mood_state" class="ew-pill">{{ row.entity.state.mood_state }}</span>
+                <span v-if="row.entity.leader_name" class="ew-pill">首领：{{ row.entity.leader_name }}</span>
+              </div>
+              <p v-if="row.entity.identity_anchor">{{ row.entity.identity_anchor }}</p>
+              <dl
+                v-if="
+                  row.entity.faction_goal ||
+                  row.entity.state.doing ||
+                  row.entity.territory ||
+                  row.entity.external_relations ||
+                  (!immersive && (row.entity.doctrine || row.entity.leverage))
+                "
+                class="ew-kv"
+              >
+                <template v-if="row.entity.faction_goal">
+                  <dt>诉求</dt>
+                  <dd>{{ row.entity.faction_goal }}</dd>
+                </template>
+                <template v-if="row.entity.state.doing">
+                  <dt>动向</dt>
+                  <dd>{{ row.entity.state.doing }}</dd>
+                </template>
+                <template v-if="row.entity.territory">
+                  <dt>范围</dt>
+                  <dd>{{ row.entity.territory }}</dd>
+                </template>
+                <template v-if="row.entity.external_relations">
+                  <dt>对外关系</dt>
+                  <dd>{{ row.entity.external_relations }}</dd>
+                </template>
+                <template v-if="!immersive && row.entity.doctrine">
+                  <dt>底线</dt>
+                  <dd>{{ row.entity.doctrine }}</dd>
+                </template>
+                <template v-if="!immersive && row.entity.leverage">
+                  <dt>筹码</dt>
+                  <dd>{{ row.entity.leverage }}</dd>
+                </template>
+              </dl>
+            </div>
           </div>
         </section>
       </div>
 
       <section class="ew-card">
         <h2 class="ew-h">传闻流转<span class="ew-count">{{ rumors.length }}</span></h2>
-        <p v-if="rumors.length === 0" class="ew-empty">暂无可见传闻</p>
-        <div v-for="rm in rumors" :key="rm.rumor_id" class="ew-entry">
-          <div class="ew-row">
-            <span class="ew-pill" :class="rumorClass(rm.status)">{{ RUMOR_STATUS_LABEL[rm.status] }}</span>
-            <span>{{ rm.mutated_text }}</span>
+        <p v-if="rumorGroups.length === 0" class="ew-empty">暂无可见传闻</p>
+        <div v-for="g in rumorGroups" :key="g.status" class="ew-rumor-group">
+          <h3 class="ew-block-title">{{ g.label }}<span class="ew-count">{{ g.items.length }}</span></h3>
+          <div v-for="rm in g.items" :key="rm.rumor_id" class="ew-entry">
+            <p>{{ rm.mutated_text }}</p>
+            <p v-if="!immersive && rm.core_fact !== rm.mutated_text" class="ew-note">
+              真相内核：{{ rm.core_fact }}
+            </p>
           </div>
-          <p v-if="!immersive && rm.core_fact !== rm.mutated_text">真相内核：{{ rm.core_fact }}</p>
         </div>
       </section>
 
       <section v-if="worldThreads.length > 0" class="ew-card">
-        <h2 class="ew-h">世界暗线与日程</h2>
+        <h2 class="ew-h">世界暗线与日程<span class="ew-count">{{ worldThreads.length }}</span></h2>
         <div v-for="t in worldThreads" :key="t.thread_id" class="ew-entry">
           <div class="ew-row">
             <span class="ew-pill">{{ THREAD_KIND_LABEL[t.kind] }}</span>

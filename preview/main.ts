@@ -10,6 +10,7 @@
  *   empty=1                                空世界（验证空状态）
  *   immersive=0                            上帝视角
  *   slow=3000                              每次模型调用延迟（验证推演中状态）
+ *   crowd=40                               额外塞进 N 个路人与往来（验证人很多时界面不塌）
  */
 import { createApp } from 'vue';
 import '../src/ui/styles.css';
@@ -26,6 +27,7 @@ const slowMs = Math.max(0, Number(q.get('slow') ?? 0));
 const startTab = q.get('tab') ?? 'now';
 const startOpen = q.get('open') !== '0';
 const startImmersive = q.get('immersive') !== '0';
+const crowd = Math.max(0, Number(q.get('crowd') ?? 0));
 
 if (bare) document.documentElement.dataset.bare = '1';
 
@@ -204,6 +206,10 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     remoteFiles.set(name.replace(/__/g, '/'), decodeURIComponent(escape(atob(data))));
     return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
   }
+  // 预览台不联网：向量、精排之类的外部请求一律给空结果，让引擎走降级路径而不是等网络超时
+  if (!url.startsWith(location.origin)) {
+    return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }
   return originalFetch(input, init);
 }) as typeof fetch;
 
@@ -255,11 +261,57 @@ const settings = JSON.parse(localStorage.getItem('elsewhere_world_settings_v2') 
 
 if (!empty) {
   const seed = buildSeed();
+  if (crowd > 0) addCrowd(seed, crowd);
   await repo.saveChat(seed.chat);
   for (const rev of seed.revisions) await repo.saveRevision(rev, rev.rev_id === seed.chat.head_rev_id);
   await repo.upsertMemories(seed.memories);
   for (const scene of seed.scenes) await repo.saveScene(scene);
   for (const trace of seed.traces) await repo.saveRunTrace(trace);
+}
+
+/**
+ * 往种子世界里塞进 N 个路人和一堆往来。
+ * 真实聊天里几十个人物是常态，预览台只有 6 个人时，关系网与列表的规模问题根本暴露不出来。
+ */
+function addCrowd(seed: ReturnType<typeof buildSeed>, n: number): void {
+  const head =
+    seed.revisions.find((r) => r.rev_id === seed.chat.head_rev_id) ??
+    seed.revisions[seed.revisions.length - 1];
+  const snap = head.snapshot;
+  const npcs = snap.entities.filter((e) => e.kind === 'npc');
+  const relTemplate = snap.relations[0];
+  for (let i = 0; i < n; i++) {
+    const id = `npc_crowd_${i}`;
+    const base = npcs[i % Math.max(1, npcs.length)];
+    const peer = npcs[(i * 7) % Math.max(1, npcs.length)];
+    snap.entities.push({
+      ...structuredClone(base),
+      entity_id: id,
+      name: `路人${String(i + 1).padStart(2, '0')}`,
+      identity_anchor: '临时拉来凑数的人',
+      status: 'active',
+    });
+    if (relTemplate) {
+      snap.relations.push({
+        ...structuredClone(relTemplate),
+        from_id: id,
+        to_id: 'PLAYER',
+        summary: `与路人${i + 1}的往来`,
+        stance_value: 60 - (i % 45),
+        affection_value: undefined,
+      });
+      if (peer) {
+        snap.relations.push({
+          ...structuredClone(relTemplate),
+          from_id: id,
+          to_id: peer.entity_id,
+          summary: '点头之交',
+          stance_value: undefined,
+          affection_value: undefined,
+        });
+      }
+    }
+  }
 }
 
 const engine = new WorldEngine({

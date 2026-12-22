@@ -3,6 +3,7 @@
 import { launch, sleep } from '../lib/cdp.mjs';
 
 const base = process.env.PREVIEW_URL ?? 'http://127.0.0.1:5199/';
+const extraQuery = process.env.PREVIEW_QUERY ? `&${process.env.PREVIEW_QUERY}` : '';
 const TABS = ['now', 'characters', 'world', 'graph', 'trace'];
 const SIZES = [
   [1440, 900],
@@ -172,7 +173,7 @@ try {
   for (const [w, h] of SIZES) {
     const page = await browser.newPage({ width: w, height: h });
     for (const tab of TABS) {
-      await page.goto(`${base}?tab=${tab}&open=1&immersive=0`, { settleMs: 400 });
+      await page.goto(`${base}?tab=${tab}&open=1&immersive=0${extraQuery}`, { settleMs: 400 });
       // 长页面要逐屏滚过去查，否则首屏以下的内容永远扫不到
       const screens = await page.eval(`(() => {
         const m = document.querySelector('.ew-main');

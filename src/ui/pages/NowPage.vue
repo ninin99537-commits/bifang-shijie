@@ -257,7 +257,7 @@ function submitExpand(): void {
     </section>
 
     <section v-if="bootstrapCatalog" class="ew-card ew-lore-picker" aria-label="世界冷启动条目预检清单">
-      <div class="ew-lore-head">
+      <div>
         <div>
           <h2 class="ew-h">
             世界冷启动 · 设定条目预检

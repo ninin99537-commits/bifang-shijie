@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import type { EntityRecord, MemoryKind, MemoryRecord, RelationEdge, Revision } from '@/storage/schema';
 import {
   ENTITY_STATUS_CLASS,
@@ -23,7 +23,6 @@ const emit = defineEmits<{
 const query = ref('');
 const kindFilter = ref<'all' | MemoryKind>('all');
 const selectedMemoryId = ref<string | null>(null);
-const focusedId = ref<string | null>(null);
 const knowCardEl = ref<HTMLElement | null>(null);
 const panelEl = ref<HTMLElement | null>(null);
 
@@ -47,11 +46,6 @@ function reveal(el: HTMLElement | null): void {
 watch(selectedMemoryId, async () => {
   await nextTick();
   reveal(knowCardEl.value);
-});
-
-watch(focusedId, async () => {
-  await nextTick();
-  reveal(panelEl.value);
 });
 
 const npcs = computed(() =>
@@ -128,28 +122,70 @@ const lanes = computed(() =>
   })),
 );
 
-// ── 关系网：你在正中，人物按与你的远近顺时针排一圈 ──────────────
+// ── 关系网：以当前这个人为中心，只画他这一圈往来 ────────────────
 const NODE_W = 72; // 人物按钮宽（头像加名字）
 const NODE_H = 61; // 人物按钮高
 const CHORD = Math.ceil(Math.hypot(NODE_W, NODE_H)) + 2; // 相邻圆心距下限：大于按钮对角线，头像框才不会互相压住
 const NODE_BOX = 96; // 画布四周留的余量
+const MAX_NEIGHBORS_WIDE = 14; // 宽屏一圈最多放 14 个
+const MAX_NEIGHBORS_NARROW = 7; // 窄屏画布放不下 14 个，只画最亲近的 7 个
+const ROWS_PREVIEW = 12; // 面板里往来一览默认显示的条数
 
-/** 远近用关系值衡量：恋爱轴优先，否则立场轴；没有关系的人排到最后 */
-function closeness(npc: EntityRecord): number {
-  const rel = relToPlayer(npc);
-  if (!rel) return -1;
-  return npc.romance_enabled ? (rel.affection_value ?? 0) : (rel.stance_value ?? 50);
+/** 窄屏少画几个，画布才不用横向滚动；切窗口宽度时跟着变 */
+const narrowMq = window.matchMedia('(max-width: 900px)');
+const isNarrow = ref(narrowMq.matches);
+const onNarrow = (e: MediaQueryListEvent) => {
+  isNarrow.value = e.matches;
+};
+narrowMq.addEventListener('change', onNarrow);
+onUnmounted(() => narrowMq.removeEventListener('change', onNarrow));
+
+const maxNeighbors = computed(() => (isNarrow.value ? MAX_NEIGHBORS_NARROW : MAX_NEIGHBORS_WIDE));
+
+/** 中心默认是你；点图上任何一个人，就换成以他为中心 */
+const centerId = ref<string>('PLAYER');
+const showAllRows = ref(false);
+
+interface NetNode {
+  id: string;
+  name: string;
+  entity: EntityRecord | null; // null 表示「你」
 }
 
-const ringed = computed(() =>
-  [...graphEntities.value].sort(
-    (a, b) => closeness(b) - closeness(a) || a.name.localeCompare(b.name, 'zh-Hans-CN'),
-  ),
+function nodeOf(id: string): NetNode | null {
+  if (id === 'PLAYER') return { id, name: '你', entity: null };
+  const e = graphEntities.value.find((x) => x.entity_id === id);
+  return e ? { id, name: e.name, entity: e } : null;
+}
+
+/** 与中心有往来的全部节点：按关系值从近到远，没有关系值的排后面，再按名字 */
+const neighbors = computed<NetNode[]>(() => {
+  const id = centerId.value;
+  const best = new Map<string, number>();
+  for (const r of relations.value) {
+    const other = r.from_id === id ? r.to_id : r.to_id === id ? r.from_id : null;
+    if (!other || other === id || !nodeOf(other)) continue;
+    const v = r.affection_value ?? r.stance_value ?? r.trust_value ?? -1;
+    best.set(other, Math.max(best.get(other) ?? -1, v));
+  }
+  return [...best.keys()]
+    .map((k) => nodeOf(k) as NetNode)
+    .sort(
+      (a, b) =>
+        (best.get(b.id) ?? -1) - (best.get(a.id) ?? -1) ||
+        a.name.localeCompare(b.name, 'zh-Hans-CN'),
+    );
+});
+
+const shownNeighbors = computed(() => neighbors.value.slice(0, maxNeighbors.value));
+const hiddenCount = computed(() => Math.max(0, neighbors.value.length - maxNeighbors.value));
+const centerNode = computed<NetNode>(
+  () => nodeOf(centerId.value) ?? { id: 'PLAYER', name: '你', entity: null },
 );
 
 /** 半径按「相邻圆心距 ≥ CHORD」反推；圆心与环上的人也不能压住，所以再兜一个下限 */
 const radius = computed(() => {
-  const n = ringed.value.length;
+  const n = shownNeighbors.value.length;
   if (n <= 1) return CHORD;
   return Math.max(CHORD, CHORD / (2 * Math.sin(Math.PI / n)));
 });
@@ -157,17 +193,21 @@ const side = computed(() => Math.round(radius.value * 2 + NODE_BOX));
 const center = computed(() => side.value / 2);
 
 const nodes = computed(() =>
-  ringed.value.map((npc, i) => {
-    const angle = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, ringed.value.length);
+  shownNeighbors.value.map((node, i) => {
+    const angle = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, shownNeighbors.value.length);
     return {
-      npc,
+      ...node,
       x: center.value + radius.value * Math.cos(angle),
       y: center.value + radius.value * Math.sin(angle),
     };
   }),
 );
 
-const nodeById = computed(() => new Map(nodes.value.map((n) => [n.npc.entity_id, n])));
+function posOf(id: string): { x: number; y: number } | null {
+  if (id === centerId.value) return { x: center.value, y: center.value };
+  const n = nodes.value.find((x) => x.id === id);
+  return n ? { x: n.x, y: n.y } : null;
+}
 
 interface NetEdge {
   key: string;
@@ -178,6 +218,7 @@ interface NetEdge {
   y1: number;
   x2: number;
   y2: number;
+  hot: boolean; // 牵着中心的那几条
 }
 
 /** 连线两端各缩进一个头像半径，不压在头像上；箭头指向关系里的 to 方 */
@@ -192,6 +233,7 @@ const edges = computed<NetEdge[]>(() => {
     a: string,
     b: string,
     label: string,
+    hot: boolean,
   ) => {
     const dx = bx - ax;
     const dy = by - ay;
@@ -204,30 +246,22 @@ const edges = computed<NetEdge[]>(() => {
       a,
       b,
       label,
+      hot,
       x1: ax + ux * pad,
       y1: ay + uy * pad,
       x2: bx - ux * pad,
       y2: by - uy * pad,
     });
   };
-  const me = { x: center.value, y: center.value };
   for (const rel of relations.value) {
-    const fromMe = rel.from_id === 'PLAYER';
-    const toMe = rel.to_id === 'PLAYER';
+    const from = posOf(rel.from_id);
+    const to = posOf(rel.to_id);
+    if (!from || !to) continue;
     const label = [rel.relation_type ? `[${rel.relation_type}]` : '', rel.summary]
       .filter(Boolean)
       .join(' ');
-    if (fromMe || toMe) {
-      const other = nodeById.value.get(fromMe ? rel.to_id : rel.from_id);
-      if (!other) continue;
-      if (fromMe) link(me.x, me.y, other.x, other.y, rel.from_id, rel.to_id, label);
-      else link(other.x, other.y, me.x, me.y, rel.from_id, rel.to_id, label);
-      continue;
-    }
-    const a = nodeById.value.get(rel.from_id);
-    const b = nodeById.value.get(rel.to_id);
-    if (!a || !b) continue;
-    link(a.x, a.y, b.x, b.y, rel.from_id, rel.to_id, label);
+    const hot = rel.from_id === centerId.value || rel.to_id === centerId.value;
+    link(from.x, from.y, to.x, to.y, rel.from_id, rel.to_id, label, hot);
   }
   return out;
 });
@@ -237,43 +271,56 @@ function nameOf(id: string): string {
   return props.revision?.snapshot.entities.find((e) => e.entity_id === id)?.name ?? id;
 }
 
-/** 图上每条线的文字版：没人被点中时，右侧就列这份往来一览 */
-const relationRows = computed(() =>
-  edges.value.map((e) => ({ key: e.key, from: nameOf(e.a), to: nameOf(e.b), summary: e.label })),
-);
-
-const focused = computed(
-  () => graphEntities.value.find((n) => n.entity_id === focusedId.value) ?? null,
-);
-
-/** 聚焦某个人时，与他有往来的人保持醒目，其余退后 */
-const linkedIds = computed(() => {
-  const set = new Set<string>();
-  const me = focused.value;
-  if (!me) return set;
-  set.add(me.entity_id);
-  for (const e of edges.value) {
-    if (e.a === me.entity_id) set.add(e.b);
-    if (e.b === me.entity_id) set.add(e.a);
-  }
-  return set;
+/** 面板里那份往来一览：中心这个人的全部往来（图上只画了最亲近的一圈） */
+const relationRows = computed(() => {
+  const id = centerId.value;
+  return relations.value
+    .filter((r) => r.from_id === id || r.to_id === id)
+    .map((r, i) => {
+      const outgoing = r.from_id === id;
+      const otherId = outgoing ? r.to_id : r.from_id;
+      return {
+        key: `${r.from_id}->${r.to_id}#${i}`,
+        direction: `${outgoing ? '→' : '←'} ${nameOf(otherId)}`,
+        relationType: r.relation_type ?? '',
+        summary: r.summary,
+        trust: !props.immersive && r.trust_value !== undefined ? r.trust_value : null,
+      };
+    });
 });
 
-function nodeClass(npc: EntityRecord): Record<string, boolean> {
-  return {
-    'is-away': npc.status !== 'active',
-    'is-dim': Boolean(focused.value) && !linkedIds.value.has(npc.entity_id),
-  };
+const visibleRows = computed(() =>
+  showAllRows.value ? relationRows.value : relationRows.value.slice(0, ROWS_PREVIEW),
+);
+
+const visiblePeers = computed(() =>
+  showAllRows.value ? focusedPeers.value : focusedPeers.value.slice(0, ROWS_PREVIEW),
+);
+
+/** 面板主角：中心不是「你」时，就是那个人 */
+const focused = computed(() =>
+  centerId.value === 'PLAYER'
+    ? null
+    : (graphEntities.value.find((n) => n.entity_id === centerId.value) ?? null),
+);
+
+// 中心那个人被删档或归档后，回到「你」，不留一个空图
+watch(graphEntities, (list) => {
+  if (centerId.value !== 'PLAYER' && !list.some((e) => e.entity_id === centerId.value)) {
+    centerId.value = 'PLAYER';
+  }
+});
+
+function focusOn(id: string): void {
+  centerId.value = id;
+  showAllRows.value = false;
 }
 
-function edgeClass(e: NetEdge): Record<string, boolean> {
-  const hot = Boolean(focused.value) && (e.a === focusedId.value || e.b === focusedId.value);
-  return { 'is-hot': hot, 'is-dim': Boolean(focused.value) && !hot };
-}
-
-function toggleFocus(entityId: string): void {
-  focusedId.value = focusedId.value === entityId ? null : entityId;
-}
+// centerId 声明在下面，watch 必须放在它之后，否则 setup 阶段就踩进暂时性死区
+watch(centerId, async () => {
+  await nextTick();
+  reveal(panelEl.value);
+});
 
 // ── 人物面板 ──────────────────────────────────────────────────
 const focusedPlayerRel = computed(() => (focused.value ? relToPlayer(focused.value) : undefined));
@@ -353,14 +400,24 @@ function sourceText(m: MemoryRecord): string {
     <header class="ew-head">
       <div>
         <h1>关系与记忆</h1>
-        <p class="ew-sub">你在正中，人物按与你的远近排开；点一个人或一条记忆，看谁和谁有往来、谁知道什么。</p>
+        <p class="ew-sub">图上以当前这个人（或你）为中心，只画他这一圈往来；点一个人就换他当中心，看谁知道什么。</p>
       </div>
     </header>
 
     <!-- 关系网 -->
     <section class="ew-card">
-      <h2 class="ew-h">关系网</h2>
-      <p v-if="nodes.length === 0" class="ew-empty">
+      <div class="ew-head-row">
+        <h2 class="ew-h">关系网</h2>
+        <button
+          v-if="centerId !== 'PLAYER'"
+          type="button"
+          class="ew-btn ew-btn-sm"
+          @click="focusOn('PLAYER')"
+        >
+          回到你
+        </button>
+      </div>
+      <p v-if="graphEntities.length === 0" class="ew-empty">
         暂无人物。跑一轮推演后，这里会出现人物与他们的往来。
       </p>
       <div v-else class="ew-net-wrap">
@@ -385,7 +442,7 @@ function sourceText(m: MemoryRecord): string {
                 v-for="e in edges"
                 :key="e.key"
                 class="ew-net-edge"
-                :class="edgeClass(e)"
+                :class="{ 'is-hot': e.hot, 'is-dim': !e.hot }"
                 :x1="e.x1"
                 :y1="e.y1"
                 :x2="e.x2"
@@ -396,34 +453,47 @@ function sourceText(m: MemoryRecord): string {
               </line>
             </svg>
 
-            <div class="ew-net-node is-me" :style="{ left: `${center}px`, top: `${center}px` }">
-              <span class="ew-avatar ew-avatar-fallback" aria-hidden="true">你</span>
-              <span class="ew-net-name">你</span>
-            </div>
-
-            <button
-              v-for="n in nodes"
-              :key="n.npc.entity_id"
-              type="button"
-              class="ew-net-node"
-              :class="nodeClass(n.npc)"
-              :style="{ left: `${n.x}px`, top: `${n.y}px` }"
-              :title="n.npc.name"
-              :aria-pressed="focusedId === n.npc.entity_id"
-              @click="toggleFocus(n.npc.entity_id)"
+            <div
+              class="ew-net-node is-center"
+              :class="{ 'is-me': centerNode.entity === null }"
+              :style="{ left: `${center}px`, top: `${center}px` }"
             >
               <img
-                v-if="n.npc.avatar_ref"
-                :src="n.npc.avatar_ref"
+                v-if="centerNode.entity?.avatar_ref"
+                :src="centerNode.entity.avatar_ref"
                 class="ew-avatar"
                 width="40"
                 height="40"
                 alt=""
               />
               <span v-else class="ew-avatar ew-avatar-fallback" aria-hidden="true">
-                {{ n.npc.name.slice(0, 1) }}
+                {{ centerNode.name.slice(0, 1) }}
               </span>
-              <span class="ew-net-name">{{ n.npc.name }}</span>
+              <span class="ew-net-name">{{ centerNode.name }}</span>
+            </div>
+
+            <button
+              v-for="n in nodes"
+              :key="n.id"
+              type="button"
+              class="ew-net-node"
+              :class="{ 'is-away': n.entity !== null && n.entity.status !== 'active' }"
+              :style="{ left: `${n.x}px`, top: `${n.y}px` }"
+              :title="`${n.name}：看他的往来`"
+              @click="focusOn(n.id)"
+            >
+              <img
+                v-if="n.entity?.avatar_ref"
+                :src="n.entity.avatar_ref"
+                class="ew-avatar"
+                width="40"
+                height="40"
+                alt=""
+              />
+              <span v-else class="ew-avatar ew-avatar-fallback" aria-hidden="true">
+                {{ n.name.slice(0, 1) }}
+              </span>
+              <span class="ew-net-name">{{ n.name }}</span>
             </button>
           </div>
         </div>
@@ -474,8 +544,10 @@ function sourceText(m: MemoryRecord): string {
             </div>
 
             <div v-if="focusedPeers.length > 0">
-              <h4 class="ew-block-title">非对称人际与阵营网</h4>
-              <div v-for="p in focusedPeers" :key="p.key" class="ew-thread">
+              <h4 class="ew-block-title">
+                非对称人际与阵营网<span class="ew-count">{{ focusedPeers.length }}</span>
+              </h4>
+              <div v-for="p in visiblePeers" :key="p.key" class="ew-thread">
                 <div class="ew-row">
                   <b>{{ p.direction }}</b>
                   <span v-if="p.relationType" class="ew-pill">{{ p.relationType }}</span>
@@ -493,6 +565,14 @@ function sourceText(m: MemoryRecord): string {
                   </span>
                 </div>
               </div>
+              <button
+                v-if="focusedPeers.length > ROWS_PREVIEW"
+                type="button"
+                class="ew-btn ew-btn-sm ew-btn-ghost"
+                @click="showAllRows = !showAllRows"
+              >
+                {{ showAllRows ? '收起' : `展开全部 ${focusedPeers.length} 条` }}
+              </button>
             </div>
 
             <div v-if="focusedOwned.length > 0">
@@ -533,17 +613,32 @@ function sourceText(m: MemoryRecord): string {
           </template>
           <template v-else>
             <div>
-              <h3 class="ew-block-title">往来一览<span class="ew-count">{{ relationRows.length }}</span></h3>
+              <h3 class="ew-block-title">你的往来<span class="ew-count">{{ relationRows.length }}</span></h3>
               <p v-if="relationRows.length === 0" class="ew-note">还没有记录到任何往来。</p>
-              <div v-for="r in relationRows" :key="r.key" class="ew-thread">
-                <b>{{ r.from }} → {{ r.to }}</b>
+              <div v-for="r in visibleRows" :key="r.key" class="ew-thread">
+                <div class="ew-row">
+                  <b>{{ r.direction }}</b>
+                  <span v-if="r.relationType" class="ew-pill">{{ r.relationType }}</span>
+                  <span v-if="r.trust !== null" class="ew-muted">信任 {{ r.trust }}</span>
+                </div>
                 <p>{{ r.summary || '—' }}</p>
               </div>
+              <button
+                v-if="relationRows.length > ROWS_PREVIEW"
+                type="button"
+                class="ew-btn ew-btn-sm ew-btn-ghost"
+                @click="showAllRows = !showAllRows"
+              >
+                {{ showAllRows ? '收起' : `展开全部 ${relationRows.length} 条` }}
+              </button>
             </div>
-            <p class="ew-note">点图上任意一个人，看他与你的关系、他和谁有往来、他知道什么。</p>
+            <p class="ew-note">点图上任意一个人，就以他为中心看他那一圈往来、他知道什么。</p>
           </template>
         </aside>
       </div>
+      <p v-if="hiddenCount > 0" class="ew-note">
+        图上只画了最亲近的 {{ maxNeighbors }} 个；这个人一共和 {{ neighbors.length }} 个有往来，其余在右侧列表里。
+      </p>
     </section>
 
     <!-- 知情 -->
@@ -583,8 +678,8 @@ function sourceText(m: MemoryRecord): string {
                 type="button"
                 class="ew-chip-person"
                 :class="{ 'is-away': p.status !== 'active' }"
-                :aria-pressed="focusedId === p.entity_id"
-                @click="toggleFocus(p.entity_id)"
+                :aria-current="centerId === p.entity_id ? 'true' : undefined"
+                @click="focusOn(p.entity_id)"
               >
                 <img
                   v-if="p.avatar_ref"

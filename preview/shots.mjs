@@ -20,6 +20,7 @@ const widths = String(opt('widths', '1440,768,390')).split(',').map(Number).filt
 const only = String(opt('only', '')).split(',').filter(Boolean);
 const rootFont = Number(opt('root-font', '0'));
 const base = process.env.PREVIEW_URL ?? 'http://127.0.0.1:5199/';
+const extraQuery = process.env.PREVIEW_QUERY ? `&${process.env.PREVIEW_QUERY}` : '';
 const outDir = resolve(root, '.taste-skill', 'shots', tag);
 mkdirSync(outDir, { recursive: true });
 for (const f of readdirSync(outDir)) if (/\.(jpg|png)$/.test(f)) unlinkSync(join(outDir, f));
@@ -62,7 +63,7 @@ try {
     const h = HEIGHT[w] ?? Math.round(w * 0.625);
     const page = await browser.newPage({ width: w, height: h });
     for (const view of views) {
-      await page.goto(`${base}?${view.q}`, { settleMs: 350 });
+      await page.goto(`${base}?${view.q}${extraQuery}`, { settleMs: 350 });
       const ok = await waitFor(page, view.wait);
       if (rootFont) {
         await page.eval(`document.documentElement.style.fontSize = ${JSON.stringify(rootFont + 'px')}`);

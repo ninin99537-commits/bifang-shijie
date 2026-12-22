@@ -3,6 +3,7 @@
 import { launch, sleep } from '../lib/cdp.mjs';
 
 const base = process.env.PREVIEW_URL ?? 'http://127.0.0.1:5199/';
+const extraQuery = process.env.PREVIEW_QUERY ? `&${process.env.PREVIEW_QUERY}` : '';
 const TABS = ['now', 'characters', 'world', 'graph', 'trace'];
 
 // 逐个文字节点算对比度：背景取第一个不透明的祖先色
@@ -98,7 +99,7 @@ try {
   for (const c of CASES) {
     const page = await browser.newPage({ width: c.w, height: c.h });
     for (const tab of TABS) {
-      await page.goto(`${base}?tab=${tab}&open=1&immersive=0`, { settleMs: 380 });
+      await page.goto(`${base}?tab=${tab}&open=1&immersive=0${extraQuery}`, { settleMs: 380 });
       if (c.rootFont) {
         await page.eval(`document.documentElement.style.fontSize = '${c.rootFont}px'`);
         await sleep(150);

@@ -94,7 +94,6 @@
 }
 /* 会跳动的数字用等宽字形，正文不用 */
 #elsewhere-world-root .ew-meter-value,
-#elsewhere-world-root .ew-meter-scale,
 #elsewhere-world-root .ew-count,
 #elsewhere-world-root .ew-plot-y,
 #elsewhere-world-root .ew-plot-x,
@@ -936,11 +935,47 @@
   flex-direction: column;
   gap: 6px;
 }
+/* 刻度默认只留「名字 + 趋势 + 数值 + 条」，说明点开才看 */
 #elsewhere-world-root .ew-meter-head {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: baseline;
-  justify-content: space-between;
   gap: 12px;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ew-r-field);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  outline: none;
+  box-shadow: none;
+}
+#elsewhere-world-root .ew-meter-head:hover .ew-meter-name {
+  color: var(--ew-text);
+}
+#elsewhere-world-root .ew-meter-head:focus-visible {
+  outline: 2px solid var(--ew-text);
+  outline-offset: 4px;
+}
+#elsewhere-world-root .ew-meter-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+#elsewhere-world-root .ew-meter-meta {
+  color: var(--ew-faint);
+  font-size: var(--ew-fs-small);
+  white-space: nowrap;
+}
+#elsewhere-world-root .ew-metric-group + .ew-metric-group {
+  margin-top: 18px;
 }
 #elsewhere-world-root .ew-meter-value {
   font-size: var(--ew-fs-kpi);
@@ -968,13 +1003,6 @@
 #elsewhere-world-root .ew-bar.is-growth > i {
   background: var(--ew-positive);
 }
-#elsewhere-world-root .ew-meter-scale {
-  display: flex;
-  justify-content: space-between;
-  font-size: var(--ew-fs-small);
-  color: var(--ew-faint);
-}
-
 #elsewhere-world-root .ew-kv {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
@@ -1311,16 +1339,18 @@
   color: var(--ew-muted);
 }
 
-/* ── 关系网：你在正中，人物按远近排一圈，连线带方向 ─────────── */
+/* ── 关系网：以当前这个人（或你）为中心画一圈，连线带方向 ─────── */
 #elsewhere-world-root .ew-net-wrap {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  /* 画布列可以缩，右侧面板至少 240px：人再多也不会把面板挤成一列竖字 */
+  grid-template-columns: minmax(0, auto) minmax(240px, 1fr);
   gap: 28px;
   align-items: start;
 }
 /* 人物多到一圈放不下时在容器内横向滚动；用 auto 外边距居中，溢出时左端仍能滚到 */
 #elsewhere-world-root .ew-net {
   display: flex;
+  max-width: 100%;
   overflow-x: auto;
   scrollbar-width: thin;
   scrollbar-color: var(--ew-control) transparent;
@@ -1381,14 +1411,17 @@
   box-shadow: none;
   transition: opacity 0.15s ease-out;
 }
-#elsewhere-world-root .ew-net-node.is-me {
+#elsewhere-world-root .ew-net-node.is-center {
   cursor: default;
 }
 #elsewhere-world-root .ew-net-node .ew-avatar {
   width: 40px;
   height: 40px;
 }
-#elsewhere-world-root .ew-net-node.is-me .ew-avatar {
+#elsewhere-world-root .ew-net-node.is-center .ew-avatar {
+  box-shadow: 0 0 0 2px var(--ew-text);
+}
+#elsewhere-world-root .ew-net-node.is-center.is-me .ew-avatar {
   box-shadow: 0 0 0 1px var(--ew-accent);
   color: var(--ew-accent);
 }
@@ -1402,18 +1435,12 @@
   line-height: 1.4;
 }
 #elsewhere-world-root .ew-net-node:hover .ew-net-name,
-#elsewhere-world-root .ew-net-node[aria-pressed='true'] .ew-net-name {
+#elsewhere-world-root .ew-net-node.is-center .ew-net-name {
   color: var(--ew-text);
-}
-#elsewhere-world-root .ew-net-node[aria-pressed='true'] .ew-avatar {
-  box-shadow: 0 0 0 2px var(--ew-text);
 }
 #elsewhere-world-root .ew-net-node:focus-visible {
   outline: 2px solid var(--ew-text);
   outline-offset: 4px;
-}
-#elsewhere-world-root .ew-net-node.is-dim {
-  opacity: 0.35;
 }
 #elsewhere-world-root .ew-net-node.is-away .ew-avatar {
   opacity: 0.55;
@@ -2021,8 +2048,55 @@
 #elsewhere-world-root .ew-check-inline {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   cursor: pointer;
+}
+/* 复选框：与开关同一套语言，只是方的；酒馆默认的白方块在深色面板里很扎眼 */
+#elsewhere-world-root .ew-check,
+#elsewhere-world-root .ew-check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+#elsewhere-world-root input[type='checkbox'] {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  width: 18px;
+  min-width: 18px;
+  height: 18px;
+  min-height: 18px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--ew-control);
+  border-radius: 5px;
+  background-color: var(--ew-ground);
+  box-shadow: none;
+  outline: none;
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease-out,
+    border-color 0.12s ease-out;
+}
+#elsewhere-world-root input[type='checkbox']:hover {
+  border-color: var(--ew-text);
+}
+#elsewhere-world-root input[type='checkbox']:checked {
+  border-color: var(--ew-primary);
+  background-color: var(--ew-primary);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%230e0d0c' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 8.5l3 3 6-7'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 12px;
+}
+#elsewhere-world-root input[type='checkbox']:focus-visible {
+  outline: 2px solid var(--ew-text);
+  outline-offset: 2px;
+}
+#elsewhere-world-root input[type='checkbox']:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 #elsewhere-world-root .ew-lore-list {
   display: flex;
@@ -2102,21 +2176,74 @@
   border-top: 1px solid var(--ew-rule);
 }
 
-/* 世界页地区/组织层级树缩进 */
-#elsewhere-world-root .ew-tree-entry.is-depth-1 {
-  margin-left: 16px;
-  padding-left: 12px;
-  border-left: 2px solid var(--ew-rule);
+/* 世界页：地区与组织的层级树，默认收起，点开才看详情与下级 */
+#elsewhere-world-root .ew-tree-row {
+  padding: 1px 0;
 }
-#elsewhere-world-root .ew-tree-entry.is-depth-2 {
-  margin-left: 32px;
-  padding-left: 12px;
-  border-left: 2px solid var(--ew-rule);
+#elsewhere-world-root .ew-tree-row.is-depth-1 {
+  padding-left: 18px;
 }
-#elsewhere-world-root .ew-tree-entry.is-depth-3 {
-  margin-left: 48px;
-  padding-left: 12px;
-  border-left: 2px solid var(--ew-rule);
+#elsewhere-world-root .ew-tree-row.is-depth-2 {
+  padding-left: 36px;
+}
+#elsewhere-world-root .ew-tree-row.is-depth-3 {
+  padding-left: 54px;
+}
+#elsewhere-world-root .ew-tree-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  margin: 0;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--ew-r-field);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  outline: none;
+  box-shadow: none;
+}
+#elsewhere-world-root .ew-tree-head:hover {
+  background: var(--ew-raised);
+}
+#elsewhere-world-root .ew-tree-head:focus-visible {
+  outline: 2px solid var(--ew-text);
+  outline-offset: 1px;
+}
+#elsewhere-world-root .ew-tree-caret {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin: 0 2px;
+  border-right: 1.5px solid var(--ew-faint);
+  border-bottom: 1.5px solid var(--ew-faint);
+  transform: rotate(-45deg);
+  transition: transform 0.12s ease-out;
+}
+#elsewhere-world-root .ew-tree-caret.is-open {
+  transform: rotate(45deg);
+}
+#elsewhere-world-root .ew-tree-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+#elsewhere-world-root .ew-tree-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 2px 6px 10px 24px;
+}
+#elsewhere-world-root .ew-rumor-group + .ew-rumor-group {
+  margin-top: 14px;
 }
 
 @media (prefers-reduced-motion: reduce) {
