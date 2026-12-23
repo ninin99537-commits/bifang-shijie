@@ -490,7 +490,7 @@ export class WorldEngine {
       );
     }
 
-    // 轨道 B：详情原貌回溯（跳过本楼刚产生的现场记忆，并把未入蓝灯的可达传闻、公开日程/世界线、场所痕迹并入统一混合召回）
+    // 轨道 B：详情原貌回溯（跳过本楼刚产生的现场记忆，并把未入蓝灯的可达传闻与公开日程/世界线并入统一混合召回）
     const fixedDetail =
       recentDetailFixed > 0 && visibleChronicles.length > 1
         ? visibleChronicles.slice(Math.max(0, visibleChronicles.length - 1 - recentDetailFixed), visibleChronicles.length - 1)
@@ -1242,7 +1242,6 @@ export class WorldEngine {
               committedDelta.thread_ops.length > 0 ||
               committedDelta.metric_ops.length > 0 ||
               committedDelta.rumor_ops.length > 0 ||
-              committedDelta.place_traces.length > 0 ||
               (committedDelta.autonomous_relation_ops?.length ?? 0) > 0 ||
               applied2.memories.length > 0;
             const cleanNote = committedDelta.narrative_note

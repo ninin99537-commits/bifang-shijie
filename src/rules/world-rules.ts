@@ -259,7 +259,7 @@ export function resolveConflict(
     consequence_directive = `${initiator.name}压制${target.name}并拿到筹码/主导权；须在 entity_updates 写入双方实质得失，并记入负向 social_relation_ops 印记。`;
   } else if (adjusted <= 60) {
     outcome = '两败俱伤';
-    consequence_directive = `${initiator.name}勉强推进目标，但与${target.name}互有折损或留下公开把柄；须写入双方代价及至少一条场所痕迹或传闻。`;
+    consequence_directive = `${initiator.name}勉强推进目标，但与${target.name}互有折损或留下公开把柄；须写入双方代价及至少一条传闻或异常痕迹。`;
   } else if (adjusted <= 84) {
     outcome = '僵持受挫';
     consequence_directive = `${initiator.name}的行动被${target.name}挡回或半途搁浅，计划被迫改道或延期，且对方已生警觉。`;
@@ -608,12 +608,6 @@ function isPlayerRef(ref: string, playerName?: string): boolean {
   if (!clean) return false;
   if (clean === 'PLAYER' || clean === '主角' || clean === '玩家' || clean === '你') return true;
   return Boolean(playerName?.trim() && clean.toLowerCase() === playerName.trim().toLowerCase());
-}
-
-/** 拦截模型生成的英文下划线 slug（如 school_side_gate_civic），中文聊天里永远无法触发 */
-export function isAsciiSlugKey(key: string): boolean {
-  const s = key.trim();
-  return /^[a-z0-9_-]+$/i.test(s) && s.includes('_');
 }
 
 function resolveEntityIdsStrict(
@@ -1445,6 +1439,16 @@ export function applyStage1Output(
         if ((!existingEnt.identity_anchor || existingEnt.identity_anchor === existingEnt.name) && ne.identity_anchor && !isPlaceholderText(ne.identity_anchor)) {
           existingEnt.identity_anchor = ne.identity_anchor.trim();
         }
+        if (ne.aliases?.length && !existingEnt.locked_fields.includes('aliases')) {
+          const nextAliases = new Set(existingEnt.aliases);
+          for (const rawAlias of ne.aliases) {
+            const cleanAlias = rawAlias.trim();
+            if (cleanAlias && cleanAlias !== existingEnt.name && !isPlaceholderText(cleanAlias)) {
+              nextAliases.add(cleanAlias);
+            }
+          }
+          existingEnt.aliases = [...nextAliases];
+        }
         for (const k of [
           'appearance',
           'personality',
@@ -1523,7 +1527,13 @@ export function applyStage1Output(
         : {}),
       ...(parentEnt ? { parent_id: parentEnt.entity_id } : {}),
       ...(ne.visibility ? { visibility: ne.visibility } : {}),
-      aliases: ne.aliases ?? [],
+      aliases: [
+        ...new Set(
+          (ne.aliases ?? [])
+            .map((a) => a.trim())
+            .filter((a) => a && a !== cleanName && !isPlaceholderText(a)),
+        ),
+      ],
       identity_anchor: ne.identity_anchor,
       ...(ne.appearance && !isPlaceholderText(ne.appearance) ? { appearance: ne.appearance.trim() } : {}),
       ...(ne.personality && !isPlaceholderText(ne.personality) ? { personality: ne.personality.trim() } : {}),
@@ -1646,6 +1656,21 @@ export function applyStage1Output(
       }
       changed.push(key);
     };
+    if (u.aliases?.length && !e.locked_fields.includes('aliases')) {
+      const aliasSet = new Set(e.aliases);
+      let aliasAdded = false;
+      for (const rawAlias of u.aliases) {
+        const cleanAlias = rawAlias.trim();
+        if (cleanAlias && cleanAlias !== e.name && !isPlaceholderText(cleanAlias) && !aliasSet.has(cleanAlias)) {
+          aliasSet.add(cleanAlias);
+          aliasAdded = true;
+        }
+      }
+      if (aliasAdded) {
+        e.aliases = [...aliasSet];
+        changed.push('aliases');
+      }
+    }
     if (e.kind === 'npc') {
       if (u.gender && (!e.gender || e.gender === 'other') && !e.locked_fields.includes('gender')) {
         e.gender = u.gender;
@@ -2487,35 +2512,7 @@ export function applyWorldDelta(
     if (edge.reveal_order <= ctx.storyOrder) revealedEdges.push(edge);
   }
 
-  // 7. 场所 0-token 痕迹（拦截英文 slug / 幽灵 / 已故，追加后再统一清过期）
-  for (const pt of delta.place_traces) {
-    const rawKey = pt.place_key.trim();
-    const desc = pt.description.trim();
-    if (!rawKey || !desc) continue;
-    if (isAsciiSlugKey(rawKey)) {
-      notes.push(`拦截英文地点键:${rawKey}`);
-      continue;
-    }
-    const srcEntity = pt.source_entity_id ? findEntity(snap.entities, pt.source_entity_id) : undefined;
-    if (pt.source_entity_id?.trim() && (!srcEntity || srcEntity.status === 'deceased')) {
-      notes.push(`幽灵或已故拦截:场所痕迹(${rawKey})引用了 ${pt.source_entity_id}`);
-      continue;
-    }
-    snap.place_traces.push({
-      trace_id: makeId('trc'),
-      place_key: rawKey,
-      source_entity_id: srcEntity?.entity_id ?? null,
-      description: desc,
-      expires_day: resolveSafeDay(pt.expires_day, ctx.storyDay),
-    });
-  }
-  if (ctx.storyDay !== null) {
-    snap.place_traces = snap.place_traces.filter(
-      (p) => p.expires_day === null || p.expires_day >= ctx.storyDay!,
-    );
-  }
-
-  // 8. 记忆追加（来源校验 + 封杀幽灵/已故 + 默认保密防剧透 + 去重与失效标记）与反思信念结晶
+  // 7. 记忆追加（来源校验 + 封杀幽灵/已故 + 默认保密防剧透 + 去重与失效标记）与反思信念结晶
   const incoming2: Array<{ record: MemoryRecord; supersedesHint?: string }> = [];
   const liveEntities = snap.entities.filter((x) => x.status !== 'deceased' && x.status !== 'archived');
   for (const m of delta.memory_appends) {

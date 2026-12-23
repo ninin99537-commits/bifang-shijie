@@ -1131,7 +1131,8 @@ export const Stage1OutputSchema = z.object({
       attire_items: llmOptStr(),
       injury_stamina: llmOptStr(),
       afterglow_note: llmOptStr(),
-      // 游玩中随剧情逐步揭晓的静态档案增量补全（正文新透露才填）
+      // 游玩中随剧情逐步揭晓的静态档案与自然简称增量补全（正文新透露才填）
+      aliases: llmStrArr().optional(),
       gender: llmOptEnum(['female', 'male', 'other'] as const, GENDER_ALIASES),
       age: llmOptStr(),
       birth_date: llmOptStr(),
@@ -1358,16 +1359,6 @@ export const WorldDeltaSchema = z.object({
       relation: llmEnum(['实为', '曝光为', '隶属真相'] as const, '实为'),
       object_id: llmStr(),
       reveal_order: llmOptInt(0),
-    }),
-  ),
-  place_traces: llmSafeArray(
-    z.object({
-      place_key: llmStr(),
-      source_entity_id: z
-        .preprocess((v) => (typeof v === 'string' && v.trim() ? v.trim() : null), z.string().nullable())
-        .optional(),
-      description: llmStr(),
-      expires_day: llmDay().optional(),
     }),
   ),
   memory_appends: llmSafeArray(

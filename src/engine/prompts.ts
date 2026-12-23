@@ -102,9 +102,9 @@ export function buildStage1Messages(input: {
       '  "weather": "仅正文明确提及天气/天时变化时填10字内短语如阴雨微凉/暴雨，未提务必省略",',
       '  "player_location": "大地区 / 具体细处（用 / 分隔，勿用 ·）",',
       '  "presence_map": [{"name":"","mode":"on_scene|mentioned|remote","interaction_kind":"private|business|romantic_signal|conflict(仅on_scene/remote填：纯公事/点单/汇报填business，普通私聊填private，明确追求/私约/暧昧试探/危机相救填romantic_signal，正面冲突填conflict)"}],',
-      '  "new_entities": [{"name":"","kind":"npc|faction|region","gender":"female|male|other(仅npc填)","age":"年龄或大致年纪如18岁/三十出头(仅npc，正文提及才填)","birth_date":"YYYY-MM-DD或MM-DD(仅正文明确提生日才填；代码会自动按年龄推导)","appearance":"固定外貌/地区风貌/组织标识风格(正文提及才填)","personality":"核心性格与处事风格(仅npc，正文提及才填)","background":"公开身世来历或地区组织渊源1~2句(正文提及才填)","attachment_style":"secure|anxious|avoidant|disorganized(仅重要npc选填)","core_boundary":"1句绝对底线(选填)","parent_name":"子地区/子组织所属上级名(选填)","region_name":"常驻地区名(选填)","identity_anchor":"","speech_habit":"","current_goal":"","inner_burden":"","resources":"","location_detail":"","situation":"地区局势潜规则(仅region选填)","controller":"地区主事方(仅region选填)","adjacent_names":["邻近地区名(仅region选填)"],"leader_name":"组织负责人(仅faction选填)","faction_goal":"组织诉求(仅faction选填)","doctrine":"组织底线(仅faction选填)","leverage":"组织筹码(仅faction选填)","territory":"组织范围(仅faction选填)","external_relations":"外部关系(region/faction选填)","visibility":"public|secret(region/faction选填)","name_provisional":false}],',
+      '  "new_entities": [{"name":"","aliases":["常用简称/名/外号(如格温·斯黛西填格温，禁填泛词或多人共用姓，选填)"],"kind":"npc|faction|region","gender":"female|male|other(仅npc填)","age":"年龄或大致年纪如18岁/三十出头(仅npc，正文提及才填)","birth_date":"YYYY-MM-DD或MM-DD(仅正文明确提生日才填；代码会自动按年龄推导)","appearance":"固定外貌/地区风貌/组织标识风格(正文提及才填)","personality":"核心性格与处事风格(仅npc，正文提及才填)","background":"公开身世来历或地区组织渊源1~2句(正文提及才填)","attachment_style":"secure|anxious|avoidant|disorganized(仅重要npc选填)","core_boundary":"1句绝对底线(选填)","parent_name":"子地区/子组织所属上级名(选填)","region_name":"常驻地区名(选填)","identity_anchor":"","speech_habit":"","current_goal":"","inner_burden":"","resources":"","location_detail":"","situation":"地区局势潜规则(仅region选填)","controller":"地区主事方(仅region选填)","adjacent_names":["邻近地区名(仅region选填)"],"leader_name":"组织负责人(仅faction选填)","faction_goal":"组织诉求(仅faction选填)","doctrine":"组织底线(仅faction选填)","leverage":"组织筹码(仅faction选填)","territory":"组织范围(仅faction选填)","external_relations":"外部关系(region/faction选填)","visibility":"public|secret(region/faction选填)","name_provisional":false}],',
       '  "entity_renames": [{"from_name":"旧暂代名","to_name":"正式真名"}],',
-      '  "on_scene_updates": [{"name":"","doing":"","mood_state":"","next_intent":"","location_detail":"","attire_items":"","injury_stamina":"仅明显伤势或体力异常变化时填，否则省略","afterglow_note":"","current_goal":"仅长期目标新变时填，否则省略","inner_burden":"仅新心结暴露时填，否则省略","anomaly_trace":"仅明显异常时填，否则省略","resources":"仅重大筹码变化时填，否则省略","gender":"仅首次明确性别时补填","age":"仅正文新透露年龄时补填","birth_date":"仅正文新透露真实生日时补填","appearance":"仅正文新补充固定外貌/风貌时填","personality":"仅正文新显露核心性格时填","background":"仅正文新透露过往来历/渊源时填","speech_habit":"仅首次明确口癖时补填","situation":"地区局势新变时填","controller":"地区主事方新变时填","leader_name":"组织负责人新揭晓时填","faction_goal":"组织诉求新变时填","doctrine":"组织底线新揭晓时填"}],',
+      '  "on_scene_updates": [{"name":"","aliases":["正文新出现的常用简称或外号(选填，禁填泛词)"],"doing":"","mood_state":"","next_intent":"","location_detail":"","attire_items":"","injury_stamina":"仅明显伤势或体力异常变化时填，否则省略","afterglow_note":"","current_goal":"仅长期目标新变时填，否则省略","inner_burden":"仅新心结暴露时填，否则省略","anomaly_trace":"仅明显异常时填，否则省略","resources":"仅重大筹码变化时填，否则省略","gender":"仅首次明确性别时补填","age":"仅正文新透露年龄时补填","birth_date":"仅正文新透露真实生日时补填","appearance":"仅正文新补充固定外貌/风貌时填","personality":"仅正文新显露核心性格时填","background":"仅正文新透露过往来历/渊源时填","speech_habit":"仅首次明确口癖时补填","situation":"地区局势新变时填","controller":"地区主事方新变时填","leader_name":"组织负责人新揭晓时填","faction_goal":"组织诉求新变时填","doctrine":"组织底线新揭晓时填"}],',
       '  "chronicle_entry": {"location":"","summary":"一句话纪要概要（供时间线目录）","detail":"完整客观事件经过","key_dialogue":"最值得记住的一两句原话台词（选填）","focal_names":[],"entity_names":[],"concepts":[],"open_hooks":[],"salience":"normal"},',
       '  "new_promises": [{"owner_name":"","title":"","content":"","source_quote":"","due_label":"明天/周五/第5天（选填）"}],',
       '  "resolved_promise_ids": [{"thread_id":"T1","status":"completed|cancelled","result":""}],',
@@ -267,13 +267,13 @@ export function buildStage2Turn0Messages(input: {
     '物理隔离铁律：你看不见本轮主角的现场正文与玩家输入；你只负责推演镜头之外已建档人物与势力的合理演化。',
     AUTONOMY_RULE[input.chat.switches.autonomy],
     '硬性工作准则：',
-    '1. 零幽灵实体铁律：严禁凭空捏造实体名单之外的新人物或虚构 entity_id！所有 entity_updates、thread_ops.owner_id、memory_appends.owner_ids、place_traces.source_entity_id、social_relation_ops、knowledge_propagations 必须严格使用下方已建档的真实实体 ID 或名称；',
+    '1. 零幽灵实体铁律：严禁凭空捏造实体名单之外的新人物或虚构 entity_id！所有 entity_updates、thread_ops.owner_id、memory_appends.owner_ids、social_relation_ops、knowledge_propagations 必须严格使用下方已建档的真实实体 ID 或名称；',
     '2. 三层 LOD 分层推演：Tier 1 焦点人物可细致推演其行动与意图；Tier 2 外围人物与组织仅在时间充分流逝时通过 thread_ops.clock_delta 推进 1 格进度时钟（或微调状态），切勿每轮让全图角色同时抢戏；',
     '3. 时间尺度铁律：严格匹配【当前权威时刻】与【本轮流逝时长】推演——若仅过去几分钟至半小时，绝不编造跨越半天的事件链；若当前时刻已进入后续时段（如从早间第一节课推进到第三节课前），先前时段人物必须同步进入当前时段的合理状态，不得停留在已结束的旧课堂/旧场次；无实质变化时保持克制，不要硬凑戏；',
-    '4. 冲突与阻力裁决：个人高/中风险暗线推进前调用 roll_resistance 掷阻力签；若两个已建档人物/组织之间发生直接对抗、争夺或撞破秘密，必须调用 resolve_conflict 进行多方冲突裁决，并严格按裁决结果落实双方实质得失、关系印记与场所痕迹；',
+    '4. 冲突与阻力裁决：个人高/中风险暗线推进前调用 roll_resistance 掷阻力签；若两个已建档人物/组织之间发生直接对抗、争夺或撞破秘密，必须调用 resolve_conflict 进行多方冲突裁决，并严格按裁决结果落实双方实质得失、关系印记与传闻/异常痕迹；',
     '5. 关系与知情联动：角色间态度变化、心结产生/化解写进 social_relation_ops；幕后消息沿关系边转述或传歪写进 knowledge_propagations；',
     '6. 幕后纪要定位：commit_world_delta.narrative_note 只写冷峻客观的【幕后变动台账】（3~5 条要点，格式：主体 → 动作/决策 → 客观结果或痕迹），严禁写成散文、心理描写或小说式正文；',
-    '7. place_traces.place_key 必须使用中文可读具体地点名（如「学校侧门」「二楼走廊」），严禁使用英文下划线 ID；保密暗线若在主角所在地区有旁人可见的反常表象，可填 external_sign（只写表象，绝不泄底牌）；',
+    '7. 零剧透渗透：保密暗线若在主角所在地区有旁人可见的反常表象，可填 external_sign（只写表象，绝不泄底牌）；人物因暗线在外露出的违和感填 anomaly_trace；被旁人撞见的风声进 rumor_ops；',
     '8. 严禁复活已故角色，严禁篡改冻结的 promise.content，严禁写主角现场行为；某项状态未实质变化时原样照抄或省略，严禁换词润色；幕后非公开跨地传信须基于已有关系边，无既有关系的异地人物不得凭空瞬移情报；metric_ops 仅维护全图/地区/阵营级宏观刻度，严禁为单个普通人物新建个人私事刻度（个人困境用 personal_plot 时钟）。',
   ]
     .filter(Boolean)
@@ -343,7 +343,7 @@ export function buildStage2Turn0Messages(input: {
         input.metricCrises!
           .map(
             (c) =>
-              `- ${c.name}（当前 ${c.value}/100，${c.visibility === 'secret' ? '暗流' : '公开'}）：${c.rationale || '压力已达临界点'} → 请在本轮将其转化为一次不可逆的实质事件（写入 world_plot/rumor_ops/entity_updates/place_traces），并在 metric_ops 中把该刻度主动回调 20~35 点泄压。`,
+              `- ${c.name}（当前 ${c.value}/100，${c.visibility === 'secret' ? '暗流' : '公开'}）：${c.rationale || '压力已达临界点'} → 请在本轮将其转化为一次不可逆的实质事件（写入 world_plot/rumor_ops/entity_updates），并在 metric_ops 中把该刻度主动回调 20~35 点泄压。`,
           )
           .join('\n')
       : '';
@@ -431,7 +431,7 @@ export function buildStage2Turn0Messages(input: {
     endedBlock,
     rumorText ? `【活跃传闻】\n${rumorText}` : '',
     memText ? `【预筛热记忆】\n${memText}` : '',
-    '请开始推演：结合各人物的目标/心事/暗线账本与组织的诉求/动向推进实质变化；暗线行动在外留下可观察伏笔时可写入 anomaly_trace、external_sign 或 place_traces（绝不向公开字段泄底牌）。如已掌握全部信息，可直接调用 commit_world_delta；若本轮确实无实质幕后变动，提交空变更集即可。',
+    '请开始推演：结合各人物的目标/心事/暗线账本与组织的诉求/动向推进实质变化；暗线行动在外留下可观察伏笔时可写入 anomaly_trace、external_sign 或 rumor_ops（绝不向公开字段泄底牌）。如已掌握全部信息，可直接调用 commit_world_delta；若本轮确实无实质幕后变动，提交空变更集即可。',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -701,19 +701,6 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
                 },
               },
               required: ['subject_id', 'relation', 'object_id'],
-            },
-          },
-          place_traces: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                place_key: { type: 'string', description: '中文可读具体地点名（如“学校侧门”“图书馆”，严禁英文下划线 slug）' },
-                source_entity_id: { type: 'string' },
-                description: { type: 'string' },
-                expires_day: { type: 'number' },
-              },
-              required: ['place_key', 'description'],
             },
           },
           memory_appends: {

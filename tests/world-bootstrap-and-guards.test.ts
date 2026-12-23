@@ -172,7 +172,7 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
     expect(applied.memories[0].summary.length).toBeGreaterThan(240);
   });
 
-  it('Stage 2 代码级封杀幽灵实体与英文 slug 地点键', () => {
+  it('Stage 2 代码级封杀幽灵实体，并验证 Stage 1 模型别名入库、目录/回溯表头与去楼层出戏词', () => {
     const base = createEmptySnapshot();
     base.entities.push(mkNpc('npc_real', '林婉'));
 
@@ -193,11 +193,6 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
           title: '真实暗线',
           content: '林婉追查账册缺页',
         },
-      ],
-      place_traces: [
-        { place_key: 'school_side_gate_civic', description: '英文键应被拦' },
-        { place_key: '学校侧门', source_entity_id: 'npc_ghost', description: '幽灵来源应被拦' },
-        { place_key: '学校侧门', source_entity_id: 'npc_real', description: '门口留下一张借书条' },
       ],
       memory_appends: [
         {
@@ -223,11 +218,136 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
 
     expect(applied.snapshot.threads).toHaveLength(1);
     expect(applied.snapshot.threads[0].title).toBe('真实暗线');
-    expect(applied.snapshot.place_traces).toHaveLength(1);
-    expect(applied.snapshot.place_traces[0].place_key).toBe('学校侧门');
     expect(applied.memories).toHaveLength(0);
     expect(applied.notes.some((n) => n.includes('幽灵实体拦截'))).toBe(true);
-    expect(applied.notes.some((n) => n.includes('拦截英文地点键'))).toBe(true);
+
+    // 验证 Stage 1 模型别名建档 + 增量补全 + 世界书表头与零“第X楼”泄漏
+    const s1 = applyStage1Output(
+      applied.snapshot,
+      Stage1OutputSchema.parse({
+        story_time: '2018-09-03 09:00',
+        player_location: '李高中 / 走廊',
+        new_entities: [
+          {
+            name: '格温·斯黛西',
+            kind: 'npc',
+            aliases: ['格温', '斯黛西小姐', '格温·斯黛西', '未知'],
+            identity_anchor: '鼓手',
+          },
+        ],
+        on_scene_updates: [
+          {
+            name: '格温',
+            aliases: ['白色幽灵', '格温'],
+            doing: '调试鼓棒',
+          },
+        ],
+      }),
+      {
+        chatId: 'c1',
+        revId: 'rev4',
+        floor: 15,
+        storyTime: '2018-09-03 09:00',
+        storyDay: 17777,
+        storyOrder: 4,
+        stanceEnabled: true,
+      },
+    );
+    const gwen = s1.snapshot.entities.find((e) => e.name === '格温·斯黛西')!;
+    expect(gwen.aliases).toEqual(['格温', '斯黛西小姐', '白色幽灵']);
+
+    // 让林婉进入自动休眠并给格温制造重逢触发，验证不泄漏“楼”字，且纪要目录/记忆回溯带引导头
+    const lin = s1.snapshot.entities.find((e) => e.name === '林婉')!;
+    lin.status = 'sleeping_auto';
+    lin.last_mentioned_floor = 1;
+    gwen.last_mentioned_floor = 1;
+    gwen.state.afterglow_note = '最近情绪明显放松';
+    const wb = projectWorldbookEntries(
+      {
+        rev_id: 'rev4',
+        chat_id: 'c1',
+        floor: 15,
+        swipe_id: 0,
+        parent_rev_id: null,
+        story_time: '2018-09-03 09:00',
+        story_day: 17777,
+        story_order: 4,
+        floor_content_hash: 'h',
+        player_region_id: null,
+        stage1_ok: true,
+        stage2_status: 'ok',
+        created_at: Date.now(),
+        snapshot: s1.snapshot,
+      },
+      {
+        chronicleIndex: [
+          {
+            memory_id: 'chr_1',
+            chat_id: 'c1',
+            kind: 'chronicle',
+            owner_ids: [],
+            entity_ids: [],
+            focal_entity_ids: [],
+            concepts: [],
+            open_hooks: [],
+            location: '走廊',
+            summary: '初遇格温',
+            propagation_path: [],
+            source_type: 'witnessed',
+            source_detail: '第 1 楼',
+            visibility: 'public',
+            salience: 'normal',
+            pinned: false,
+            locked: false,
+            reveal_order: 1,
+            created_rev_id: 'rev1',
+            invalidated_rev_id: null,
+            content_hash: 'hc',
+            story_time: '2018-09-03 08:00',
+            story_day: 17777,
+            created_at: Date.now(),
+          },
+        ],
+        recalledMemories: [
+          {
+            memory_id: 'mem_1',
+            chat_id: 'c1',
+            kind: 'episodic',
+            owner_ids: [],
+            entity_ids: [],
+            focal_entity_ids: [],
+            concepts: [],
+            open_hooks: [],
+            summary: '约定放学后听排练',
+            propagation_path: [],
+            source_type: 'witnessed',
+            source_detail: '当面约定',
+            visibility: 'public',
+            salience: 'normal',
+            pinned: false,
+            locked: false,
+            reveal_order: 2,
+            created_rev_id: 'rev2',
+            invalidated_rev_id: null,
+            content_hash: 'hm',
+            story_time: '2018-09-03 08:20',
+            story_day: 17777,
+            created_at: Date.now(),
+          },
+        ],
+      },
+    );
+    const gwenDetail = wb.find((e) => e.id === `detail:${gwen.entity_id}`)!;
+    expect(gwenDetail.keys).toEqual(['格温·斯黛西', '格温', '斯黛西小姐', '白色幽灵']);
+    const sleepingArchive = wb.find((e) => e.id === `archive:${lin.entity_id}`)!;
+    expect(sleepingArchive.content).not.toContain('楼');
+    const reunionEntry = wb.find((e) => e.id === `reunion:${gwen.entity_id}`)!;
+    expect(reunionEntry.content).not.toContain('楼');
+    const chrIdx = wb.find((e) => e.id === 'chronicle_index')!;
+    expect(chrIdx.content).toContain('已发生的剧情时间线目录');
+    expect(chrIdx.content).toContain('- [2018-09-03 08:00｜走廊] 初遇格温');
+    const memIdx = wb.find((e) => e.id === 'recalled_memories')!;
+    expect(memIdx.content).toContain('过往历史记忆与原话回溯');
   });
 
   it('双时态失效门禁（回滚复活）+ L1 传人名解析与 2-hop 图扩散 + 主 AI 记忆回流防剧透', async () => {

@@ -19,7 +19,7 @@ export interface WorldbookEntrySpec {
   keys: string[];
   constant: boolean;
   content: string;
-  role: 'overview' | 'detail' | 'trace' | 'archive' | 'reunion' | 'chronicle_index' | 'memory';
+  role: 'overview' | 'detail' | 'archive' | 'reunion' | 'chronicle_index' | 'memory';
 }
 
 export const WORLDBOOK_PREFIX = '【彼方世界】';
@@ -173,7 +173,7 @@ export function partitionPublicWorldThreads(
   return { ambientBlueLight, recallable };
 }
 
-/** 将未入蓝灯的可达公开传闻与公开世界线投影为混合召回候选（场所痕迹走专属绿灯按地名触发，防远程剧透与双重注入） */
+/** 将未入蓝灯的可达公开传闻与公开世界线投影为混合召回候选 */
 export function buildSnapshotRecallCandidates(
   rev: Revision,
   commSpeed?: CommSpeed,
@@ -534,14 +534,14 @@ export function projectWorldbookEntries(
   }
   if (ambientRumors.length > 0) {
     overviewLines.push(
-      '本地风声：' +
+      '【本地风声】\n' +
         ambientRumors
           .map(({ rumor, prop }) =>
             prop.delayDays > 0
-              ? `${rumor.mutated_text}（外地传来 · 约${prop.delayDays}天前的消息）`
-              : rumor.mutated_text,
+              ? `- ${rumor.mutated_text}（外地传来 · 约${prop.delayDays}天前的消息）`
+              : `- ${rumor.mutated_text}`,
           )
-          .join('；'),
+          .join('\n'),
     );
   }
   if (upcomingPublicThreads.length > 0) {
@@ -730,7 +730,7 @@ export function projectWorldbookEntries(
       floorGap >= (opts?.reunionFloorGap ?? 10) || dayGap >= (opts?.reunionDayGap ?? 5);
     if (isReunion && (npc.state.afterglow_note || publicPromises.length > 0)) {
       const rLines = [
-        `【阔别重逢·${npc.name}】距上次交集已过 ${dayGap > 0 ? `${dayGap} 天` : `${floorGap} 楼`}`,
+        `【阔别重逢·${npc.name}】${dayGap > 0 ? `距上次交集已过 ${dayGap} 天` : '已有一阵未曾照面'}`,
         npc.state.afterglow_note ? `期间变化：${npc.state.afterglow_note}` : '',
         publicPromises.length > 0
           ? `旧约未了：${publicPromises.map((p) => p.content).join('；')}`
@@ -842,28 +842,7 @@ export function projectWorldbookEntries(
     });
   }
 
-  // 3. 绿灯 0-token 场所痕迹（按场所聚合成条，不唤醒不在场人物整卡）
-  const tracesByPlace = new Map<string, string[]>();
-  for (const tr of snap.place_traces) {
-    if (tr.expires_day !== null && rev.story_day !== null && tr.expires_day < rev.story_day) {
-      continue;
-    }
-    const list = tracesByPlace.get(tr.place_key) ?? [];
-    list.push(tr.description);
-    tracesByPlace.set(tr.place_key, list);
-  }
-  for (const [place, descs] of tracesByPlace) {
-    entries.push({
-      id: `trace:${place}`,
-      comment: `${WORLDBOOK_PREFIX}场所痕迹·${place}`,
-      keys: [place],
-      constant: false,
-      content: `【${place}·可观察迹象】\n${descs.map((d) => `- ${d}`).join('\n')}`,
-      role: 'trace',
-    });
-  }
-
-  // 4. 绿灯冷档 / 已故档案
+  // 3. 绿灯冷档 / 已故档案
   for (const npc of snap.entities) {
     if (npc.kind !== 'npc') continue;
     if (npc.status === 'deceased') {
@@ -886,13 +865,13 @@ export function projectWorldbookEntries(
         comment: `${WORLDBOOK_PREFIX}冷档案·${npc.name}`,
         keys: visibleAliasesForEntity(npc, rev),
         constant: false,
-        content: `【久未出场·${npc.name}】${npc.identity_anchor}（上次见于第 ${npc.last_mentioned_floor} 楼）`,
+        content: `【久未出场·${npc.name}】${npc.identity_anchor}（已有一阵未在近景现身）`,
         role: 'archive',
       });
     }
   }
 
-  // 5. 宏观时间线目录索引（<=250 全量 / >250 混合精选，超限时保留最新 250 条，零二次压缩）
+  // 4. 宏观时间线目录索引（<=250 全量 / >250 混合精选，超限时保留最新 250 条，零二次压缩）
   const chronicleRows = (opts?.chronicleIndex ?? [])
     .filter((m) => m.kind === 'chronicle' && m.visibility !== 'secret' && m.reveal_order <= rev.story_order)
     .slice(-CHRONICLE_INDEX_LIMIT);
@@ -906,12 +885,15 @@ export function projectWorldbookEntries(
       comment: `${WORLDBOOK_PREFIX}剧情纪要目录`,
       keys: [],
       constant: true,
-      content: indexLines.join('\n'),
+      content: [
+        '以下为已发生的剧情时间线目录（格式：[时刻｜地点] 概要；均为过往既成事实，供承接前情，切勿重复演绎）：',
+        ...indexLines,
+      ].join('\n'),
       role: 'chronicle_index',
     });
   }
 
-  // 6. 相关历史记忆完整详情回流（含重要原话台词，零剧透过滤隐藏反思、保密记忆与超前揭晓序）
+  // 5. 相关历史记忆完整详情回流（含重要原话台词，零剧透过滤隐藏反思、保密记忆与超前揭晓序）
   const recalled = (opts?.recalledMemories ?? []).filter(
     (m) => m.kind !== 'reflection' && m.visibility !== 'secret' && m.reveal_order <= rev.story_order,
   );
@@ -928,7 +910,10 @@ export function projectWorldbookEntries(
       comment: `${WORLDBOOK_PREFIX}相关历史记忆回溯`,
       keys: [],
       constant: true,
-      content: memLines.join('\n'),
+      content: [
+        '以下为与当前语境相关的过往历史记忆与原话回溯（均为已发生事实，供衔接细节，切勿重演）：',
+        ...memLines,
+      ].join('\n'),
       role: 'memory',
     });
   }

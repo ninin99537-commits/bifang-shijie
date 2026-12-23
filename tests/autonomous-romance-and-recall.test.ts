@@ -339,7 +339,7 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     expect(resLeave.snapshot.relations[0].emotion_state).toBe('normal');
   });
 
-  it('4. 传闻、公开日程/世界线与场所痕迹统一进入混合召回，蓝灯只留本地3条环境风声与3条紧迫公开日程', async () => {
+  it('4. 传闻与公开日程/世界线统一进入混合召回，蓝灯只留本地3条环境风声与3条紧迫公开日程，旧快照遗留场所痕迹不再投影', async () => {
     const repo = new MemoryWorldRepository();
     const chat = createDefaultChatMeta('c_recall', '召回测试');
     await repo.saveChat(chat);
@@ -432,10 +432,11 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     };
     await repo.saveRevision(rev, true);
 
-    // 蓝灯只保底本地最新 3 条传闻 + 最紧迫 3 条公开日程（第 0 条旧传闻不占蓝灯）
+    // 蓝灯只保底本地最新 3 条传闻 + 最紧迫 3 条公开日程（第 0 条旧传闻不占蓝灯；多行列表格式）
     const wb = projectWorldbookEntries(rev, { commSpeed: 'modern' });
     const overview = wb.find((e) => e.id === 'overview')!.content;
-    expect(overview).toContain('日常校园风声#9');
+    expect(overview).toContain('【本地风声】');
+    expect(overview).toContain('- 日常校园风声#9');
     expect(overview).not.toContain('旧天文台地下室');
     expect(overview).toContain('【近期公开日程与事态】');
     expect(overview).toContain('紧迫公开日程#0');
@@ -443,7 +444,7 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     expect(LOCAL_AMBIENT_RUMOR_LIMIT).toBe(3);
     expect(UPCOMING_PUBLIC_THREAD_LIMIT).toBe(3);
 
-    // 当聊天提到旧天文台胶卷和音乐节吉他手时，混合召回把旧传闻、公开日程与场所痕迹全部精准捞出！
+    // 当聊天提到旧天文台胶卷和音乐节吉他手时，混合召回把旧传闻与公开日程精准捞出，旧快照场所痕迹既不进召回也不出绿灯
     const engine = new WorldEngine({
       repo,
       llm: async () => ({ content: '{}', tool_calls: [], usage: { prompt: 0, completion: 0, cached: 0 } }),
@@ -456,10 +457,8 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     const recalledText = ctx.recalledMemories.map((m) => m.summary).join('\n');
     expect(recalledText).toContain('旧天文台地下室藏着失踪校刊胶卷');
     expect(recalledText).toContain('秋季露天音乐节筹备');
-    // 场所痕迹走专属绿灯条目（按地名触发），不重复塞入常驻召回、防跨地远程剧透
     expect(recalledText).not.toContain('铁门锁扣留有新鲜撬痕');
-    const traceEntry = wb.find((e) => e.id === 'trace:旧天文台楼梯间');
-    expect(traceEntry?.content).toContain('铁门锁扣留有新鲜撬痕');
+    expect(wb.find((e) => e.id === 'trace:旧天文台楼梯间')).toBeUndefined();
   });
 
   it('5. 隐性漏洞回归：性别抗干扰、破局防绕过、情绪态防当轮误减与静默死锁、Stage2屏蔽护栏与来信未读自增', () => {

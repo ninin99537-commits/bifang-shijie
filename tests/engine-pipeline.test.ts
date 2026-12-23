@@ -84,7 +84,7 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
         };
       }
 
-      // Call 3: Stage 2 Turn 2 -> 提交 world delta（含心声、场所痕迹、暗线与反思）
+      // Call 3: Stage 2 Turn 2 -> 提交 world delta（含心声、暗线与反思）
       return {
         content: '',
         tool_calls: [
@@ -108,9 +108,6 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
                     content: '绝对机密的暗线内容_TOP_SECRET',
                     visibility: 'secret',
                   },
-                ],
-                place_traces: [
-                  { place_key: '医馆后院', description: '药炉边有几片未烧尽的账页灰烬。' },
                 ],
                 reflections: [
                   { entity_id: '林薇', trigger: '独自焚账', insight: '往后不能再轻信任何外人。' },
@@ -164,7 +161,6 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     const allWbText = wb.map((e) => e.content).join('\n');
     expect(allWbText).not.toContain('TOP_SECRET');
     expect(allWbText).not.toContain('往后不能再轻信任何外人');
-    expect(wb.some((e) => e.role === 'trace' && e.keys.includes('医馆后院'))).toBe(true);
 
     // 5. 导演预留只读 API 可正常查询
     const readApi = createWorldReadAPI(repo);
@@ -344,7 +340,7 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     expect((await engine.shouldAutoRun({ chatId, floor: 4, swipeId: 0, text: longText })).ok).toBe(true);
   });
 
-  it('buildStage2Tools 为 commit_world_delta 全部 7 个子数组提供完整 properties schema', () => {
+  it('buildStage2Tools 为 commit_world_delta 全部 6 个核心子数组提供完整 properties schema（不再下发 place_traces）', () => {
     const tools = buildStage2Tools();
     const commit = tools.find((t) => t.function.name === 'commit_world_delta')!;
     const props = commit.function.parameters.properties as Record<
@@ -357,13 +353,13 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
       'metric_ops',
       'rumor_ops',
       'disclosure_ops',
-      'place_traces',
       'memory_appends',
     ];
     for (const key of requiredArrays) {
       expect(props[key]?.items?.type).toBe('object');
       expect(Object.keys(props[key]?.items?.properties ?? {}).length).toBeGreaterThan(0);
     }
+    expect(props.place_traces).toBeUndefined();
   });
 
   it('syncWorldbookEntries 传 current 并在未绑定聊天世界书时自动调用 getOrCreateChatWorldbook', async () => {
