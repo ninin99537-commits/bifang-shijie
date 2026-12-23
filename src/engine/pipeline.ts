@@ -424,12 +424,25 @@ export class WorldEngine {
       recentDetailFixed?: number;
       signal?: AbortSignal;
     },
-  ): Promise<{ chronicleIndex: MemoryRecord[]; recalledMemories: MemoryRecord[] }> {
+  ): Promise<{
+    chronicleIndex: MemoryRecord[];
+    recalledMemories: MemoryRecord[];
+    mode: 'full' | 'degraded_no_l3' | 'degraded_no_l2' | 'fallback_local';
+    degradeReasons: string[];
+    fixedIds: string[];
+  }> {
+    const empty = {
+      chronicleIndex: [] as MemoryRecord[],
+      recalledMemories: [] as MemoryRecord[],
+      mode: 'fallback_local' as const,
+      degradeReasons: [] as string[],
+      fixedIds: [] as string[],
+    };
     const chat = await this.repo.getChat(chatId);
-    if (!chat?.head_rev_id) return { chronicleIndex: [], recalledMemories: [] };
+    if (!chat?.head_rev_id) return empty;
     const allRevs = await this.repo.listRevisions(chatId);
     const head = allRevs.find((r) => r.rev_id === chat.head_rev_id);
-    if (!head) return { chronicleIndex: [], recalledMemories: [] };
+    if (!head) return empty;
 
     const ancestorIds = collectAncestorRevIds(allRevs, head.rev_id);
     const allMemories = await this.repo.listMemories(chatId, {
@@ -439,7 +452,7 @@ export class WorldEngine {
     });
     const virtualSnapshotCandidates = buildSnapshotRecallCandidates(head, chat.comm_speed);
     if (allMemories.length === 0 && virtualSnapshotCandidates.length === 0) {
-      return { chronicleIndex: [], recalledMemories: [] };
+      return empty;
     }
 
     const indexLimit = Math.max(1, options?.indexLimit ?? CHRONICLE_INDEX_LIMIT);
@@ -513,6 +526,8 @@ export class WorldEngine {
     ];
 
     let rankedDetail: MemoryRecord[] = [];
+    let mode: 'full' | 'degraded_no_l3' | 'degraded_no_l2' | 'fallback_local' = 'fallback_local';
+    let degradeReasons: string[] = [];
     if (query && recallPool.length > 0) {
       const detailRes = await searchMemoriesHybrid({
         chatId,
@@ -532,6 +547,8 @@ export class WorldEngine {
         fetchFn: this.fetchFn,
         signal: options?.signal,
       });
+      mode = detailRes.mode;
+      degradeReasons = detailRes.degrade_reasons;
       rankedDetail = detailRes.hits
         .map((h) => h.memory)
         .filter((m) => !fixedDetailIds.has(m.memory_id))
@@ -542,7 +559,13 @@ export class WorldEngine {
       (a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at,
     );
 
-    return { chronicleIndex, recalledMemories };
+    return {
+      chronicleIndex,
+      recalledMemories,
+      mode,
+      degradeReasons,
+      fixedIds: [...fixedDetailIds],
+    };
   }
 
   /** 为主 AI 注入动态召回相关历史记忆（受分支祖先链、防剧透、失效门禁与纯寒暄 0 分闸保护） */

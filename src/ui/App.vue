@@ -4,6 +4,7 @@ import type { WorldEngine } from '@/engine/pipeline';
 import { createOpenAiCaller, fetchModelList } from '@/engine/llm-client';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 import { collectAncestorRevIds } from '@/storage/repository';
+import type { MainAiRecallSnapshot } from '@/storage/events';
 import { createStFilesTransport, syncChatPull, syncChatPush } from '@/storage/sync';
 import {
   ChatBackupSchema,
@@ -21,6 +22,7 @@ import {
   type WorldbookTarget,
 } from '@/storage/schema';
 import {
+  applyWorldInjection,
   buildWorldLoreSourceFromCatalog,
   currentChatId,
   fillChatInput,
@@ -29,7 +31,6 @@ import {
   readWorldLoreCatalog,
   saveGlobalSettings,
   subscribeHostEvents,
-  syncWorldbookEntries,
 } from '@/host/st-host';
 import NowPage from './pages/NowPage.vue';
 import CharactersPage from './pages/CharactersPage.vue';
@@ -59,6 +60,7 @@ const immersive = ref(true);
 const busy = ref(false);
 const progressText = ref('');
 const globalSettings = ref<GlobalSettings>(loadGlobalSettings());
+const pluginEnabled = computed(() => globalSettings.value.enabled !== false);
 const llmConfig = computed<LlmConfig>(() => globalSettings.value.llm);
 const backstageLlmConfig = computed<LlmConfig | undefined>(() => globalSettings.value.backstage_llm);
 const memoryConfig = computed<MemoryRuntimeConfig>(() => globalSettings.value.memory);
@@ -67,6 +69,8 @@ const backstageModelCandidates = ref<string[]>([]);
 const fetchingModels = ref(false);
 const fetchingBackstageModels = ref(false);
 const lastSkip = ref<{ time: number; floor?: number; reason: string } | null>(null);
+const lastRecall = ref<MainAiRecallSnapshot | null>(null);
+const recallRefreshing = ref(false);
 const syncStatusText = ref('');
 const syncConflict = ref<{ local_head: string | null; remote_head: string | null } | null>(null);
 const bootstrapCatalog = ref<BootstrapLoreCatalog | null>(null);
@@ -88,6 +92,7 @@ let pendingAutoRun = false;
 let abortCtrl: AbortController | null = null;
 let autoTimer: ReturnType<typeof setTimeout> | null = null;
 let disposeEvents: (() => void) | null = null;
+let disposeRecallEvent: (() => void) | null = null;
 const syncTransport = createStFilesTransport();
 
 const hasUnreadReach = computed(() =>
@@ -97,13 +102,17 @@ const hasUnreadReach = computed(() =>
 );
 
 const worldbookPreview = computed(() =>
-  revision.value
+  pluginEnabled.value && revision.value
     ? projectWorldbookEntries(revision.value, {
         physiologyEnabled: Boolean(chat.value?.switches.physiology),
         commSpeed: chat.value?.comm_speed,
         chronicleIndex: memories.value
           .filter((m) => m.kind === 'chronicle' && !m.invalidated_rev_id)
           .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at),
+        recalledMemories:
+          lastRecall.value && lastRecall.value.chatId === chat.value?.chat_id
+            ? lastRecall.value.recalledMemories
+            : [],
       })
     : [],
 );
@@ -185,6 +194,10 @@ async function refresh(): Promise<void> {
 }
 
 async function runUpdate(manual = true): Promise<void> {
+  if (!pluginEnabled.value) {
+    if (manual) progressText.value = '彼方世界已全局关闭，请先开启顶栏总开关';
+    return;
+  }
   if (busy.value || bootstrapAiBusy.value) {
     if (!manual) pendingAutoRun = true;
     return;
@@ -352,6 +365,10 @@ function onUpdateBootstrapSelection(keys: string[]): void {
 }
 
 async function onAiFilterBootstrap(targetKeys: string[]): Promise<void> {
+  if (!pluginEnabled.value) {
+    progressText.value = '彼方世界已全局关闭，请先开启顶栏总开关';
+    return;
+  }
   if (busy.value || bootstrapAiBusy.value || !bootstrapCatalog.value) return;
   if (!llmConfig.value.baseUrl.trim() || !llmConfig.value.model.trim()) {
     progressText.value = '请先在「轨迹与设置」填写主接口地址与模型名';
@@ -390,6 +407,10 @@ async function onAiFilterBootstrap(targetKeys: string[]): Promise<void> {
 }
 
 async function onConfirmBootstrap(): Promise<void> {
+  if (!pluginEnabled.value) {
+    progressText.value = '彼方世界已全局关闭，请先开启顶栏总开关';
+    return;
+  }
   if (busy.value || bootstrapAiBusy.value || !bootstrapCatalog.value) return;
   const ctx = readCurrentChatContext();
   if (!ctx) return;
@@ -446,6 +467,10 @@ async function onExpandScene(payload: {
   location: string;
   premise: string;
 }): Promise<void> {
+  if (!pluginEnabled.value) {
+    progressText.value = '彼方世界已全局关闭，请先开启顶栏总开关';
+    return;
+  }
   if (!chat.value || busy.value || bootstrapAiBusy.value) return;
   const ticket = epoch;
   const startedChatId = chat.value.chat_id;
@@ -521,10 +546,45 @@ async function onSaveWorldbookTarget(target: WorldbookTarget): Promise<void> {
   const prevTarget = globalSettings.value.worldbook_target;
   persistSettings({ ...globalSettings.value, worldbook_target: target });
   progressText.value = `注入方式已切至：${WORLDBOOK_TARGET_LABEL[target]}`;
+  if (!pluginEnabled.value) return;
   if ((prevTarget === 'chat' || prevTarget === 'char_primary') && prevTarget !== target) {
-    await syncWorldbookEntries([], prevTarget).catch(() => {});
+    await applyWorldInjection([], 'off', '', {
+      sweepStaleBooks: true,
+      deleteEmptyChatBook: prevTarget === 'chat',
+    }).catch(() => {});
   }
   if (chat.value) await props.engine.syncWorldbookForChat(chat.value.chat_id);
+}
+
+async function onToggleEnabled(next: boolean): Promise<void> {
+  persistSettings({ ...globalSettings.value, enabled: next });
+  if (!next) {
+    invalidateInFlight();
+    lastRecall.value = null;
+    await applyWorldInjection([], 'off', '', {
+      sweepStaleBooks: true,
+      deleteEmptyChatBook: true,
+    }).catch(() => {});
+    progressText.value = '已关闭彼方世界：不再调用模型，已清理当前世界书条目与内存注入（历史数据完整保留）';
+    return;
+  }
+  progressText.value = '已开启彼方世界，正在恢复当前聊天注入…';
+  await refresh();
+  const id = currentChatId();
+  if (id) {
+    await props.engine.syncWorldbookForChat(id);
+  }
+  progressText.value = '彼方世界已恢复运行';
+}
+
+async function onRefreshRecall(): Promise<void> {
+  if (!pluginEnabled.value || !chat.value || recallRefreshing.value) return;
+  recallRefreshing.value = true;
+  try {
+    await props.engine.syncWorldbookForChat(chat.value.chat_id);
+  } finally {
+    recallRefreshing.value = false;
+  }
 }
 
 function onSavePreset(name: string, cfg: LlmConfig): void {
@@ -839,11 +899,30 @@ watch(activeTab, async () => {
 
 onMounted(() => {
   window.addEventListener('keydown', onKeydown);
-  void refresh();
+  disposeRecallEvent = props.engine.events.on('recall:updated', (payload) => {
+    if (payload.chatId !== currentChatId()) return;
+    if ('cleared' in payload) {
+      lastRecall.value = null;
+      return;
+    }
+    lastRecall.value = payload;
+  });
+  void refresh().then(() => {
+    if (!pluginEnabled.value) {
+      void applyWorldInjection([], 'off', '', {
+        sweepStaleBooks: true,
+        deleteEmptyChatBook: true,
+      }).catch(() => {});
+    }
+  });
   scheduleBootRetry();
   disposeEvents = subscribeHostEvents({
-    onMessageReceived: () => scheduleAutoRun(),
+    onMessageReceived: () => {
+      if (!pluginEnabled.value) return;
+      scheduleAutoRun();
+    },
     onMessageDeleted: async (maxFloor) => {
+      if (!pluginEnabled.value) return;
       const ctx = readCurrentChatContext();
       if (!ctx) return;
       invalidateInFlight();
@@ -851,6 +930,7 @@ onMounted(() => {
       await refresh();
     },
     onMessageSwiped: async (floor, swipeId) => {
+      if (!pluginEnabled.value) return;
       const ctx = readCurrentChatContext();
       if (!ctx) return;
       const meta = await props.engine.ensureChat(ctx.chatId, ctx.title);
@@ -867,6 +947,7 @@ onMounted(() => {
       }
     },
     onMessageEdited: async (floor, newText) => {
+      if (!pluginEnabled.value) return;
       const ctx = readCurrentChatContext();
       if (!ctx) return;
       const res = await props.engine.invalidateEditedFloor(ctx.chatId, floor, hashText(newText));
@@ -879,15 +960,24 @@ onMounted(() => {
       }
     },
     onBeforeGenerate: async () => {
+      if (!pluginEnabled.value) return;
       const ctx = readCurrentChatContext();
       if (ctx) await props.engine.syncWorldbookForChat(ctx.chatId);
     },
     onChatChanged: async (chatId) => {
       invalidateInFlight();
       lastSkip.value = null;
+      lastRecall.value = null;
       bootstrapCatalog.value = null;
       bootstrapExcludedReasons.value = {};
       await refresh();
+      if (!pluginEnabled.value) {
+        await applyWorldInjection([], 'off', '', {
+          sweepStaleBooks: true,
+          deleteEmptyChatBook: true,
+        }).catch(() => {});
+        return;
+      }
       await props.engine.syncWorldbookForChat(chatId);
     },
   });
@@ -914,9 +1004,18 @@ function syncWithHostChat(): void {
   if (id && chat.value?.chat_id !== id) {
     invalidateInFlight();
     lastSkip.value = null;
+    lastRecall.value = null;
     bootstrapCatalog.value = null;
     bootstrapExcludedReasons.value = {};
-    void refresh().then(() => props.engine.syncWorldbookForChat(id));
+    void refresh().then(() => {
+      if (!pluginEnabled.value) {
+        return applyWorldInjection([], 'off', '', {
+          sweepStaleBooks: true,
+          deleteEmptyChatBook: true,
+        }).catch(() => {});
+      }
+      return props.engine.syncWorldbookForChat(id);
+    });
   }
 }
 
@@ -937,6 +1036,8 @@ onUnmounted(() => {
   invalidateInFlight();
   disposeEvents?.();
   disposeEvents = null;
+  disposeRecallEvent?.();
+  disposeRecallEvent = null;
 });
 </script>
 
@@ -945,9 +1046,16 @@ onUnmounted(() => {
     ref="orbEl"
     type="button"
     class="ew-orb"
+    :class="{ 'is-paused': !pluginEnabled }"
     :aria-expanded="open"
-    :aria-label="hasUnreadReach ? '彼方世界工作台（有未读来信）' : '彼方世界工作台'"
-    title="彼方世界"
+    :aria-label="
+      !pluginEnabled
+        ? '彼方世界工作台（已全局关闭）'
+        : hasUnreadReach
+          ? '彼方世界工作台（有未读来信）'
+          : '彼方世界工作台'
+    "
+    :title="pluginEnabled ? '彼方世界' : '彼方世界（已关闭）'"
     @click="open = !open"
   >
     <svg class="ew-mark" viewBox="0 0 20 20" aria-hidden="true">
@@ -957,7 +1065,7 @@ onUnmounted(() => {
     <svg v-if="busy" class="ew-orb-ring" viewBox="0 0 48 48" aria-hidden="true">
       <circle cx="24" cy="24" r="23" />
     </svg>
-    <span v-if="hasUnreadReach" class="ew-orb-dot" aria-hidden="true" />
+    <span v-if="pluginEnabled && hasUnreadReach" class="ew-orb-dot" aria-hidden="true" />
   </button>
 
   <div v-if="open" class="ew-overlay" @click.self="open = false">
@@ -1006,6 +1114,17 @@ onUnmounted(() => {
           <span class="ew-scope-name">{{ chat?.title || '尚未进入聊天' }}</span>
         </div>
         <div class="ew-top-actions">
+          <button
+            type="button"
+            class="ew-power-btn"
+            :class="{ 'is-off': !pluginEnabled }"
+            :aria-pressed="pluginEnabled"
+            :title="pluginEnabled ? '点击全局关闭彼方世界（停推演并清理已写入世界书）' : '点击重新开启彼方世界'"
+            @click="onToggleEnabled(!pluginEnabled)"
+          >
+            <span class="ew-power-dot" aria-hidden="true" />
+            <span>{{ pluginEnabled ? '运行中' : '已关闭' }}</span>
+          </button>
           <div class="ew-seg" role="group" aria-label="视角">
             <button type="button" class="ew-seg-btn" :aria-pressed="immersive" @click="immersive = true">
               沉浸见闻
@@ -1088,10 +1207,13 @@ onUnmounted(() => {
           :revisions="revisions"
           :traces="traces"
           :global-settings="globalSettings"
+          :plugin-enabled="pluginEnabled"
           :llm-config="llmConfig"
           :backstage-llm-config="backstageLlmConfig"
           :memory-config="memoryConfig"
           :worldbook-preview="worldbookPreview"
+          :last-recall="lastRecall"
+          :recall-refreshing="recallRefreshing"
           :last-skip="lastSkip"
           :model-candidates="modelCandidates"
           :backstage-model-candidates="backstageModelCandidates"
@@ -1100,6 +1222,8 @@ onUnmounted(() => {
           :sync-status-text="syncStatusText"
           :sync-conflict="syncConflict"
           :busy="busy"
+          @toggle-enabled="onToggleEnabled"
+          @refresh-recall="onRefreshRecall"
           @save-llm="onSaveLlm"
           @save-backstage-llm="onSaveBackstageLlm"
           @save-memory-cfg="onSaveMemoryCfg"

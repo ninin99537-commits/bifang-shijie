@@ -677,4 +677,75 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
       (globalThis as Record<string, unknown>).SillyTavern = prevSt;
     }
   });
+
+  it('全局关闭清扫世界书：仅含本扩展条目的聊天世界书整本删除并解绑，含他方条目或角色主书仅删本扩展条目', async () => {
+    const prevTh = (globalThis as Record<string, unknown>).TavernHelper;
+    const prevSt = (globalThis as Record<string, unknown>).SillyTavern;
+    const promptValues: string[] = [];
+    const deletedBooks: string[] = [];
+    const reboundChatBooks: string[] = [];
+    let currentChatBook: string | null = 'chat_only_ew';
+    const bookStore: Record<string, Array<Record<string, unknown>>> = {
+      chat_only_ew: [
+        { name: '【彼方世界】世界与众人概览', extra: { elsewhere_world_entry: true, specId: 'overview' } },
+      ],
+      chat_mixed: [
+        { name: '【彼方世界】世界与众人概览', extra: { elsewhere_world_entry: true, specId: 'overview' } },
+        { name: '用户自定义设定', extra: {} },
+      ],
+      char_primary_only_ew: [
+        { name: '【彼方世界】世界与众人概览', extra: { elsewhere_world_entry: true, specId: 'overview' } },
+      ],
+    };
+
+    (globalThis as Record<string, unknown>).SillyTavern = {
+      getContext: () => ({
+        setExtensionPrompt: (_k: string, value: string) => {
+          promptValues.push(value);
+        },
+      }),
+    };
+    (globalThis as Record<string, unknown>).TavernHelper = {
+      getChatWorldbookName: () => currentChatBook,
+      getCharWorldbookNames: () => ({ primary: 'char_primary_only_ew', additional: [] }),
+      getGlobalWorldbookNames: () => [],
+      rebindChatWorldbook: async (_chat: string, name: string) => {
+        reboundChatBooks.push(name);
+        currentChatBook = name || null;
+      },
+      deleteWorldbook: async (name: string) => {
+        deletedBooks.push(name);
+        delete bookStore[name];
+        return true;
+      },
+      getWorldbook: async (name: string) => bookStore[name] ?? [],
+      replaceWorldbook: async (name: string, entries: Array<Record<string, unknown>>) => {
+        bookStore[name] = entries;
+      },
+    };
+    try {
+      // 场景 1：聊天世界书只有本扩展条目 -> 解绑并整本删除；同时角色主书即使清空也绝不整本删除
+      await applyWorldInjection([], 'off', '', {
+        sweepStaleBooks: true,
+        deleteEmptyChatBook: true,
+      });
+      expect(promptValues[promptValues.length - 1]).toBe('');
+      expect(reboundChatBooks).toEqual(['']);
+      expect(deletedBooks).toEqual(['chat_only_ew']);
+      expect(bookStore.chat_only_ew).toBeUndefined();
+      expect(bookStore.char_primary_only_ew).toEqual([]);
+
+      // 场景 2：聊天世界书还装着用户或别的插件条目 -> 仅删本扩展条目，整本书与他方条目完好保留
+      currentChatBook = 'chat_mixed';
+      await applyWorldInjection([], 'off', '', {
+        sweepStaleBooks: true,
+        deleteEmptyChatBook: true,
+      });
+      expect(deletedBooks).toEqual(['chat_only_ew']);
+      expect(bookStore.chat_mixed).toEqual([{ name: '用户自定义设定', extra: {} }]);
+    } finally {
+      (globalThis as Record<string, unknown>).TavernHelper = prevTh;
+      (globalThis as Record<string, unknown>).SillyTavern = prevSt;
+    }
+  });
 });

@@ -565,6 +565,8 @@ export const BootstrapLoreCatalogSchema = z.object({
 });
 
 export const GlobalSettingsSchema = z.object({
+  /** 全局总开关：关闭后完全停用扩展（零模型/向量/精排调用、清空内存注入并清理已写入世界书条目，历史数据完整保留） */
+  enabled: z.boolean().default(true),
   llm: LlmPresetSchema.default(() => LlmPresetSchema.parse({})),
   /** 可选独立幕后推演模型（Stage 2 主脑与小剧场）；未配置时自动沿用主接口 llm */
   backstage_llm: LlmPresetSchema.optional(),

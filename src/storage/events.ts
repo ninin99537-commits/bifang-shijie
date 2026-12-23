@@ -1,3 +1,16 @@
+import type { MemoryRecord } from './schema';
+
+export interface MainAiRecallSnapshot {
+  chatId: string;
+  revId: string | null;
+  at: number;
+  mode: 'full' | 'degraded_no_l3' | 'degraded_no_l2' | 'fallback_local';
+  degradeReasons: string[];
+  chronicleIndexCount: number;
+  fixedIds: string[];
+  recalledMemories: MemoryRecord[];
+}
+
 export interface WorldEventMap {
   'round:committed': {
     chatId: string;
@@ -6,6 +19,7 @@ export interface WorldEventMap {
     storyTime: string;
     highlights: string[];
   };
+  'recall:updated': MainAiRecallSnapshot | { chatId: string; cleared: true };
   'world:bootstrapped': {
     chatId: string;
     revId: string;

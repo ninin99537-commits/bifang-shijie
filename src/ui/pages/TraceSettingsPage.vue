@@ -11,9 +11,11 @@ import type {
   RunTrace,
   WorldbookTarget,
 } from '@/storage/schema';
+import type { MainAiRecallSnapshot } from '@/storage/events';
 import type { WorldbookEntrySpec } from '@/projection/worldbook';
 import {
   AUTONOMY_LABEL,
+  MEMORY_KIND_LABEL,
   MEMORY_MODE_LABEL,
   ROMANCE_TARGET_GENDER_LABEL,
   ROMANCE_TARGET_GENDER_OPTIONS,
@@ -27,10 +29,13 @@ const props = defineProps<{
   revisions: Revision[];
   traces: RunTrace[];
   globalSettings: GlobalSettings;
+  pluginEnabled: boolean;
   llmConfig: LlmConfig;
   backstageLlmConfig?: LlmConfig;
   memoryConfig: MemoryRuntimeConfig;
   worldbookPreview: WorldbookEntrySpec[];
+  lastRecall: MainAiRecallSnapshot | null;
+  recallRefreshing: boolean;
   lastSkip: { time: number; floor?: number; reason: string } | null;
   modelCandidates: string[];
   backstageModelCandidates: string[];
@@ -42,6 +47,8 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
+  (e: 'toggle-enabled', enabled: boolean): void;
+  (e: 'refresh-recall'): void;
   (e: 'save-llm', cfg: LlmConfig): void;
   (e: 'save-backstage-llm', cfg: LlmConfig | null): void;
   (e: 'save-memory-cfg', cfg: MemoryRuntimeConfig): void;
@@ -119,6 +126,7 @@ const stripTagsText = computed(() => (props.chat?.switches.strip_tags ?? []).joi
 const wbTotalChars = computed(() =>
   props.worldbookPreview.reduce((sum, e) => sum + e.content.length, 0),
 );
+const recallFixedSet = computed(() => new Set(props.lastRecall?.fixedIds ?? []));
 
 /** 每个自主度都要有一句说明：Schema 加了新档位而这里没写，编译直接报错 */
 const AUTONOMY_HINT: Record<AutonomyMode, string> = {
@@ -850,6 +858,26 @@ function stage2Class(t: RunTrace): string {
 
     <!-- 规则 -->
     <template v-else-if="activeArea === 'rules'">
+      <section class="ew-set">
+        <div class="ew-set-head">
+          <h2>全局总开关</h2>
+          <p>跨所有角色卡与聊天生效，关闭后完整保留本地数据库。</p>
+        </div>
+        <div class="ew-set-body">
+          <label class="ew-switch-row">
+            <span class="ew-switch-text">
+              <b>启用彼方世界</b>
+              <span>关闭后彻底暂停本扩展：不再调用任何模型/向量/精排接口，并立即清空内存注入与已写入的世界书条目（若聊天世界书仅含本扩展条目则一并删除空书）；重新开启后自动从本地数据库恢复当前聊天。</span>
+            </span>
+            <input
+              type="checkbox"
+              class="ew-switch"
+              :checked="pluginEnabled"
+              @change="emit('toggle-enabled', ($event.target as HTMLInputElement).checked)"
+            />
+          </label>
+        </div>
+      </section>
       <p v-if="!chat" class="ew-empty">尚未进入聊天。</p>
       <template v-else>
         <section class="ew-set">
@@ -1178,15 +1206,69 @@ function stage2Class(t: RunTrace): string {
         </div>
         <div class="ew-set-body">
           <div class="ew-row">
+            <button
+              type="button"
+              class="ew-btn"
+              :disabled="!pluginEnabled || !chat || recallRefreshing"
+              @click="emit('refresh-recall')"
+            >
+              {{ recallRefreshing ? '召回中…' : '刷新本轮召回' }}
+            </button>
             <button type="button" class="ew-btn" @click="emit('copy-report')">复制排障报告</button>
             <button type="button" class="ew-btn ew-btn-ghost" @click="emit('clear-traces')">清空日志</button>
           </div>
+
+          <p v-if="!pluginEnabled" class="ew-notice">
+            彼方世界当前已全局关闭：已停止一切模型调用与世界书/内存注入。
+          </p>
 
           <p v-if="lastSkip" class="ew-notice">
             最近自动跳过（{{ fmtTime(lastSkip.time) }}<template v-if="lastSkip.floor !== undefined">
               · 第 {{ lastSkip.floor }} 楼</template
             >）：{{ lastSkip.reason }}
           </p>
+
+          <details class="ew-preview" :open="Boolean(lastRecall && lastRecall.recalledMemories.length > 0)">
+            <summary>
+              本轮主 AI 记忆召回（{{ lastRecall ? `${lastRecall.recalledMemories.length} 条` : '尚未触发' }}）
+              <template v-if="lastRecall">
+                · {{ MEMORY_MODE_LABEL[lastRecall.mode] }} · {{ fmtTime(lastRecall.at) }}
+              </template>
+            </summary>
+            <div class="ew-preview-body">
+              <p v-if="!lastRecall" class="ew-empty">
+                每次发送消息给主 AI 前或推演落盘后会自动记录本轮直接注入主 AI 的召回条目，也可点击上方「刷新本轮召回」立即查看。
+              </p>
+              <template v-else>
+                <p class="ew-note">
+                  通过原生内存直接注入主 AI（不刷写世界书文件）；同步携带剧情纪要目录 {{ lastRecall.chronicleIndexCount }} 条。
+                </p>
+                <p v-if="lastRecall.degradeReasons.length" class="ew-turn-log is-warn">
+                  召回降级：{{ lastRecall.degradeReasons.join('；') }}
+                </p>
+                <p v-if="lastRecall.recalledMemories.length === 0" class="ew-empty">
+                  本轮未命中额外历史记忆条目（可能刚开局、当前对话为纯寒暄，或暂无可回溯旧账）。
+                </p>
+                <div v-for="m in lastRecall.recalledMemories" :key="m.memory_id" class="ew-recall-item">
+                  <div class="ew-rev-meta">
+                    <span class="ew-pill" :class="recallFixedSet.has(m.memory_id) ? 'is-ok' : 'is-accent'">
+                      {{ recallFixedSet.has(m.memory_id) ? '近期保底' : '混合召回' }}
+                    </span>
+                    <span class="ew-pill">{{ MEMORY_KIND_LABEL[m.kind] }}</span>
+                    <span v-if="m.story_time" class="ew-muted">{{ m.story_time }}</span>
+                    <span v-if="m.location" class="ew-muted">{{ m.location }}</span>
+                    <span v-if="m.source_detail" class="ew-muted">（{{ m.source_detail }}）</span>
+                  </div>
+                  <p class="ew-recall-text">
+                    {{ m.full_text?.trim() ? `${m.summary} — ${m.full_text.trim()}` : m.summary }}
+                  </p>
+                  <p v-if="m.key_dialogue?.trim()" class="ew-recall-quote">
+                    重要原话：「{{ m.key_dialogue.trim() }}」
+                  </p>
+                </div>
+              </template>
+            </div>
+          </details>
 
           <details class="ew-preview">
             <summary>当前注入预览（{{ worldbookPreview.length }} 条 · {{ wbTotalChars }} 字）</summary>
