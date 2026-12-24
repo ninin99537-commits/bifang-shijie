@@ -1243,6 +1243,7 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
           faction_turn: false,
           backstage_theater: false,
           physiology: false,
+          skills: false,
           stance: true,
           romance_auto: true,
           romance_target_gender: 'opposite',

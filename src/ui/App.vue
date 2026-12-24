@@ -105,6 +105,7 @@ const worldbookPreview = computed(() =>
   pluginEnabled.value && revision.value
     ? projectWorldbookEntries(revision.value, {
         physiologyEnabled: Boolean(chat.value?.switches.physiology),
+        skillsEnabled: Boolean(chat.value?.switches.skills),
         commSpeed: chat.value?.comm_speed,
         chronicleIndex: memories.value
           .filter((m) => m.kind === 'chronicle' && !m.invalidated_rev_id)
@@ -1165,6 +1166,7 @@ onUnmounted(() => {
           :immersive="immersive"
           :busy="busy"
           :theater-enabled="Boolean(chat?.switches.backstage_theater)"
+          :skills-enabled="Boolean(chat?.switches.skills)"
           :bootstrap-catalog="bootstrapCatalog"
           :bootstrap-selected-keys="bootstrapSelectedKeys"
           :bootstrap-excluded-reasons="bootstrapExcludedReasons"

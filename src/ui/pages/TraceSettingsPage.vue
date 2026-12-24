@@ -1054,6 +1054,18 @@ function stage2Class(t: RunTrace): string {
                 @change="updateSwitch('physiology', ($event.target as HTMLInputElement).checked)"
               />
             </label>
+            <label class="ew-switch-row">
+              <span class="ew-switch-text">
+                <b>主角技能表</b>
+                <span>适合异能/西幻/修仙等题材：蓝灯列简表、绿灯按名触发详情；关闭时零提示词与世界书开销。</span>
+              </span>
+              <input
+                type="checkbox"
+                class="ew-switch"
+                :checked="chat.switches.skills ?? false"
+                @change="updateSwitch('skills', ($event.target as HTMLInputElement).checked)"
+              />
+            </label>
             <div class="ew-field">
               <span>幕后自主度</span>
               <div class="ew-row" role="group" aria-label="幕后自主度">

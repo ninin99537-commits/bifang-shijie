@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue';
 import type { EntityRecord, Revision, RumorStatus, WorldMetric } from '@/storage/schema';
 import {
+  CLUE_KIND_LABEL,
   METRIC_KIND_LABEL,
   RUMOR_STATUS_LABEL,
   THREAD_KIND_LABEL,
@@ -212,6 +213,12 @@ const worldThreads = computed(() =>
     (t) =>
       (t.kind === 'world_plot' || t.kind === 'schedule') &&
       (!props.immersive || t.visibility === 'public'),
+  ),
+);
+
+const clues = computed(() =>
+  (props.revision?.snapshot.clues ?? []).filter(
+    (c) => !props.immersive || c.visibility !== 'secret',
   ),
 );
 
@@ -480,6 +487,46 @@ function clockDots(progress: number | undefined, steps: number): string {
             <p v-if="!immersive && rm.core_fact !== rm.mutated_text" class="ew-note">
               真相内核：{{ rm.core_fact }}
             </p>
+          </div>
+        </div>
+      </section>
+
+      <section v-if="clues.length > 0" class="ew-card">
+        <h2 class="ew-h">未解线索与信息差<span class="ew-count">{{ clues.length }}</span></h2>
+        <div class="ew-scroll">
+          <div v-for="c in clues" :key="c.clue_id" class="ew-entry">
+            <div class="ew-row">
+              <span class="ew-pill">{{ CLUE_KIND_LABEL[c.kind] }}</span>
+              <span v-if="c.visibility === 'secret'" class="ew-pill is-warn">幕后保密</span>
+              <b>{{ c.title }}</b>
+            </div>
+            <p>{{ c.question }}</p>
+            <dl
+              v-if="
+                c.knowers.length ||
+                c.misinformed.length ||
+                c.confirmed_facts.length ||
+                c.next_step
+              "
+              class="ew-kv"
+            >
+              <template v-if="c.knowers.length">
+                <dt>知情者</dt>
+                <dd>{{ c.knowers.join('、') }}</dd>
+              </template>
+              <template v-if="c.misinformed.length">
+                <dt>未知/误解</dt>
+                <dd>{{ c.misinformed.join('、') }}</dd>
+              </template>
+              <template v-if="c.confirmed_facts.length">
+                <dt>已确认</dt>
+                <dd>{{ c.confirmed_facts.join('；') }}</dd>
+              </template>
+              <template v-if="c.next_step">
+                <dt>待推进</dt>
+                <dd>{{ c.next_step }}</dd>
+              </template>
+            </dl>
           </div>
         </div>
       </section>

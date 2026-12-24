@@ -229,6 +229,7 @@ function buildBootstrapMessages(input: {
   entries: readonly BootstrapLoreEntry[];
   existingNames: readonly string[];
   openingAppearedNames: readonly string[];
+  skillsEnabled?: boolean;
 }): LlmMessage[] {
   const system = [
     '你是「彼方世界」的世界冷启动建档员（兼顾微观 NPC 幕后驱动内核与宏观世界骨架）。',
@@ -288,7 +289,16 @@ function buildBootstrapMessages(input: {
       '  "initial_relations": [{"from_name":"人物或组织名","to_name":"人物或组织名","relation_type":"隶属/首领/闺蜜/死对头/利用等","summary":"一句话交代关系","bidirectional":false}],',
       '  "initial_threads": [{"kind":"world_plot|schedule|personal_plot","owner_name":"归属人物或组织名(公共可空)","title":"","content":"","visibility":"public|secret","catalyst":"引信/触发条件","due_label":"如9月下旬/每周三晚","external_sign":"保密暗线留下的纯表象反常征兆(选填)","clock_steps":6,"clock_progress":1}],',
       '  "initial_metrics": [{"name":"","kind":"pressure|growth","value":45,"trend":"rising|stable|falling","visibility":"public|secret","rationale":""}],',
-      '  "initial_rumors": [{"core_fact":"","mutated_text":"","channels":[],"visibility":"public"}]',
+      '  "initial_rumors": [{"core_fact":"","mutated_text":"","channels":[],"visibility":"public"}],',
+      '  "protagonist": {"identity":"开局主角当前头衔/身份(仅设定明确写时填)","outfit":"开场衣着(仅开场白/设定明确写时填)","status":"开局伤病/异常状态(正常则省)","resources":"开局金钱/关键资源(未提则省)"},',
+      '  "initial_items": [{"name":"仅设定或开场白明确提到的关键信物/钥匙/重要装备(禁收日用品)","aliases":[],"owner":"主角或角色名","location":"存放处","brief":"≤20字简介","detail":"详细来历/效果(选填)","status":"","quantity":1}],',
+      '  "initial_clues": [{"title":"仅开局已明确存在的未解谜团或信息差(无则空数组,禁编造)","kind":"clue|info_gap|foreshadow","visibility":"public|secret","question":"核心问题","related_names":[],"knowers":[],"misinformed":[],"confirmed_facts":[],"next_step":""}]' +
+        (input.skillsEnabled ? ',' : ''),
+      ...(input.skillsEnabled
+        ? [
+            '  "initial_skills": [{"name":"主角开局已掌握技能名","aliases":[],"kind":"主动|被动|异能等","level":"阶段/等级","brief":"≤20字简介","effect":"详细效果(选填)"}]',
+          ]
+        : []),
       '}',
     ].join('\n'),
   );
@@ -421,7 +431,7 @@ function findPersonalMetricOwner(
  */
 export function mergeBootstrapOutputs(
   batches: readonly BootstrapBatchOutput[],
-  options?: { playerName?: string },
+  options?: { playerName?: string; skillsEnabled?: boolean },
 ): Omit<BootstrapResult, 'batchCount' | 'usage'> {
   const snap = createEmptySnapshot();
   const baselineParts: string[] = [];
@@ -442,6 +452,84 @@ export function mergeBootstrapOutputs(
     }
     if (!playerLocation && b.player_location?.trim() && !isPlaceholderText(b.player_location)) {
       playerLocation = b.player_location.trim();
+    }
+
+    if (b.protagonist) {
+      const p = snap.protagonist ?? { identity: '', outfit: '', status: '', resources: '' };
+      if (!p.identity && b.protagonist.identity && !isPlaceholderText(b.protagonist.identity)) {
+        p.identity = b.protagonist.identity.trim();
+      }
+      if (!p.outfit && b.protagonist.outfit && !isPlaceholderText(b.protagonist.outfit)) {
+        p.outfit = b.protagonist.outfit.trim();
+      }
+      if (
+        !p.status &&
+        b.protagonist.status &&
+        !isPlaceholderText(b.protagonist.status) &&
+        b.protagonist.status.trim() !== '正常'
+      ) {
+        p.status = b.protagonist.status.trim();
+      }
+      if (!p.resources && b.protagonist.resources && !isPlaceholderText(b.protagonist.resources)) {
+        p.resources = b.protagonist.resources.trim();
+      }
+      if (p.identity || p.outfit || p.status || p.resources) {
+        snap.protagonist = p;
+      }
+    }
+
+    for (const it of b.initial_items ?? []) {
+      const name = it.name.trim();
+      if (!name || isPlaceholderText(name)) continue;
+      if (snap.items.some((x) => x.name.trim().toLowerCase() === name.toLowerCase())) continue;
+      snap.items.push({
+        item_id: makeId('itm'),
+        name,
+        aliases: mergeAliases([], it.aliases, name),
+        owner: it.owner && !isPlaceholderText(it.owner) ? it.owner.trim() : '主角',
+        location: it.location && !isPlaceholderText(it.location) ? it.location.trim() : '',
+        brief: it.brief && !isPlaceholderText(it.brief) ? it.brief.trim() : '',
+        ...(it.detail && !isPlaceholderText(it.detail) ? { detail: it.detail.trim() } : {}),
+        ...(it.status && !isPlaceholderText(it.status) ? { status: it.status.trim() } : {}),
+        ...(it.quantity !== undefined ? { quantity: it.quantity } : {}),
+      });
+    }
+
+    for (const cl of b.initial_clues ?? []) {
+      const title = cl.title.trim();
+      const question = cl.question.trim();
+      if (!title || !question || isPlaceholderText(title) || isPlaceholderText(question)) continue;
+      if (snap.clues.some((x) => x.title.trim().toLowerCase() === title.toLowerCase())) continue;
+      snap.clues.push({
+        clue_id: makeId('clu'),
+        title,
+        kind: cl.kind ?? 'clue',
+        visibility: cl.visibility ?? 'public',
+        question,
+        related_names: (cl.related_names ?? []).map((x) => x.trim()).filter((x) => x && !isPlaceholderText(x)),
+        knowers: (cl.knowers ?? []).map((x) => x.trim()).filter((x) => x && !isPlaceholderText(x)),
+        misinformed: (cl.misinformed ?? []).map((x) => x.trim()).filter((x) => x && !isPlaceholderText(x)),
+        confirmed_facts: (cl.confirmed_facts ?? []).map((x) => x.trim()).filter((x) => x && !isPlaceholderText(x)),
+        ...(cl.next_step && !isPlaceholderText(cl.next_step) ? { next_step: cl.next_step.trim() } : {}),
+        updated_floor: 0,
+      });
+    }
+
+    if (options?.skillsEnabled) {
+      for (const sk of b.initial_skills ?? []) {
+        const name = sk.name.trim();
+        if (!name || isPlaceholderText(name)) continue;
+        if (snap.skills.some((x) => x.name.trim().toLowerCase() === name.toLowerCase())) continue;
+        snap.skills.push({
+          skill_id: makeId('skl'),
+          name,
+          aliases: mergeAliases([], sk.aliases, name),
+          ...(sk.kind && !isPlaceholderText(sk.kind) ? { kind: sk.kind.trim() } : {}),
+          ...(sk.level && !isPlaceholderText(sk.level) ? { level: sk.level.trim() } : {}),
+          brief: sk.brief && !isPlaceholderText(sk.brief) ? sk.brief.trim() : '',
+          ...(sk.effect && !isPlaceholderText(sk.effect) ? { effect: sk.effect.trim() } : {}),
+        });
+      }
     }
 
     for (const r of b.regions) {
@@ -920,6 +1008,7 @@ export async function runWorldBootstrap(
   options?: {
     maxBatchChars?: number;
     cacheKey?: string;
+    skillsEnabled?: boolean;
     signal?: AbortSignal;
     onProgress?: (stage: string) => void;
   },
@@ -961,6 +1050,7 @@ export async function runWorldBootstrap(
       entries: effectiveBatches[i],
       existingNames: seenNames,
       openingAppearedNames,
+      skillsEnabled: options?.skillsEnabled,
     });
     const resp = await llm({
       messages,
@@ -985,7 +1075,10 @@ export async function runWorldBootstrap(
     }
   }
 
-  const merged = mergeBootstrapOutputs(outputs, { playerName: source.playerName });
+  const merged = mergeBootstrapOutputs(outputs, {
+    playerName: source.playerName,
+    skillsEnabled: options?.skillsEnabled,
+  });
   return {
     ...merged,
     batchCount: effectiveBatches.length,

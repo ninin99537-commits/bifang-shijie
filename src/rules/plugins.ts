@@ -48,6 +48,15 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
       ].join('\n'),
   },
   {
+    id: 'skills',
+    isEnabled: (chat) => Boolean(chat.switches.skills),
+    stage1Prompt: () =>
+      [
+        '【主角技能变动（开关已启用）】',
+        '仅当正文明确写到主角习得新技能、技能升级/进阶、或失去技能时填 skill_ops：每项含 op("upsert"|"remove")、name、aliases(常用简称，选填)、kind(如主动/被动/异能/法术)、level(等级/阶段)、brief(≤20字一句话简介)、effect(具体效果说明，无细则可省)。未变化时留空数组。',
+      ].join('\n'),
+  },
+  {
     id: 'faction-turn',
     isEnabled: (chat, snapshot, storyDay) => {
       if (!chat.switches.faction_turn) return false;

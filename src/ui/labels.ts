@@ -8,6 +8,7 @@ import {
 import type {
   AttachmentStyle,
   AutonomyMode,
+  ClueKind,
   EntityGender,
   EntityState,
   EntityStatus,
@@ -148,6 +149,12 @@ export const THREAD_KIND_LABEL: Record<ThreadKind, string> = {
   personal_plot: '个人暗线',
   world_plot: '世界暗线',
   schedule: '日程',
+};
+
+export const CLUE_KIND_LABEL: Record<ClueKind, string> = {
+  clue: '线索',
+  info_gap: '信息差',
+  foreshadow: '伏笔',
 };
 
 export const THREAD_STATUS_LABEL: Record<ThreadStatus, string> = {

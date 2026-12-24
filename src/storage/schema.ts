@@ -48,6 +48,8 @@ export const ChatSwitchesSchema = z.object({
   faction_turn: z.boolean().default(false),
   backstage_theater: z.boolean().default(false),
   physiology: z.boolean().default(false),
+  /** 是否启用主角技能表（默认关闭：适合异能/西幻/修仙等题材，关闭时零提示词与世界书开销） */
+  skills: z.boolean().default(false),
   stance: z.boolean().default(true),
   /** 是否允许 NPC 在满足自然晋升条件时自主激活情感线（仍受对象性别护栏与单人屏蔽约束） */
   romance_auto: z.boolean().default(true),
@@ -336,6 +338,57 @@ export const PlaceTraceSchema = z.object({
   expires_day: z.number().nullable().default(null),
 });
 
+/** 主角动态状态（不重复抄写酒馆静态 Persona，只追踪随剧情变化的衣着/伤病异常/资源/身份） */
+export const ProtagonistStateSchema = z.object({
+  identity: z.string().default(''),
+  outfit: z.string().default(''),
+  status: z.string().default(''),
+  status_until_day: z.number().nullable().optional(),
+  status_until_label: z.string().optional(),
+  resources: z.string().default(''),
+});
+
+/** 重要物品（仅信物/钥匙/证据/关键装备，不收日用品与游戏品质） */
+export const KeyItemRecordSchema = z.object({
+  item_id: z.string(),
+  name: z.string(),
+  aliases: z.array(z.string()).default([]),
+  owner: z.string().default('主角'),
+  location: z.string().default(''),
+  brief: z.string().default(''),
+  detail: z.string().optional(),
+  status: z.string().optional(),
+  quantity: z.number().int().min(0).optional(),
+});
+
+export const ClueKindSchema = z.enum(['clue', 'info_gap', 'foreshadow']);
+
+/** 未解线索与信息差活账本（结案即移出并由纪要承接历史；secret 仅幕后可见，严禁透给主 AI） */
+export const ClueRecordSchema = z.object({
+  clue_id: z.string(),
+  title: z.string(),
+  kind: ClueKindSchema.default('clue'),
+  visibility: VisibilitySchema.default('public'),
+  question: z.string(),
+  related_names: z.array(z.string()).default([]),
+  knowers: z.array(z.string()).default([]),
+  misinformed: z.array(z.string()).default([]),
+  confirmed_facts: z.array(z.string()).default([]),
+  next_step: z.string().optional(),
+  updated_floor: z.number().int().default(0),
+});
+
+/** 主角技能（单聊开关 skills 启用时记录与投影） */
+export const ProtagonistSkillSchema = z.object({
+  skill_id: z.string(),
+  name: z.string(),
+  aliases: z.array(z.string()).default([]),
+  kind: z.string().optional(),
+  level: z.string().optional(),
+  brief: z.string().default(''),
+  effect: z.string().optional(),
+});
+
 export const WorldSnapshotSchema = z.object({
   entities: z.array(EntityRecordSchema).default([]),
   metrics: z.array(WorldMetricSchema).default([]),
@@ -344,6 +397,16 @@ export const WorldSnapshotSchema = z.object({
   rumors: z.array(RumorRecordSchema).default([]),
   disclosure_edges: z.array(DisclosureEdgeSchema).default([]),
   place_traces: z.array(PlaceTraceSchema).default([]),
+  /** 当前场景尚未回应的话茬、悬而未决的问题或待接动作（每轮重算，答完即清） */
+  continuation_points: z.array(z.string()).default([]),
+  /** 主角动态状态（衣着、状态及自动恢复日、资源、当前身份） */
+  protagonist: ProtagonistStateSchema.optional(),
+  /** 重要物品活账本 */
+  items: z.array(KeyItemRecordSchema).default([]),
+  /** 未解线索与信息差活账本 */
+  clues: z.array(ClueRecordSchema).default([]),
+  /** 主角技能列表（受 switches.skills 控制） */
+  skills: z.array(ProtagonistSkillSchema).default([]),
   last_round_highlights: z.array(z.string()).default([]),
   last_faction_turn_day: z.number().nullable().default(null),
   /** 上次重大世界变动/推进的剧情日（供 Stage 2 【节奏事实】使用） */
@@ -1061,11 +1124,107 @@ export const ChronicleEntryInputSchema = z.object({
   salience: llmEnum(['milestone', 'high', 'normal', 'low'] as const, 'normal', SALIENCE_ALIASES),
 });
 
+const CLUE_KIND_ALIASES: Record<string, z.infer<typeof ClueKindSchema>> = {
+  线索: 'clue',
+  谜团: 'clue',
+  信息差: 'info_gap',
+  秘密: 'info_gap',
+  误解: 'info_gap',
+  伏笔: 'foreshadow',
+  悬念: 'foreshadow',
+};
+
+export const ProtagonistUpdateInputSchema = z.object({
+  identity: llmOptStr(),
+  outfit: llmOptStr(),
+  status: llmOptStr(),
+  status_until_day: llmDay().optional(),
+  status_until_label: llmOptStr(),
+  resources: llmOptStr(),
+});
+
+export const KeyItemOpInputSchema = z.object({
+  op: llmEnum(['upsert', 'remove'] as const, 'upsert', {
+    add: 'upsert',
+    update: 'upsert',
+    新增: 'upsert',
+    更新: 'upsert',
+    delete: 'remove',
+    删除: 'remove',
+    移除: 'remove',
+    消耗: 'remove',
+  }),
+  name: llmStr(),
+  aliases: llmStrArr().optional(),
+  owner: llmOptStr(),
+  location: llmOptStr(),
+  brief: llmOptStr(),
+  detail: llmOptStr(),
+  status: llmOptStr(),
+  quantity: llmOptInt(0, 999999),
+});
+
+export const ClueOpInputSchema = z.object({
+  op: llmEnum(['upsert', 'resolve'] as const, 'upsert', {
+    add: 'upsert',
+    update: 'upsert',
+    新增: 'upsert',
+    更新: 'upsert',
+    delete: 'resolve',
+    close: 'resolve',
+    remove: 'resolve',
+    结案: 'resolve',
+    解决: 'resolve',
+    删除: 'resolve',
+    证伪: 'resolve',
+  }),
+  clue_id: llmOptStr(),
+  title: llmStr(),
+  kind: llmOptEnum(['clue', 'info_gap', 'foreshadow'] as const, CLUE_KIND_ALIASES),
+  visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
+  question: llmOptStr(),
+  related_names: llmStrArr().optional(),
+  knowers: llmStrArr().optional(),
+  misinformed: llmStrArr().optional(),
+  confirmed_facts: llmStrArr().optional(),
+  next_step: llmOptStr(),
+  resolution: llmOptStr(),
+});
+
+export const ProtagonistSkillOpInputSchema = z.object({
+  op: llmEnum(['upsert', 'remove'] as const, 'upsert', {
+    add: 'upsert',
+    update: 'upsert',
+    新增: 'upsert',
+    更新: 'upsert',
+    升级: 'upsert',
+    delete: 'remove',
+    删除: 'remove',
+    移除: 'remove',
+  }),
+  name: llmStr(),
+  aliases: llmStrArr().optional(),
+  kind: llmOptStr(),
+  level: llmOptStr(),
+  brief: llmOptStr(),
+  effect: llmOptStr(),
+});
+
 export const Stage1OutputSchema = z.object({
   story_time: llmStr(),
   time_span_hours: llmOptNum(0),
   weather: llmOptStr(),
   player_location: llmStr(),
+  /** 当前场景尚未回应的话茬/未解问题（每轮重算；无则空数组） */
+  continuation_points: llmStrArr().optional(),
+  /** 主角动态变化（仅发生变化时填写对应字段，未变省略） */
+  protagonist_update: z.preprocess(
+    (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : undefined),
+    ProtagonistUpdateInputSchema.optional(),
+  ),
+  item_ops: llmSafeArray(KeyItemOpInputSchema),
+  clue_ops: llmSafeArray(ClueOpInputSchema),
+  skill_ops: llmSafeArray(ProtagonistSkillOpInputSchema),
   presence_map: llmSafeArray(
     z.object({
       name: llmStr(),
@@ -1394,6 +1553,7 @@ export const WorldDeltaSchema = z.object({
   social_relation_ops: llmSafeArray(SocialRelationOpInputSchema),
   autonomous_relation_ops: llmSafeArray(AutonomousRelationOpInputSchema),
   knowledge_propagations: llmSafeArray(KnowledgePropagationInputSchema),
+  clue_ops: llmSafeArray(ClueOpInputSchema),
   faction_turn_ran: llmOptBool(),
 });
 
@@ -1507,6 +1667,45 @@ export const BootstrapBatchOutputSchema = z.object({
       visibility: llmEnum(['public', 'secret'] as const, 'public', VISIBILITY_ALIASES),
     }),
   ),
+  protagonist: z.preprocess(
+    (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : undefined),
+    ProtagonistUpdateInputSchema.optional(),
+  ),
+  initial_items: llmSafeArray(
+    z.object({
+      name: llmStr(),
+      aliases: llmStrArr().optional(),
+      owner: llmOptStr(),
+      location: llmOptStr(),
+      brief: llmOptStr(),
+      detail: llmOptStr(),
+      status: llmOptStr(),
+      quantity: llmOptInt(0, 999999),
+    }),
+  ).optional(),
+  initial_clues: llmSafeArray(
+    z.object({
+      title: llmStr(),
+      kind: llmOptEnum(['clue', 'info_gap', 'foreshadow'] as const, CLUE_KIND_ALIASES),
+      visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
+      question: llmStr(),
+      related_names: llmStrArr().optional(),
+      knowers: llmStrArr().optional(),
+      misinformed: llmStrArr().optional(),
+      confirmed_facts: llmStrArr().optional(),
+      next_step: llmOptStr(),
+    }),
+  ).optional(),
+  initial_skills: llmSafeArray(
+    z.object({
+      name: llmStr(),
+      aliases: llmStrArr().optional(),
+      kind: llmOptStr(),
+      level: llmOptStr(),
+      brief: llmOptStr(),
+      effect: llmOptStr(),
+    }),
+  ).optional(),
 });
 
 // ── 类型全部由 Zod 推导 ──────────────────────────────────────
@@ -1541,6 +1740,11 @@ export type RelationEdge = z.infer<typeof RelationEdgeSchema>;
 export type RumorRecord = z.infer<typeof RumorRecordSchema>;
 export type DisclosureEdge = z.infer<typeof DisclosureEdgeSchema>;
 export type PlaceTrace = z.infer<typeof PlaceTraceSchema>;
+export type ProtagonistState = z.infer<typeof ProtagonistStateSchema>;
+export type KeyItemRecord = z.infer<typeof KeyItemRecordSchema>;
+export type ClueKind = z.infer<typeof ClueKindSchema>;
+export type ClueRecord = z.infer<typeof ClueRecordSchema>;
+export type ProtagonistSkill = z.infer<typeof ProtagonistSkillSchema>;
 export type WorldSnapshot = z.infer<typeof WorldSnapshotSchema>;
 export type Revision = z.infer<typeof RevisionSchema>;
 export type PropagationHop = z.infer<typeof PropagationHopSchema>;
@@ -1570,6 +1774,10 @@ export type AutonomousRelationOpInput = z.infer<typeof AutonomousRelationOpInput
 export type SocialRelationOpInput = z.infer<typeof SocialRelationOpInputSchema>;
 export type KnowledgePropagationInput = z.infer<typeof KnowledgePropagationInputSchema>;
 export type ChronicleEntryInput = z.infer<typeof ChronicleEntryInputSchema>;
+export type ProtagonistUpdateInput = z.infer<typeof ProtagonistUpdateInputSchema>;
+export type KeyItemOpInput = z.infer<typeof KeyItemOpInputSchema>;
+export type ClueOpInput = z.infer<typeof ClueOpInputSchema>;
+export type ProtagonistSkillOpInput = z.infer<typeof ProtagonistSkillOpInputSchema>;
 export type PhysiologyEventInput = z.infer<typeof PhysiologyEventInputSchema>;
 export type Stage1Output = z.infer<typeof Stage1OutputSchema>;
 export type WorldDelta = z.infer<typeof WorldDeltaSchema>;

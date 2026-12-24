@@ -307,6 +307,7 @@ function visibleAliasesForEntity(entity: EntityRecord, rev: Revision): string[] 
 
 export interface WorldbookOptions {
   physiologyEnabled?: boolean;
+  skillsEnabled?: boolean;
   reunionFloorGap?: number;
   reunionDayGap?: number;
   /** 传讯速度（古代/近代/现代）：控制远方公开传闻的传播时滞 */
@@ -442,10 +443,31 @@ export function projectWorldbookEntries(
     playerRegionIdSet,
   );
   const publicMetrics = snap.metrics.filter((m) => m.visibility === 'public');
+  const activeContinuation = (snap.continuation_points ?? []).map((s) => s.trim()).filter(Boolean);
+  const proto = snap.protagonist;
+  const activeProtoStatus =
+    proto?.status &&
+    !(
+      rev.story_day !== null &&
+      proto.status_until_day !== null &&
+      proto.status_until_day !== undefined &&
+      proto.status_until_day <= rev.story_day
+    )
+      ? proto.status
+      : '';
+  const hasProtagonistInfo = Boolean(
+    proto && (proto.identity || proto.outfit || activeProtoStatus || proto.resources),
+  );
+  const keyItems = snap.items ?? [];
+  const activeSkills = opts?.skillsEnabled ? (snap.skills ?? []) : [];
   const overviewLines: string[] = [];
   if (
     rev.story_time ||
     playerRegionChain.length > 0 ||
+    activeContinuation.length > 0 ||
+    hasProtagonistInfo ||
+    keyItems.length > 0 ||
+    activeSkills.length > 0 ||
     publicMetrics.length > 0 ||
     ambientRumors.length > 0 ||
     upcomingPublicThreads.length > 0 ||
@@ -466,6 +488,21 @@ export function projectWorldbookEntries(
       activeWeather ? `天时：${activeWeather}` : '',
     ].filter(Boolean);
     overviewLines.push(timeParts.join('｜'));
+  }
+  if (activeContinuation.length > 0) {
+    overviewLines.push(`待接续：${activeContinuation.join('；')}`);
+  }
+  if (hasProtagonistInfo && proto) {
+    const pLines: string[] = ['【主角近况】'];
+    if (proto.identity) pLines.push(`- 身份：${proto.identity}`);
+    if (proto.outfit) pLines.push(`- 衣着：${proto.outfit}`);
+    if (activeProtoStatus) {
+      pLines.push(
+        `- 状态：${activeProtoStatus}${proto.status_until_label ? `（预计${proto.status_until_label}恢复）` : ''}`,
+      );
+    }
+    if (proto.resources) pLines.push(`- 资源：${proto.resources}`);
+    overviewLines.push(pLines.join('\n'));
   }
   if (playerRegionChain.length > 0) {
     overviewLines.push(`所在：${playerRegionChain.map((r) => r.name).join(' / ')}`);
@@ -639,6 +676,33 @@ export function projectWorldbookEntries(
     }
   }
 
+  // 重要物品常驻极简目录（详情走绿灯）
+  if (keyItems.length > 0) {
+    overviewLines.push('【重要物品】');
+    for (const it of keyItems) {
+      const meta = [
+        it.owner ? `属:${it.owner}` : '',
+        it.location ? `存:${it.location}` : '',
+        it.status || '',
+      ]
+        .filter(Boolean)
+        .join('｜');
+      const qty = it.quantity !== undefined && it.quantity !== 1 ? `×${it.quantity}` : '';
+      const head = meta ? `${it.name}${qty}（${meta}）` : `${it.name}${qty}`;
+      overviewLines.push(it.brief ? `- ${head}：${it.brief}` : `- ${head}`);
+    }
+  }
+
+  // 主角技能常驻极简目录（仅开关启用时生成，详情走绿灯）
+  if (activeSkills.length > 0) {
+    overviewLines.push('【主角技能】');
+    for (const sk of activeSkills) {
+      const meta = [sk.kind, sk.level].filter(Boolean).join('·');
+      const head = meta ? `${sk.name}（${meta}）` : sk.name;
+      overviewLines.push(sk.brief ? `- ${head}：${sk.brief}` : `- ${head}`);
+    }
+  }
+
   if (overviewLines.length > 0) {
     entries.push({
       id: 'overview',
@@ -646,6 +710,37 @@ export function projectWorldbookEntries(
       keys: [],
       constant: true,
       content: overviewLines.join('\n'),
+      role: 'overview',
+    });
+  }
+
+  // 1.5 独立蓝灯：未解线索与信息差（严格过滤 secret 幕后秘密，仅输出公开/主角已察觉线索与知情边界）
+  const publicClues = (snap.clues ?? []).filter((c) => c.visibility !== 'secret');
+  if (publicClues.length > 0) {
+    const clueKindZh: Record<string, string> = {
+      clue: '线索',
+      info_gap: '信息差',
+      foreshadow: '伏笔',
+    };
+    const clueLines: string[] = [
+      '以下为尚未结案的线索与角色间信息差。叙事须严格遵守「知情者 / 未知者」边界，切勿让不知情角色凭空知晓真相：',
+    ];
+    for (const c of publicClues) {
+      const parts = [
+        `[${clueKindZh[c.kind] ?? '线索'}] ${c.title}：${c.question}`,
+        c.knowers.length ? `知情：${c.knowers.join('、')}` : '',
+        c.misinformed.length ? `未知/误解：${c.misinformed.join('、')}` : '',
+        c.confirmed_facts.length ? `已确认：${c.confirmed_facts.join('；')}` : '',
+        c.next_step ? `待推进：${c.next_step}` : '',
+      ].filter(Boolean);
+      clueLines.push(`- ${parts.join('｜')}`);
+    }
+    entries.push({
+      id: 'clues',
+      comment: `${WORLDBOOK_PREFIX}未解线索与信息差`,
+      keys: [],
+      constant: true,
+      content: clueLines.join('\n'),
       role: 'overview',
     });
   }
@@ -869,6 +964,52 @@ export function projectWorldbookEntries(
         role: 'archive',
       });
     }
+  }
+
+  // 3.5 绿灯重要物品与（可选）主角技能详情（仅当填有详细描述/效果时生成，避免垃圾条目）
+  for (const it of keyItems) {
+    if (!it.detail?.trim()) continue;
+    const keys = [...new Set([it.name, ...it.aliases].map((k) => k.trim()).filter(Boolean))];
+    if (keys.length === 0) continue;
+    const qty = it.quantity !== undefined && it.quantity !== 1 ? `×${it.quantity}` : '';
+    const lines = [
+      `【重要物品·${it.name}${qty}】${it.brief ? ` ${it.brief}` : ''}`,
+      [
+        it.owner ? `归属：${it.owner}` : '',
+        it.location ? `存放：${it.location}` : '',
+        it.status ? `状态：${it.status}` : '',
+      ]
+        .filter(Boolean)
+        .join('｜'),
+      `详情：${it.detail.trim()}`,
+    ].filter(Boolean);
+    entries.push({
+      id: `detail:item:${it.item_id}`,
+      comment: `${WORLDBOOK_PREFIX}重要物品·${it.name}`,
+      keys,
+      constant: false,
+      content: lines.join('\n'),
+      role: 'detail',
+    });
+  }
+
+  for (const sk of activeSkills) {
+    if (!sk.effect?.trim()) continue;
+    const keys = [...new Set([sk.name, ...sk.aliases].map((k) => k.trim()).filter(Boolean))];
+    if (keys.length === 0) continue;
+    const meta = [sk.kind, sk.level].filter(Boolean).join('·');
+    const lines = [
+      `【主角技能·${sk.name}${meta ? `（${meta}）` : ''}】${sk.brief ? ` ${sk.brief}` : ''}`,
+      `效果：${sk.effect.trim()}`,
+    ].filter(Boolean);
+    entries.push({
+      id: `detail:skill:${sk.skill_id}`,
+      comment: `${WORLDBOOK_PREFIX}主角技能·${sk.name}`,
+      keys,
+      constant: false,
+      content: lines.join('\n'),
+      role: 'detail',
+    });
   }
 
   // 4. 宏观时间线目录索引（<=250 全量 / >250 混合精选，超限时保留最新 250 条，零二次压缩）

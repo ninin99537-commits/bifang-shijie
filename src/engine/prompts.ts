@@ -52,6 +52,43 @@ export function buildStage1Messages(input: {
     .map((t) => `${t.thread_id}: ${t.title} — ${t.content}`)
     .join('\n');
 
+  const proto = input.baseSnapshot.protagonist;
+  const protoLine = proto
+    ? [
+        proto.identity ? `身份:${proto.identity}` : '',
+        proto.outfit ? `衣着:${proto.outfit}` : '',
+        proto.status
+          ? `状态:${proto.status}${proto.status_until_label ? `(${proto.status_until_label})` : ''}`
+          : '',
+        proto.resources ? `资源:${proto.resources}` : '',
+      ]
+        .filter(Boolean)
+        .join('｜')
+    : '';
+  const itemsText = input.baseSnapshot.items
+    .map(
+      (it) =>
+        `- ${it.name}${it.quantity !== undefined ? `×${it.quantity}` : ''}（属:${it.owner}${it.location ? `｜存:${it.location}` : ''}${it.status ? `｜${it.status}` : ''}）${it.brief ? `：${it.brief}` : ''}`,
+    )
+    .join('\n');
+  const cluesText = input.baseSnapshot.clues
+    .map(
+      (c) =>
+        `- ${c.clue_id}[${c.visibility}] ${c.title}：${c.question}` +
+        (c.knowers.length ? `｜知情:${c.knowers.join('、')}` : '') +
+        (c.misinformed.length ? `｜未知/误解:${c.misinformed.join('、')}` : ''),
+    )
+    .join('\n');
+  const skillsText =
+    input.chat.switches.skills && input.baseSnapshot.skills.length > 0
+      ? input.baseSnapshot.skills
+          .map(
+            (s) =>
+              `- ${s.name}${s.kind || s.level ? `（${[s.kind, s.level].filter(Boolean).join('·')}）` : ''}${s.brief ? `：${s.brief}` : ''}`,
+          )
+          .join('\n')
+      : '';
+
   const pluginPrompts = collectStage1PluginPrompts(
     input.chat,
     input.baseSnapshot,
@@ -72,9 +109,15 @@ export function buildStage1Messages(input: {
     '   - 若「待登场设定实体」中的人物/组织在本轮正文出现，直接在 presence_map 用其正式名登记即可自动激活，不要重复建档；',
     '4. 新承诺（new_promises）写入后即冻结，必须保留具体物品名/地点/时间，严禁泛化；',
     '5. 若本轮正文有实质剧情推进，请填 chronicle_entry（正面剧情纪要）：忠实记录事件经过，并将最关键的台词原话/金句/誓言完整放进 key_dialogue（勿改写、勿截断）；纯过渡/无进展可省略；',
-    '6. memory_events 中 source_type 为 witnessed/told 时必须写明 source_detail；若某条事实明确推翻/更新旧事，填 supersedes_hint 指出被取代的旧事关键词；',
-    '7. 角色间的非对称关系（NPC↔NPC、NPC↔组织、或对主角的具名心结/恩情印记）写进 social_relation_ops；若本轮发生了某人把已知消息转述给另一人（无论如实或传歪），写进 knowledge_propagations；',
-    '8. 立场与恋爱只报方向/类型/强度/依据，严禁输出数字；on_scene_updates 中的 current_goal / inner_burden / resources / anomaly_trace 属于长期核心档案，仅当本轮正文明确揭示了新的长期变化时才填写，未提及一律省略，严禁写“未在正文显露/无”或用单场琐事、穿着物品覆盖原有长期档案；未实质变动的字段直接省略，严禁为“显得有变化”换词润色。',
+    '   - 纪要写法铁律：①摒弃“权力滤镜”，禁止将正常亲密互动或调情脑补定性为“支配/掌控/瓦解抵抗/屈服/臣服”；②严禁在末尾加抒情总结或氛围升华废话（如“度过了难忘的一夜”“感情得到升华”），必须以最后一个具体动作或对白直接句号收尾；',
+    '6. 现场活账本（增量维护，未变省略）：',
+    '   - continuation_points：当前场景末尾尚未回应的话茬、未答的问题或待接动作（每轮重算，已回应的移除，每条≤20字，最多4条，无则空数组）；',
+    '   - protagonist_update：仅记主角随剧情变化的动态衣着(outfit)、身体/异常状态(status，恢复填"正常"，临时状态可填 status_until_label)、随身资源/金钱(resources)、当前头衔身份(identity)；不重复抄静态外貌背景；',
+    '   - item_ops：仅收关键道具/信物/钥匙/证据/重要装备，绝不收常见日用品；物品被彻底消耗/损毁/丢弃时先写入本轮纪要再 op="remove"；',
+    '   - clue_ops：集中追踪未解谜团/伏笔/角色间信息差（明确写清 knowers 知情者 与 misinformed 未知/误解者，严禁填泛称）；线索已解决、证伪或永久失效时，先把结果写进纪要再 op="resolve" 移出；',
+    '7. memory_events 中 source_type 为 witnessed/told 时必须写明 source_detail；若某条事实明确推翻/更新旧事，填 supersedes_hint 指出被取代的旧事关键词；',
+    '8. 角色间的非对称关系（NPC↔NPC、NPC↔组织、或对主角的具名心结/恩情印记）写进 social_relation_ops；若本轮发生了某人把已知消息转述给另一人（无论如实或传歪），写进 knowledge_propagations；',
+    '9. 立场与恋爱只报方向/类型/强度/依据，严禁输出数字；on_scene_updates 中的 current_goal / inner_burden / resources / anomaly_trace 属于长期核心档案，仅当本轮正文明确揭示了新的长期变化时才填写，未提及一律省略，严禁写“未在正文显露/无”或用单场琐事、穿着物品覆盖原有长期档案；未实质变动的字段直接省略，严禁为“显得有变化”换词润色。',
     pluginPrompts,
   ]
     .filter(Boolean)
@@ -101,6 +144,15 @@ export function buildStage1Messages(input: {
       '  "time_span_hours": 0,',
       '  "weather": "仅正文明确提及天气/天时变化时填10字内短语如阴雨微凉/暴雨，未提务必省略",',
       '  "player_location": "大地区 / 具体细处（用 / 分隔，勿用 ·）",',
+      '  "continuation_points": ["当前场景尚未回应的话茬/问题/待接动作(每轮重算,≤20字,无则空数组)"],',
+      '  "protagonist_update": {"identity":"仅新头衔/身份变化时填","outfit":"仅衣着变化时填","status":"仅伤病/疲劳/异常状态变化时填(恢复填正常)","status_until_label":"预计恢复时间/天数(选填)","resources":"仅金钱/体力/关键资源变化时填"},',
+      '  "item_ops": [{"op":"upsert|remove","name":"关键物品名","aliases":["常用简称(选填)"],"owner":"主角或角色名","location":"存放处","brief":"≤20字一句话简介","detail":"仅需记住详细来历或效果时填(将作绿灯)","status":"如已装备/破损/遗失(选填)","quantity":1}],',
+      '  "clue_ops": [{"op":"upsert|resolve","clue_id":"更新或结案已有线索时填","title":"线索简短称呼","kind":"clue|info_gap|foreshadow","visibility":"public|secret","question":"≤60字核心问题","related_names":[],"knowers":["知情者具体名"],"misinformed":["未知或误解者具体名"],"confirmed_facts":["已核实事实"],"next_step":"触发条件或下一步(选填)","resolution":"仅op=resolve时填一句话结案结果"}],',
+      ...(input.chat.switches.skills
+        ? [
+            '  "skill_ops": [{"op":"upsert|remove","name":"技能名","aliases":["简称(选填)"],"kind":"主动|被动|异能等","level":"阶段/等级","brief":"≤20字简介","effect":"详细效果说明(选填,将作绿灯)"}],',
+          ]
+        : []),
       '  "presence_map": [{"name":"","mode":"on_scene|mentioned|remote","interaction_kind":"private|business|romantic_signal|conflict(仅on_scene/remote填：纯公事/点单/汇报填business，普通私聊填private，明确追求/私约/暧昧试探/危机相救填romantic_signal，正面冲突填conflict)"}],',
       '  "new_entities": [{"name":"","aliases":["常用简称/名字部分/外号/称号(外文全名拆出常用名，禁填泛词或多人共用姓，选填)"],"kind":"npc|faction|region","gender":"female|male|other(仅npc填)","age":"年龄或大致年纪如18岁/三十出头(仅npc，正文提及才填)","birth_date":"YYYY-MM-DD或MM-DD(仅正文明确提生日才填；代码会自动按年龄推导)","appearance":"固定外貌/地区风貌/组织标识风格(正文提及才填)","personality":"核心性格与处事风格(仅npc，正文提及才填)","background":"公开身世来历或地区组织渊源1~2句(正文提及才填)","attachment_style":"secure|anxious|avoidant|disorganized(仅重要npc选填)","core_boundary":"1句绝对底线(选填)","parent_name":"子地区/子组织所属上级名(选填)","region_name":"常驻地区名(选填)","identity_anchor":"","speech_habit":"","current_goal":"","inner_burden":"","resources":"","location_detail":"","situation":"地区局势潜规则(仅region选填)","controller":"地区主事方(仅region选填)","adjacent_names":["邻近地区名(仅region选填)"],"leader_name":"组织负责人(仅faction选填)","faction_goal":"组织诉求(仅faction选填)","doctrine":"组织底线(仅faction选填)","leverage":"组织筹码(仅faction选填)","territory":"组织范围(仅faction选填)","external_relations":"外部关系(region/faction选填)","visibility":"public|secret(region/faction选填)","name_provisional":false}],',
       '  "entity_renames": [{"from_name":"旧暂代名","to_name":"正式真名"}],',
@@ -124,9 +176,13 @@ export function buildStage1Messages(input: {
 
   const dynamicUser = [
     `【上一轮权威时间】${input.previousStoryTime || '未知'}`,
+    protoLine ? `【主角当前动态】${protoLine}` : '',
     `【已活跃实体】${activeNames || '无'}`,
     pendingNames ? `【待登场设定实体（出场直接复用名称，勿重复建档）】\n${pendingNames}` : '',
     activePromises ? `【进行中承诺】\n${activePromises}` : '',
+    itemsText ? `【已登记重要物品（变动时用 item_ops 增量更新或 remove）】\n${itemsText}` : '',
+    cluesText ? `【当前未解线索与信息差（更新/结案用 clue_ops）】\n${cluesText}` : '',
+    skillsText ? `【当前已掌握主角技能（变动时用 skill_ops）】\n${skillsText}` : '',
     input.recentContext ? `【前情提要（仅供代词指代参考，勿重复提取旧事）】\n${input.recentContext}` : '',
     input.userInput ? `【本轮玩家输入】\n${input.userInput}` : '',
     `【本轮最新正文】\n${input.latestReply}`,
@@ -254,6 +310,15 @@ export function buildStage2Turn0Messages(input: {
   const rumorText = input.snapshot.rumors
     .filter((r) => r.status === 'latent' || r.status === 'ripe')
     .map((r) => `- ${r.rumor_id}[${r.status}] ${r.mutated_text}`)
+    .join('\n');
+  const clueText = input.snapshot.clues
+    .map(
+      (c) =>
+        `- ${c.clue_id}[${c.visibility}/${c.kind}] ${c.title}：${c.question}` +
+        (c.knowers.length ? `｜知情:${c.knowers.join('、')}` : '') +
+        (c.misinformed.length ? `｜未知/误解:${c.misinformed.join('、')}` : '') +
+        (c.confirmed_facts.length ? `｜已确认:${c.confirmed_facts.join('；')}` : ''),
+    )
     .join('\n');
 
   const pluginPrompt = collectStage2PluginPrompts(input.chat, input.snapshot, input.storyDay);
@@ -429,6 +494,7 @@ export function buildStage2Turn0Messages(input: {
     metricsText ? `【宏观局势刻度】\n${metricsText}` : '',
     threadsText ? `【活跃推进项与进度时钟】\n${threadsText}` : '',
     endedBlock,
+    clueText ? `【当前未解线索与信息差（幕后角色须严守知情/未知边界，变动可用 clue_ops）】\n${clueText}` : '',
     rumorText ? `【活跃传闻】\n${rumorText}` : '',
     memText ? `【预筛热记忆】\n${memText}` : '',
     '请开始推演：结合各人物的目标/心事/暗线账本与组织的诉求/动向推进实质变化；暗线行动在外留下可观察伏笔时可写入 anomaly_trace、external_sign 或 rumor_ops（绝不向公开字段泄底牌）。如已掌握全部信息，可直接调用 commit_world_delta；若本轮确实无实质幕后变动，提交空变更集即可。',
@@ -804,6 +870,28 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
                 distorted_summary: { type: 'string' },
               },
               required: ['memory_hint', 'from_name', 'to_name'],
+            },
+          },
+          clue_ops: {
+            type: 'array',
+            description: '幕后新增/更新/结案未解线索与信息差（幕后新产生的秘密默认 visibility=secret 防剧透；角色得知真相时同步更新 knowers/misinformed）',
+            items: {
+              type: 'object',
+              properties: {
+                op: { type: 'string', enum: ['upsert', 'resolve'] },
+                clue_id: { type: 'string' },
+                title: { type: 'string' },
+                kind: { type: 'string', enum: ['clue', 'info_gap', 'foreshadow'] },
+                visibility: { type: 'string', enum: ['public', 'secret'] },
+                question: { type: 'string' },
+                related_names: { type: 'array', items: { type: 'string' } },
+                knowers: { type: 'array', items: { type: 'string' } },
+                misinformed: { type: 'array', items: { type: 'string' } },
+                confirmed_facts: { type: 'array', items: { type: 'string' } },
+                next_step: { type: 'string' },
+                resolution: { type: 'string' },
+              },
+              required: ['op', 'title'],
             },
           },
           faction_turn_ran: { type: 'boolean' },

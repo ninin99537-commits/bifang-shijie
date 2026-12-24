@@ -4,11 +4,18 @@ import {
   deriveBirthDateFromAge,
   hashText,
   makeId,
+  type ClueOpInput,
+  type ClueRecord,
   type CommSpeed,
   type DisclosureEdge,
   type EntityRecord,
+  type KeyItemOpInput,
+  type KeyItemRecord,
   type KnowledgePropagationInput,
   type MemoryRecord,
+  type ProtagonistSkill,
+  type ProtagonistSkillOpInput,
+  type ProtagonistUpdateInput,
   type RelationEdge,
   type RiskLevel,
   type RumorRecord,
@@ -1066,6 +1073,7 @@ export interface ApplyContext {
   storyOrder: number;
   stanceEnabled: boolean;
   physiologyEnabled?: boolean;
+  skillsEnabled?: boolean;
   romanceAuto?: boolean;
   romanceTargetGender?: 'opposite' | 'female' | 'male' | 'any';
   playerName?: string;
@@ -1073,6 +1081,297 @@ export interface ApplyContext {
   ancestorRevIds?: Set<string>;
   existingMemories?: readonly MemoryRecord[];
   rng?: () => number;
+}
+
+const NORMAL_STATUS_RE = /^(正常|健康|良好|恢复正常|已痊愈|无异常)[。．.!！\s]*$/;
+
+function cleanStringList(list: readonly string[] | undefined, maxCount = 8): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of list ?? []) {
+    const s = raw.trim();
+    if (!s || isPlaceholderText(s)) continue;
+    if (seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+function mergeStringList(
+  prev: readonly string[] | undefined,
+  next: readonly string[] | undefined,
+  maxCount = 8,
+): string[] {
+  return cleanStringList([...(prev ?? []), ...(next ?? [])], maxCount);
+}
+
+function parseStatusUntilDay(label: string | undefined, storyDay: number | null): number | null {
+  if (!label) return null;
+  const s = label.trim();
+  if (!s) return null;
+  const parsed = parseStoryDay(s, null);
+  if (parsed !== null) return resolveSafeDay(parsed, storyDay);
+  if (storyDay !== null) {
+    if (/(明天|明日|次日)/.test(s)) return storyDay + 1;
+    if (/后天/.test(s)) return storyDay + 2;
+    const rel = s.match(/(\d+)\s*(?:天|日)后/);
+    if (rel) return storyDay + Number(rel[1]);
+  }
+  return null;
+}
+
+/** 增量更新主角动态状态，并自动清扫已过恢复日的临时异常状态 */
+function applyProtagonistState(
+  snap: WorldSnapshot,
+  upd: ProtagonistUpdateInput | undefined,
+  storyDay: number | null,
+): void {
+  const cur = snap.protagonist
+    ? { ...snap.protagonist }
+    : { identity: '', outfit: '', status: '', resources: '' };
+  let touched = Boolean(snap.protagonist);
+
+  // 先执行跨日过期清扫：恢复日已到时自动复位临时异常状态
+  if (
+    cur.status &&
+    !NORMAL_STATUS_RE.test(cur.status) &&
+    storyDay !== null &&
+    cur.status_until_day !== null &&
+    cur.status_until_day !== undefined &&
+    cur.status_until_day <= storyDay
+  ) {
+    cur.status = '';
+    cur.status_until_day = null;
+    cur.status_until_label = undefined;
+  }
+
+  if (upd) {
+    if (upd.identity !== undefined && !isPlaceholderText(upd.identity)) {
+      cur.identity = upd.identity.trim();
+      touched = true;
+    }
+    if (upd.outfit !== undefined && !isPlaceholderText(upd.outfit)) {
+      cur.outfit = upd.outfit.trim();
+      touched = true;
+    }
+    if (upd.resources !== undefined && !isPlaceholderText(upd.resources)) {
+      cur.resources = upd.resources.trim();
+      touched = true;
+    }
+    if (upd.status !== undefined) {
+      const s = upd.status.trim();
+      if (NORMAL_STATUS_RE.test(s) || isPlaceholderText(s)) {
+        cur.status = '';
+        cur.status_until_day = null;
+        cur.status_until_label = undefined;
+        touched = true;
+      } else if (s) {
+        cur.status = s;
+        touched = true;
+        const resolvedUntil =
+          upd.status_until_day !== undefined && upd.status_until_day !== null
+            ? resolveSafeDay(upd.status_until_day, storyDay)
+            : parseStatusUntilDay(upd.status_until_label, storyDay);
+        if (resolvedUntil !== null) cur.status_until_day = resolvedUntil;
+        if (upd.status_until_label !== undefined) {
+          cur.status_until_label = isPlaceholderText(upd.status_until_label)
+            ? undefined
+            : upd.status_until_label.trim();
+        }
+      }
+    } else if (
+      upd.status_until_day !== undefined ||
+      upd.status_until_label !== undefined
+    ) {
+      if (upd.status_until_day !== undefined) {
+        cur.status_until_day = resolveSafeDay(upd.status_until_day, storyDay);
+      } else if (upd.status_until_label !== undefined) {
+        const parsed = parseStatusUntilDay(upd.status_until_label, storyDay);
+        if (parsed !== null) cur.status_until_day = parsed;
+      }
+      if (upd.status_until_label !== undefined) {
+        cur.status_until_label = isPlaceholderText(upd.status_until_label)
+          ? undefined
+          : upd.status_until_label.trim();
+      }
+      touched = true;
+    }
+  }
+
+  if (touched && (cur.identity || cur.outfit || cur.status || cur.resources)) {
+    snap.protagonist = cur;
+  } else if (touched && !cur.identity && !cur.outfit && !cur.status && !cur.resources) {
+    snap.protagonist = undefined;
+  }
+}
+
+function findItemLoose(items: KeyItemRecord[], name: string): number {
+  const target = name.trim().toLowerCase();
+  if (!target) return -1;
+  return items.findIndex(
+    (it) =>
+      it.name.trim().toLowerCase() === target ||
+      it.aliases.some((a) => a.trim().toLowerCase() === target),
+  );
+}
+
+function applyItemOps(snap: WorldSnapshot, ops: readonly KeyItemOpInput[], notes: string[]): void {
+  for (const op of ops) {
+    const cleanName = op.name.trim();
+    if (!cleanName || isPlaceholderText(cleanName)) continue;
+    const idx = findItemLoose(snap.items, cleanName);
+    if (op.op === 'remove') {
+      if (idx >= 0) {
+        const removed = snap.items.splice(idx, 1)[0];
+        notes.push(`移除物品:${removed.name}`);
+      }
+      continue;
+    }
+    if (idx >= 0) {
+      const cur = snap.items[idx];
+      if (op.aliases?.length) {
+        cur.aliases = cleanStringList([...cur.aliases, ...op.aliases], 6).filter((a) => a !== cur.name);
+      }
+      if (op.owner && !isPlaceholderText(op.owner)) cur.owner = op.owner.trim();
+      if (op.location && !isPlaceholderText(op.location)) cur.location = op.location.trim();
+      if (op.brief && !isPlaceholderText(op.brief)) cur.brief = op.brief.trim();
+      if (op.detail && !isPlaceholderText(op.detail)) cur.detail = op.detail.trim();
+      if (op.status !== undefined) {
+        cur.status = isPlaceholderText(op.status) ? undefined : op.status.trim();
+      }
+      if (op.quantity !== undefined) cur.quantity = op.quantity;
+    } else {
+      snap.items.push({
+        item_id: makeId('itm'),
+        name: cleanName,
+        aliases: cleanStringList(op.aliases, 6).filter((a) => a !== cleanName),
+        owner: op.owner && !isPlaceholderText(op.owner) ? op.owner.trim() : '主角',
+        location: op.location && !isPlaceholderText(op.location) ? op.location.trim() : '',
+        brief: op.brief && !isPlaceholderText(op.brief) ? op.brief.trim() : '',
+        ...(op.detail && !isPlaceholderText(op.detail) ? { detail: op.detail.trim() } : {}),
+        ...(op.status && !isPlaceholderText(op.status) ? { status: op.status.trim() } : {}),
+        ...(op.quantity !== undefined ? { quantity: op.quantity } : {}),
+      });
+    }
+  }
+}
+
+function findClueLoose(clues: ClueRecord[], clueId: string | undefined, title: string): number {
+  if (clueId?.trim()) {
+    const byId = clues.findIndex((c) => c.clue_id === clueId.trim());
+    if (byId >= 0) return byId;
+  }
+  const target = title.trim().toLowerCase();
+  if (!target) return -1;
+  return clues.findIndex((c) => c.title.trim().toLowerCase() === target);
+}
+
+function applyClueOps(
+  snap: WorldSnapshot,
+  ops: readonly ClueOpInput[],
+  floor: number,
+  defaultVisibility: 'public' | 'secret',
+  notes: string[],
+): void {
+  for (const op of ops) {
+    const cleanTitle = op.title.trim();
+    const idx = findClueLoose(snap.clues, op.clue_id, cleanTitle);
+    if (op.op === 'resolve') {
+      if (idx >= 0) {
+        const closed = snap.clues.splice(idx, 1)[0];
+        notes.push(`线索结案:${closed.title}${op.resolution ? `（${op.resolution.trim().slice(0, 24)}）` : ''}`);
+      }
+      continue;
+    }
+    if (!cleanTitle || isPlaceholderText(cleanTitle)) continue;
+    if (idx >= 0) {
+      const cur = snap.clues[idx];
+      if (op.kind) cur.kind = op.kind;
+      // 已公开的线索不被幕后降级为 secret；secret 线索可随正文撞破升级为 public
+      if (op.visibility === 'public') cur.visibility = 'public';
+      else if (op.visibility === 'secret' && cur.visibility !== 'public') cur.visibility = 'secret';
+      if (op.question && !isPlaceholderText(op.question)) cur.question = op.question.trim();
+      if (op.related_names?.length) {
+        cur.related_names = mergeStringList(cur.related_names, op.related_names, 8);
+      }
+      if (op.knowers !== undefined) {
+        cur.knowers = cleanStringList(op.knowers, 10);
+      }
+      if (op.misinformed !== undefined) {
+        cur.misinformed = cleanStringList(op.misinformed, 10);
+      }
+      if (op.confirmed_facts?.length) {
+        cur.confirmed_facts = mergeStringList(cur.confirmed_facts, op.confirmed_facts, 6);
+      }
+      if (op.next_step !== undefined) {
+        cur.next_step = isPlaceholderText(op.next_step) ? undefined : op.next_step.trim();
+      }
+      cur.updated_floor = floor;
+    } else {
+      const question = op.question?.trim();
+      if (!question || isPlaceholderText(question)) continue;
+      snap.clues.push({
+        clue_id: makeId('clu'),
+        title: cleanTitle,
+        kind: op.kind ?? 'clue',
+        visibility: op.visibility ?? defaultVisibility,
+        question,
+        related_names: cleanStringList(op.related_names, 8),
+        knowers: cleanStringList(op.knowers, 10),
+        misinformed: cleanStringList(op.misinformed, 10),
+        confirmed_facts: cleanStringList(op.confirmed_facts, 6),
+        ...(op.next_step && !isPlaceholderText(op.next_step) ? { next_step: op.next_step.trim() } : {}),
+        updated_floor: floor,
+      });
+    }
+  }
+}
+
+function findSkillLoose(skills: ProtagonistSkill[], name: string): number {
+  const target = name.trim().toLowerCase();
+  if (!target) return -1;
+  return skills.findIndex(
+    (s) =>
+      s.name.trim().toLowerCase() === target ||
+      s.aliases.some((a) => a.trim().toLowerCase() === target),
+  );
+}
+
+function applySkillOps(snap: WorldSnapshot, ops: readonly ProtagonistSkillOpInput[], notes: string[]): void {
+  for (const op of ops) {
+    const cleanName = op.name.trim();
+    if (!cleanName || isPlaceholderText(cleanName)) continue;
+    const idx = findSkillLoose(snap.skills, cleanName);
+    if (op.op === 'remove') {
+      if (idx >= 0) {
+        const removed = snap.skills.splice(idx, 1)[0];
+        notes.push(`移除技能:${removed.name}`);
+      }
+      continue;
+    }
+    if (idx >= 0) {
+      const cur = snap.skills[idx];
+      if (op.aliases?.length) {
+        cur.aliases = cleanStringList([...cur.aliases, ...op.aliases], 6).filter((a) => a !== cur.name);
+      }
+      if (op.kind && !isPlaceholderText(op.kind)) cur.kind = op.kind.trim();
+      if (op.level && !isPlaceholderText(op.level)) cur.level = op.level.trim();
+      if (op.brief && !isPlaceholderText(op.brief)) cur.brief = op.brief.trim();
+      if (op.effect && !isPlaceholderText(op.effect)) cur.effect = op.effect.trim();
+    } else {
+      snap.skills.push({
+        skill_id: makeId('skl'),
+        name: cleanName,
+        aliases: cleanStringList(op.aliases, 6).filter((a) => a !== cleanName),
+        ...(op.kind && !isPlaceholderText(op.kind) ? { kind: op.kind.trim() } : {}),
+        ...(op.level && !isPlaceholderText(op.level) ? { level: op.level.trim() } : {}),
+        brief: op.brief && !isPlaceholderText(op.brief) ? op.brief.trim() : '',
+        ...(op.effect && !isPlaceholderText(op.effect) ? { effect: op.effect.trim() } : {}),
+      });
+    }
+  }
 }
 
 /** 将归档实体 srcId 的全部外键引用与缺失字段无损迁移到目标实体 targetId */
@@ -2037,6 +2336,21 @@ export function applyStage1Output(
     );
   }
 
+  // 9.5 剧情续接点、主角动态状态、重要物品、未解线索与信息差、（可选）主角技能
+  if (out.continuation_points !== undefined) {
+    snap.continuation_points = cleanStringList(out.continuation_points, 4);
+  }
+  applyProtagonistState(snap, out.protagonist_update, ctx.storyDay);
+  if ((out.item_ops?.length ?? 0) > 0) {
+    applyItemOps(snap, out.item_ops, notes);
+  }
+  if ((out.clue_ops?.length ?? 0) > 0) {
+    applyClueOps(snap, out.clue_ops, ctx.floor, 'public', notes);
+  }
+  if (ctx.skillsEnabled && (out.skill_ops?.length ?? 0) > 0) {
+    applySkillOps(snap, out.skill_ops, notes);
+  }
+
   // 10. 过期暗线自动 [错过] + 传闻生命周期推进
   const swept = sweepExpiredThreads(
     snap.threads,
@@ -2684,6 +2998,10 @@ export function applyWorldDelta(
       story_day: ctx.storyDay,
       created_at: Date.now(),
     });
+  }
+
+  if ((delta.clue_ops?.length ?? 0) > 0) {
+    applyClueOps(snap, delta.clue_ops, ctx.floor, 'secret', notes);
   }
 
   if (delta.focal_highlights.length > 0) {

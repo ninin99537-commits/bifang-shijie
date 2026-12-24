@@ -348,6 +348,7 @@ export class WorldEngine {
       { ...req.source, openingText: cleanOpening || req.source.openingText },
       {
         cacheKey: `ew:${hashText(req.chatId)}`,
+        skillsEnabled: Boolean(chat.switches.skills),
         signal: req.signal,
         onProgress: req.onProgress,
       },
@@ -750,6 +751,7 @@ export class WorldEngine {
         storyOrder,
         stanceEnabled: chat.switches.stance,
         physiologyEnabled: chat.switches.physiology,
+        skillsEnabled: Boolean(chat.switches.skills),
         romanceAuto: chat.switches.romance_auto,
         romanceTargetGender: chat.switches.romance_target_gender,
         playerName: req.playerName,

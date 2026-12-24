@@ -20,6 +20,7 @@ const props = defineProps<{
   immersive: boolean;
   busy: boolean;
   theaterEnabled: boolean;
+  skillsEnabled: boolean;
   bootstrapCatalog: BootstrapLoreCatalog | null;
   bootstrapSelectedKeys: string[];
   bootstrapExcludedReasons: Record<string, string>;
@@ -152,6 +153,24 @@ function triggerAiFilter(): void {
 }
 
 const highlights = computed(() => props.revision?.snapshot.last_round_highlights ?? []);
+const continuationPoints = computed(() => props.revision?.snapshot.continuation_points ?? []);
+const protagonist = computed(() => props.revision?.snapshot.protagonist ?? null);
+const protagonistItems = computed(() => props.revision?.snapshot.items ?? []);
+const protagonistSkills = computed(() =>
+  props.skillsEnabled ? (props.revision?.snapshot.skills ?? []) : [],
+);
+const hasProtagonistSection = computed(
+  () =>
+    Boolean(
+      protagonist.value &&
+        (protagonist.value.identity ||
+          protagonist.value.outfit ||
+          protagonist.value.status ||
+          protagonist.value.resources),
+    ) ||
+    protagonistItems.value.length > 0 ||
+    protagonistSkills.value.length > 0,
+);
 const activeNpcs = computed(() =>
   (props.revision?.snapshot.entities ?? []).filter((e) => e.kind === 'npc' && e.status === 'active'),
 );
@@ -448,6 +467,71 @@ function submitExpand(): void {
       <ul v-if="highlights.length > 1" class="ew-list">
         <li v-for="(h, i) in highlights.slice(1)" :key="i">{{ h }}</li>
       </ul>
+    </section>
+
+    <section v-if="continuationPoints.length > 0" class="ew-card">
+      <h2 class="ew-h">待接续<span class="ew-count">{{ continuationPoints.length }}</span></h2>
+      <ul class="ew-list">
+        <li v-for="(pt, idx) in continuationPoints" :key="idx">{{ pt }}</li>
+      </ul>
+    </section>
+
+    <section v-if="hasProtagonistSection" class="ew-card">
+      <h2 class="ew-h">主角近况与随身</h2>
+      <dl
+        v-if="
+          protagonist &&
+          (protagonist.identity || protagonist.outfit || protagonist.status || protagonist.resources)
+        "
+        class="ew-kv"
+      >
+        <template v-if="protagonist.identity">
+          <dt>身份</dt>
+          <dd>{{ protagonist.identity }}</dd>
+        </template>
+        <template v-if="protagonist.outfit">
+          <dt>衣着</dt>
+          <dd>{{ protagonist.outfit }}</dd>
+        </template>
+        <template v-if="protagonist.status">
+          <dt>状态</dt>
+          <dd>
+            {{ protagonist.status }}
+            <span v-if="protagonist.status_until_label" class="ew-muted">
+              （预计 {{ protagonist.status_until_label }} 恢复）
+            </span>
+          </dd>
+        </template>
+        <template v-if="protagonist.resources">
+          <dt>资源</dt>
+          <dd>{{ protagonist.resources }}</dd>
+        </template>
+      </dl>
+      <div v-if="protagonistItems.length > 0" class="ew-block">
+        <h3 class="ew-block-title">重要物品<span class="ew-count">{{ protagonistItems.length }}</span></h3>
+        <div v-for="it in protagonistItems" :key="it.item_id" class="ew-entry">
+          <div class="ew-row">
+            <strong>{{ it.name }}<template v-if="it.quantity !== undefined && it.quantity !== 1">×{{ it.quantity }}</template></strong>
+            <span v-if="it.owner" class="ew-pill">属：{{ it.owner }}</span>
+            <span v-if="it.location" class="ew-pill">{{ it.location }}</span>
+            <span v-if="it.status" class="ew-pill is-accent">{{ it.status }}</span>
+          </div>
+          <p v-if="it.brief">{{ it.brief }}</p>
+          <p v-if="it.detail" class="ew-note">{{ it.detail }}</p>
+        </div>
+      </div>
+      <div v-if="protagonistSkills.length > 0" class="ew-block">
+        <h3 class="ew-block-title">主角技能<span class="ew-count">{{ protagonistSkills.length }}</span></h3>
+        <div v-for="sk in protagonistSkills" :key="sk.skill_id" class="ew-entry">
+          <div class="ew-row">
+            <strong>{{ sk.name }}</strong>
+            <span v-if="sk.kind" class="ew-pill">{{ sk.kind }}</span>
+            <span v-if="sk.level" class="ew-pill is-accent">{{ sk.level }}</span>
+          </div>
+          <p v-if="sk.brief">{{ sk.brief }}</p>
+          <p v-if="sk.effect" class="ew-note">{{ sk.effect }}</p>
+        </div>
+      </div>
     </section>
 
     <section v-if="proactiveList.length > 0" class="ew-card">
