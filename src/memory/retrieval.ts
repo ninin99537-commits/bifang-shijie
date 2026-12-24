@@ -1,4 +1,5 @@
 import type { DisclosureEdge, EntityRecord, MemoryKind, MemoryRecord } from '@/storage/schema';
+import { isMemoryInvalidatedInBranch } from '@/storage/repository';
 
 export interface MemorySearchRequest {
   query: string;
@@ -70,7 +71,7 @@ export function filterVisibleMemories(
 ): MemoryRecord[] {
   return allMemories.filter((m) => {
     if (m.created_rev_id && !ancestorRevIds.has(m.created_rev_id)) return false;
-    if (m.invalidated_rev_id && ancestorRevIds.has(m.invalidated_rev_id)) return false;
+    if (isMemoryInvalidatedInBranch(m, ancestorRevIds)) return false;
     if (m.reveal_order > maxOrder) return false;
     if (kinds?.length && !kinds.includes(m.kind)) return false;
     return true;

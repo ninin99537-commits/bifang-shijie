@@ -26,7 +26,8 @@ import { extractJsonObject } from '@/engine/llm-client';
 import { buildStage1Messages, buildStage2Turn0Messages } from '@/engine/prompts';
 import { mergeBootstrapOutputs } from '@/engine/bootstrap';
 import { WorldEngine } from '@/engine/pipeline';
-import { MemoryWorldRepository } from '@/storage/repository';
+import { MemoryWorldRepository, normalizeRevision } from '@/storage/repository';
+import { searchMemoriesHybrid } from '@/memory/hybrid-retriever';
 import { createStFilesTransport, syncChatPull, syncChatPush } from '@/storage/sync';
 
 function makeNpc(id: string, name: string, extra?: Partial<EntityRecord>): EntityRecord {
@@ -662,5 +663,345 @@ describe('三视角深度审计修复回归集', () => {
     const memsB = await repoB.listMemories('sync_chat', { revIds: new Set(['r1', 'r2']) });
     expect(memsB).toHaveLength(1);
     expect(memsB[0].summary).toBe('第1楼重要历史');
+  });
+
+  it('10. 旧版缺字段快照升级规范化 + L3 降级不灌 0 分补全 + 跨端同步保留 ChatMeta 开关', async () => {
+    // 10a. 旧快照缺 continuation_points/items/clues/skills 时不崩溃
+    const legacyRev = {
+      rev_id: 'rev_legacy',
+      chat_id: 'c_legacy',
+      floor: 3,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '2026-04-01 10:00',
+      story_day: 10,
+      story_order: 3,
+      floor_content_hash: 'h3',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'ok',
+      created_at: 100,
+      snapshot: {
+        entities: [],
+        metrics: [],
+        threads: [],
+        relations: [],
+        rumors: [],
+        disclosure_edges: [],
+        place_traces: [],
+        last_round_highlights: [],
+        last_faction_turn_day: null,
+      },
+    } as unknown as Revision;
+    const norm = normalizeRevision(legacyRev);
+    expect(norm.snapshot.items).toEqual([]);
+    expect(norm.snapshot.clues).toEqual([]);
+    expect(norm.snapshot.skills).toEqual([]);
+    expect(norm.snapshot.continuation_points).toEqual([]);
+
+    const repo = new MemoryWorldRepository();
+    const chat = createDefaultChatMeta('c_legacy');
+    chat.switches.skills = true;
+    chat.world_baseline = '测试世界观基线';
+    chat.comm_speed = 'ancient';
+    await repo.saveChat(chat);
+    await repo.saveRevision(legacyRev, true);
+    const loaded = await repo.getRevision('rev_legacy');
+    expect(loaded?.snapshot.items).toEqual([]);
+
+    // 直接拼装 Stage 1 提示词不会因 undefined.map 崩溃
+    const msgs = buildStage1Messages({
+      chat,
+      baseSnapshot: loaded!.snapshot,
+      previousStoryTime: '2026-04-01 10:00',
+      previousStoryDay: 10,
+      latestReply: '今天无事发生。',
+      userInput: '继续',
+    });
+    expect(msgs.length).toBe(2);
+
+    // 10b. L3 降级时绝不把 <=40 全量补全的 0 分无关记忆灌入返回结果
+    const memRelevant: MemoryRecord = {
+      memory_id: 'm_rel',
+      chat_id: 'c_legacy',
+      kind: 'chronicle',
+      owner_ids: [],
+      entity_ids: [],
+      focal_entity_ids: [],
+      concepts: ['密室钥匙'],
+      open_hooks: [],
+      summary: '在书房暗格拿到黄铜密室钥匙',
+      propagation_path: [],
+      source_type: 'witnessed',
+      source_detail: '第1楼',
+      salience: 'high',
+      pinned: false,
+      locked: false,
+      reveal_order: 1,
+      created_rev_id: 'rev_legacy',
+      invalidated_rev_id: null,
+      content_hash: hashText('密室钥匙'),
+      story_time: 'Day 1',
+      story_day: 1,
+      created_at: 10,
+    };
+    const memNoise: MemoryRecord = {
+      ...memRelevant,
+      memory_id: 'm_noise',
+      concepts: ['晚餐'],
+      summary: '在食堂吃了一碗普通的阳春面',
+      content_hash: hashText('阳春面'),
+    };
+    const failFetch: typeof fetch = (async () => new Response('rate limit', { status: 429 })) as typeof fetch;
+    const hybrid = await searchMemoriesHybrid({
+      chatId: 'c_legacy',
+      repo,
+      allMemories: [memRelevant, memNoise],
+      disclosureEdges: [],
+      request: {
+        query: '黄铜密室钥匙在哪',
+        limit: 10,
+        max_order: 3,
+        ancestor_rev_ids: new Set(['rev_legacy']),
+      },
+      config: {
+        decisions: { baseUrl: 'https://example.com', keysRaw: 'k1', model: 'gemini-2.5-flash' },
+      },
+      fetchFn: failFetch,
+    });
+    expect(hybrid.mode).toBe('fallback_local');
+    expect(hybrid.hits.map((h) => h.memory.memory_id)).toEqual(['m_rel']);
+
+    // 10c. 跨端同步保留 ChatMeta 开关与 world_baseline / comm_speed
+    const files = new Map<string, string>();
+    const transport = {
+      async readJson<T>(p: string): Promise<T | null> {
+        const v = files.get(p);
+        return v ? (JSON.parse(v) as T) : null;
+      },
+      async writeJson(p: string, data: unknown): Promise<void> {
+        files.set(p, JSON.stringify(data));
+      },
+    };
+    await syncChatPush(repo, transport, 'c_legacy');
+    const repo2 = new MemoryWorldRepository();
+    await syncChatPull(repo2, transport, 'c_legacy');
+    const pulledChat = await repo2.getChat('c_legacy');
+    expect(pulledChat?.switches.skills).toBe(true);
+    expect(pulledChat?.world_baseline).toBe('测试世界观基线');
+    expect(pulledChat?.comm_speed).toBe('ancient');
+  });
+
+  it('11. Stage 2 线索防穿透蓝灯、保密父区/主事方遮蔽、主角状态切换清旧过期锚点与物品终态边界', () => {
+    const base = createEmptySnapshot();
+    const secretFac: EntityRecord = {
+      entity_id: 'fac_sec',
+      kind: 'faction',
+      name: '黑曜影社',
+      aliases: [],
+      identity_anchor: '地下密社',
+      visibility: 'secret',
+      locked_fields: [],
+      status: 'active',
+      last_mentioned_floor: 1,
+      last_mentioned_day: 10,
+      state: {
+        location_region_id: null,
+        location_detail: '',
+        doing: '',
+        mood_state: '',
+        next_intent: '',
+        core_changed_at_time: '',
+        core_stagnant_rounds: 0,
+        changed_fields: [],
+      },
+    };
+    const secretParentReg: EntityRecord = {
+      ...secretFac,
+      entity_id: 'reg_sec_parent',
+      kind: 'region',
+      name: '暗影地下总坛',
+    };
+    const publicChildReg: EntityRecord = {
+      ...secretFac,
+      entity_id: 'reg_pub_child',
+      kind: 'region',
+      name: '老码头仓库',
+      parent_id: 'reg_sec_parent',
+      visibility: 'public',
+    };
+    base.entities.push(secretFac, secretParentReg, publicChildReg);
+
+    // Stage 1 更新地区主事方为保密组织，同步 ruler_faction_id；写入公开线索与发烧状态(明天恢复)
+    const s1 = Stage1OutputSchema.parse({
+      story_time: '2026-04-10 10:00',
+      player_location: '老码头仓库',
+      on_scene_updates: [{ name: '老码头仓库', controller: '黑曜影社' }],
+      protagonist_update: { status: '轻度发烧', status_until_label: '明天' },
+      item_ops: [
+        { op: 'upsert', name: '解毒丹', owner: '主角', brief: '急救丸', quantity: 1 },
+        { op: 'upsert', name: '信纸', owner: '主角', brief: '密信', status: '未烧毁' },
+      ],
+      clue_ops: [
+        {
+          op: 'upsert',
+          title: '仓库异响',
+          visibility: 'public',
+          question: '仓库夜里为何传出齿轮声',
+          knowers: ['守夜人'],
+          misinformed: ['主角'],
+        },
+      ],
+    });
+    const r1 = applyStage1Output(base, s1, {
+      chatId: 'c_guard',
+      revId: 'r1',
+      floor: 1,
+      storyTime: '2026-04-10 10:00',
+      storyDay: 10,
+      storyOrder: 1,
+      stanceEnabled: true,
+    });
+    const childAfter = r1.snapshot.entities.find((e) => e.entity_id === 'reg_pub_child')!;
+    expect(childAfter.ruler_faction_id).toBe('fac_sec');
+    expect(r1.snapshot.protagonist?.status_until_day).toBe(11);
+    expect(r1.snapshot.items.map((x) => x.name)).toEqual(['解毒丹', '信纸']);
+
+    // Stage 2 尝试强推 public 线索、传 null 清空知情者、新建冻结 promise、改写在场心声 → 全部被拦截
+    const d2 = WorldDeltaSchema.parse({
+      narrative_note: '幕后推进',
+      clue_ops: [
+        {
+          op: 'upsert',
+          title: '幕后密谋',
+          visibility: 'public',
+          question: '黑曜影社准备劫走账本',
+          knowers: ['社长'],
+        },
+        {
+          op: 'upsert',
+          title: '仓库异响',
+          knowers: null,
+          confirmed_facts: ['地底有蒸汽管道'],
+        },
+      ],
+      thread_ops: [{ op: 'add', kind: 'promise', title: '伪造约定', content: '幕后硬塞承诺' }],
+    });
+    const r2 = applyWorldDelta(r1.snapshot, d2, {
+      chatId: 'c_guard',
+      revId: 'r1',
+      floor: 1,
+      storyTime: '2026-04-10 10:00',
+      storyDay: 10,
+      storyOrder: 1,
+      stanceEnabled: true,
+      allowedOffscreenIds: new Set(),
+    });
+    expect(r2.snapshot.clues.find((c) => c.title === '幕后密谋')?.visibility).toBe('secret');
+    expect(r2.snapshot.clues.find((c) => c.title === '仓库异响')?.knowers).toEqual(['守夜人']);
+    expect(r2.snapshot.threads.some((t) => t.kind === 'promise')).toBe(false);
+
+    // 蓝灯不得泄保密父地区名「暗影地下总坛」、保密主事方「黑曜影社」与幕后线索「幕后密谋」
+    const wb = projectWorldbookEntries({
+      rev_id: 'r1',
+      chat_id: 'c_guard',
+      floor: 1,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '2026-04-10 10:00',
+      story_day: 10,
+      story_order: 1,
+      floor_content_hash: 'h',
+      player_region_id: 'reg_pub_child',
+      stage1_ok: true,
+      stage2_status: 'ok',
+      created_at: 1,
+      snapshot: r2.snapshot,
+    });
+    const fullWb = wb.map((e) => e.content).join('\n');
+    expect(fullWb).toContain('所在：老码头仓库');
+    expect(fullWb).not.toContain('暗影地下总坛');
+    expect(fullWb).not.toContain('黑曜影社');
+    expect(fullWb).not.toContain('幕后密谋');
+
+    // 同日主角换新异常状态「右臂骨折」且未填恢复期 → 清掉旧发烧的明天过期日；解毒丹 quantity=0 与信纸「已被烧毁（毁灭证据）」自动移除
+    const s2 = Stage1OutputSchema.parse({
+      story_time: '2026-04-10 15:00',
+      player_location: '老码头仓库',
+      protagonist_update: { status: '右臂骨折' },
+      item_ops: [
+        { op: 'upsert', name: '解毒丹', quantity: 0 },
+        { op: 'upsert', name: '信纸', status: '已被烧毁（毁灭证据）' },
+      ],
+    });
+    const r3 = applyStage1Output(r2.snapshot, s2, {
+      chatId: 'c_guard',
+      revId: 'r2',
+      floor: 2,
+      storyTime: '2026-04-10 15:00',
+      storyDay: 10,
+      storyOrder: 2,
+      stanceEnabled: true,
+    });
+    expect(r3.snapshot.protagonist?.status).toBe('右臂骨折');
+    expect(r3.snapshot.protagonist?.status_until_day).toBeNull();
+    expect(r3.snapshot.items).toHaveLength(0);
+  });
+
+  it('12. 关系边界：单次越界不双扣 crisis_strikes、tags 增量合并保留旧标签、非恋爱决裂不误标恋爱', () => {
+    const npc = makeNpc('n1', '沈薇', { romance_mode: 'on', romance_enabled: true });
+    const edge: RelationEdge = {
+      from_id: 'n1',
+      to_id: 'PLAYER',
+      summary: '',
+      affection_value: 65,
+      affection_stage: '朋友',
+      trust_value: 25,
+      tags: ['青梅竹马'],
+      modifiers: [],
+      history_points: [],
+    };
+    const rels: RelationEdge[] = [edge];
+    applyRomanceEvents(
+      rels,
+      [npc],
+      [
+        { entity_name: '沈薇', axis: 'boundary', type: '强行越界', strength: '中', evidence: '无视劝阻' },
+        { entity_name: '沈薇', axis: 'tags', type: '', tags: ['冷战'], evidence: '争执后冷淡' },
+      ],
+      { revId: 'r1', floor: 1, storyTime: 'Day 1', storyDay: 1 },
+    );
+    // 信任 25 - 12 = 13 < 20，但同轮仅记 1 次 strike，不会瞬间从 0 跳 2 击穿 T+2 缓冲
+    expect(edge.crisis_strikes).toBe(1);
+    expect(edge.tags).toEqual(['青梅竹马', '冷战']);
+
+    // 非恋爱决裂：提示词标为「立场:已决裂」而非「恋爱:已破局」
+    const snap = createEmptySnapshot();
+    const bro = makeNpc('n2', '陈铁', { romance_mode: 'blocked' });
+    snap.entities.push(bro);
+    snap.relations.push({
+      from_id: 'n2',
+      to_id: 'PLAYER',
+      summary: '',
+      stance_value: 12,
+      stance_stage: '对立',
+      emotion_state: 'ruptured',
+      former_title: '交好',
+      tags: [],
+      modifiers: [],
+      history_points: [],
+    });
+    const s1Msg = buildStage1Messages({
+      chat: createDefaultChatMeta('c_bro'),
+      baseSnapshot: snap,
+      previousStoryTime: 'Day 1',
+      previousStoryDay: 1,
+      latestReply: '陈铁冷着脸走过。',
+      userInput: '打招呼',
+    })
+      .map((m) => m.content)
+      .join('\n');
+    expect(s1Msg).toContain('立场:已决裂(原交好)');
+    expect(s1Msg).not.toContain('恋爱:已破局');
   });
 });

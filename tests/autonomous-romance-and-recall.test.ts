@@ -1043,9 +1043,9 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     })
       .map((m) => m.content)
       .join('\n');
-    expect(s2Text).toContain('对主角:恋爱:恋人·倾心(青梅竹马/口是心非)');
+    expect(s2Text).toContain('对主角:恋爱:恋人·倾心,欲:想要,印象:青梅竹马/口是心非');
     expect(s2Text).toContain('对主角:立场:交好');
-    expect(s2Text).not.toContain('陆客(id=npc_stranger)｜测试人物｜对主角:');
+    expect(s2Text).not.toContain('陆客(id=npc_stranger)｜陆客的身份｜对主角:');
     expect(s2Text).not.toContain('88');
 
     // 3) 主 AI 绿灯明细包含关系档位、高情欲倾向与关系印象标签

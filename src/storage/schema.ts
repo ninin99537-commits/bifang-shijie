@@ -472,8 +472,10 @@ export const MemoryRecordSchema = z.object({
   locked: z.boolean().default(false),
   reveal_order: z.number().int().min(0).default(0),
   created_rev_id: z.string(),
-  /** 双时态失效锚点：在当前分支祖先链包含此 rev_id 时视为已被新事实取代（回滚自动复活） */
+  /** 双时态失效锚点：在当前分支祖先链包含此 rev_id（或 invalidated_rev_ids 任一项）时视为已被新事实取代（回滚自动复活） */
   invalidated_rev_id: z.string().nullable().default(null),
+  /** 多分支并存失效锚点集合（向后兼容旧单值 invalidated_rev_id，避免平行分支互覆） */
+  invalidated_rev_ids: z.array(z.string()).optional(),
   content_hash: z.string(),
   story_time: z.string().default(''),
   story_day: z.number().nullable().default(null),
@@ -686,6 +688,26 @@ function llmStrArr() {
     }
     return [];
   }, z.array(z.string()));
+}
+
+function llmOptStrArr() {
+  return z.preprocess((v) => {
+    if (v === null || v === undefined) return undefined;
+    if (Array.isArray(v)) {
+      return v
+        .map((x) => (typeof x === 'string' ? x.trim() : x == null ? '' : String(x).trim()))
+        .filter(Boolean);
+    }
+    if (typeof v === 'string') {
+      const t = v.trim();
+      if (!t) return undefined;
+      return t
+        .split(/[,，;；、]/)
+        .map((x) => x.trim())
+        .filter(Boolean);
+    }
+    return undefined;
+  }, z.array(z.string()).optional());
 }
 
 function parseLooseNumber(v: unknown): number | undefined {
@@ -1184,8 +1206,8 @@ export const ClueOpInputSchema = z.object({
   visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
   question: llmOptStr(),
   related_names: llmStrArr().optional(),
-  knowers: llmStrArr().optional(),
-  misinformed: llmStrArr().optional(),
+  knowers: llmOptStrArr(),
+  misinformed: llmOptStrArr(),
   confirmed_facts: llmStrArr().optional(),
   next_step: llmOptStr(),
   resolution: llmOptStr(),

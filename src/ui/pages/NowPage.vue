@@ -578,6 +578,7 @@ function submitExpand(): void {
             <button
               type="button"
               class="ew-btn ew-btn-sm ew-btn-ghost"
+              :disabled="busy"
               @click="emit('clear-reach', npc.entity_id)"
             >
               清除

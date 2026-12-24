@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { WorldEngine } from '@/engine/pipeline';
 import { createOpenAiCaller, fetchModelList } from '@/engine/llm-client';
 import { projectWorldbookEntries } from '@/projection/worldbook';
-import { collectAncestorRevIds } from '@/storage/repository';
+import { collectAncestorRevIds, isMemoryInvalidatedInBranch } from '@/storage/repository';
 import type { MainAiRecallSnapshot } from '@/storage/events';
 import { createStFilesTransport, syncChatPull, syncChatPush } from '@/storage/sync';
 import {
@@ -179,9 +179,9 @@ async function refresh(): Promise<void> {
     revision.value = head;
     // 分支级双时态视图：仅将指向当前祖先链的失效标记视为失效，防回滚/切 swipe 后界面隐藏已复活记忆
     memories.value = mems.map((m) =>
-      m.invalidated_rev_id && !ancestors.has(m.invalidated_rev_id)
-        ? { ...m, invalidated_rev_id: null }
-        : m,
+      isMemoryInvalidatedInBranch(m, ancestors)
+        ? m
+        : { ...m, invalidated_rev_id: null, invalidated_rev_ids: undefined },
     );
     scenes.value = rawScenes.filter((s) => ancestors.has(s.rev_id)).slice(0, 25);
     traces.value = trs;
@@ -570,6 +570,16 @@ async function onToggleEnabled(next: boolean): Promise<void> {
     return;
   }
   progressText.value = '已开启彼方世界，正在恢复当前聊天注入…';
+  const ctx = readCurrentChatContext();
+  if (ctx) {
+    const meta = await props.engine.repo.getChat(ctx.chatId);
+    const head = meta?.head_rev_id ? await props.engine.repo.getRevision(meta.head_rev_id) : null;
+    const maxFloor = Math.max(-1, ctx.messages.length - 1);
+    // 若关闭期间删过楼层，先将 head_rev_id 回退至当前实际最大楼层，避免把已删时间线注入并卡死自动更新
+    if (head && head.floor > maxFloor) {
+      await props.engine.rollbackFloorDelete(ctx.chatId, maxFloor);
+    }
+  }
   await refresh();
   const id = currentChatId();
   if (id) {
@@ -706,6 +716,7 @@ async function onImportChat(file: File): Promise<void> {
     const raw = JSON.parse(await file.text());
     const bundle = ChatBackupSchema.parse(raw);
     invalidateInFlight();
+    props.engine.bumpChatEpoch(bundle.chat.chat_id);
     await props.engine.repo.importChatBundle(bundle);
     if (bundle.chat.chat_id === currentChatId()) {
       await props.engine.syncWorldbookForChat(bundle.chat.chat_id);
@@ -786,13 +797,13 @@ async function onToggleMemory(
   memoryId: string,
   patch: { pinned?: boolean; locked?: boolean },
 ): Promise<void> {
-  if (!chat.value) return;
+  if (!chat.value || busy.value) return;
   await props.engine.toggleMemoryFlag(chat.value.chat_id, memoryId, patch);
   await refresh();
 }
 
 async function onToggleDisclosureLock(edgeId: string): Promise<void> {
-  if (!chat.value) return;
+  if (!chat.value || busy.value) return;
   await props.engine.toggleDisclosureLock(chat.value.chat_id, edgeId);
   await refresh();
 }
@@ -837,13 +848,13 @@ async function onSyncPush(force = false): Promise<void> {
 }
 
 async function onUndoEntity(entityId: string): Promise<void> {
-  if (!chat.value) return;
+  if (!chat.value || busy.value) return;
   await props.engine.undoEntityInHead(chat.value.chat_id, entityId);
   await refresh();
 }
 
 async function onClearReach(entityId: string): Promise<void> {
-  if (!chat.value) return;
+  if (!chat.value || busy.value) return;
   await props.engine.clearProactiveReach(chat.value.chat_id, entityId);
   await refresh();
 }
@@ -940,14 +951,22 @@ onMounted(() => {
       if (!pluginEnabled.value) return;
       const ctx = readCurrentChatContext();
       if (!ctx) return;
-      const meta = await props.engine.ensureChat(ctx.chatId, ctx.title);
+      const targetChatId = ctx.chatId;
+      const meta = await props.engine.ensureChat(targetChatId, ctx.title);
+      if (currentChatId() !== targetChatId || !pluginEnabled.value) return;
       const latestAiFloor = [...ctx.messages].reverse().find((m) => !m.isUser)?.floor ?? -1;
-      const headFloor = revision.value?.floor ?? -1;
+      const headRev = meta.head_rev_id
+        ? await props.engine.repo.getRevision(meta.head_rev_id)
+        : null;
+      if (currentChatId() !== targetChatId || !pluginEnabled.value) return;
+      const headFloor = headRev?.floor ?? -1;
       // lag_one_floor 下仅当最新楼尚未被手动推演过时才忽略其 swipe；若已推演到该楼则必须正常回退
       if (meta.switches.lag_one_floor && floor === latestAiFloor && headFloor < floor) return;
       invalidateInFlight();
-      const res = await props.engine.switchSwipe(ctx.chatId, floor, swipeId);
+      const res = await props.engine.switchSwipe(targetChatId, floor, swipeId);
+      if (currentChatId() !== targetChatId) return;
       await refresh();
+      if (currentChatId() !== targetChatId || !pluginEnabled.value) return;
       const swipedMsg = ctx.messages.find((m) => m.floor === floor && !m.isUser);
       if (!res.matched && swipedMsg && swipedMsg.text.trim() && meta.switches.auto_update) {
         scheduleAutoRun();
@@ -957,13 +976,23 @@ onMounted(() => {
       if (!pluginEnabled.value) return;
       const ctx = readCurrentChatContext();
       if (!ctx) return;
-      const res = await props.engine.invalidateEditedFloor(ctx.chatId, floor, hashText(newText));
+      const targetChatId = ctx.chatId;
+      const wasBusy = busy.value;
+      if (wasBusy) invalidateInFlight();
+      const res = await props.engine.invalidateEditedFloor(targetChatId, floor, hashText(newText));
+      if (currentChatId() !== targetChatId || !pluginEnabled.value) return;
       if (res.invalidated) {
         invalidateInFlight();
         await refresh();
-      } else if (busy.value && floor >= (revision.value?.floor ?? -1)) {
-        invalidateInFlight();
-        if (chat.value?.switches.auto_update) scheduleAutoRun();
+      } else if (wasBusy) {
+        const meta = await props.engine.repo.getChat(targetChatId);
+        const headRev = meta?.head_rev_id
+          ? await props.engine.repo.getRevision(meta.head_rev_id)
+          : null;
+        if (currentChatId() !== targetChatId || !pluginEnabled.value) return;
+        if (floor >= (headRev?.floor ?? -1) && meta?.switches.auto_update) {
+          scheduleAutoRun();
+        }
       }
     },
     onBeforeGenerate: async () => {
@@ -977,7 +1006,19 @@ onMounted(() => {
       lastRecall.value = null;
       bootstrapCatalog.value = null;
       bootstrapExcludedReasons.value = {};
+      if (!chatId) {
+        // 离开聊天回到酒馆首页：清空界面与内存提示词残留
+        chat.value = null;
+        revision.value = null;
+        revisions.value = [];
+        memories.value = [];
+        scenes.value = [];
+        traces.value = [];
+        await applyWorldInjection([], 'off', '').catch(() => {});
+        return;
+      }
       await refresh();
+      if (currentChatId() !== chatId) return;
       if (!pluginEnabled.value) {
         await applyWorldInjection([], 'off', '', {
           sweepStaleBooks: true,
@@ -996,7 +1037,16 @@ function scheduleBootRetry(): void {
   if (chat.value || bootRetries >= 8) return;
   bootRetries++;
   window.setTimeout(() => {
-    void refresh().then(scheduleBootRetry);
+    void refresh().then(() => {
+      if (chat.value && !pluginEnabled.value) {
+        void applyWorldInjection([], 'off', '', {
+          sweepStaleBooks: true,
+          deleteEmptyChatBook: true,
+        }).catch(() => {});
+        return;
+      }
+      scheduleBootRetry();
+    });
   }, 500);
 }
 
@@ -1008,6 +1058,21 @@ function scheduleBootRetry(): void {
 let chatWatchTimer: ReturnType<typeof setInterval> | null = null;
 function syncWithHostChat(): void {
   const id = currentChatId();
+  if (!id && chat.value) {
+    invalidateInFlight();
+    lastSkip.value = null;
+    lastRecall.value = null;
+    bootstrapCatalog.value = null;
+    bootstrapExcludedReasons.value = {};
+    chat.value = null;
+    revision.value = null;
+    revisions.value = [];
+    memories.value = [];
+    scenes.value = [];
+    traces.value = [];
+    void applyWorldInjection([], 'off', '').catch(() => {});
+    return;
+  }
   if (id && chat.value?.chat_id !== id) {
     invalidateInFlight();
     lastSkip.value = null;
@@ -1015,6 +1080,7 @@ function syncWithHostChat(): void {
     bootstrapCatalog.value = null;
     bootstrapExcludedReasons.value = {};
     void refresh().then(() => {
+      if (currentChatId() !== id) return;
       if (!pluginEnabled.value) {
         return applyWorldInjection([], 'off', '', {
           sweepStaleBooks: true,
@@ -1206,6 +1272,7 @@ onUnmounted(() => {
           v-else-if="activeTab === 'world'"
           :revision="revision"
           :immersive="immersive"
+          :comm-speed="chat?.comm_speed"
           :busy="busy"
           @remove-clue="(id) => onRemoveSnapshotRecord('clue', id)"
         />

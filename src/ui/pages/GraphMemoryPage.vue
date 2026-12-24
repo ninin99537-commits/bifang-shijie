@@ -380,7 +380,9 @@ const focusedPeers = computed(() => {
     .map((r) => {
       const outgoing = r.from_id === me.entity_id;
       const otherId = outgoing ? r.to_id : r.from_id;
-      const mods = (r.modifiers ?? []).filter((m) => m.unresolved);
+      const mods = (r.modifiers ?? []).filter(
+        (m) => m.unresolved && (!props.immersive || m.visibility !== 'secret'),
+      );
       return {
         key: `${r.from_id}->${r.to_id}`,
         direction: outgoing ? `→ ${nameOf(otherId)}` : `← ${nameOf(otherId)}`,
@@ -393,8 +395,20 @@ const focusedPeers = computed(() => {
 });
 
 const focusedPlayerModifiers = computed(() =>
-  (focusedPlayerRel.value?.modifiers ?? []).filter((m) => m.unresolved),
+  (focusedPlayerRel.value?.modifiers ?? []).filter(
+    (m) => m.unresolved && (!props.immersive || m.visibility !== 'secret'),
+  ),
 );
+
+const visiblePropagationPath = computed(() => {
+  const hops = activeMemory.value?.propagation_path ?? [];
+  if (!props.immersive) return hops;
+  return hops.filter(
+    (h) =>
+      (h.from_id === 'PLAYER' || Boolean(nodeOf(h.from_id))) &&
+      (h.to_id === 'PLAYER' || Boolean(nodeOf(h.to_id))),
+  );
+});
 
 const focusedOwned = computed(() => {
   const me = focused.value;
@@ -724,9 +738,9 @@ function sourceText(m: MemoryRecord): string {
           <span class="ew-muted">{{ activeMemory.story_time }}</span>
           <span v-if="sourceText(activeMemory)" class="ew-muted">{{ sourceText(activeMemory) }}</span>
         </div>
-        <div v-if="activeMemory.propagation_path?.length" class="ew-thread">
+        <div v-if="visiblePropagationPath.length" class="ew-thread">
           <b>知情传播链</b>
-          <p v-for="(hop, idx) in activeMemory.propagation_path" :key="idx">
+          <p v-for="(hop, idx) in visiblePropagationPath" :key="idx">
             {{ nameOf(hop.from_id) }} —[{{ hop.medium }}]→ {{ nameOf(hop.to_id)
             }}{{ hop.distorted ? '（已走样）' : '' }}{{ hop.story_time ? ` · ${hop.story_time}` : '' }}
           </p>

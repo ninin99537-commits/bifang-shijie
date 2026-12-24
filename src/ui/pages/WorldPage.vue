@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import type { EntityRecord, Revision, RumorStatus, WorldMetric } from '@/storage/schema';
+import type { CommSpeed, EntityRecord, Revision, RumorStatus, WorldMetric } from '@/storage/schema';
+import { collectReachablePublicRumors } from '@/projection/worldbook';
 import {
   CLUE_KIND_LABEL,
   METRIC_KIND_LABEL,
@@ -13,6 +14,7 @@ import {
 const props = defineProps<{
   revision: Revision | null;
   immersive: boolean;
+  commSpeed?: CommSpeed;
   busy?: boolean;
 }>();
 
@@ -168,40 +170,20 @@ function visibleMetrics(items: WorldMetric[]): WorldMetric[] {
   return showAllMetrics.value ? items : items.slice(0, METRIC_PREVIEW);
 }
 
-const playerRegionChainIds = computed(() => {
-  const byId = new Map(allEntities.value.map((e) => [e.entity_id, e]));
-  const ids = new Set<string>();
-  let cur = props.revision?.player_region_id ? byId.get(props.revision.player_region_id) : undefined;
-  while (cur && !ids.has(cur.entity_id)) {
-    ids.add(cur.entity_id);
-    cur = cur.parent_id ? byId.get(cur.parent_id) : undefined;
-  }
-  return ids;
+// ── 传闻：按状态分组，正在流传的排最前（沉浸模式直接复用 worldbook.ts 同一可达与传播时滞函数） ──
+const rumors = computed(() => {
+  if (!props.revision) return [];
+  if (!props.immersive) return props.revision.snapshot.rumors ?? [];
+  return collectReachablePublicRumors(props.revision, props.commSpeed).reachable.map((x) => x.rumor);
 });
 
-// ── 传闻：按状态分组，正在流传的排最前（沉浸模式下与 worldbook.ts 保持一致的区域可达过滤） ──
-const rumors = computed(() =>
-  (props.revision?.snapshot.rumors ?? []).filter((r) => {
-    if (!props.immersive) return true;
-    if (r.visibility !== 'public' || r.status !== 'ripe') return false;
-    if (playerRegionChainIds.value.size === 0) {
-      return r.spread_scope !== 'local';
-    }
-    const inOrigin = Boolean(r.origin_region_id && playerRegionChainIds.value.has(r.origin_region_id));
-    const inChannels =
-      r.channels.length === 0 ||
-      r.channels.some(
-        (ch) =>
-          playerRegionChainIds.value.has(ch) ||
-          [...playerRegionChainIds.value].some((rid) => {
-            const rn = nameById.value.get(rid);
-            return Boolean(rn && (ch === rn || ch.includes(rn)));
-          }),
-      );
-    if (r.spread_scope === 'local') return inOrigin || (r.channels.length > 0 && inChannels);
-    return inOrigin || inChannels || r.spread_scope === 'global';
-  }),
-);
+function visibleControllerOf(e: EntityRecord): string {
+  if (!e.controller) return '';
+  if (props.immersive && e.ruler_faction_id && hiddenEntityIds.value.has(e.ruler_faction_id)) {
+    return '';
+  }
+  return e.controller;
+}
 
 const RUMOR_ORDER: RumorStatus[] = ['ripe', 'adopted', 'latent', 'dead'];
 
@@ -344,9 +326,9 @@ function clockDots(progress: number | undefined, steps: number): string {
                 <span v-if="row.entity.visibility === 'secret'" class="ew-pill is-warn">隐秘</span>
               </button>
               <div v-if="openRegions.has(row.entity.entity_id)" class="ew-tree-body">
-                <div v-if="row.parentName || row.entity.controller" class="ew-row">
+                <div v-if="row.parentName || visibleControllerOf(row.entity)" class="ew-row">
                   <span v-if="row.parentName" class="ew-pill">属 {{ row.parentName }}</span>
-                  <span v-if="row.entity.controller" class="ew-pill">主事：{{ row.entity.controller }}</span>
+                  <span v-if="visibleControllerOf(row.entity)" class="ew-pill">主事：{{ visibleControllerOf(row.entity) }}</span>
                 </div>
                 <p v-if="row.entity.identity_anchor">{{ row.entity.identity_anchor }}</p>
                 <dl

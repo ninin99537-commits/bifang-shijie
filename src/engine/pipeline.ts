@@ -241,6 +241,16 @@ export class WorldEngine {
   private fetchFn?: typeof fetch;
   /** 按 chatId 串行化写入/开关/实体微调与回合落盘，防后台推演期间并发覆写 */
   private chatLocks = new Map<string, Promise<unknown>>();
+  /** 按 chatId 维护重置/导入代际号：防止被清空或重导的聊天被在途中断的 runRound catch 块写回旧轨迹或旧 head */
+  private chatEpochs = new Map<string, number>();
+
+  private getChatEpoch(chatId: string): number {
+    return this.chatEpochs.get(chatId) ?? 0;
+  }
+
+  bumpChatEpoch(chatId: string): void {
+    this.chatEpochs.set(chatId, this.getChatEpoch(chatId) + 1);
+  }
 
   private enqueueChatMutation<T>(chatId: string, task: () => Promise<T>): Promise<T> {
     const prev = this.chatLocks.get(chatId) ?? Promise.resolve();
@@ -372,16 +382,22 @@ export class WorldEngine {
     };
 
     if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
-    chat.world_baseline = result.worldBaseline;
-    if (!chat.comm_speed) {
-      chat.comm_speed = inferCommSpeed(result.storyTime, result.worldBaseline);
-    }
-    chat.bootstrapped_at = Date.now();
-    chat.cleared_after_floor = null;
-    chat.head_rev_id = revId;
-    chat.updated_at = Date.now();
-    await this.repo.saveChat(chat);
-    await this.repo.saveRevision(rev, true);
+    const bootEpoch = this.getChatEpoch(req.chatId);
+    await this.enqueueChatMutation(req.chatId, async () => {
+      if (this.getChatEpoch(req.chatId) !== bootEpoch || req.signal?.aborted) return;
+      const latestChat = (await this.repo.getChat(req.chatId)) ?? chat;
+      latestChat.world_baseline = result.worldBaseline;
+      if (!latestChat.comm_speed) {
+        latestChat.comm_speed = inferCommSpeed(result.storyTime, result.worldBaseline);
+      }
+      latestChat.bootstrapped_at = Date.now();
+      latestChat.cleared_after_floor = null;
+      latestChat.head_rev_id = revId;
+      latestChat.updated_at = Date.now();
+      await this.repo.saveChat(latestChat);
+      await this.repo.saveRevision(rev, true);
+    });
+    if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
 
     await this.repo.saveRunTrace({
       run_id: makeId('run'),
@@ -491,6 +507,7 @@ export class WorldEngine {
             },
             config: this.memoryConfig,
             minDecisionScore: 0,
+            skipL3: true,
             fetchFn: this.fetchFn,
             signal: options?.signal,
           });
@@ -639,6 +656,7 @@ export class WorldEngine {
 
   async runRound(req: RunRoundRequest): Promise<RunRoundResult> {
     const started = Date.now();
+    const runEpoch = this.getChatEpoch(req.chatId);
     const notes: string[] = [];
     let baseRevCommitted: Revision | null = null;
     let chat = await this.ensureChat(req.chatId);
@@ -763,11 +781,6 @@ export class WorldEngine {
       const s1Applied = applyStage1Output(baseSnapshot, s1Parsed, applyCtx);
       notes.push(...s1Applied.notes);
       if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
-      if (chat.cleared_after_floor != null) {
-        chat.cleared_after_floor = null;
-        chat.updated_at = Date.now();
-        await this.repo.saveChat(chat);
-      }
 
       const baseRev: Revision = {
         rev_id: revId,
@@ -785,10 +798,21 @@ export class WorldEngine {
         created_at: Date.now(),
         snapshot: s1Applied.snapshot,
       };
-      await this.repo.upsertMemories(s1Applied.memories);
-      if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
-      await this.repo.saveRevision(baseRev, true);
-      baseRevCommitted = baseRev;
+      await this.enqueueChatMutation(req.chatId, async () => {
+        if (req.signal?.aborted || this.getChatEpoch(req.chatId) !== runEpoch) return;
+        const latestChat = await this.repo.getChat(req.chatId);
+        if (latestChat && latestChat.cleared_after_floor != null) {
+          latestChat.cleared_after_floor = null;
+          latestChat.updated_at = Date.now();
+          await this.repo.saveChat(latestChat);
+        }
+        await this.repo.upsertMemories(s1Applied.memories);
+        await this.repo.saveRevision(baseRev, true);
+        baseRevCommitted = baseRev;
+      });
+      if (req.signal?.aborted || this.getChatEpoch(req.chatId) !== runEpoch) {
+        throw new DOMException('已中断', 'AbortError');
+      }
 
       for (const missedId of s1Applied.missedThreadIds) {
         const t = s1Applied.snapshot.threads.find((x) => x.thread_id === missedId);
@@ -1348,45 +1372,51 @@ export class WorldEngine {
           : err instanceof Error
             ? err.message
             : String(err);
-      await this.repo.saveRunTrace(trace);
-      if (baseRevCommitted) {
-        const isAbort =
-          Boolean(req.signal?.aborted) || (err instanceof Error && err.name === 'AbortError');
-        const latestChat = await this.repo.getChat(req.chatId).catch(() => null);
-        if (latestChat && latestChat.head_rev_id === baseRevCommitted.rev_id) {
-          if (isAbort) {
-            // 中断时将 head_rev_id 退回本轮前指针，保持 IDB 与世界书一致且不触发半成品提交回调
-            latestChat.head_rev_id = prevRev?.rev_id ?? null;
-            latestChat.updated_at = Date.now();
-            await this.repo.saveChat(latestChat).catch(() => undefined);
-          } else {
-            await this.onWorldCommitted?.(baseRevCommitted, req.chatId);
+      await this.enqueueChatMutation(req.chatId, async () => {
+        // 若推演期间本聊被清空/重导，严禁把过期轨迹或旧指针写回
+        if (this.getChatEpoch(req.chatId) !== runEpoch) return;
+        await this.repo.saveRunTrace(trace);
+        if (baseRevCommitted) {
+          const isAbort =
+            Boolean(req.signal?.aborted) || (err instanceof Error && err.name === 'AbortError');
+          const latestChat = await this.repo.getChat(req.chatId).catch(() => null);
+          if (latestChat && latestChat.head_rev_id === baseRevCommitted.rev_id) {
+            if (isAbort) {
+              // 中断时将 head_rev_id 退回本轮前指针，保持 IDB 与世界书一致且不触发半成品提交回调
+              latestChat.head_rev_id = prevRev?.rev_id ?? null;
+              latestChat.updated_at = Date.now();
+              await this.repo.saveChat(latestChat).catch(() => undefined);
+            } else {
+              await this.onWorldCommitted?.(baseRevCommitted, req.chatId);
+            }
           }
         }
-      }
+      });
       throw err instanceof z.ZodError ? new Error(trace.error) : err;
     }
   }
 
-  // ── 极简指针回滚与快照操作（删楼 / 切 Swipe / 编辑回退 / 快照切换 / GC / 清空） ──
+  // ── 极简指针回滚与快照操作（全部按 chatId 串行化，防并发覆写） ──
   async rollbackFloorDelete(chatId: string, maxFloor: number): Promise<Revision | null> {
-    const chat = await this.repo.getChat(chatId);
-    if (!chat) return null;
-    if (chat.cleared_after_floor != null && maxFloor < chat.cleared_after_floor) {
-      chat.cleared_after_floor = maxFloor > 0 ? maxFloor : null;
-    }
-    if (!chat.head_rev_id) {
+    return this.enqueueChatMutation(chatId, async () => {
+      const chat = await this.repo.getChat(chatId);
+      if (!chat) return null;
+      if (chat.cleared_after_floor != null && maxFloor < chat.cleared_after_floor) {
+        chat.cleared_after_floor = maxFloor > 0 ? maxFloor : null;
+      }
+      if (!chat.head_rev_id) {
+        chat.updated_at = Date.now();
+        await this.repo.saveChat(chat);
+        return null;
+      }
+      const revs = await this.repo.listRevisions(chatId);
+      const target = resolveRollbackOnDelete(revs, chat.head_rev_id, maxFloor);
+      chat.head_rev_id = target?.rev_id ?? null;
       chat.updated_at = Date.now();
       await this.repo.saveChat(chat);
-      return null;
-    }
-    const revs = await this.repo.listRevisions(chatId);
-    const target = resolveRollbackOnDelete(revs, chat.head_rev_id, maxFloor);
-    chat.head_rev_id = target?.rev_id ?? null;
-    chat.updated_at = Date.now();
-    await this.repo.saveChat(chat);
-    await this.onWorldCommitted?.(target, chatId);
-    return target;
+      await this.onWorldCommitted?.(target, chatId);
+      return target;
+    });
   }
 
   async switchSwipe(
@@ -1394,41 +1424,43 @@ export class WorldEngine {
     floor: number,
     swipeId: number,
   ): Promise<{ revision: Revision | null; matched: boolean }> {
-    const chat = await this.repo.getChat(chatId);
-    if (!chat) return { revision: null, matched: false };
-    const revs = await this.repo.listRevisions(chatId);
-    const head = chat.head_rev_id ? (revs.find((r) => r.rev_id === chat.head_rev_id) ?? null) : null;
-    const headChain = head ? collectAncestorRevIds(revs, head.rev_id) : new Set<string>();
-    const sameFloorSwipe = revs
-      .filter((r) => r.floor === floor && r.swipe_id === swipeId)
-      .sort((a, b) => b.created_at - a.created_at);
-    // 同楼同 swipe 多分支并存时，按最新重算优先命中当前分支祖先链下的修订版
-    const target =
-      sameFloorSwipe.find(
-        (r) => headChain.has(r.rev_id) || (r.parent_rev_id !== null && headChain.has(r.parent_rev_id)),
-      ) ??
-      sameFloorSwipe[0] ??
-      null;
-    if (target) {
-      chat.head_rev_id = target.rev_id;
-      chat.updated_at = Date.now();
-      await this.repo.saveChat(chat);
-      await this.onWorldCommitted?.(target, chatId);
-      return { revision: target, matched: true };
-    }
-    // 切到了尚未推演的新 swipe：若当前 head 覆盖了该楼层，回退到上一楼祖先
-    if (head && head.floor >= floor) {
-      const older = revs
-        .filter((r) => headChain.has(r.rev_id) && r.floor < floor)
-        .sort((a, b) => b.floor - a.floor);
-      const fallback = older[0] ?? null;
-      chat.head_rev_id = fallback?.rev_id ?? null;
-      chat.updated_at = Date.now();
-      await this.repo.saveChat(chat);
-      await this.onWorldCommitted?.(fallback, chatId);
-      return { revision: fallback, matched: false };
-    }
-    return { revision: head, matched: false };
+    return this.enqueueChatMutation(chatId, async () => {
+      const chat = await this.repo.getChat(chatId);
+      if (!chat) return { revision: null, matched: false };
+      const revs = await this.repo.listRevisions(chatId);
+      const head = chat.head_rev_id ? (revs.find((r) => r.rev_id === chat.head_rev_id) ?? null) : null;
+      const headChain = head ? collectAncestorRevIds(revs, head.rev_id) : new Set<string>();
+      const sameFloorSwipe = revs
+        .filter((r) => r.floor === floor && r.swipe_id === swipeId)
+        .sort((a, b) => b.created_at - a.created_at);
+      // 同楼同 swipe 多分支并存时，按最新重算优先命中当前分支祖先链下的修订版
+      const target =
+        sameFloorSwipe.find(
+          (r) => headChain.has(r.rev_id) || (r.parent_rev_id !== null && headChain.has(r.parent_rev_id)),
+        ) ??
+        sameFloorSwipe[0] ??
+        null;
+      if (target) {
+        chat.head_rev_id = target.rev_id;
+        chat.updated_at = Date.now();
+        await this.repo.saveChat(chat);
+        await this.onWorldCommitted?.(target, chatId);
+        return { revision: target, matched: true };
+      }
+      // 切到了尚未推演的新 swipe：若当前 head 覆盖了该楼层，回退到上一楼祖先
+      if (head && head.floor >= floor) {
+        const older = revs
+          .filter((r) => headChain.has(r.rev_id) && r.floor < floor)
+          .sort((a, b) => b.floor - a.floor);
+        const fallback = older[0] ?? null;
+        chat.head_rev_id = fallback?.rev_id ?? null;
+        chat.updated_at = Date.now();
+        await this.repo.saveChat(chat);
+        await this.onWorldCommitted?.(fallback, chatId);
+        return { revision: fallback, matched: false };
+      }
+      return { revision: head, matched: false };
+    });
   }
 
   async invalidateEditedFloor(
@@ -1436,43 +1468,52 @@ export class WorldEngine {
     floor: number,
     newContentHash: string,
   ): Promise<{ target: Revision | null; invalidated: boolean }> {
-    const chat = await this.repo.getChat(chatId);
-    if (!chat || !chat.head_rev_id) return { target: null, invalidated: false };
-    const revs = await this.repo.listRevisions(chatId);
-    const res = resolveRollbackOnEdit(revs, chat.head_rev_id, floor, newContentHash);
-    if (res.invalidated) {
-      chat.head_rev_id = res.target?.rev_id ?? null;
-      chat.updated_at = Date.now();
-      await this.repo.saveChat(chat);
-      await this.onWorldCommitted?.(res.target, chatId);
-    }
-    return res;
+    return this.enqueueChatMutation(chatId, async () => {
+      const chat = await this.repo.getChat(chatId);
+      if (!chat || !chat.head_rev_id) return { target: null, invalidated: false };
+      const revs = await this.repo.listRevisions(chatId);
+      const res = resolveRollbackOnEdit(revs, chat.head_rev_id, floor, newContentHash);
+      if (res.invalidated) {
+        chat.head_rev_id = res.target?.rev_id ?? null;
+        chat.updated_at = Date.now();
+        await this.repo.saveChat(chat);
+        await this.onWorldCommitted?.(res.target, chatId);
+      }
+      return res;
+    });
   }
 
   async checkoutRevision(chatId: string, revId: string): Promise<Revision | null> {
-    const chat = await this.repo.getChat(chatId);
-    if (!chat) return null;
-    const target = await this.repo.getRevision(revId);
-    if (!target || target.chat_id !== chatId) return null;
-    chat.head_rev_id = target.rev_id;
-    chat.updated_at = Date.now();
-    await this.repo.saveChat(chat);
-    await this.onWorldCommitted?.(target, chatId);
-    return target;
+    return this.enqueueChatMutation(chatId, async () => {
+      const chat = await this.repo.getChat(chatId);
+      if (!chat) return null;
+      const target = await this.repo.getRevision(revId);
+      if (!target || target.chat_id !== chatId) return null;
+      chat.head_rev_id = target.rev_id;
+      chat.updated_at = Date.now();
+      await this.repo.saveChat(chat);
+      await this.onWorldCommitted?.(target, chatId);
+      return target;
+    });
   }
 
   async gcChatOrphans(chatId: string): Promise<GcResult> {
-    const chat = await this.repo.getChat(chatId);
-    if (!chat) return { deletedRevisions: 0, deletedMemories: 0, deletedScenes: 0 };
-    const revs = await this.repo.listRevisions(chatId);
-    const keepIds = collectAncestorRevIds(revs, chat.head_rev_id);
-    return this.repo.gcOrphans(chatId, keepIds);
+    return this.enqueueChatMutation(chatId, async () => {
+      const chat = await this.repo.getChat(chatId);
+      if (!chat) return { deletedRevisions: 0, deletedMemories: 0, deletedScenes: 0 };
+      const revs = await this.repo.listRevisions(chatId);
+      const keepIds = collectAncestorRevIds(revs, chat.head_rev_id);
+      return this.repo.gcOrphans(chatId, keepIds);
+    });
   }
 
   async clearChatData(chatId: string, currentMaxFloor: number | null): Promise<void> {
-    await this.ensureChat(chatId);
-    await this.repo.resetChatData(chatId, currentMaxFloor);
-    await this.onWorldCommitted?.(null, chatId);
+    this.bumpChatEpoch(chatId);
+    return this.enqueueChatMutation(chatId, async () => {
+      await this.ensureChat(chatId);
+      await this.repo.resetChatData(chatId, currentMaxFloor);
+      await this.onWorldCommitted?.(null, chatId);
+    });
   }
 
   async syncWorldbookForChat(chatId: string): Promise<void> {
@@ -1486,23 +1527,25 @@ export class WorldEngine {
   }
 
   async undoEntityInHead(chatId: string, entityId: string): Promise<Revision | null> {
-    const chat = await this.repo.getChat(chatId);
-    if (!chat?.head_rev_id) return null;
-    const head = await this.repo.getRevision(chat.head_rev_id);
-    if (!head?.parent_rev_id) return null;
-    const parent = await this.repo.getRevision(head.parent_rev_id);
-    const prevEntity = parent?.snapshot.entities.find((e) => e.entity_id === entityId);
-    if (!prevEntity) return null;
-    const nextEntities = head.snapshot.entities.map((e) =>
-      e.entity_id === entityId ? structuredClone(prevEntity) : e,
-    );
-    const nextRev: Revision = {
-      ...head,
-      snapshot: { ...head.snapshot, entities: nextEntities },
-    };
-    await this.repo.saveRevision(nextRev, false);
-    await this.onWorldCommitted?.(nextRev, chatId);
-    return nextRev;
+    return this.enqueueChatMutation(chatId, async () => {
+      const chat = await this.repo.getChat(chatId);
+      if (!chat?.head_rev_id) return null;
+      const head = await this.repo.getRevision(chat.head_rev_id);
+      if (!head?.parent_rev_id) return null;
+      const parent = await this.repo.getRevision(head.parent_rev_id);
+      const prevEntity = parent?.snapshot.entities.find((e) => e.entity_id === entityId);
+      if (!prevEntity) return null;
+      const nextEntities = head.snapshot.entities.map((e) =>
+        e.entity_id === entityId ? structuredClone(prevEntity) : e,
+      );
+      const nextRev: Revision = {
+        ...head,
+        snapshot: { ...head.snapshot, entities: nextEntities },
+      };
+      await this.repo.saveRevision(nextRev, false);
+      await this.onWorldCommitted?.(nextRev, chatId);
+      return nextRev;
+    });
   }
 
   /** 玩家按需手动触发「展开这一幕」（不篡改世界热状态） */
@@ -1660,11 +1703,11 @@ export class WorldEngine {
       if (!head) return null;
       const snap = { ...head.snapshot };
       if (kind === 'item') {
-        snap.items = snap.items.filter((x) => x.item_id !== recordId);
+        snap.items = (snap.items ?? []).filter((x) => x.item_id !== recordId);
       } else if (kind === 'skill') {
-        snap.skills = snap.skills.filter((x) => x.skill_id !== recordId);
+        snap.skills = (snap.skills ?? []).filter((x) => x.skill_id !== recordId);
       } else {
-        snap.clues = snap.clues.filter((x) => x.clue_id !== recordId);
+        snap.clues = (snap.clues ?? []).filter((x) => x.clue_id !== recordId);
       }
       const nextRev: Revision = { ...head, snapshot: snap };
       await this.repo.saveRevision(nextRev, false);
@@ -1678,27 +1721,31 @@ export class WorldEngine {
     memoryId: string,
     patch: Partial<Pick<MemoryRecord, 'pinned' | 'locked'>>,
   ): Promise<void> {
-    const mems = await this.repo.listMemories(chatId);
-    const target = mems.find((m) => m.memory_id === memoryId);
-    if (!target) return;
-    await this.repo.upsertMemories([{ ...target, ...patch }]);
-    await this.syncWorldbookForChat(chatId);
+    return this.enqueueChatMutation(chatId, async () => {
+      const mems = await this.repo.listMemories(chatId);
+      const target = mems.find((m) => m.memory_id === memoryId);
+      if (!target) return;
+      await this.repo.upsertMemories([{ ...target, ...patch }]);
+      await this.syncWorldbookForChat(chatId);
+    });
   }
 
   async toggleDisclosureLock(chatId: string, edgeId: string): Promise<Revision | null> {
-    const chat = await this.repo.getChat(chatId);
-    if (!chat?.head_rev_id) return null;
-    const head = await this.repo.getRevision(chat.head_rev_id);
-    if (!head) return null;
-    const nextEdges = head.snapshot.disclosure_edges.map((e) =>
-      e.edge_id === edgeId ? { ...e, locked: !e.locked } : e,
-    );
-    const nextRev: Revision = {
-      ...head,
-      snapshot: { ...head.snapshot, disclosure_edges: nextEdges },
-    };
-    await this.repo.saveRevision(nextRev, false);
-    await this.onWorldCommitted?.(nextRev, chatId);
-    return nextRev;
+    return this.enqueueChatMutation(chatId, async () => {
+      const chat = await this.repo.getChat(chatId);
+      if (!chat?.head_rev_id) return null;
+      const head = await this.repo.getRevision(chat.head_rev_id);
+      if (!head) return null;
+      const nextEdges = head.snapshot.disclosure_edges.map((e) =>
+        e.edge_id === edgeId ? { ...e, locked: !e.locked } : e,
+      );
+      const nextRev: Revision = {
+        ...head,
+        snapshot: { ...head.snapshot, disclosure_edges: nextEdges },
+      };
+      await this.repo.saveRevision(nextRev, false);
+      await this.onWorldCommitted?.(nextRev, chatId);
+      return nextRev;
+    });
   }
 }

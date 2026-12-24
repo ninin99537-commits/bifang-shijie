@@ -1,3 +1,4 @@
+import { isMemoryInvalidatedInBranch } from '@/storage/repository';
 import {
   cloneSnapshot,
   computeDisplayAge,
@@ -686,7 +687,7 @@ export function reconcileIncomingMemories(
   const notes: string[] = [];
   const mutatedById = new Map<string, MemoryRecord>();
   const isInvalidated = (m: MemoryRecord): boolean =>
-    Boolean(m.invalidated_rev_id && (!ancestorRevIds || ancestorRevIds.has(m.invalidated_rev_id)));
+    isMemoryInvalidatedInBranch(m, ancestorRevIds);
   const activePool: MemoryRecord[] = existingVisible.filter((m) => !isInvalidated(m));
 
   for (const item of incoming) {
@@ -708,7 +709,14 @@ export function reconcileIncomingMemories(
           old.summary.includes(hint) ? 1 : 0,
         );
         if (score >= 0.45) {
-          const updated: MemoryRecord = { ...old, invalidated_rev_id: revId };
+          const prevIds = new Set<string>(old.invalidated_rev_ids ?? []);
+          if (old.invalidated_rev_id) prevIds.add(old.invalidated_rev_id);
+          prevIds.add(revId);
+          const updated: MemoryRecord = {
+            ...old,
+            invalidated_rev_id: revId,
+            invalidated_rev_ids: [...prevIds],
+          };
           mutatedById.set(updated.memory_id, updated);
           activePool.splice(i, 1);
           notes.push(`旧记忆标失效:${old.summary.slice(0, 24)}`);
@@ -769,9 +777,7 @@ export function applyKnowledgePropagations(
   const added: MemoryRecord[] = [];
   const notes: string[] = [];
   const isInvalidated = (m: MemoryRecord): boolean =>
-    Boolean(
-      m.invalidated_rev_id && (!ctx.ancestorRevIds || ctx.ancestorRevIds.has(m.invalidated_rev_id)),
-    );
+    isMemoryInvalidatedInBranch(m, ctx.ancestorRevIds);
   const pool: MemoryRecord[] = [
     ...existingVisible.filter((m) => !isInvalidated(m)),
     ...newMemories,
@@ -1107,6 +1113,20 @@ function mergeStringList(
   return cleanStringList([...(prev ?? []), ...(next ?? [])], maxCount);
 }
 
+const ZH_SMALL_NUM: Record<string, number> = {
+  一: 1,
+  二: 2,
+  两: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+  十: 10,
+};
+
 function parseStatusUntilDay(label: string | undefined, storyDay: number | null): number | null {
   if (!label) return null;
   const s = label.trim();
@@ -1116,8 +1136,10 @@ function parseStatusUntilDay(label: string | undefined, storyDay: number | null)
   if (storyDay !== null) {
     if (/(明天|明日|次日)/.test(s)) return storyDay + 1;
     if (/后天/.test(s)) return storyDay + 2;
-    const rel = s.match(/(\d+)\s*(?:天|日)后/);
-    if (rel) return storyDay + Number(rel[1]);
+    const relNum = s.match(/(\d+)\s*(?:天|日)(?:后|内)?/);
+    if (relNum) return storyDay + Number(relNum[1]);
+    const relZh = s.match(/([一二两三四五六七八九十])\s*(?:天|日)(?:后|内)?/);
+    if (relZh && ZH_SMALL_NUM[relZh[1]]) return storyDay + ZH_SMALL_NUM[relZh[1]];
   }
   return null;
 }
@@ -1168,8 +1190,17 @@ function applyProtagonistState(
         cur.status_until_label = undefined;
         touched = true;
       } else if (s) {
+        const statusChanged = isSubstantiveTextChange(cur.status, s);
         cur.status = s;
         touched = true;
+        const hasNewUntil =
+          (upd.status_until_day !== undefined && upd.status_until_day !== null) ||
+          (upd.status_until_label !== undefined && !isPlaceholderText(upd.status_until_label));
+        if (statusChanged && !hasNewUntil) {
+          // 换了新异常状态但未指定恢复期：清除上一条旧状态的过期锚点，防旧“明天恢复”误杀新骨折
+          cur.status_until_day = null;
+          cur.status_until_label = undefined;
+        }
         const resolvedUntil =
           upd.status_until_day !== undefined && upd.status_until_day !== null
             ? resolveSafeDay(upd.status_until_day, storyDay)
@@ -1207,31 +1238,40 @@ function applyProtagonistState(
   }
 }
 
-function findItemLoose(items: KeyItemRecord[], name: string): number {
-  const target = name.trim().toLowerCase();
-  if (!target) return -1;
-  return items.findIndex(
-    (it) =>
-      it.name.trim().toLowerCase() === target ||
-      it.aliases.some((a) => a.trim().toLowerCase() === target),
-  );
+function findItemLoose(items: KeyItemRecord[], name: string, aliases?: readonly string[]): number {
+  const candidates = [name, ...(aliases ?? [])]
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (candidates.length === 0) return -1;
+  return items.findIndex((it) => {
+    const pool = [it.name, ...it.aliases].map((a) => a.trim().toLowerCase());
+    return candidates.some((c) => pool.includes(c));
+  });
 }
 
+const TERMINAL_ITEM_NEGATION_RE = /(?:未|没|非|尚未|险些|差点|并未|还没)/;
 const TERMINAL_ITEM_STATUS_RE =
-  /^(已消耗|已用尽|已用完|已耗尽|已销毁|已摧毁|已彻底损毁|已毁坏|已丢弃|已扔掉|已抛弃|已作废|已失效|已烧毁|已吃掉|已喝完|已使用完毕)[。．.!！\s]*$/;
+  /(?:已|已被|彻底)?(?:消耗|用尽|用完|耗尽|销毁|摧毁|彻底损毁|毁坏|丢弃|扔掉|抛弃|作废|失效|烧毁|吃掉|喝完|使用完毕)/;
+
+function isTerminalItemStatus(raw?: string): boolean {
+  const s = String(raw ?? '').trim();
+  if (!s || TERMINAL_ITEM_NEGATION_RE.test(s)) return false;
+  return TERMINAL_ITEM_STATUS_RE.test(s);
+}
 
 function applyItemOps(snap: WorldSnapshot, ops: readonly KeyItemOpInput[], notes: string[]): void {
+  if (!Array.isArray(snap.items)) snap.items = [];
   for (const op of ops) {
     const cleanName = op.name.trim();
     if (!cleanName || isPlaceholderText(cleanName)) continue;
-    const idx = findItemLoose(snap.items, cleanName);
-    const isTerminalStatus = Boolean(op.status && TERMINAL_ITEM_STATUS_RE.test(op.status.trim()));
-    if (op.op === 'remove' || isTerminalStatus) {
+    const idx = findItemLoose(snap.items, cleanName, op.aliases);
+    const isTerminal = isTerminalItemStatus(op.status) || op.quantity === 0;
+    if (op.op === 'remove' || isTerminal) {
       if (idx >= 0) {
         const removed = snap.items.splice(idx, 1)[0];
         notes.push(
-          isTerminalStatus && op.op !== 'remove'
-            ? `终态自动移除物品:${removed.name}(${op.status!.trim()})`
+          isTerminal && op.op !== 'remove'
+            ? `终态自动移除物品:${removed.name}(${op.quantity === 0 ? '数量归零' : op.status!.trim()})`
             : `移除物品:${removed.name}`,
         );
       }
@@ -1280,9 +1320,10 @@ function applyClueOps(
   snap: WorldSnapshot,
   ops: readonly ClueOpInput[],
   floor: number,
-  defaultVisibility: 'public' | 'secret',
+  allowPublic: boolean,
   notes: string[],
 ): void {
+  if (!Array.isArray(snap.clues)) snap.clues = [];
   for (const op of ops) {
     const cleanTitle = op.title.trim();
     const idx = findClueLoose(snap.clues, op.clue_id, cleanTitle);
@@ -1297,18 +1338,20 @@ function applyClueOps(
     if (idx >= 0) {
       const cur = snap.clues[idx];
       if (op.kind) cur.kind = op.kind;
-      // 已公开的线索不被幕后降级为 secret；secret 线索可随正文撞破升级为 public
-      if (op.visibility === 'public') cur.visibility = 'public';
+      // Stage 2 (allowPublic=false) 严禁把 secret 线索提为 public 穿透物理隔离直通主 AI 蓝灯
+      if (allowPublic && op.visibility === 'public') cur.visibility = 'public';
       else if (op.visibility === 'secret' && cur.visibility !== 'public') cur.visibility = 'secret';
       if (op.question && !isPlaceholderText(op.question)) cur.question = op.question.trim();
       if (op.related_names?.length) {
         cur.related_names = mergeStringList(cur.related_names, op.related_names, 8);
       }
-      if (op.knowers !== undefined) {
-        cur.knowers = cleanStringList(op.knowers, 10);
+      if (op.knowers && op.knowers.length > 0) {
+        const nextKnowers = cleanStringList(op.knowers, 10);
+        if (nextKnowers.length > 0) cur.knowers = nextKnowers;
       }
-      if (op.misinformed !== undefined) {
-        cur.misinformed = cleanStringList(op.misinformed, 10);
+      if (op.misinformed && op.misinformed.length > 0) {
+        const nextMisinformed = cleanStringList(op.misinformed, 10);
+        if (nextMisinformed.length > 0) cur.misinformed = nextMisinformed;
       }
       if (op.confirmed_facts?.length) {
         cur.confirmed_facts = mergeStringList(cur.confirmed_facts, op.confirmed_facts, 6);
@@ -1324,7 +1367,7 @@ function applyClueOps(
         clue_id: makeId('clu'),
         title: cleanTitle,
         kind: op.kind ?? 'clue',
-        visibility: op.visibility ?? defaultVisibility,
+        visibility: allowPublic ? (op.visibility ?? 'public') : 'secret',
         question,
         related_names: cleanStringList(op.related_names, 8),
         knowers: cleanStringList(op.knowers, 10),
@@ -1337,21 +1380,23 @@ function applyClueOps(
   }
 }
 
-function findSkillLoose(skills: ProtagonistSkill[], name: string): number {
-  const target = name.trim().toLowerCase();
-  if (!target) return -1;
-  return skills.findIndex(
-    (s) =>
-      s.name.trim().toLowerCase() === target ||
-      s.aliases.some((a) => a.trim().toLowerCase() === target),
-  );
+function findSkillLoose(skills: ProtagonistSkill[], name: string, aliases?: readonly string[]): number {
+  const candidates = [name, ...(aliases ?? [])]
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (candidates.length === 0) return -1;
+  return skills.findIndex((s) => {
+    const pool = [s.name, ...s.aliases].map((a) => a.trim().toLowerCase());
+    return candidates.some((c) => pool.includes(c));
+  });
 }
 
 function applySkillOps(snap: WorldSnapshot, ops: readonly ProtagonistSkillOpInput[], notes: string[]): void {
+  if (!Array.isArray(snap.skills)) snap.skills = [];
   for (const op of ops) {
     const cleanName = op.name.trim();
     if (!cleanName || isPlaceholderText(cleanName)) continue;
-    const idx = findSkillLoose(snap.skills, cleanName);
+    const idx = findSkillLoose(snap.skills, cleanName, op.aliases);
     if (op.op === 'remove') {
       if (idx >= 0) {
         const removed = snap.skills.splice(idx, 1)[0];
@@ -1877,6 +1922,13 @@ export function applyStage1Output(
       },
     };
     snap.entities.push(createdEntity);
+    if (createdEntity.kind === 'region' && createdEntity.controller) {
+      const ruler = findEntity(
+        snap.entities.filter((x) => x.kind === 'faction' && x.status !== 'archived'),
+        createdEntity.controller,
+      );
+      if (ruler) createdEntity.ruler_faction_id = ruler.entity_id;
+    }
     if (ne.kind === 'region' && ne.adjacent_names?.length) {
       pendingNewAdjacents.push({ reg: createdEntity, names: ne.adjacent_names });
     }
@@ -2012,6 +2064,13 @@ export function applyStage1Output(
       setProfile('background', u.background);
       setProfile('situation', u.situation);
       setProfile('controller', u.controller);
+      if (u.controller && !isPlaceholderText(u.controller) && !e.locked_fields.includes('controller')) {
+        const ruler = findEntity(
+          snap.entities.filter((x) => x.kind === 'faction' && x.status !== 'archived'),
+          u.controller,
+        );
+        e.ruler_faction_id = ruler?.entity_id ?? null;
+      }
       setProfile('external_relations', u.external_relations);
       if (u.adjacent_names?.length) linkRegionAdjacents(e, u.adjacent_names);
     } else if (e.kind === 'faction') {
@@ -2287,6 +2346,7 @@ export function applyStage1Output(
 
   // 9. 立场、自主情感线晋升、恋爱与生理纯函数结算（即使本轮事件数组为空，也照常执行时间衰减与印记过期清理）
   const milestoneDrafts: Array<{ entityId: string; entityName: string; summary: string; pin?: boolean }> = [];
+  const promotedBaseAffection = new Map<string, { baseAff: number; reason: string }>();
   const relCtx = {
     revId: ctx.revId,
     floor: ctx.floor,
@@ -2297,6 +2357,7 @@ export function applyStage1Output(
     romanceAuto: ctx.romanceAuto,
     romanceTargetGender: ctx.romanceTargetGender,
     milestoneDrafts,
+    promotedBaseAffection,
   };
   if (ctx.stanceEnabled) {
     notes.push(...applyStanceEvents(snap.relations, snap.entities, out.stance_events, relCtx));
@@ -2353,7 +2414,7 @@ export function applyStage1Output(
     applyItemOps(snap, out.item_ops, notes);
   }
   if ((out.clue_ops?.length ?? 0) > 0) {
-    applyClueOps(snap, out.clue_ops, ctx.floor, 'public', notes);
+    applyClueOps(snap, out.clue_ops, ctx.floor, true, notes);
   }
   if (ctx.skillsEnabled && (out.skill_ops?.length ?? 0) > 0) {
     applySkillOps(snap, out.skill_ops, notes);
@@ -2505,6 +2566,13 @@ export function applyWorldDelta(
     } else if (e.kind === 'region') {
       setTop('situation', u.situation);
       setTop('controller', u.controller);
+      if (u.controller && !isPlaceholderText(u.controller) && !e.locked_fields.includes('controller')) {
+        const ruler = findEntity(
+          snap.entities.filter((x) => x.kind === 'faction' && x.status !== 'archived'),
+          u.controller,
+        );
+        e.ruler_faction_id = ruler?.entity_id ?? null;
+      }
       setTop('external_relations', u.external_relations);
       if (u.visibility === 'public' && e.visibility === 'secret') {
         setTop('visibility', 'public');
@@ -2546,19 +2614,27 @@ export function applyWorldDelta(
     }
   }
 
-  // 2. 一句第一人称心声（不硬截断语义，尊重锁定字段）
+  // 2. 一句第一人称心声（不硬截断语义，尊重锁定字段与幕后白名单防越权改写在场角色）
   for (const v of delta.voice_snippets) {
     const e = findEntity(snap.entities, v.entity_name);
     if (!e || e.status === 'deceased' || e.locked_fields.includes('last_voice_snippet')) continue;
+    if (ctx.allowedOffscreenIds && e.kind === 'npc' && !ctx.allowedOffscreenIds.has(e.entity_id)) {
+      notes.push(`幕后白名单拦截心声:${e.name}`);
+      continue;
+    }
     const text = v.text.trim();
     if (text && !isPlaceholderText(text)) e.state.last_voice_snippet = text;
   }
 
-  // 3. 推进表四合一操作（严格保护冻结 promise + 防诈尸 + 封杀幽灵实体引用 + 维护 external_sign / ended_day / 节奏事实）
+  // 3. 推进表四合一操作（严格保护冻结 promise + 防诈尸 + 封杀幽灵实体引用 + 禁止幕后凭空捏造玩家承诺）
   let hadMajorWorldChange = false;
   for (const op of delta.thread_ops) {
     if (op.op === 'add' && op.title && op.content) {
       const kind = op.kind ?? 'personal_plot';
+      if (kind === 'promise') {
+        notes.push(`物理隔离拦截:幕后不可凭空新建玩家承诺(${op.title})`);
+        continue;
+      }
       let resolvedOwnerId: string | null = null;
       let ownerRegionId: string | null = null;
       if (op.owner_id?.trim()) {
@@ -2586,7 +2662,7 @@ export function applyWorldDelta(
         location_region_id: explicitRegionId ?? ownerRegionId,
         title: op.title,
         content: op.content,
-        frozen: kind === 'promise',
+        frozen: false,
         visibility: op.visibility ?? (kind === 'personal_plot' ? 'secret' : 'public'),
         status: 'active',
         catalyst: op.catalyst,
@@ -3009,7 +3085,7 @@ export function applyWorldDelta(
   }
 
   if ((delta.clue_ops?.length ?? 0) > 0) {
-    applyClueOps(snap, delta.clue_ops, ctx.floor, 'secret', notes);
+    applyClueOps(snap, delta.clue_ops, ctx.floor, false, notes);
   }
 
   if (delta.focal_highlights.length > 0) {

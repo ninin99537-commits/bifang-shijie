@@ -251,14 +251,27 @@ function applyPresetToBackstage(name: string): void {
 }
 
 function saveMem(): void {
+  const prevEmb = props.memoryConfig.embedding;
+  const prevDec = props.memoryConfig.decisions;
   emit('save-memory-cfg', {
     embedding:
       memForm.embBaseUrl.trim() && memForm.embModel.trim()
-        ? { baseUrl: memForm.embBaseUrl, apiKey: memForm.embApiKey, model: memForm.embModel }
+        ? {
+            baseUrl: memForm.embBaseUrl,
+            apiKey: memForm.embApiKey,
+            model: memForm.embModel,
+            ...(prevEmb?.timeoutMs !== undefined ? { timeoutMs: prevEmb.timeoutMs } : {}),
+          }
         : undefined,
     decisions:
       memForm.decBaseUrl.trim() && memForm.decModel.trim()
-        ? { baseUrl: memForm.decBaseUrl, keysRaw: memForm.decKeysRaw, model: memForm.decModel }
+        ? {
+            baseUrl: memForm.decBaseUrl,
+            keysRaw: memForm.decKeysRaw,
+            model: memForm.decModel,
+            ...(prevDec?.timeoutMs !== undefined ? { timeoutMs: prevDec.timeoutMs } : {}),
+            ...(prevDec?.minScore !== undefined ? { minScore: prevDec.minScore } : {}),
+          }
         : undefined,
   });
 }

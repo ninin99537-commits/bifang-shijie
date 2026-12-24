@@ -1,7 +1,13 @@
-import { collectAncestorRevIds, type WorldRepository } from '@/storage/repository';
 import {
+  collectAncestorRevIds,
+  normalizeRevision,
+  type WorldRepository,
+} from '@/storage/repository';
+import {
+  ChatSwitchesSchema,
   createDefaultChatMeta,
   hashText,
+  type ChatMeta,
   type MemoryRecord,
   type Revision,
   type SceneRecord,
@@ -14,6 +20,7 @@ export interface SyncManifest {
   etag: string;
   updated_at: number;
   files: {
+    chat_meta?: string;
     head_snapshot: string;
     revisions?: string;
     memories: string;
@@ -97,18 +104,45 @@ export async function syncChatPull(
   }
 
   let count = 0;
+  if (manifest.files.chat_meta) {
+    const remoteMeta = await transport.readJson<Partial<ChatMeta>>(
+      `${dir}/${manifest.files.chat_meta}`,
+    );
+    if (remoteMeta && typeof remoteMeta === 'object') {
+      if (typeof remoteMeta.title === 'string' && remoteMeta.title.trim()) {
+        chat.title = remoteMeta.title;
+      }
+      if (typeof remoteMeta.world_baseline === 'string') {
+        chat.world_baseline = remoteMeta.world_baseline;
+      }
+      if (remoteMeta.comm_speed) chat.comm_speed = remoteMeta.comm_speed;
+      if (remoteMeta.bootstrapped_at !== undefined) {
+        chat.bootstrapped_at = remoteMeta.bootstrapped_at;
+      }
+      if (remoteMeta.cleared_after_floor !== undefined) {
+        chat.cleared_after_floor = remoteMeta.cleared_after_floor;
+      }
+      if (remoteMeta.switches && typeof remoteMeta.switches === 'object') {
+        chat.switches = ChatSwitchesSchema.parse({
+          ...chat.switches,
+          ...remoteMeta.switches,
+        });
+      }
+      count++;
+    }
+  }
   if (manifest.files.revisions) {
     const ancestorRevs = await transport.readJson<Revision[]>(`${dir}/${manifest.files.revisions}`);
     if (Array.isArray(ancestorRevs) && ancestorRevs.length > 0) {
       for (const r of ancestorRevs) {
-        await repo.saveRevision(r, false);
+        await repo.saveRevision(normalizeRevision(r), false);
       }
       count++;
     }
   }
   const headRev = await transport.readJson<Revision>(`${dir}/${manifest.files.head_snapshot}`);
   if (headRev) {
-    await repo.saveRevision(headRev, true);
+    await repo.saveRevision(normalizeRevision(headRev), true);
     count++;
   }
   const memories = await transport.readJson<MemoryRecord[]>(`${dir}/${manifest.files.memories}`);
@@ -174,11 +208,13 @@ export async function syncChatPush(
     .slice(0, 40);
   const remoteSceneSet = new Set(remoteManifest?.files.scenes ?? []);
 
-  // 先写分片（包含完整祖先链修订版，确保拉取端保留全部历史记忆可见性与回滚能力）
+  // 先写分片（含 ChatMeta 开关与世界观基线 + 完整祖先链修订版）
+  const { sync_cursor: _ignoredCursor, ...chatMetaPayload } = chat;
+  await transport.writeJson(`${dir}/chat-meta.json`, chatMetaPayload);
   await transport.writeJson(`${dir}/head-snapshot.json`, headRev);
   await transport.writeJson(`${dir}/revisions.json`, ancestorRevs);
   await transport.writeJson(`${dir}/memories.json`, memories);
-  let filesCount = 3;
+  let filesCount = 4;
 
   const scenePaths: string[] = [];
   for (const sc of scenes) {
@@ -191,7 +227,9 @@ export async function syncChatPush(
   }
 
   // 最后写 manifest.json 作为提交点
-  const etag = hashText(`${headRev.rev_id}:${ancestorRevs.length}:${memories.length}:${scenePaths.length}:${Date.now()}`);
+  const etag = hashText(
+    `${headRev.rev_id}:${ancestorRevs.length}:${memories.length}:${scenePaths.length}:${JSON.stringify(chat.switches)}:${Date.now()}`,
+  );
   const nextManifest: SyncManifest = {
     chat_id: chatId,
     schema_ver: 1,
@@ -199,6 +237,7 @@ export async function syncChatPush(
     etag,
     updated_at: Date.now(),
     files: {
+      chat_meta: 'chat-meta.json',
       head_snapshot: 'head-snapshot.json',
       revisions: 'revisions.json',
       memories: 'memories.json',

@@ -35,11 +35,20 @@ function formatNpcPlayerTag(
       ? `·${EMOTION_ZH[rel.emotion_state] ?? rel.emotion_state}`
       : '';
   if (rel?.emotion_state === 'ruptured') {
-    return `恋爱:已破局${rel.former_title ? `(原${rel.former_title})` : ''}`;
+    const prefix = romanceOn ? '恋爱:已破局' : '立场:已决裂';
+    return `${prefix}${rel.former_title ? `(原${rel.former_title})` : ''}`;
   }
   if (romanceOn) {
     const title = rel?.formal_title && rel.formal_title !== '无' ? `${rel.formal_title}·` : '';
-    return `恋爱:${title}${rel?.affection_stage || '已开启'}${emo}`;
+    const extra: string[] = [];
+    if (rel?.desire_stage && (rel.desire_stage === '想要' || rel.desire_stage === '饥渴')) {
+      extra.push(`欲:${rel.desire_stage}`);
+    }
+    if (rel?.tags?.length) {
+      extra.push(`印象:${rel.tags.slice(0, 4).join('/')}`);
+    }
+    const suffix = extra.length ? `,${extra.join(',')}` : '';
+    return `恋爱:${title}${rel?.affection_stage || '已开启'}${emo}${suffix}`;
   }
   if (rel?.stance_stage) {
     if (!includeNeutralStance && rel.stance_stage === '路人' && !emo) return '';
@@ -109,13 +118,13 @@ export function buildStage1Messages(input: {
         .filter(Boolean)
         .join('｜')
     : '';
-  const itemsText = input.baseSnapshot.items
+  const itemsText = (input.baseSnapshot.items ?? [])
     .map(
       (it) =>
         `- ${it.name}${it.quantity !== undefined ? `×${it.quantity}` : ''}（属:${it.owner}${it.location ? `｜存:${it.location}` : ''}${it.status ? `｜${it.status}` : ''}）${it.brief ? `：${it.brief}` : ''}`,
     )
     .join('\n');
-  const cluesText = input.baseSnapshot.clues
+  const cluesText = (input.baseSnapshot.clues ?? [])
     .map(
       (c) =>
         `- ${c.clue_id}[${c.visibility}] ${c.title}：${c.question}` +
@@ -124,8 +133,8 @@ export function buildStage1Messages(input: {
     )
     .join('\n');
   const skillsText =
-    input.chat.switches.skills && input.baseSnapshot.skills.length > 0
-      ? input.baseSnapshot.skills
+    input.chat.switches.skills && (input.baseSnapshot.skills ?? []).length > 0
+      ? (input.baseSnapshot.skills ?? [])
           .map(
             (s) =>
               `- ${s.name}${s.kind || s.level ? `（${[s.kind, s.level].filter(Boolean).join('·')}）` : ''}${s.brief ? `：${s.brief}` : ''}`,
@@ -302,11 +311,10 @@ export function buildStage2Turn0Messages(input: {
     .map((e) => {
       const rel = playerRelByNpcId.get(e.entity_id);
       const relTag = formatNpcPlayerTag(e, rel, false);
-      const relTags = rel?.tags?.length ? `(${rel.tags.slice(0, 3).join('/')})` : '';
       return (
         `- ${e.name}(id=${e.entity_id})｜${e.identity_anchor}` +
         (e.speech_habit ? `｜腔调:${e.speech_habit}` : '') +
-        (relTag ? `｜对主角:${relTag}${relTags}` : '') +
+        (relTag ? `｜对主角:${relTag}` : '') +
         `｜位置:${e.state.location_detail || '未知'}｜在做:${e.state.doing || '未知'}｜意图:${e.state.next_intent || '无'}` +
         (e.state.current_goal ? `｜目标:${e.state.current_goal}` : '') +
         (e.state.inner_burden ? `｜心事:${e.state.inner_burden}` : '') +
@@ -365,7 +373,7 @@ export function buildStage2Turn0Messages(input: {
     .filter((r) => r.status === 'latent' || r.status === 'ripe')
     .map((r) => `- ${r.rumor_id}[${r.status}] ${r.mutated_text}`)
     .join('\n');
-  const clueText = input.snapshot.clues
+  const clueText = (input.snapshot.clues ?? [])
     .map(
       (c) =>
         `- ${c.clue_id}[${c.visibility}/${c.kind}] ${c.title}：${c.question}` +
@@ -745,7 +753,7 @@ export function buildStage2Tools(options?: { theaterEnabled?: boolean }): LlmToo
               properties: {
                 op: { type: 'string', enum: ['add', 'update', 'complete', 'cancel'] },
                 thread_id: { type: 'string' },
-                kind: { type: 'string', enum: ['promise', 'personal_plot', 'world_plot', 'schedule'] },
+                kind: { type: 'string', enum: ['personal_plot', 'world_plot', 'schedule'] },
                 owner_id: { type: 'string' },
                 location_region_id: { type: 'string', description: '线索关联地区名或 ID（无归属者的公共/区域世界线建议填）' },
                 title: { type: 'string' },

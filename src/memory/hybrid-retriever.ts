@@ -480,6 +480,8 @@ export interface HybridSearchOptions {
   config?: MemoryRuntimeConfig;
   /** 可选 L3 最低入选分（主 AI 记忆回流时可设为 1.8，零命中合法不硬塞；默认 0 仅排序） */
   minDecisionScore?: number;
+  /** 为 true 时跳过 L3 精排（用于 >250 纪要目录挑选 200 条早年索引，防被 DIRECT_FINE_LIMIT=40 腰斩） */
+  skipL3?: boolean;
   fetchFn?: typeof fetch;
   keyPool?: DecisionKeyPool;
   signal?: AbortSignal;
@@ -586,34 +588,38 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
     }
   }
 
-  let candidates = l2Ok ? rrfFuse(l1.hits, l2Hits) : l1.hits;
+  const baseCandidates = l2Ok ? rrfFuse(l1.hits, l2Hits) : l1.hits;
+  let finalCandidates = baseCandidates;
 
-  // 若总数 <= 40 且开启了 L3 决策模型，直接补齐所有可见记忆交由 L3 原文独立细评（防止 L1 漏召回隐喻/暗指）
+  // 若总数 <= 40 且开启了 L3 决策模型，复制新数组补齐所有可见记忆交由 L3 原文独立细评；
+  // 严禁原地修改 baseCandidates，确保 L3 降级时绝不把 0 分无关补全塞给主 AI
   const decCfg = opts.config?.decisions;
   const decReady = Boolean(
-    decCfg?.baseUrl?.trim() &&
+    !opts.skipL3 &&
+      decCfg?.baseUrl?.trim() &&
       decCfg.model.trim() &&
       parseDecisionKeys(decCfg.keysRaw).length > 0 &&
       opts.request.query.trim(),
   );
+  const l3Input = [...baseCandidates];
   if (decReady && visibleMems.length > 0 && visibleMems.length <= DIRECT_FINE_LIMIT) {
-    const seen = new Set(candidates.map((h) => h.memory.memory_id));
+    const seen = new Set(l3Input.map((h) => h.memory.memory_id));
     for (const m of visibleMems) {
       if (!seen.has(m.memory_id)) {
-        candidates.push({ memory: m, score: 0, reasons: ['全量细评补全'] });
+        l3Input.push({ memory: m, score: 0, reasons: ['全量细评补全'] });
       }
     }
   }
 
   // L3 Gemini Decisions 两阶段原文精排
   let l3Ok = false;
-  if (decReady && candidates.length > 0 && decCfg) {
+  if (decReady && l3Input.length > 0 && decCfg) {
     try {
       const effectiveMin = opts.minDecisionScore ?? decCfg.minScore ?? 0;
-      candidates = await rerankWithDecisions(
+      finalCandidates = await rerankWithDecisions(
         decCfg,
         opts.request.query,
-        candidates,
+        l3Input,
         fetchFn,
         keyPool,
         effectiveMin,
@@ -622,6 +628,7 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
       l3Ok = true;
     } catch (err) {
       degradeReasons.push(`L3降级: ${err instanceof Error ? err.message : String(err)}`);
+      finalCandidates = baseCandidates;
     }
   }
 
@@ -635,7 +642,7 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
           : 'fallback_local';
 
   return {
-    hits: candidates.slice(0, limit),
+    hits: finalCandidates.slice(0, limit),
     mode,
     degrade_reasons: degradeReasons,
     radar: `${l1.radar}｜通道=${mode}`,

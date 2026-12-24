@@ -514,10 +514,13 @@ export function projectWorldbookEntries(
     if (proto.resources) pLines.push(`- 资源：${proto.resources}`);
     overviewLines.push(pLines.join('\n'));
   }
-  if (playerRegionChain.length > 0) {
-    overviewLines.push(`所在：${playerRegionChain.map((r) => r.name).join(' / ')}`);
-    if (playerRegion) {
-      const visibleAdj = (playerRegion.adjacent_region_ids ?? []).filter((id) =>
+  const visiblePlayerRegionChain = playerRegionChain.filter((r) => isEntityPublicVisible(r.entity_id));
+  if (visiblePlayerRegionChain.length > 0) {
+    overviewLines.push(`所在：${visiblePlayerRegionChain.map((r) => r.name).join(' / ')}`);
+    const visibleCurrent =
+      playerRegion && isEntityPublicVisible(playerRegion.entity_id) ? playerRegion : undefined;
+    if (visibleCurrent) {
+      const visibleAdj = (visibleCurrent.adjacent_region_ids ?? []).filter((id) =>
         isEntityPublicVisible(id),
       );
       const visibleController = (reg: EntityRecord): string => {
@@ -526,10 +529,10 @@ export function projectWorldbookEntries(
         return reg.controller;
       };
       const localParts = [
-        playerRegion.identity_anchor ? `概况：${playerRegion.identity_anchor}` : '',
-        visibleController(playerRegion) ? `主事：${visibleController(playerRegion)}` : '',
-        playerRegion.situation ? `此地局势：${playerRegion.situation}` : '',
-        playerRegion.external_relations ? `外部关系：${playerRegion.external_relations}` : '',
+        visibleCurrent.identity_anchor ? `概况：${visibleCurrent.identity_anchor}` : '',
+        visibleController(visibleCurrent) ? `主事：${visibleController(visibleCurrent)}` : '',
+        visibleCurrent.situation ? `此地局势：${visibleCurrent.situation}` : '',
+        visibleCurrent.external_relations ? `外部关系：${visibleCurrent.external_relations}` : '',
         visibleAdj.length ? `邻近：${visibleAdj.map(nameOf).join('、')}` : '',
       ].filter(Boolean);
       if (localParts.length > 0) overviewLines.push(localParts.join('｜'));

@@ -55,7 +55,7 @@ export interface HostEvents {
   onMessageSwiped?: (floor: number, swipeId: number) => void;
   onMessageEdited?: (floor: number, newText: string) => void;
   onBeforeGenerate?: () => Promise<void> | void;
-  onChatChanged?: (chatId: string) => void;
+  onChatChanged?: (chatId: string | null) => void;
 }
 
 interface SillyTavernGlobal {
@@ -676,11 +676,17 @@ export async function syncWorldbookEntries(
   return withWorldbookLock(bookName, async () => {
     const existing = await th.getWorldbook!(bookName!);
     const plan = planWorldbookDiff(existing, entries);
-    if (entries.length > 0) writtenWorldbooks.add(bookName!);
-    else writtenWorldbooks.delete(bookName!);
-    persistWrittenBooks();
-    if (!plan.changed) return true;
-    await th.replaceWorldbook!(bookName!, plan.nextEntries, { render: 'debounced' });
+    if (plan.changed) {
+      await th.replaceWorldbook!(bookName!, plan.nextEntries, { render: 'debounced' });
+    }
+    if (entries.length > 0) {
+      writtenWorldbooks.add(bookName!);
+      persistWrittenBooks();
+    } else if (target !== 'chat' || plan.nextEntries.length > 0) {
+      // chat 模式下若整本聊天书清空后变为 0 条目，保留 writtenWorldbooks 标记，以便后续关开关/切模式自动删空书
+      writtenWorldbooks.delete(bookName!);
+      persistWrittenBooks();
+    }
     return true;
   });
 }
@@ -710,8 +716,11 @@ async function clearTaggedEntriesInOtherBooks(
   }
 }
 
+let injectionChain: Promise<unknown> = Promise.resolve();
+let injectionGen = 0;
+
 /**
- * 统一注入入口（互斥防双重注入 + 零无谓磁盘刷写 + 切模式自动清残留）：
+ * 统一注入入口（全局串行防乱序覆盖 + 互斥防双重注入 + 零无谓磁盘刷写 + 切模式自动清残留）：
  * - memory 模式：全部条目直接走 setExtensionPrompt 内存注入；仅当此前写过世界书或显式要求清扫时才清世界书残留，日常零世界书 IO；
  * - chat / char_primary 模式：每轮瞬变的「相关历史记忆回溯」(role==='memory') 直接走内存注入主 AI，
  *   其余稳定的世界/人物/组织/地区/纪要目录按精确 Diff 增量同步目标世界书，并清理另一侧残留；
@@ -723,40 +732,50 @@ export async function applyWorldInjection(
   recentText = '',
   options?: { sweepStaleBooks?: boolean; deleteEmptyChatBook?: boolean },
 ): Promise<boolean> {
-  if (target === 'memory') {
+  const myGen = ++injectionGen;
+  const run = async (): Promise<boolean> => {
+    // 已有更新的注入请求排队时跳过陈旧写入，避免关开关或切聊后被在途提交反写覆盖
+    if (myGen !== injectionGen) return false;
+    if (target === 'off') {
+      syncMemoryPrompt('');
+      await clearTaggedEntriesInOtherBooks(
+        null,
+        Boolean(options?.sweepStaleBooks),
+        Boolean(options?.deleteEmptyChatBook),
+      );
+      return false;
+    }
+    if (loadGlobalSettings().enabled === false) return false;
+    if (target === 'memory') {
+      await clearTaggedEntriesInOtherBooks(
+        null,
+        Boolean(options?.sweepStaleBooks),
+        Boolean(options?.deleteEmptyChatBook),
+      );
+      if (myGen !== injectionGen || loadGlobalSettings().enabled === false) return false;
+      return syncMemoryPrompt(renderMemoryPrompt(entries, recentText));
+    }
+    const transientMemories = entries.filter((e) => e.role === 'memory');
+    const persistentEntries = entries.filter((e) => e.role !== 'memory');
+    syncMemoryPrompt(
+      transientMemories.length > 0 ? renderMemoryPrompt(transientMemories, recentText) : '',
+    );
+    const ok = await syncWorldbookEntries(persistentEntries, target);
+    const th = getTh();
+    const activeBook =
+      target === 'char_primary'
+        ? (th?.getCharWorldbookNames?.('current')?.primary ?? th?.getCurrentCharPrimaryLorebook?.() ?? null)
+        : (th?.getChatWorldbookName?.('current') ?? null);
     await clearTaggedEntriesInOtherBooks(
-      null,
+      activeBook,
       Boolean(options?.sweepStaleBooks),
       Boolean(options?.deleteEmptyChatBook),
     );
-    return syncMemoryPrompt(renderMemoryPrompt(entries, recentText));
-  }
-  if (target === 'off') {
-    syncMemoryPrompt('');
-    await clearTaggedEntriesInOtherBooks(
-      null,
-      Boolean(options?.sweepStaleBooks),
-      Boolean(options?.deleteEmptyChatBook),
-    );
-    return false;
-  }
-  const transientMemories = entries.filter((e) => e.role === 'memory');
-  const persistentEntries = entries.filter((e) => e.role !== 'memory');
-  syncMemoryPrompt(
-    transientMemories.length > 0 ? renderMemoryPrompt(transientMemories, recentText) : '',
-  );
-  const ok = await syncWorldbookEntries(persistentEntries, target);
-  const th = getTh();
-  const activeBook =
-    target === 'char_primary'
-      ? (th?.getCharWorldbookNames?.('current')?.primary ?? th?.getCurrentCharPrimaryLorebook?.() ?? null)
-      : (th?.getChatWorldbookName?.('current') ?? null);
-  await clearTaggedEntriesInOtherBooks(
-    activeBook,
-    Boolean(options?.sweepStaleBooks),
-    Boolean(options?.deleteEmptyChatBook),
-  );
-  return ok;
+    return ok;
+  };
+  const next = injectionChain.then(run, run);
+  injectionChain = next.catch(() => {});
+  return next;
 }
 
 export function subscribeHostEvents(handlers: HostEvents): () => void {
@@ -815,7 +834,7 @@ export function subscribeHostEvents(handlers: HostEvents): () => void {
     bind(types.CHAT_CHANGED, () => {
       chatLoadedAt = Date.now();
       const c = readCurrentChatContext();
-      if (c) handlers.onChatChanged?.(c.chatId);
+      handlers.onChatChanged?.(c ? c.chatId : null);
     });
 
     return () => {

@@ -48,6 +48,71 @@ export interface WorldRepository {
   importChatBundle(bundle: ChatBackup): Promise<void>;
 }
 
+/** 统一兼容旧版 IndexedDB / 同步快照：补齐新增快照数组字段默认值，防止升级后空指针崩溃 */
+export function normalizeRevision(rev: Revision): Revision {
+  const s = (rev.snapshot ?? {}) as Partial<Revision['snapshot']>;
+  return {
+    ...rev,
+    snapshot: {
+      entities: Array.isArray(s.entities) ? s.entities : [],
+      metrics: Array.isArray(s.metrics) ? s.metrics : [],
+      threads: Array.isArray(s.threads) ? s.threads : [],
+      relations: Array.isArray(s.relations) ? s.relations : [],
+      rumors: Array.isArray(s.rumors) ? s.rumors : [],
+      disclosure_edges: Array.isArray(s.disclosure_edges) ? s.disclosure_edges : [],
+      place_traces: Array.isArray(s.place_traces) ? s.place_traces : [],
+      continuation_points: Array.isArray(s.continuation_points) ? s.continuation_points : [],
+      ...(s.protagonist ? { protagonist: s.protagonist } : {}),
+      items: Array.isArray(s.items) ? s.items : [],
+      clues: Array.isArray(s.clues) ? s.clues : [],
+      skills: Array.isArray(s.skills) ? s.skills : [],
+      last_round_highlights: Array.isArray(s.last_round_highlights) ? s.last_round_highlights : [],
+      last_faction_turn_day: s.last_faction_turn_day ?? null,
+      ...(s.last_major_change_day !== undefined
+        ? { last_major_change_day: s.last_major_change_day }
+        : {}),
+      ...(s.weather !== undefined ? { weather: s.weather } : {}),
+      ...(s.weather_day !== undefined ? { weather_day: s.weather_day } : {}),
+    },
+  };
+}
+
+/** 分支级双时态失效判定：兼容旧单值 invalidated_rev_id 与多分支数组 invalidated_rev_ids */
+export function isMemoryInvalidatedInBranch(
+  m: Pick<MemoryRecord, 'invalidated_rev_id' | 'invalidated_rev_ids'>,
+  ancestorRevIds?: Set<string>,
+): boolean {
+  const ids: string[] = [];
+  if (m.invalidated_rev_id) ids.push(m.invalidated_rev_id);
+  if (Array.isArray(m.invalidated_rev_ids)) {
+    for (const id of m.invalidated_rev_ids) if (id) ids.push(id);
+  }
+  if (ids.length === 0) return false;
+  if (!ancestorRevIds) return true;
+  return ids.some((id) => ancestorRevIds.has(id));
+}
+
+/** GC 清理孤儿分支失效锚点，返回是否有字段变更 */
+export function pruneInvalidatedRevs(m: MemoryRecord, keepRevIds: Set<string>): boolean {
+  let dirty = false;
+  if (m.invalidated_rev_id && !keepRevIds.has(m.invalidated_rev_id)) {
+    m.invalidated_rev_id = null;
+    dirty = true;
+  }
+  if (Array.isArray(m.invalidated_rev_ids)) {
+    const next = m.invalidated_rev_ids.filter((id) => keepRevIds.has(id));
+    if (next.length !== m.invalidated_rev_ids.length) {
+      m.invalidated_rev_ids = next.length > 0 ? next : undefined;
+      dirty = true;
+    }
+    if (!m.invalidated_rev_id && next.length > 0) {
+      m.invalidated_rev_id = next[next.length - 1];
+      dirty = true;
+    }
+  }
+  return dirty;
+}
+
 // ── 版本树纯函数工具（所有 Repository 实现共用） ─────────────
 export function collectAncestorRevIds(
   revisions: Revision[],
@@ -137,7 +202,7 @@ export class MemoryWorldRepository implements WorldRepository {
 
   async getRevision(revId: string): Promise<Revision | null> {
     const r = this.revisions.get(revId);
-    return r ? structuredClone(r) : null;
+    return r ? normalizeRevision(structuredClone(r)) : null;
   }
 
   async findRevisionByFloorSwipe(
@@ -151,14 +216,14 @@ export class MemoryWorldRepository implements WorldRepository {
         if (!best || r.created_at >= best.created_at) best = r;
       }
     }
-    return best ? structuredClone(best) : null;
+    return best ? normalizeRevision(structuredClone(best)) : null;
   }
 
   async listRevisions(chatId: string): Promise<Revision[]> {
     return [...this.revisions.values()]
       .filter((r) => r.chat_id === chatId)
       .sort((a, b) => a.floor - b.floor || a.created_at - b.created_at)
-      .map((r) => structuredClone(r));
+      .map((r) => normalizeRevision(structuredClone(r)));
   }
 
   async saveRevision(rev: Revision, advanceHead = true): Promise<void> {
@@ -262,9 +327,7 @@ export class MemoryWorldRepository implements WorldRepository {
         deletedMemories++;
       } else {
         liveMemIds.add(id);
-        if (m.invalidated_rev_id && !keepRevIds.has(m.invalidated_rev_id)) {
-          m.invalidated_rev_id = null;
-        }
+        pruneInvalidatedRevs(m, keepRevIds);
       }
     }
     for (const [key, v] of this.vectors) {

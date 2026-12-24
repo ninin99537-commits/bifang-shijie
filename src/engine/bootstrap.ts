@@ -481,7 +481,14 @@ export function mergeBootstrapOutputs(
     for (const it of b.initial_items ?? []) {
       const name = it.name.trim();
       if (!name || isPlaceholderText(name)) continue;
-      if (snap.items.some((x) => x.name.trim().toLowerCase() === name.toLowerCase())) continue;
+      const itemKeys = [name, ...(it.aliases ?? [])].map((x) => x.trim().toLowerCase()).filter(Boolean);
+      if (
+        snap.items.some((x) =>
+          [x.name, ...x.aliases].some((k) => itemKeys.includes(k.trim().toLowerCase())),
+        )
+      ) {
+        continue;
+      }
       snap.items.push({
         item_id: makeId('itm'),
         name,
@@ -519,7 +526,14 @@ export function mergeBootstrapOutputs(
       for (const sk of b.initial_skills ?? []) {
         const name = sk.name.trim();
         if (!name || isPlaceholderText(name)) continue;
-        if (snap.skills.some((x) => x.name.trim().toLowerCase() === name.toLowerCase())) continue;
+        const skillKeys = [name, ...(sk.aliases ?? [])].map((x) => x.trim().toLowerCase()).filter(Boolean);
+        if (
+          snap.skills.some((x) =>
+            [x.name, ...x.aliases].some((k) => skillKeys.includes(k.trim().toLowerCase())),
+          )
+        ) {
+          continue;
+        }
         snap.skills.push({
           skill_id: makeId('skl'),
           name,

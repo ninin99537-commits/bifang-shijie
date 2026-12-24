@@ -1,4 +1,10 @@
-import { MAX_RUN_TRACES_PER_CHAT, type GcResult, type WorldRepository } from './repository';
+import {
+  MAX_RUN_TRACES_PER_CHAT,
+  normalizeRevision,
+  pruneInvalidatedRevs,
+  type GcResult,
+  type WorldRepository,
+} from './repository';
 import { ChatSwitchesSchema } from './schema';
 import type {
   ChatBackup,
@@ -127,7 +133,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
     const res = (await reqToPromise(tx.objectStore('revisions').get(revId))) as
       | Revision
       | undefined;
-    return res ?? null;
+    return res ? normalizeRevision(res) : null;
   }
 
   async findRevisionByFloorSwipe(
@@ -142,7 +148,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
     )) as Revision[];
     if (!all.length) return null;
     all.sort((a, b) => b.created_at - a.created_at);
-    return all[0];
+    return normalizeRevision(all[0]);
   }
 
   async listRevisions(chatId: string): Promise<Revision[]> {
@@ -151,7 +157,9 @@ export class IndexedDbWorldRepository implements WorldRepository {
     const all = (await reqToPromise(
       tx.objectStore('revisions').index('chat_id').getAll(chatId),
     )) as Revision[];
-    return all.sort((a, b) => a.floor - b.floor || a.created_at - b.created_at);
+    return all
+      .sort((a, b) => a.floor - b.floor || a.created_at - b.created_at)
+      .map(normalizeRevision);
   }
 
   async saveRevision(rev: Revision, advanceHead = true): Promise<void> {
@@ -300,8 +308,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
         deletedMemories++;
       } else {
         liveMemIds.add(m.memory_id);
-        if (m.invalidated_rev_id && !keepRevIds.has(m.invalidated_rev_id)) {
-          m.invalidated_rev_id = null;
+        if (pruneInvalidatedRevs(m, keepRevIds)) {
           memStore.put(structuredClone(m));
         }
       }
