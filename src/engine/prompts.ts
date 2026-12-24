@@ -14,6 +14,40 @@ const AUTONOMY_RULE: Record<ChatMeta['switches']['autonomy'], string> = {
   wild: '自主度：野生。允许高风险暗线与危机在无人干预时走向局部转折或提前摊牌。',
 };
 
+const EMOTION_ZH: Record<string, string> = {
+  cold_war: '冷战',
+  jealous: '吃醋',
+  solitude: '独处缓冲',
+  crisis: '裂痕预警',
+  ruptured: '已破局',
+};
+
+function formatNpcPlayerTag(
+  e: WorldSnapshot['entities'][number],
+  rel: WorldSnapshot['relations'][number] | undefined,
+  includeNeutralStance: boolean,
+): string {
+  if (e.kind !== 'npc' || e.status === 'deceased') return '';
+  const romanceOn =
+    e.romance_mode === 'blocked' ? false : Boolean(e.romance_enabled || e.romance_mode === 'on');
+  const emo =
+    rel?.emotion_state && rel.emotion_state !== 'normal'
+      ? `·${EMOTION_ZH[rel.emotion_state] ?? rel.emotion_state}`
+      : '';
+  if (rel?.emotion_state === 'ruptured') {
+    return `恋爱:已破局${rel.former_title ? `(原${rel.former_title})` : ''}`;
+  }
+  if (romanceOn) {
+    const title = rel?.formal_title && rel.formal_title !== '无' ? `${rel.formal_title}·` : '';
+    return `恋爱:${title}${rel?.affection_stage || '已开启'}${emo}`;
+  }
+  if (rel?.stance_stage) {
+    if (!includeNeutralStance && rel.stance_stage === '路人' && !emo) return '';
+    return `立场:${rel.stance_stage}${emo}`;
+  }
+  return '';
+}
+
 // ── Stage 1：现场书记员（唯一看见本轮正文与玩家输入） ─────────
 export function buildStage1Messages(input: {
   chat: ChatMeta;
@@ -28,6 +62,11 @@ export function buildStage1Messages(input: {
   worldLore?: string;
 }): LlmMessage[] {
   const entityNameById = new Map(input.baseSnapshot.entities.map((e) => [e.entity_id, e.name]));
+  const playerRelByNpcId = new Map(
+    input.baseSnapshot.relations
+      .filter((r) => r.to_id === 'PLAYER')
+      .map((r) => [r.from_id, r]),
+  );
   const activeNames = input.baseSnapshot.entities
     .filter((e) => e.status !== 'archived' && e.status !== 'unintroduced')
     .map((e) => {
@@ -37,6 +76,11 @@ export function buildStage1Messages(input: {
       }
       if (e.status === 'deceased') tags.push('已故');
       if (e.name_provisional) tags.push('暂代名');
+      if (e.kind === 'npc' && e.status !== 'deceased') {
+        const relTag = formatNpcPlayerTag(e, playerRelByNpcId.get(e.entity_id), true);
+        if (relTag) tags.push(relTag);
+        if (e.romance_mode === 'blocked') tags.push('屏蔽恋爱');
+      }
       if (e.aliases.length) tags.push(`别名:${e.aliases.join('/')}`);
       return `${e.name}(${tags.join(',')})`;
     })
@@ -249,18 +293,28 @@ export function buildStage2Turn0Messages(input: {
         (t.catalyst ? ` 引信:${t.catalyst}` : ''),
     )
     .join('\n');
+  const playerRelByNpcId = new Map(
+    input.snapshot.relations
+      .filter((r) => r.to_id === 'PLAYER')
+      .map((r) => [r.from_id, r]),
+  );
   const focusNpcText = focusNpcs
-    .map(
-      (e) =>
+    .map((e) => {
+      const rel = playerRelByNpcId.get(e.entity_id);
+      const relTag = formatNpcPlayerTag(e, rel, false);
+      const relTags = rel?.tags?.length ? `(${rel.tags.slice(0, 3).join('/')})` : '';
+      return (
         `- ${e.name}(id=${e.entity_id})｜${e.identity_anchor}` +
         (e.speech_habit ? `｜腔调:${e.speech_habit}` : '') +
+        (relTag ? `｜对主角:${relTag}${relTags}` : '') +
         `｜位置:${e.state.location_detail || '未知'}｜在做:${e.state.doing || '未知'}｜意图:${e.state.next_intent || '无'}` +
         (e.state.current_goal ? `｜目标:${e.state.current_goal}` : '') +
         (e.state.inner_burden ? `｜心事:${e.state.inner_burden}` : '') +
         (e.state.secret_scheme ? `｜暗线账本:${e.state.secret_scheme}` : '') +
         (e.state.anomaly_trace ? `｜异常痕迹:${e.state.anomaly_trace}` : '') +
-        (e.state.resources ? `｜筹码:${e.state.resources}` : ''),
-    )
+        (e.state.resources ? `｜筹码:${e.state.resources}` : '')
+      );
+    })
     .join('\n');
   const peripheralNpcText = peripheralNpcs
     .map(

@@ -88,6 +88,16 @@ function formatRelationAnchorLine(npc: EntityRecord, rel: RelationEdge | undefin
   if (rel?.trust_locked) {
     parts.push('戒备：因轻浮或失信暂不轻信甜言蜜语');
   }
+  if (
+    romanceOn &&
+    rel?.emotion_state !== 'ruptured' &&
+    (rel?.desire_stage === '想要' || rel?.desire_stage === '饥渴')
+  ) {
+    parts.push(`情欲倾向：${rel.desire_stage}`);
+  }
+  if (rel?.tags?.length) {
+    parts.push(`关系印象：${rel.tags.slice(0, 4).join('、')}`);
+  }
   if (npc.core_boundary?.trim()) {
     parts.push(`底线：${npc.core_boundary.trim()}`);
   }

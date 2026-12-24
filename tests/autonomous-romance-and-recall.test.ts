@@ -23,7 +23,7 @@ import {
   matchesRomanceGenderGate,
 } from '@/rules/relation-rules';
 import { formatMessagesForModel } from '@/engine/llm-client';
-import { buildStage2Turn0Messages } from '@/engine/prompts';
+import { buildStage1Messages, buildStage2Turn0Messages } from '@/engine/prompts';
 import {
   LOCAL_AMBIENT_RUMOR_LIMIT,
   UPCOMING_PUBLIC_THREAD_LIMIT,
@@ -960,5 +960,116 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
       snapshot: rNextDay.snapshot,
     });
     expect(wbNextDay.find((e) => e.id === 'overview')!.content).not.toContain('天时：');
+  });
+
+  it('Stage 1、Stage 2 与主 AI 绿灯均准确感知定性好感/立场与标签，且绝不泄露内部数值', () => {
+    const snap = createEmptySnapshot();
+    const lover = makeNpc('npc_lover', '苏青', {
+      gender: 'female',
+      romance_mode: 'on',
+      romance_enabled: true,
+      attachment_style: 'anxious',
+    });
+    const friend = makeNpc('npc_friend', '周衡', {
+      gender: 'male',
+      romance_mode: 'blocked',
+    });
+    const stranger = makeNpc('npc_stranger', '陆客', { gender: 'male' });
+    snap.entities.push(lover, friend, stranger);
+    snap.relations.push(
+      {
+        from_id: 'npc_lover',
+        to_id: 'PLAYER',
+        summary: '双向倾心',
+        affection_value: 88,
+        affection_stage: '倾心',
+        desire_value: 52,
+        desire_stage: '想要',
+        formal_title: '恋人',
+        tags: ['青梅竹马', '口是心非'],
+        modifiers: [],
+        history_points: [],
+      },
+      {
+        from_id: 'npc_friend',
+        to_id: 'PLAYER',
+        summary: '并肩搭档',
+        stance_value: 74,
+        stance_stage: '交好',
+        tags: [],
+        modifiers: [],
+        history_points: [],
+      },
+      {
+        from_id: 'npc_stranger',
+        to_id: 'PLAYER',
+        summary: '',
+        stance_value: 40,
+        stance_stage: '路人',
+        tags: [],
+        modifiers: [],
+        history_points: [],
+      },
+    );
+
+    const chat = createDefaultChatMeta('c_rel_vis');
+
+    // 1) Stage 1 清楚看到恋爱/立场档位与屏蔽标记，不露数值
+    const s1Text = buildStage1Messages({
+      chat,
+      baseSnapshot: snap,
+      previousStoryTime: '2026-05-01 18:00',
+      previousStoryDay: 10,
+      latestReply: '苏青在楼下等我。',
+      userInput: '下楼见她',
+    })
+      .map((m) => m.content)
+      .join('\n');
+    expect(s1Text).toContain('恋爱:恋人·倾心');
+    expect(s1Text).toContain('立场:交好');
+    expect(s1Text).toContain('屏蔽恋爱');
+    expect(s1Text).not.toContain('88');
+
+    // 2) Stage 2 焦点人物看到有意义的对主角关系（忽略中性路人防主角重力），不露数值
+    const s2Text = buildStage2Turn0Messages({
+      chat,
+      snapshot: snap,
+      storyTime: '2026-05-01 18:00',
+      storyDay: 10,
+      storyOrder: 1,
+      timeSpanHours: 1,
+      focusNpcIds: ['npc_lover', 'npc_friend', 'npc_stranger'],
+      hotMemories: [],
+    })
+      .map((m) => m.content)
+      .join('\n');
+    expect(s2Text).toContain('对主角:恋爱:恋人·倾心(青梅竹马/口是心非)');
+    expect(s2Text).toContain('对主角:立场:交好');
+    expect(s2Text).not.toContain('陆客(id=npc_stranger)｜测试人物｜对主角:');
+    expect(s2Text).not.toContain('88');
+
+    // 3) 主 AI 绿灯明细包含关系档位、高情欲倾向与关系印象标签
+    const rev: Revision = {
+      rev_id: 'r1',
+      chat_id: 'c_rel_vis',
+      floor: 1,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '2026-05-01 18:00',
+      story_day: 10,
+      story_order: 1,
+      floor_content_hash: 'h',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'skipped',
+      created_at: Date.now(),
+      snapshot: snap,
+    };
+    const wb = projectWorldbookEntries(rev);
+    const loverCard = wb.find((e) => e.id === 'detail:npc_lover')!.content;
+    expect(loverCard).toContain('关系：恋人·倾心（焦虑型）');
+    expect(loverCard).toContain('情欲倾向：想要');
+    expect(loverCard).toContain('关系印象：青梅竹马、口是心非');
+    expect(loverCard).not.toContain('88');
   });
 });
