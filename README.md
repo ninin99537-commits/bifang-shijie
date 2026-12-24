@@ -1,81 +1,79 @@
 # 彼方世界 · ElsewhereWorld
 
-> **宏观世界与微观 NPC 幕后生命一体化引擎** — 基于 SillyTavern 原生扩展（Extension），内核与宿主完全解耦，面向 PC / 手机 / TauriTavern 跨端长期角色扮演体验。
+> **宏观世界与微观 NPC 幕后生命一体化引擎** — SillyTavern 原生浏览器扩展（Extension），内核与宿主解耦，面向 PC / 手机 / TauriTavern 跨端长期角色扮演体验。
 
 ---
 
-## 一、定位与边界
+## 一、安装与更新
 
-**彼方世界**是一次彻底推倒重来的全新设计，目标是让世界与人物在离开玩家镜头后**真正活着**，同时保持前台正文干净、克制、零全知穿帮。
+在 SillyTavern 顶部进入 **扩展（Extensions）→ 安装扩展程序（Install Extension）**，填入仓库地址：
 
-- **独立项目、零历史包袱**：位于当前工作区的独立目录 `彼方世界/` 中，拥有全新的扩展命名、独立 IndexedDB 数据库与独立世界书前缀。**不兼容、不迁移**老版 `src/彼方_NPC幕后生命状态系统` 与 `src/烟火_世界运转` 的旧存档；旧项目保留原位、互不干扰。
-- **彼方 + 烟火原生合一**：微观人物与宏观地区/组织/局势共享同一个世界时钟、同一套实体与推进表、同一轮因果管线，不再依赖扫描世界书互传纸条。
-- **为「剧情导演」预留接口**：不直接并入元叙事编剧层（伏笔、张力曲线、章契约），而是在架构中预留标准的 `WorldReadAPI` 只读接口与 `WorldEventBus` 事件总线，未来可无缝挂载或并入。
-- **核心设计原则**：后台演戏要像活人、前台注入要克制精准；AI 负责演戏与报告事实，代码负责时间边界、数值运算、阻力掷骰、过期结算、防全知与防诈尸；**永远用最小「完美」实现，修根不打补丁**（详见 [AGENTS.md](./AGENTS.md)）。
-
----
-
-## 二、10 项核心架构拍板总览
-
-| # | 维度 | 最终拍板 |
-|---|---|---|
-| 1 | **项目与定位** | 新建独立目录 `彼方世界/`，未来可随时独立建仓；不迁移旧版存档，不动现有三套老项目 |
-| 2 | **宿主与跨端** | **SillyTavern 原生扩展（Extension）**为主，内核与宿主解耦；摆脱双层 iframe 裁切限制，PC / 手机 / TauriTavern 通吃 |
-| 3 | **存储与同步** | **纯浏览器 IndexedDB 最小完美 6 表**（`chats` / `revisions`[整包不可变快照] / `memories` + 3 张冷表 `memory_vectors`、`scenes`、`run_traces`）+ **移动 `head_rev_id` 指针极简回滚** + ST Files 增量同步 |
-| 4 | **整合边界** | **彼方（微观 NPC）+ 烟火（宏观世界）原生合一**（共时钟、共库表、双向因果）；为**剧情导演**预留只读查询与事件订阅接口 |
-| 5 | **核心数据两柱** | **`memories`（面向过去）**：亲历 / 流言误会 / 反思信念结晶 / 玩家星标铭刻（取代旧版 3 条近期事件与 8 条往事）；**`threads`（面向未来与未了）**：个人承诺（写下冻结防泛化）+ 个人暗线 + 世界暗线（带引信与过期 `[错过]` 结账）+ 日程四合一 |
-| 6 | **宏观世界机制** | 保留地区 / 组织 / 公开与保密骨架，吸收 **`pressure` / `growth` 双类局势刻度**、**暗线引信与过期 `[错过]` 自动结账**、**传闻延迟可达与跨地变异**；**「势力博弈回合（组织底线/筹码）」**作为按聊天可开的开关（默认关） |
-| 7 | **记忆检索三路满配** | **L1 本地混合粗排**（BM25 + 实体置信池 + 共现图谱 + MMR + 稀有度/时间桶/`reveal_order` 延迟揭晓门禁）+ **L2 Embedding 向量**（RRF 融合）→ **L3 Gemini Decisions 批量精排**；逐级优雅降级（L3→L1+L2→L1），绝不断线 |
-| 8 | **Agent 推演管线** | 随楼层深度演完再同步：**Stage 1 现场书记员**（1 步，唯一看正文）→ **Stage 2 幕后世界主脑**（`lorecodex` 同款原生 `tools` 单会话循环，5 把正交工具 / 关小剧场仅 4 把，物理隔离不看正文，默认上限 `maxTurns = 8` 可配 `2~12`，吃满前缀 Prompt Cache） |
-| 9 | **隔离双人小剧场** | **开关控制，默认关闭**；开启后每轮自动触发硬限最多 1 场（拉 2~3 人各自独立视角实演 2~3 个来回，实录落 `scenes`、各方沉淀带偏见记忆）；关闭时仍保留玩家在手记里按需手动点「展开这一幕」的入口 |
-| 10 | **特色模块与工作台** | **立场轴**、**恋爱双轴**（标记即开）、**生理监测**（默认关）全以零侵入可插拔模块保留；前端为 **5 页自适应全屏工作台**（此刻 / 人物 / 世界 / 关系与记忆 / 轨迹与设置）+ 沉浸见闻 / 上帝视角切换 |
-
----
-
-## 三、文档导航
-
-- **[AGENTS.md](./AGENTS.md)**：工程宪法（最小「完美」实现 6 条刚性纪律与提交前自检三问）。
-- **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)**：系统总纲、目录分层、双阶段 Agent 推演管线、5 把正交工具契约、三路记忆与降级矩阵、零侵入模块规范、世界书防剧透投影、导演预留接口、前端 5 页工作台与三期里程碑。
-- **[docs/DATABASE_SCHEMA.md](./docs/DATABASE_SCHEMA.md)**：纯 IndexedDB 最小完美 6 表模型（不可变热快照 + 3 张冷表）、单一事实源原则、指针回滚与异步 GC、ST Files 跨端增量同步协议、精简 `WorldRepository` 接口。
-- **[docs/DESIGN_ROUNDS.md](./docs/DESIGN_ROUNDS.md)**：工作台界面的多轮设计记录（每轮一个设计 skill、逐轮截图、最终融合取舍与验证结果）。
-
-> 当前阶段仅落盘架构与库表设计文档，待审阅确认后再进入 Phase 1 工程骨架与核心代码编写。
-
----
-
-## 四、三期路线图概览
-
-| 阶段 | 核心目标 | 关键交付 |
-|---|---|---|
-| **Phase 1 · 底座与闭环** | 跑通「6 表快照 + 多轮缓存推演 + 指针回滚 + 克制注入」最小闭环 | IndexedDB 6 表与 `Repository` 层、指针回滚与 GC、Stage 1 现场抽取 + Stage 2 主脑 `tools` 循环（`cached_tokens` 统计）、L1 本地混合召回、世界书投影、工作台 4 页骨架（此刻 / 人物 / 世界 / 轨迹与设置） |
-| **Phase 2 · 活世界与三路记忆** | 让记忆真正精准召回、让角色与势力真正产生戏剧张力 | L2 Embedding 向量分片 + RRF + 增量指纹、L3 Gemini Decisions 精排与降级、条件反思沉淀（信念结晶）、延迟揭晓边 `disclosure_edges`、势力博弈回合开关、隔离双人小剧场开关与按需「展开这一幕」、ST Files 跨端同步 |
-| **Phase 3 · 专属观测台** | 把体验打磨成值得追番的长篇世界伴侣 | 关系与记忆第 5 页完整版（可视化关系与知情/误会传播网、立场/好感拐点走势曲线）、媒介化彼方来信、自定义头像、星标铭刻管理、导演接口实装对接 |
-
----
-
-## 五、参考项目与取经来源
-
-- **[AlbusKen/shujuku](https://github.com/AlbusKen/shujuku)**：楼层回放帧、行指纹增量索引与删楼 GC、`Access Profile` 权限契约、`pressure` / `growth` 双类刻度、暗线引信与 `sweepWorldLedger` 过期 `[错过]` 结账、传闻 `latent → ripe → adopted | dead` 生命周期。
-- **[lena13144/lorecodex](https://github.com/lena13144/lorecodex)**：纯前端 IndexedDB 索引与正文物理拆表（防手机 OOM）、稀有度/时间桶均衡与盲区雷达回显、带 `reveal_order` 门禁的延迟揭晓边、原生 `tools` 单会话循环与 `maxTurns` 强制收官。
-- **[subho004/llm-rpg-world-simulator](https://github.com/subho004/llm-rpg-world-simulator)**：确定性 `DiffApplier` 白名单与边界钳制、跨地传闻变异。
-- **[Peakstone-Labs/hormuz-agent-sandbox](https://github.com/Peakstone-Labs/hormuz-agent-sandbox)**：组织底线/教条与资源约束驱动的势力回合。
-- **[ghostd93/BetterSimTracker](https://github.com/ghostd93/BetterSimTracker)** / **[aikohanasaki/SillyTavern-MemoryBooks](https://github.com/aikohanasaki/SillyTavern-MemoryBooks)** / **[bal-spec/sillytavern-phone-ui](https://github.com/bal-spec/sillytavern-phone-ui)**：感情拐点走势图、玩家手动铭刻永久记忆、媒介化消息来信体验。
-- **本仓库既有沉淀**（仅参考算法与接口思路，不耦合代码）：`src/剧情导演/混合召回.ts`、`src/共用/决策接口.ts`、老彼方纯函数数值规则（立场 / 恋爱 / 生理）。
-
----
-
-## 六、日后将本目录独立成 Git 仓库
-
-当前阶段 `彼方世界/` 作为独立子目录存放在工作区根下，不改动外层仓库的 `package.json`、`tsconfig.json` 或 `src/`。日后需要拆分为独立 Git 仓库时，直接执行：
-
-```bash
-# 方式一：直接把本目录初始化为独立仓库（先在外层仓库将其移出或加入忽略）
-cd 彼方世界
-git init
-git add .
-git commit -m "init: 彼方世界架构与数据库设计文档"
-git remote add origin <你的新仓库地址>
-git push -u origin main
+```text
+https://github.com/ninin99537-commits/bifang-shijie
 ```
 
-也可以在迁移时直接使用 `git subtree split --prefix=彼方世界 -b elsewhere-world` 保留提交历史。
+- 仓库内置构建产物 `dist/index.js` 与 `dist/style.css`，在酒馆扩展管理页点「更新」即可拉取最新版本。
+- 推荐搭配 [酒馆助手（Tavern Helper）](https://github.com/N0VI028/JS-Slash-Runner) 使用以获得聊天世界书 / 角色卡主世界书写入能力；未安装时使用「原生内存注入」亦可完整运行。
+
+---
+
+## 二、核心能力一览
+
+| 维度 | 当前实现 |
+|---|---|
+| **双阶段物理隔离推演** | **Stage 1（现场书记员）** 唯一阅读本轮正文与玩家输入，提取现场事实、正面剧情纪要、续接点、主角动态、关键物品、未解线索与关系事件；**Stage 2（幕后世界主脑）** 在物理隔离的独立工具循环中运行（完全不见正文、玩家输入及主角衣着/物品/技能/续接点），吃满 Prompt Caching；支持 Stage 1 与 Stage 2 独立配置不同模型 |
+| **世界冷启动与 AI 去噪** | 开局前可预览全部来源世界书（角色主书/附加书/聊天书/全局书），支持一键调用 AI 剔除文风、格式、MVU 脚本等杂音条目，按完整条目分批无截断建档（绝不修改酒馆原世界书） |
+| **纯浏览器 6 表快照与指针回滚** | IndexedDB 最小 6 表（`chats` / `revisions`[整包不可变快照] / `memories` + 3 张冷表 `memory_vectors` / `scenes` / `run_traces`），删楼、重 roll、切旧 Swipe、编辑回退均通过移动 `head_rev_id` 指针瞬时回滚；支持单聊 JSON 导出/导入与 ST Files 跨端增量同步 |
+| **双轨记忆与三路混合召回** | **轨道 A（宏观时间线）**：正面剧情纪要 `≤250` 条全量单行目录、`>250` 条固定保底近 50 条 + 200 条早年混合精选（零二次压缩）；**轨道 B（原貌回溯）**：L1 本地混合粗排（BM25F + 实体置信池 + 共现图谱 + MMR + 时间桶 + 延迟揭晓门禁）+ L2 Embedding 向量 RRF + L3 Gemini Decisions 精排，逐级优雅降级，并统一召回未入蓝灯的可达公开传闻与公开日程；「轨迹」页实时展示本轮主 AI 召回明细 |
+| **活世界与三层 LOD** | 地区父子层级树、组织隶属与博弈、相邻地区与传讯时滞、`pressure`/`growth` 宏观局势刻度、进度时钟（`clock_steps`）与到期自动 `[错过]`、时空碰撞雷达、多方冲突裁决（`resolve_conflict`）、信念拐点与反思结晶；Tier 1 焦点（≤6 人细演）/ Tier 2 外围时钟 / Tier 3 静态挂机 |
+| **关系网与自主情感线** | 全实体有向关系边（NPC↔NPC / NPC↔组织 / NPC↔主角）与具名心结/恩情印记、知情传播链（含走样转述 `is_fallible`）、立场单轴与自主情感线（含依恋类型、底线、冷战/缓冲、性别护栏与单人三态控制） |
+| **现场活账本与零剧透投影** | 蓝灯常驻概览（时刻/跨日过期天气、待接续、主角动态近况[状态到期自动清扫]、本地异象、本地 3 条底噪传闻、近期公开日程、全公开地区/组织/人物名录、重要物品简目）+ 独立蓝灯「未解线索与信息差」（严格屏蔽 `secret` 幕后线索）+ 绿灯按名/别名唤醒明细（人物/组织/地区/带详情的物品与技能） |
+| **全局总开关与模块化插槽** | 顶栏/规则页一键全局开关（关闭后零模型/向量/精排调用、清空内存注入并清理本扩展写入的世界书条目，空聊天世界书自动解绑删除，历史数据 100% 保留）；势力博弈、隔离双人小剧场、女性生理监测、主角技能表均为按聊可选开关，关闭即零提示词与世界书开销 |
+| **5 页自适应工作台** | 「此刻 / 人物 / 世界 / 关系与记忆 / 轨迹与设置」5 页自适应布局（PC 宽屏多栏 / 手机底栏单页），支持一键切换「沉浸见闻 / 上帝视角」 |
+
+---
+
+## 三、目录结构与文档导航
+
+```text
+彼方世界/
+├── manifest.json            # SillyTavern 原生扩展清单
+├── AGENTS.md                # 工程宪法（最小实现纪律、5 层单向依赖、业务不变量）
+├── docs/
+│   ├── ARCHITECTURE.md      # 系统架构、推演管线、工具契约、记忆召回与世界书投影
+│   ├── DATABASE_SCHEMA.md   # IndexedDB 6 表模型、指针回滚、ST Files 同步协议与 Repository 接口
+│   └── DESIGN_ROUNDS.md     # 工作台 UI 多轮设计记录
+├── src/
+│   ├── storage/             # Layer 0：Zod SSOT、事件总线、IndexedDB 6 表与同步
+│   ├── rules/               # Layer 1：纯函数世界结算、关系/恋爱/生理规则与模块插槽
+│   ├── memory/              # Layer 1：L1/L2/L3 混合检索、时间桶、揭晓门禁与降级
+│   ├── projection/          # Layer 1：零剧透世界书蓝/绿灯与内存注入投影
+│   ├── engine/              # Layer 2：LLM 客户端、提示词、冷启动、小剧场与 WorldEngine
+│   ├── host/                # Layer 3：唯一宿主边界（SillyTavern / TavernHelper / localStorage）
+│   ├── director-bridge/     # Layer 3：对外只读 WorldReadAPI 与事件总线
+│   ├── ui/                  # Layer 4：Vue 3 五页自适应工作台
+│   └── index.ts             # Layer 4：扩展唯一组合根
+├── tests/                   # Vitest 单元测试与 5 层架构依赖守门测试
+├── preview/                 # 本地独立预览与自动化巡检工具
+└── dist/                    # 提交入库的扩展构建产物（index.js / style.css）
+```
+
+---
+
+## 四、本地开发与验证命令
+
+```bash
+pnpm install        # 安装依赖
+pnpm typecheck      # TypeScript 严格类型检查
+pnpm test           # 运行全部 Vitest 单元测试（含 5 层架构依赖守门）
+pnpm build          # 打包生产产物至 dist/index.js 与 dist/style.css
+pnpm preview:build  # 构建独立 UI 预览版（输出至 preview-dist/，已 gitignore）
+```
+
+---
+
+## 五、致谢与参考思路
+
+- **[AlbusKen/shujuku](https://github.com/AlbusKen/shujuku)**：双轨纪要目录 + 详情召回、冷启动 AI 筛选世界书、未解线索与信息差、双类局势刻度与传闻生命周期。
+- **[lena13144/lorecodex](https://github.com/lena13144/lorecodex)**：IndexedDB 冷热拆表、时间桶/稀有度均衡、盲区雷达、延迟揭晓边与原生 `tools` 单会话缓存循环。
+- **[subho004/llm-rpg-world-simulator](https://github.com/subho004/llm-rpg-world-simulator)** / **[Peakstone-Labs/hormuz-agent-sandbox](https://github.com/Peakstone-Labs/hormuz-agent-sandbox)**：确定性 `DiffApplier` 护栏与组织底线/筹码驱动的势力博弈。

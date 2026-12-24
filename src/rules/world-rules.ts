@@ -1217,15 +1217,23 @@ function findItemLoose(items: KeyItemRecord[], name: string): number {
   );
 }
 
+const TERMINAL_ITEM_STATUS_RE =
+  /^(已消耗|已用尽|已用完|已耗尽|已销毁|已摧毁|已彻底损毁|已毁坏|已丢弃|已扔掉|已抛弃|已作废|已失效|已烧毁|已吃掉|已喝完|已使用完毕)[。．.!！\s]*$/;
+
 function applyItemOps(snap: WorldSnapshot, ops: readonly KeyItemOpInput[], notes: string[]): void {
   for (const op of ops) {
     const cleanName = op.name.trim();
     if (!cleanName || isPlaceholderText(cleanName)) continue;
     const idx = findItemLoose(snap.items, cleanName);
-    if (op.op === 'remove') {
+    const isTerminalStatus = Boolean(op.status && TERMINAL_ITEM_STATUS_RE.test(op.status.trim()));
+    if (op.op === 'remove' || isTerminalStatus) {
       if (idx >= 0) {
         const removed = snap.items.splice(idx, 1)[0];
-        notes.push(`移除物品:${removed.name}`);
+        notes.push(
+          isTerminalStatus && op.op !== 'remove'
+            ? `终态自动移除物品:${removed.name}(${op.status!.trim()})`
+            : `移除物品:${removed.name}`,
+        );
       }
       continue;
     }

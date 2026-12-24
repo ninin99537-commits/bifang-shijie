@@ -13,6 +13,11 @@ import {
 const props = defineProps<{
   revision: Revision | null;
   immersive: boolean;
+  busy?: boolean;
+}>();
+
+const emit = defineEmits<{
+  (e: 'remove-clue', clueId: string): void;
 }>();
 
 interface TreeRow {
@@ -499,6 +504,15 @@ function clockDots(progress: number | undefined, steps: number): string {
               <span class="ew-pill">{{ CLUE_KIND_LABEL[c.kind] }}</span>
               <span v-if="c.visibility === 'secret'" class="ew-pill is-warn">幕后保密</span>
               <b>{{ c.title }}</b>
+              <span class="ew-spacer"></span>
+              <button
+                type="button"
+                class="ew-btn ew-btn-sm ew-btn-ghost"
+                :disabled="busy"
+                @click="emit('remove-clue', c.clue_id)"
+              >
+                移除
+              </button>
             </div>
             <p>{{ c.question }}</p>
             <dl

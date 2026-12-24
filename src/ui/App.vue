@@ -797,6 +797,12 @@ async function onToggleDisclosureLock(edgeId: string): Promise<void> {
   await refresh();
 }
 
+async function onRemoveSnapshotRecord(kind: 'item' | 'skill' | 'clue', id: string): Promise<void> {
+  if (!chat.value || busy.value) return;
+  await props.engine.removeSnapshotRecord(chat.value.chat_id, kind, id);
+  await refresh();
+}
+
 async function onSyncPull(): Promise<void> {
   if (!chat.value) return;
   const targetChatId = chat.value.chat_id;
@@ -1182,6 +1188,8 @@ onUnmounted(() => {
           @fill-input="fillChatInput"
           @clear-reach="onClearReach"
           @undo-entity="onUndoEntity"
+          @remove-item="(id) => onRemoveSnapshotRecord('item', id)"
+          @remove-skill="(id) => onRemoveSnapshotRecord('skill', id)"
           @expand-scene="onExpandScene"
           @go-settings="activeTab = 'trace'"
         />
@@ -1194,7 +1202,13 @@ onUnmounted(() => {
           :busy="busy"
           @update-entity="onUpdateEntity"
         />
-        <WorldPage v-else-if="activeTab === 'world'" :revision="revision" :immersive="immersive" />
+        <WorldPage
+          v-else-if="activeTab === 'world'"
+          :revision="revision"
+          :immersive="immersive"
+          :busy="busy"
+          @remove-clue="(id) => onRemoveSnapshotRecord('clue', id)"
+        />
         <GraphMemoryPage
           v-else-if="activeTab === 'graph'"
           :revision="revision"

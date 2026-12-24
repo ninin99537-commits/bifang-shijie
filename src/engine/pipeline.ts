@@ -1647,6 +1647,32 @@ export class WorldEngine {
     });
   }
 
+  /** 手动移除当前快照中的单条重要物品、主角技能或未解线索，并立即同步世界书 */
+  async removeSnapshotRecord(
+    chatId: string,
+    kind: 'item' | 'skill' | 'clue',
+    recordId: string,
+  ): Promise<Revision | null> {
+    return this.enqueueChatMutation(chatId, async () => {
+      const chat = await this.repo.getChat(chatId);
+      if (!chat?.head_rev_id) return null;
+      const head = await this.repo.getRevision(chat.head_rev_id);
+      if (!head) return null;
+      const snap = { ...head.snapshot };
+      if (kind === 'item') {
+        snap.items = snap.items.filter((x) => x.item_id !== recordId);
+      } else if (kind === 'skill') {
+        snap.skills = snap.skills.filter((x) => x.skill_id !== recordId);
+      } else {
+        snap.clues = snap.clues.filter((x) => x.clue_id !== recordId);
+      }
+      const nextRev: Revision = { ...head, snapshot: snap };
+      await this.repo.saveRevision(nextRev, false);
+      await this.onWorldCommitted?.(nextRev, chatId);
+      return nextRev;
+    });
+  }
+
   async toggleMemoryFlag(
     chatId: string,
     memoryId: string,

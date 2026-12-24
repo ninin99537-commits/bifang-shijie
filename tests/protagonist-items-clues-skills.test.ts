@@ -122,6 +122,43 @@ describe('续接点、主角动态、重要物品、未解线索与可选技能�
     expect(applied2.snapshot.protagonist?.status).toBe('');
     expect(applied2.snapshot.protagonist?.outfit).toBe('深灰风衣、黑色皮靴');
     expect(applied2.snapshot.items.map((x) => x.name)).toEqual(['黄铜怀表']);
+
+    // 模型若把消耗品写成 upsert + 终态状态词（已消耗/已丢弃/已销毁）则自动清理；破损/遗失等可回收状态仍保留
+    const s3 = Stage1OutputSchema.parse({
+      story_time: '2026-03-12 11:00',
+      player_location: '旧城区 / 街口',
+      item_ops: [
+        { op: 'upsert', name: '黄铜怀表', status: '破损' },
+        { op: 'upsert', name: '止血药', owner: '主角', brief: '急救药剂', status: '已消耗' },
+      ],
+    });
+    const applied3 = applyStage1Output(applied2.snapshot, s3, {
+      chatId: 'chat_1',
+      revId: 'rev_3',
+      floor: 3,
+      storyTime: '2026-03-12 11:00',
+      storyDay: day12,
+      storyOrder: 3,
+      stanceEnabled: true,
+    });
+    expect(applied3.snapshot.items.map((x) => `${x.name}:${x.status}`)).toEqual(['黄铜怀表:破损']);
+
+    const s4 = Stage1OutputSchema.parse({
+      story_time: '2026-03-12 12:00',
+      player_location: '旧城区 / 街口',
+      item_ops: [{ op: 'upsert', name: '黄铜怀表', status: '已彻底损毁' }],
+    });
+    const applied4 = applyStage1Output(applied3.snapshot, s4, {
+      chatId: 'chat_1',
+      revId: 'rev_4',
+      floor: 4,
+      storyTime: '2026-03-12 12:00',
+      storyDay: day12,
+      storyOrder: 4,
+      stanceEnabled: true,
+    });
+    expect(applied4.snapshot.items).toHaveLength(0);
+    expect(applied4.notes.some((n) => n.includes('终态自动移除物品:黄铜怀表'))).toBe(true);
   });
 
   it('未解线索与信息差：独立蓝灯严格屏蔽 secret 幕后线索，结案后立即移出', () => {

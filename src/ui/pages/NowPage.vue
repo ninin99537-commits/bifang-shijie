@@ -39,6 +39,8 @@ const emit = defineEmits<{
   (e: 'fill-input', text: string): void;
   (e: 'clear-reach', entityId: string): void;
   (e: 'undo-entity', entityId: string): void;
+  (e: 'remove-item', itemId: string): void;
+  (e: 'remove-skill', skillId: string): void;
   (e: 'expand-scene', payload: { participantIds: string[]; location: string; premise: string }): void;
   (e: 'go-settings'): void;
 }>();
@@ -515,6 +517,15 @@ function submitExpand(): void {
             <span v-if="it.owner" class="ew-pill">属：{{ it.owner }}</span>
             <span v-if="it.location" class="ew-pill">{{ it.location }}</span>
             <span v-if="it.status" class="ew-pill is-accent">{{ it.status }}</span>
+            <span class="ew-spacer"></span>
+            <button
+              type="button"
+              class="ew-btn ew-btn-sm ew-btn-ghost"
+              :disabled="busy"
+              @click="emit('remove-item', it.item_id)"
+            >
+              移除
+            </button>
           </div>
           <p v-if="it.brief">{{ it.brief }}</p>
           <p v-if="it.detail" class="ew-note">{{ it.detail }}</p>
@@ -527,6 +538,15 @@ function submitExpand(): void {
             <strong>{{ sk.name }}</strong>
             <span v-if="sk.kind" class="ew-pill">{{ sk.kind }}</span>
             <span v-if="sk.level" class="ew-pill is-accent">{{ sk.level }}</span>
+            <span class="ew-spacer"></span>
+            <button
+              type="button"
+              class="ew-btn ew-btn-sm ew-btn-ghost"
+              :disabled="busy"
+              @click="emit('remove-skill', sk.skill_id)"
+            >
+              移除
+            </button>
           </div>
           <p v-if="sk.brief">{{ sk.brief }}</p>
           <p v-if="sk.effect" class="ew-note">{{ sk.effect }}</p>
