@@ -316,6 +316,7 @@
   outline-offset: 2px;
 }
 #elsewhere-world-root .ew-avatar {
+  flex: none;
   width: 36px;
   height: 36px;
   border-radius: 50%;
@@ -362,6 +363,10 @@
   gap: 16px;
   padding-bottom: 14px;
   border-bottom: 1px solid var(--ew-rule);
+}
+#elsewhere-world-root .ew-person-head > div {
+  flex: 1;
+  min-width: 0;
 }
 #elsewhere-world-root .ew-person-head h2 {
   margin: 0;
@@ -647,6 +652,7 @@
   stroke-dasharray: 3 5;
 }
 #elsewhere-world-root .ew-net-edge {
+  fill: none;
   stroke: var(--ew-control);
   stroke-width: 1;
   transition: stroke 0.16s ease-out, opacity 0.16s ease-out;
@@ -670,7 +676,8 @@
   width: 72px;
   margin: 0;
   padding: 0;
-  transform: translate(-50%, -50%);
+  /* 按 40px 头像圆心对齐 (x, y)，确保轨道环与连线端点精确落在圆心与圆周 */
+  transform: translate(-50%, -20px);
   border: 0;
   border-radius: var(--ew-r-field);
   background: none;
@@ -708,12 +715,15 @@
 }
 #elsewhere-world-root .ew-net-name {
   max-width: 72px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(21, 25, 34, 0.88);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--ew-muted);
   font-size: var(--ew-fs-small);
-  line-height: 1.4;
+  line-height: 1.35;
 }
 #elsewhere-world-root .ew-net-node:hover .ew-net-name,
 #elsewhere-world-root .ew-net-node.is-center .ew-net-name {
