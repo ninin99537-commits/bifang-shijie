@@ -55,8 +55,6 @@ export const ChatSwitchesSchema = z.object({
   romance_auto: z.boolean().default(true),
   /** 自主恋爱对象性别护栏：默认 opposite（按主角人设性别自动匹配异性，防兄弟/同性配角误入恋爱线） */
   romance_target_gender: RomanceTargetGenderSchema.default('opposite'),
-  sync_enabled: z.boolean().default(false),
-  sync_vectors: z.boolean().default(false),
   max_turns: z.number().int().min(2).max(12).default(8),
   min_reply_chars: z.number().int().min(0).max(5000).default(100),
   update_every_n: z.number().int().min(1).max(20).default(1),
@@ -140,7 +138,17 @@ export const EntityRecordSchema = z.object({
   name: z.string(),
   name_provisional: z.boolean().optional(),
   aliases: z.array(z.string()).default([]),
-  avatar_ref: z.string().optional(),
+  /** 合并进当前实体的历史暂代名实体 ID 谱系（保持历史记忆不可变且回滚安全，检索/投影按此归一） */
+  merged_from_ids: z.array(z.string()).optional(),
+  avatar_ref: z
+    .preprocess((v) => {
+      if (typeof v !== 'string') return undefined;
+      const trimmed = v.trim();
+      return /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)
+        ? trimmed
+        : undefined;
+    }, z.string().optional())
+    .optional(),
   identity_anchor: z.string().default(''),
   /** 固定外貌/风貌特征（NPC=发色瞳色体型显著特征；地区=建筑气候标志地标；组织=徽记制服风格） */
   appearance: z.string().optional(),
@@ -174,9 +182,8 @@ export const EntityRecordSchema = z.object({
   controller: z.string().optional(),
   situation: z.string().optional(),
   adjacent_region_ids: z.array(z.string()).optional(),
-  // 恋爱与依恋人格字段（兼容旧 romance_enabled，支持 auto / on / blocked 三态自主控制）
+  // 恋爱与依恋人格字段（统一三态自主控制：auto / on / blocked）
   gender: EntityGenderSchema.optional(),
-  romance_enabled: z.boolean().optional(),
   romance_mode: RomanceModeSchema.optional(),
   romance_temperament: RomanceTemperamentSchema.optional(),
   attachment_style: AttachmentStyleSchema.optional(),
@@ -326,16 +333,7 @@ export const DisclosureEdgeSchema = z.object({
   relation: z.enum(['实为', '曝光为', '隶属真相']),
   object_id: z.string(),
   reveal_order: z.number().int().min(0),
-  evidence_memory_id: z.string().optional(),
   locked: z.boolean().default(false),
-});
-
-export const PlaceTraceSchema = z.object({
-  trace_id: z.string(),
-  place_key: z.string(),
-  source_entity_id: z.string().nullable().default(null),
-  description: z.string(),
-  expires_day: z.number().nullable().default(null),
 });
 
 /** 主角动态状态（不重复抄写酒馆静态 Persona，只追踪随剧情变化的衣着/伤病异常/资源/身份） */
@@ -396,7 +394,6 @@ export const WorldSnapshotSchema = z.object({
   relations: z.array(RelationEdgeSchema).default([]),
   rumors: z.array(RumorRecordSchema).default([]),
   disclosure_edges: z.array(DisclosureEdgeSchema).default([]),
-  place_traces: z.array(PlaceTraceSchema).default([]),
   /** 当前场景尚未回应的话茬、悬而未决的问题或待接动作（每轮重算，答完即清） */
   continuation_points: z.array(z.string()).default([]),
   /** 主角动态状态（衣着、状态及自动恢复日、资源、当前身份） */
@@ -564,6 +561,8 @@ export const RunTraceSchema = z.object({
 
 // ── 全局设置与单聊备份契约（Zod SSOT） ───────────────────────
 export const WorldbookTargetSchema = z.enum(['memory', 'chat', 'char_primary', 'off']);
+export const InjectionPositionSchema = z.enum(['in_chat', 'after_char', 'before_char']);
+export const InjectionRoleSchema = z.enum(['system', 'user', 'assistant']);
 
 export const LlmPresetSchema = z.object({
   baseUrl: z.string().default(''),
@@ -587,6 +586,8 @@ export const DecisionsConfigSchema = z.object({
   model: z.string(),
   timeoutMs: z.number().int().min(2000).max(120000).optional(),
   minScore: z.number().min(0).max(3).optional(),
+  /** 实验性开关：用决策模型对未命中关键词的高价值绿灯档案做克制语义补亮（默认关闭） */
+  semanticGreenlight: z.boolean().optional(),
 });
 
 export const MemoryConfigSchema = z.object({
@@ -632,11 +633,23 @@ export const BootstrapLoreCatalogSchema = z.object({
 export const GlobalSettingsSchema = z.object({
   /** 全局总开关：关闭后完全停用扩展（零模型/向量/精排调用、清空内存注入并清理已写入世界书条目，历史数据完整保留） */
   enabled: z.boolean().default(true),
+  /** 是否优先复用 SillyTavern 当前主 API（免填密钥；启用且宿主支持 generateRaw 时用于 Stage 1 与冷启动） */
+  use_host_llm: z.boolean().default(false),
   llm: LlmPresetSchema.default(() => LlmPresetSchema.parse({})),
   /** 可选独立幕后推演模型（Stage 2 主脑与小剧场）；未配置时自动沿用主接口 llm */
   backstage_llm: LlmPresetSchema.optional(),
   presets: z.record(z.string(), LlmPresetSchema).default({}),
   worldbook_target: WorldbookTargetSchema.default('memory'),
+  /** 注入位置：默认 in_chat（插在最新消息附近，保护主 AI 长上下文 Prompt Cache 不被每轮更新击穿） */
+  injection_position: InjectionPositionSchema.default('in_chat'),
+  /** 注入深度（仅 in_chat 时生效，0=最底部，1=最新消息前 1 层） */
+  injection_depth: z.number().int().min(0).max(20).default(1),
+  /** 注入消息角色（memory 模式与世界书 at_depth 模式） */
+  injection_role: InjectionRoleSchema.default('system'),
+  /** 冷启动按完整条目合批的单批最大字符预算（绝不截断单条，默认 60000 字） */
+  bootstrap_batch_chars: z.number().int().min(10_000).max(300_000).default(60_000),
+  /** 是否隐藏页面悬浮球（隐藏后仍可从酒馆扩展菜单打开工作台） */
+  hide_orb: z.boolean().default(false),
   memory: MemoryConfigSchema.default({}),
   /** 按角色卡记忆的冷启动世界书勾选键（entry_key = book_name::uid），绝不修改酒馆原世界书 */
   bootstrap_lore_selection: z.record(z.string(), z.array(z.string())).default({}),
@@ -649,6 +662,21 @@ export const ChatBackupSchema = z.object({
   revisions: z.array(RevisionSchema),
   memories: z.array(MemoryRecordSchema),
   scenes: z.array(SceneRecordSchema),
+});
+
+export const SyncManifestSchema = z.object({
+  chat_id: z.string(),
+  schema_ver: z.number().int().positive(),
+  head_rev_id: z.string().nullable(),
+  etag: z.string(),
+  updated_at: z.number(),
+  files: z.object({
+    chat_meta: z.string().optional(),
+    head_snapshot: z.string(),
+    revisions: z.string().optional(),
+    memories: z.string(),
+    scenes: z.array(z.string()).default([]),
+  }),
 });
 
 // ── LLM 边界宽松原语（仅用于 AI 输出解析，6 张存储表保持 100% 严格） ──
@@ -756,6 +784,15 @@ function llmOptBool() {
   }, z.boolean().optional());
 }
 
+/** 校验公历年月日是否真实存在（拒绝 2025-02-31 静默顺延） */
+export function isValidGregorianYmd(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (month < 1 || month > 12 || day < 1) return false;
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDay = month === 2 ? (isLeap ? 29 : 28) : MONTH_DAYS_NON_LEAP[month - 1];
+  return day <= maxDay;
+}
+
 /** 构造安全 UTC 纪元日（修复 JS Date.UTC 对 0~99 年强制加 1900 的百年偏移坑） */
 export function utcDateToEpochDay(year: number, month: number, day: number): number {
   const d = new Date(0);
@@ -777,7 +814,7 @@ function parseLooseDay(v: unknown): number | null {
       const y = Number(dateMatch[1]);
       const m = Number(dateMatch[2]);
       const d = Number(dateMatch[3]);
-      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      if (isValidGregorianYmd(y, m, d)) {
         return utcDateToEpochDay(y, m, d);
       }
     }
@@ -1118,7 +1155,7 @@ export const SocialRelationOpInputSchema = z.object({
           心结: 'negative',
           复杂: 'complex',
         }),
-        intensity: llmEnum(['微', '小', '中', '大'] as const, '小'),
+        intensity: llmEnum(['微', '小', '中', '大'] as const, '小', STRENGTH_ALIASES),
         ttl_days: llmOptInt(1, 365),
       })
       .optional(),
@@ -1761,7 +1798,6 @@ export type RelationModifier = z.infer<typeof RelationModifierSchema>;
 export type RelationEdge = z.infer<typeof RelationEdgeSchema>;
 export type RumorRecord = z.infer<typeof RumorRecordSchema>;
 export type DisclosureEdge = z.infer<typeof DisclosureEdgeSchema>;
-export type PlaceTrace = z.infer<typeof PlaceTraceSchema>;
 export type ProtagonistState = z.infer<typeof ProtagonistStateSchema>;
 export type KeyItemRecord = z.infer<typeof KeyItemRecordSchema>;
 export type ClueKind = z.infer<typeof ClueKindSchema>;
@@ -1777,6 +1813,8 @@ export type SceneTurn = z.infer<typeof SceneTurnSchema>;
 export type TokenUsage = z.infer<typeof TokenUsageSchema>;
 export type RunTrace = z.infer<typeof RunTraceSchema>;
 export type WorldbookTarget = z.infer<typeof WorldbookTargetSchema>;
+export type InjectionPosition = z.infer<typeof InjectionPositionSchema>;
+export type InjectionRole = z.infer<typeof InjectionRoleSchema>;
 export type BootstrapLoreSourceKind = z.infer<typeof BootstrapLoreSourceKindSchema>;
 export type BootstrapLoreCandidate = z.infer<typeof BootstrapLoreCandidateSchema>;
 export type BootstrapLoreCatalog = z.infer<typeof BootstrapLoreCatalogSchema>;
@@ -1790,6 +1828,7 @@ export type DecisionsConfig = z.infer<typeof DecisionsConfigSchema>;
 export type MemoryRuntimeConfig = z.infer<typeof MemoryConfigSchema>;
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 export type ChatBackup = z.infer<typeof ChatBackupSchema>;
+export type SyncManifest = z.infer<typeof SyncManifestSchema>;
 export type StanceEventInput = z.infer<typeof StanceEventInputSchema>;
 export type RomanceEventInput = z.infer<typeof RomanceEventInputSchema>;
 export type AutonomousRelationOpInput = z.infer<typeof AutonomousRelationOpInputSchema>;
@@ -1850,7 +1889,7 @@ function parseGregorianYmd(text?: string): { year: number; month: number; day: n
   const year = Number(m[1]);
   const month = Number(m[2]);
   const day = Number(m[3]);
-  if (year < 100 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  if (year < 100 || year > 9999 || !isValidGregorianYmd(year, month, day)) return null;
   return { year, month, day };
 }
 
@@ -1861,7 +1900,9 @@ function parseMonthDayOnly(text?: string): { month: number; day: number } | null
   if (!m) return null;
   const month = Number(m[1]);
   const day = Number(m[2]);
-  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  if (month < 1 || month > 12 || day < 1 || day > (month === 2 ? 29 : MONTH_DAYS_NON_LEAP[month - 1])) {
+    return null;
+  }
   return { month, day };
 }
 
@@ -1978,4 +2019,187 @@ export function computeBirthdayReminder(
   if (diffDays === 0) return '今日生日';
   if (diffDays > 0 && diffDays <= 3) return `${diffDays}天后生日`;
   return '';
+}
+
+// ── 跨层共享领域契约纯函数（SSOT：rules / memory / projection / director-bridge 共用） ──
+
+/** 统一三态恋爱激活判定（单一事实源，仅认 romance_mode === 'on'） */
+export function isEntityRomanceActive(
+  entity: Pick<EntityRecord, 'romance_mode'> | null | undefined,
+): boolean {
+  return entity?.romance_mode === 'on';
+}
+
+/** 构造历史暂代名合并 ID → 当前主实体 ID 映射表（支持多级合并链，零原地改写历史记忆） */
+export function buildEntityCanonicalMap(entities: readonly EntityRecord[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const e of entities) {
+    if (e.status === 'archived') continue;
+    for (const oldId of e.merged_from_ids ?? []) {
+      if (oldId && oldId !== e.entity_id) map.set(oldId, e.entity_id);
+    }
+  }
+  // 路径压缩（防多跳合并链）
+  for (const [k, v] of map) {
+    let cur = v;
+    const seen = new Set<string>([k]);
+    while (map.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = map.get(cur)!;
+    }
+    map.set(k, cur);
+  }
+  return map;
+}
+
+/** 将实体 ID 归一化到合并后的当前主实体 ID */
+export function canonicalizeEntityId(
+  id: string,
+  canonicalMap: ReadonlyMap<string, string>,
+): string {
+  return canonicalMap.get(id) ?? id;
+}
+
+/** 将一组目标实体 ID 双向扩展为其合并谱系内的全部等价 ID（供检索匹配历史记忆） */
+export function expandMergedEntityIds(
+  ids: Iterable<string>,
+  entities: readonly EntityRecord[],
+): Set<string> {
+  const canonicalMap = buildEntityCanonicalMap(entities);
+  const reverse = new Map<string, string[]>();
+  for (const [oldId, curId] of canonicalMap) {
+    const arr = reverse.get(curId) ?? [];
+    arr.push(oldId);
+    reverse.set(curId, arr);
+  }
+  const out = new Set<string>();
+  for (const id of ids) {
+    if (!id) continue;
+    const canon = canonicalMap.get(id) ?? id;
+    out.add(id);
+    out.add(canon);
+    for (const oldId of reverse.get(canon) ?? []) out.add(oldId);
+  }
+  return out;
+}
+
+/** 沿 parent_id 收集地区继承链（自身 → 父大区 → 祖先大区，防环） */
+export function resolveRegionChain(
+  regionId: string | null | undefined,
+  entityById: ReadonlyMap<string, EntityRecord>,
+): EntityRecord[] {
+  const chain: EntityRecord[] = [];
+  const seen = new Set<string>();
+  let cur = regionId ? entityById.get(regionId) : undefined;
+  while (cur && cur.kind === 'region' && !seen.has(cur.entity_id)) {
+    seen.add(cur.entity_id);
+    chain.push(cur);
+    cur = cur.parent_id ? entityById.get(cur.parent_id) : undefined;
+  }
+  return chain;
+}
+
+export const COMM_DELAY_DAYS: Record<CommSpeed, { adjacent: number; far: number }> = {
+  ancient: { adjacent: 4, far: 7 },
+  early_modern: { adjacent: 1, far: 2 },
+  modern: { adjacent: 0, far: 0 },
+};
+
+/** 判定一条公开传闻相对于玩家所在地的地缘关系与传播时滞（worldbook 与 director-bridge 单一事实源） */
+export function evaluateRumorPropagation(
+  rumor: RumorRecord,
+  playerRegionChain: readonly EntityRecord[],
+  entityById: ReadonlyMap<string, EntityRecord>,
+  storyDay: number | null,
+  commSpeed: CommSpeed | undefined,
+): { reachable: boolean; delayDays: number; relation: 'local' | 'adjacent' | 'far' } {
+  const playerIds = new Set(playerRegionChain.map((r) => r.entity_id));
+  const originId = rumor.origin_region_id ?? rumor.channels.find((c) => entityById.has(c)) ?? null;
+  const originRegion = originId ? entityById.get(originId) : undefined;
+
+  let relation: 'local' | 'adjacent' | 'far' = 'local';
+  if (playerRegionChain.length === 0) {
+    if (rumor.spread_scope === 'local') {
+      return { reachable: false, delayDays: 0, relation: 'far' };
+    }
+    relation = 'far';
+  } else {
+    // 若 originId 已明确且不在玩家地区链中，严禁靠 channels 里的通用词（如“酒馆”“市集”）子串反判为本地
+    const originMatchesPlayer = originId !== null && playerIds.has(originId);
+    const channelRegionMatchesPlayer = rumor.channels.some((c) => playerIds.has(c));
+    const channelNameMatchesPlayer =
+      originId === null &&
+      playerRegionChain.some((reg) =>
+        rumor.channels.some((c) => {
+          const clean = c.trim();
+          if (!clean) return false;
+          return clean === reg.name || (reg.aliases ?? []).includes(clean);
+        }),
+      );
+    const isLocal =
+      (originId === null && rumor.channels.length === 0) ||
+      originMatchesPlayer ||
+      channelRegionMatchesPlayer ||
+      channelNameMatchesPlayer;
+
+    if (isLocal) {
+      relation = 'local';
+    } else if (originRegion) {
+      const isAdj = playerRegionChain.some(
+        (reg) =>
+          reg.adjacent_region_ids?.includes(originRegion.entity_id) ||
+          originRegion.adjacent_region_ids?.includes(reg.entity_id) ||
+          Boolean(reg.external_relations?.includes(originRegion.name)) ||
+          Boolean(originRegion.external_relations?.includes(reg.name)),
+      );
+      relation = isAdj ? 'adjacent' : 'far';
+    } else {
+      relation = 'adjacent';
+    }
+  }
+
+  // 1. 作用域边界硬门禁（先于 commSpeed 判定，现代通讯也不得把 local/regional 传闻跨界全域放送）
+  if (rumor.spread_scope === 'local' && relation !== 'local') {
+    return { reachable: false, delayDays: 0, relation };
+  }
+  if (rumor.spread_scope === 'regional' && relation === 'far') {
+    return { reachable: false, delayDays: 0, relation };
+  }
+  if (!commSpeed || commSpeed === 'modern' || relation === 'local') {
+    return { reachable: true, delayDays: 0, relation };
+  }
+
+  // 2. 古代/近代传播时滞
+  const table = COMM_DELAY_DAYS[commSpeed];
+  const delayDays = relation === 'adjacent' ? table.adjacent : table.far;
+  if (
+    storyDay !== null &&
+    rumor.created_day !== null &&
+    rumor.created_day !== undefined &&
+    rumor.created_day + delayDays > storyDay
+  ) {
+    return { reachable: false, delayDays, relation };
+  }
+  return { reachable: true, delayDays, relation };
+}
+
+/** 收集当前对玩家可达的成熟公开传闻 */
+export function collectReachablePublicRumors(
+  rumors: readonly RumorRecord[],
+  playerRegionId: string | null,
+  entities: readonly EntityRecord[],
+  storyDay: number | null,
+  commSpeed: CommSpeed | undefined,
+): Array<{ rumor: RumorRecord; relation: 'local' | 'adjacent' | 'far'; delayDays: number }> {
+  const entityById = new Map(entities.map((e) => [e.entity_id, e]));
+  const playerRegionChain = resolveRegionChain(playerRegionId, entityById);
+  const out: Array<{ rumor: RumorRecord; relation: 'local' | 'adjacent' | 'far'; delayDays: number }> = [];
+  for (const r of rumors) {
+    if (r.status !== 'ripe' || r.visibility !== 'public') continue;
+    const ev = evaluateRumorPropagation(r, playerRegionChain, entityById, storyDay, commSpeed);
+    if (ev.reachable) {
+      out.push({ rumor: r, relation: ev.relation, delayDays: ev.delayDays });
+    }
+  }
+  return out;
 }

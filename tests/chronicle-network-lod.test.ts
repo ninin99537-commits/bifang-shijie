@@ -309,13 +309,18 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
       existingMemories: [origin],
     });
 
-    const updatedOrigin = res.memories.find((m) => m.memory_id === 'mem_src');
-    expect(updatedOrigin?.owner_ids).toContain('npc_b');
-    expect(updatedOrigin?.owner_ids).not.toContain('npc_c');
-    expect(updatedOrigin?.propagation_path).toHaveLength(2);
+    // 不可变传播原则：绝不原地篡改 r1 原记忆 mem_src（保障删楼/重 roll 零污染），而是派生 r2 新记忆并支持同轮多跳
+    expect(res.memories.find((m) => m.memory_id === 'mem_src')).toBeUndefined();
+    const relayedToB = res.memories.find(
+      (m) => !m.is_fallible && m.truth_ref_id === 'mem_src' && m.owner_ids.includes('npc_b'),
+    );
+    expect(relayedToB).toBeDefined();
+    expect(relayedToB?.created_rev_id).toBe('r2');
+    expect(relayedToB?.propagation_path).toHaveLength(1);
 
     const distorted = res.memories.find((m) => m.is_fallible && m.truth_ref_id === 'mem_src');
     expect(distorted?.owner_ids).toEqual(['npc_c']);
+    expect(distorted?.propagation_path).toHaveLength(2);
     expect(distorted?.summary).toContain('烧毁了全部账本');
   });
 

@@ -1,7 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryWorldRepository } from '@/storage/repository';
-import { hashText, type MemoryRecord } from '@/storage/schema';
-import { DecisionKeyPool, parseDecisionKeys, searchMemoriesHybrid } from '@/memory/hybrid-retriever';
+import {
+  createDefaultChatMeta,
+  createEmptySnapshot,
+  hashText,
+  type EntityRecord,
+  type MemoryRecord,
+  type Revision,
+} from '@/storage/schema';
+import {
+  clearDecisionScoreCache,
+  DecisionKeyPool,
+  FULL_COARSE_LIMIT,
+  parseDecisionKeys,
+  searchMemoriesHybrid,
+  selectSemanticGreenlightEntries,
+} from '@/memory/hybrid-retriever';
+import {
+  collectUnmatchedGreenlightCandidates,
+  projectWorldbookEntries,
+  renderMemoryPrompt,
+} from '@/projection/worldbook';
+import { WorldEngine } from '@/engine/pipeline';
 
 function mkMem(id: string, summary: string, rev = 'r1'): MemoryRecord {
   return {
@@ -163,5 +183,403 @@ describe('三路满配记忆引擎与逐级降级', () => {
     expect(allFail.mode).toBe('fallback_local');
     expect(allFail.hits.length).toBe(1);
     expect(allFail.degrade_reasons.length).toBe(2);
+  });
+
+  it('超过 40 条记忆时全量并发粗筛：无关键词隐含语义可被召回、多 Key 并发提速且纯寒暄短路免细评', async () => {
+    clearDecisionScoreCache();
+    const repo = new MemoryWorldRepository();
+    const mems: MemoryRecord[] = [];
+    for (let i = 0; i < 65; i++) {
+      mems.push(mkMem(`m_${i}`, `日常记录编号${i}：今天在街市买了杂货并整理账册`));
+    }
+    // 故意与查询零字面重合，模拟“未提关键词但语义隐含关联”的场景
+    const implicitMem = mkMem(
+      'm_sea',
+      '她曾与妹妹立誓，战事平息便共赴碧波海岸，可妹妹未能熬过那个寒冬',
+    );
+    implicitMem.full_text = '从那以后，她再也不敢对任何人轻易许下关于未来的诺言。';
+    mems.push(implicitMem);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let coarseCalls = 0;
+    let fineCalls = 0;
+    const usedKeys = new Set<string>();
+    let sawSituationCriteria = false;
+
+    const mockFetch: typeof fetch = async (_input, init) => {
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      const headers = new Headers(init?.headers);
+      usedKeys.add(headers.get('x-goog-api-key') ?? '');
+      const body = JSON.parse(String(init?.body)) as {
+        input: string;
+        questions: Record<string, { criteria?: string[] }>;
+      };
+      const qKeys = Object.keys(body.questions);
+      const isCoarse = qKeys.every((k) => k.startsWith('c'));
+      if (isCoarse) coarseCalls++;
+      else fineCalls++;
+      if (
+        Object.values(body.questions).some((q) =>
+          (q.criteria ?? []).some((c) => c.includes('误解眼前情境')),
+        )
+      ) {
+        sawSituationCriteria = true;
+      }
+
+      await new Promise((r) => setTimeout(r, 20));
+      inFlight--;
+
+      const lines = body.input.split('\n');
+      const answers: Record<string, { score: number; confidence: number }> = {};
+      qKeys.forEach((k, idx) => {
+        const line = lines.find((l) => l.startsWith(`#${idx}｜`)) ?? '';
+        const isTarget = line.includes('碧波海岸');
+        answers[k] = isTarget
+          ? { score: isCoarse ? 2.6 : 2.9, confidence: 0.92 }
+          : { score: 0.05, confidence: 0.95 };
+      });
+      return new Response(JSON.stringify({ answers }), { status: 200 });
+    };
+
+    const res = await searchMemoriesHybrid({
+      chatId: 'c_implicit',
+      repo,
+      allMemories: mems,
+      disclosureEdges: [],
+      request: {
+        query: '今晚晚风真柔，等硝烟散尽我们去看浪花吧',
+        limit: 8,
+        max_order: 5,
+        ancestor_rev_ids: new Set(['r1']),
+      },
+      config: {
+        decisions: {
+          baseUrl: 'https://dec.local',
+          keysRaw: 'k1\nk2\nk3',
+          model: 'gemini-decision-1',
+        },
+      },
+      minDecisionScore: 1.8,
+      fetchFn: mockFetch,
+      keyPool: new DecisionKeyPool(),
+    });
+
+    expect(res.mode).toBe('degraded_no_l2');
+    expect(res.hits.map((h) => h.memory.memory_id)).toEqual(['m_sea']);
+    expect(coarseCalls).toBe(3); // 66 条 / 30 = 3 批并发粗筛
+    expect(fineCalls).toBe(1); // 仅 1 条过粗筛线，不把 39 条无关噪音塞进细评
+    expect(maxInFlight).toBeGreaterThanOrEqual(2); // 并发执行而非串行
+    expect(usedKeys.size).toBe(3); // 多 Key 池在并发批次间自然轮询分摊
+    expect(sawSituationCriteria).toBe(true);
+
+    // 纯寒暄场景：所有粗筛分 < 0.5 时直接短路，0 次全文细评
+    coarseCalls = 0;
+    fineCalls = 0;
+    const smallTalkFetch: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { questions: Record<string, unknown> };
+      const qKeys = Object.keys(body.questions);
+      if (qKeys.every((k) => k.startsWith('c'))) coarseCalls++;
+      else fineCalls++;
+      const answers: Record<string, { score: number; confidence: number }> = {};
+      for (const k of qKeys) answers[k] = { score: 0.08, confidence: 0.96 };
+      return new Response(JSON.stringify({ answers }), { status: 200 });
+    };
+
+    const smallTalkRes = await searchMemoriesHybrid({
+      chatId: 'c_implicit',
+      repo,
+      allMemories: mems,
+      disclosureEdges: [],
+      request: {
+        query: '早安，今天天气不错',
+        limit: 8,
+        max_order: 5,
+        ancestor_rev_ids: new Set(['r1']),
+      },
+      config: {
+        decisions: {
+          baseUrl: 'https://dec.local',
+          keysRaw: 'k1\nk2',
+          model: 'gemini-decision-1',
+        },
+      },
+      minDecisionScore: 1.8,
+      fetchFn: smallTalkFetch,
+      keyPool: new DecisionKeyPool(),
+    });
+    expect(coarseCalls).toBe(3);
+    expect(fineCalls).toBe(0);
+    expect(smallTalkRes.hits).toHaveLength(0);
+  });
+
+  it('超过 240 条记忆时上限封顶至 FULL_COARSE_LIMIT 且优先保底铭刻记忆；L3 失败时不泄露 0 分补全', async () => {
+    clearDecisionScoreCache();
+    const repo = new MemoryWorldRepository();
+    const mems: MemoryRecord[] = [];
+    for (let i = 0; i < 260; i++) {
+      mems.push(mkMem(`bulk_${i}`, `普通往事编号${i}：路过城门喝了碗清茶`));
+    }
+    const pinnedMem = mkMem('m_pinned', '绝对不可忘却的旧日血誓');
+    pinnedMem.pinned = true;
+    mems.push(pinnedMem);
+    const l1Hit = mkMem('m_l1_hit', '城西钟楼暗门藏着翡翠印章');
+    mems.push(l1Hit);
+
+    let totalCoarseEvaluated = 0;
+    let sawPinnedInCoarse = false;
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        input: string;
+        questions: Record<string, unknown>;
+      };
+      const qKeys = Object.keys(body.questions);
+      const isCoarse = qKeys.every((k) => k.startsWith('c'));
+      if (isCoarse) {
+        totalCoarseEvaluated += qKeys.length;
+        if (body.input.includes('旧日血誓')) sawPinnedInCoarse = true;
+      }
+      const lines = body.input.split('\n');
+      const answers: Record<string, { score: number; confidence: number }> = {};
+      qKeys.forEach((k, idx) => {
+        const line = lines.find((l) => l.startsWith(`#${idx}｜`)) ?? '';
+        answers[k] = line.includes('翡翠印章')
+          ? { score: 2.8, confidence: 0.9 }
+          : { score: 0.05, confidence: 0.95 };
+      });
+      return new Response(JSON.stringify({ answers }), { status: 200 });
+    };
+
+    const okRes = await searchMemoriesHybrid({
+      chatId: 'c_mega',
+      repo,
+      allMemories: mems,
+      disclosureEdges: [],
+      request: {
+        query: '翡翠印章在哪',
+        limit: 8,
+        max_order: 5,
+        ancestor_rev_ids: new Set(['r1']),
+      },
+      config: {
+        decisions: { baseUrl: 'https://dec.local', keysRaw: 'k1\nk2\nk3\nk4', model: 'dec-1' },
+      },
+      minDecisionScore: 1.8,
+      fetchFn: mockFetch,
+      keyPool: new DecisionKeyPool(),
+    });
+    expect(totalCoarseEvaluated).toBe(FULL_COARSE_LIMIT);
+    expect(sawPinnedInCoarse).toBe(true);
+    expect(okRes.hits.map((h) => h.memory.memory_id)).toEqual(['m_l1_hit']);
+
+    // L3 挂掉时必须干净退回 baseCandidates，不能把 0 分补全噪声塞给主 AI
+    clearDecisionScoreCache();
+    const failRes = await searchMemoriesHybrid({
+      chatId: 'c_mega',
+      repo,
+      allMemories: mems,
+      disclosureEdges: [],
+      request: {
+        query: '翡翠印章在哪',
+        limit: 8,
+        max_order: 5,
+        ancestor_rev_ids: new Set(['r1']),
+      },
+      config: {
+        decisions: { baseUrl: 'https://dec.local', keysRaw: 'k1', model: 'dec-1' },
+      },
+      minDecisionScore: 1.8,
+      fetchFn: async () => new Response('down', { status: 500 }),
+      keyPool: new DecisionKeyPool(),
+    });
+    expect(failRes.mode).toBe('fallback_local');
+    expect(failRes.hits.map((h) => h.memory.memory_id)).toEqual(['m_l1_hit']);
+  });
+
+  it('绿灯档案语义补亮开关：关闭零请求；开启后与记忆召回并行、高门槛过滤且硬限最多 2 条并可无关键词点亮', async () => {
+    clearDecisionScoreCache();
+    const repo = new MemoryWorldRepository();
+    const chat = createDefaultChatMeta('c_gl', '绿灯语义补亮测试');
+    await repo.saveChat(chat);
+
+    const makeNpc = (id: string, name: string, personality: string, status: EntityRecord['status'] = 'active'): EntityRecord => ({
+      entity_id: id,
+      kind: 'npc',
+      name,
+      aliases: [],
+      identity_anchor: `${name}的身份`,
+      personality,
+      locked_fields: [],
+      status,
+      last_mentioned_floor: 1,
+      last_mentioned_day: 1,
+      state: {
+        location_region_id: null,
+        location_detail: '旧书店',
+        doing: '整理书架',
+        mood_state: '平静',
+        next_intent: '等客人',
+        core_changed_at_time: '第1天',
+        core_stagnant_rounds: 0,
+        changed_fields: [],
+      },
+    });
+
+    const snap = createEmptySnapshot();
+    snap.entities.push(
+      makeNpc('npc_suli', '苏璃', '嘴硬心软，总在雨夜偷偷给晚归路人递热茶'),
+      makeNpc('npc_zhou', '周远', '沉稳寡言的钟表匠，左手总缠着纱布'),
+      makeNpc('npc_lin', '林牧', '爱吹牛的码头脚夫'),
+      makeNpc('npc_sleep', '陈默', '久未露面的旧友', 'sleeping_auto'),
+      {
+        entity_id: 'reg_dock',
+        kind: 'region',
+        name: '南码头',
+        aliases: [],
+        identity_anchor: '旧货运码头',
+        locked_fields: [],
+        status: 'active',
+        last_mentioned_floor: 1,
+        last_mentioned_day: 1,
+        state: {
+          location_region_id: null,
+          location_detail: '南码头',
+          doing: '',
+          mood_state: '',
+          next_intent: '',
+          core_changed_at_time: '第1天',
+          core_stagnant_rounds: 0,
+          changed_fields: [],
+        },
+      },
+    );
+    snap.items.push({
+      item_id: 'item_moon',
+      name: '银月徽记',
+      aliases: [],
+      owner: '主角',
+      location: '衣袋',
+      brief: '旧铁片',
+      detail: '刻着半月纹路的古旧铁片，背面有暗槽可开启地窖锁孔',
+    });
+
+    const rev: Revision = {
+      rev_id: 'rev_gl_1',
+      chat_id: 'c_gl',
+      floor: 3,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '第2天',
+      story_day: 2,
+      story_order: 3,
+      floor_content_hash: 'h_gl',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'ok',
+      created_at: 100,
+      snapshot: snap,
+    };
+    await repo.saveRevision(rev, true);
+
+    const query = '林牧刚才让我去找那个嘴硬心软、总给路人递热茶的家伙，还顺便把那块刻着半月纹路的旧铁片带上';
+    const entries = projectWorldbookEntries(rev);
+    // 林牧已被关键词直接命中，陈默是冷档，南码头是地区：候选里应只剩未命中的活跃人物(苏璃/周远)和有详情的物品(银月徽记)
+    const unmatched = collectUnmatchedGreenlightCandidates(entries, query);
+    expect(unmatched.map((e) => e.id).sort()).toEqual([
+      'detail:item:item_moon',
+      'detail:npc_suli',
+      'detail:npc_zhou',
+    ]);
+
+    // 1) 开关关闭时：零网络请求
+    let offCalls = 0;
+    const offRes = await selectSemanticGreenlightEntries({
+      cfg: {
+        baseUrl: 'https://dec.local',
+        keysRaw: 'k1',
+        model: 'dec-1',
+        semanticGreenlight: false,
+      },
+      query,
+      candidates: unmatched,
+      fetchFn: async () => {
+        offCalls++;
+        return new Response('{}', { status: 200 });
+      },
+    });
+    expect(offCalls).toBe(0);
+    expect(offRes.hits).toHaveLength(0);
+
+    // 2) 开关开启时：通过 WorldEngine.prepareMainAiContext 触发，高门槛(>=2.4)过滤 + 硬上限最多 2 条
+    const seenGreenlightPrompts: string[] = [];
+    const glFetch: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        input: string;
+        questions: Record<string, unknown>;
+      };
+      const qKeys = Object.keys(body.questions);
+      if (qKeys.every((k) => k.startsWith('g'))) {
+        seenGreenlightPrompts.push(body.input);
+      }
+      const candText = body.input.split('【未命中的候选绿灯档案】\n')[1] ?? '';
+      const blocks = candText.split('\n\n');
+      const answers: Record<string, { score: number; confidence: number }> = {};
+      qKeys.forEach((k, idx) => {
+        const block = blocks.find((b) => b.startsWith(`#${idx}｜`)) ?? '';
+        if (block.includes('苏璃')) {
+          answers[k] = { score: 2.9, confidence: 0.95 };
+        } else if (block.includes('银月徽记')) {
+          answers[k] = { score: 2.6, confidence: 0.9 };
+        } else if (block.includes('周远')) {
+          // 2.1 低于绿灯高门槛(2.4)，不应误亮
+          answers[k] = { score: 2.1, confidence: 0.8 };
+        } else {
+          answers[k] = { score: 0.1, confidence: 0.9 };
+        }
+      });
+      return new Response(JSON.stringify({ answers }), { status: 200 });
+    };
+
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => ({ content: '{}', tool_calls: [], usage: { prompt: 0, completion: 0, cached: 0 } }),
+      memoryConfig: {
+        decisions: {
+          baseUrl: 'https://dec.local',
+          keysRaw: 'k1',
+          model: 'dec-1',
+          minScore: 1.8,
+          semanticGreenlight: true,
+        },
+      },
+      fetchFn: glFetch,
+    });
+
+    const ctx = await engine.prepareMainAiContext('c_gl', query);
+    expect(seenGreenlightPrompts).toHaveLength(1);
+    const candidateSection = seenGreenlightPrompts[0].split('【未命中的候选绿灯档案】')[1] ?? '';
+    expect(candidateSection).not.toContain('林牧');
+    expect(candidateSection).not.toContain('陈默');
+    expect(candidateSection).not.toContain('南码头');
+    expect(ctx.semanticGreenlightHits.map((h) => h.id)).toEqual([
+      'detail:npc_suli',
+      'detail:item:item_moon',
+    ]);
+
+    // 验证 renderMemoryPrompt 未传入补亮 ID 时不含苏璃/银月徽记详情，传入后精准补亮且不误亮周远
+    const plainPrompt = renderMemoryPrompt(entries, query);
+    expect(plainPrompt).toContain('人物明细·林牧');
+    expect(plainPrompt).not.toContain('人物明细·苏璃');
+    expect(plainPrompt).not.toContain('重要物品·银月徽记');
+
+    const boostedPrompt = renderMemoryPrompt(
+      entries,
+      query,
+      new Set(ctx.semanticGreenlightHits.map((h) => h.id)),
+    );
+    expect(boostedPrompt).toContain('人物明细·苏璃');
+    expect(boostedPrompt).toContain('重要物品·银月徽记');
+    expect(boostedPrompt).not.toContain('人物明细·周远');
   });
 });

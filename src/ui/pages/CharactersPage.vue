@@ -26,8 +26,10 @@ import {
   SIM_TIER_LABEL,
   THREAD_KIND_LABEL,
   THREAD_STATUS_LABEL,
+  isEntityRomanceActive,
   relationLabel,
 } from '../labels';
+import type { ThreadRecord } from '@/storage/schema';
 
 const props = defineProps<{
   revision: Revision | null;
@@ -42,22 +44,15 @@ const emit = defineEmits<{
     e: 'update-entity',
     entityId: string,
     patch: Partial<
-      Pick<
-        EntityRecord,
-        | 'avatar_ref'
-        | 'gender'
-        | 'romance_enabled'
-        | 'romance_mode'
-        | 'romance_temperament'
-        | 'attachment_style'
-        | 'core_boundary'
-        | 'locked_fields'
-        | 'status'
-        | 'deceased_at'
-        | 'deceased_reason'
-      >
+      Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
+        state?: Partial<EntityRecord['state']>;
+      }
     >,
   ): void;
+  (e: 'merge-entities', sourceId: string, targetId: string): void;
+  (e: 'delete-entity', entityId: string): void;
+  (e: 'update-thread', threadId: string, patch: Partial<ThreadRecord>): void;
+  (e: 'delete-thread', threadId: string): void;
 }>();
 
 const deceasedForm = ref<{ open: boolean; time: string; reason: string }>({
@@ -65,6 +60,91 @@ const deceasedForm = ref<{ open: boolean; time: string; reason: string }>({
   time: '',
   reason: '',
 });
+
+const editOpen = ref(false);
+const mergeOpen = ref(false);
+const mergeTargetId = ref('');
+const confirmDelete = ref(false);
+
+const editDraft = ref({
+  name: '',
+  aliasesText: '',
+  identity_anchor: '',
+  appearance: '',
+  personality: '',
+  background: '',
+  speech_habit: '',
+  core_boundary: '',
+  location_detail: '',
+  doing: '',
+  mood_state: '',
+  next_intent: '',
+  current_goal: '',
+  inner_burden: '',
+  secret_scheme: '',
+  resources: '',
+});
+
+function openEditForm(npc: EntityRecord): void {
+  editDraft.value = {
+    name: npc.name,
+    aliasesText: npc.aliases.join('、'),
+    identity_anchor: npc.identity_anchor || '',
+    appearance: npc.appearance || '',
+    personality: npc.personality || '',
+    background: npc.background || '',
+    speech_habit: npc.speech_habit || '',
+    core_boundary: npc.core_boundary || '',
+    location_detail: npc.state.location_detail || '',
+    doing: npc.state.doing || '',
+    mood_state: npc.state.mood_state || '',
+    next_intent: npc.state.next_intent || '',
+    current_goal: npc.state.current_goal || '',
+    inner_burden: npc.state.inner_burden || '',
+    secret_scheme: npc.state.secret_scheme || '',
+    resources: npc.state.resources || '',
+  };
+  editOpen.value = true;
+}
+
+function submitEditForm(npc: EntityRecord): void {
+  const name = editDraft.value.name.trim() || npc.name;
+  const aliases = editDraft.value.aliasesText
+    .split(/[,，、;；]/)
+    .map((s) => s.trim())
+    .filter((s) => s && s !== name);
+  const statePatch: Partial<EntityRecord['state']> = {
+    location_detail: editDraft.value.location_detail.trim(),
+    doing: editDraft.value.doing.trim(),
+    mood_state: editDraft.value.mood_state.trim(),
+    next_intent: editDraft.value.next_intent.trim(),
+    current_goal: editDraft.value.current_goal.trim() || undefined,
+    inner_burden: editDraft.value.inner_burden.trim() || undefined,
+    resources: editDraft.value.resources.trim() || undefined,
+  };
+  if (!props.immersive) {
+    statePatch.secret_scheme = editDraft.value.secret_scheme.trim() || undefined;
+  }
+  emit('update-entity', npc.entity_id, {
+    name,
+    aliases,
+    identity_anchor: editDraft.value.identity_anchor.trim(),
+    appearance: editDraft.value.appearance.trim() || undefined,
+    personality: editDraft.value.personality.trim() || undefined,
+    background: editDraft.value.background.trim() || undefined,
+    speech_habit: editDraft.value.speech_habit.trim() || undefined,
+    core_boundary: editDraft.value.core_boundary.trim() || undefined,
+    state: statePatch,
+  });
+  editOpen.value = false;
+}
+
+function submitMerge(npc: EntityRecord): void {
+  if (!mergeTargetId.value || mergeTargetId.value === npc.entity_id) return;
+  emit('merge-entities', npc.entity_id, mergeTargetId.value);
+  mergeOpen.value = false;
+  mergeTargetId.value = '';
+}
 
 function openDeceasedForm(npc: EntityRecord): void {
   deceasedForm.value = {
@@ -112,6 +192,9 @@ const selected = computed(() => npcs.value.find((n) => n.entity_id === selectedI
 // 换一个人时详情回到顶部；列表自己滚动，不再带着整页上下跑
 watch(selectedId, async () => {
   deceasedForm.value.open = false;
+  editOpen.value = false;
+  mergeOpen.value = false;
+  confirmDelete.value = false;
   await nextTick();
   if (detailEl.value) detailEl.value.scrollTop = 0;
 });
@@ -167,14 +250,11 @@ function relFor(npc: EntityRecord) {
 const AXIS_LABEL = { stance: '立场', affection: '好感' } as const;
 
 function romanceModeOf(npc: EntityRecord): RomanceMode {
-  if (npc.romance_mode) return npc.romance_mode;
-  return npc.romance_enabled ? 'on' : 'auto';
+  return npc.romance_mode ?? 'auto';
 }
 
 function isRomanceOn(npc: EntityRecord): boolean {
-  const mode = romanceModeOf(npc);
-  if (mode === 'blocked') return false;
-  return Boolean(npc.romance_enabled || mode === 'on');
+  return isEntityRomanceActive(npc);
 }
 
 function curveAxis(npc: EntityRecord): 'stance' | 'affection' {
@@ -230,7 +310,13 @@ function visibleThreads(entityId: string) {
 
 function reflectionsFor(entityId: string) {
   return props.memories
-    .filter((m) => m.kind === 'reflection' && !m.invalidated_rev_id && m.owner_ids.includes(entityId))
+    .filter(
+      (m) =>
+        m.kind === 'reflection' &&
+        !m.invalidated_rev_id &&
+        !(m.invalidated_rev_ids?.length) &&
+        m.owner_ids.includes(entityId),
+    )
     .slice(-2);
 }
 
@@ -251,11 +337,19 @@ function toggleLock(npc: EntityRecord, field: string): void {
 }
 
 function onAvatarPick(npc: EntityRecord, ev: Event): void {
-  const file = (ev.target as HTMLInputElement).files?.[0];
-  if (!file) return;
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file || props.busy) return;
   const reader = new FileReader();
+  reader.onerror = () => {
+    console.warn('[彼方世界] 头像文件读取失败');
+  };
   reader.onload = () => {
     const img = new Image();
+    img.onerror = () => {
+      console.warn('[彼方世界] 头像图片解码失败');
+    };
     img.onload = () => {
       const size = 96;
       const canvas = document.createElement('canvas');
@@ -294,9 +388,10 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           v-for="npc in npcs"
           :key="npc.entity_id"
           type="button"
+          role="option"
           class="ew-person"
           :class="{ 'is-active': npc.entity_id === selectedId }"
-          :aria-current="npc.entity_id === selectedId ? 'true' : undefined"
+          :aria-selected="npc.entity_id === selectedId"
           @click="select(npc)"
         >
           <img
@@ -342,7 +437,14 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
               {{ selected.name.slice(0, 1) }}
             </span>
             <span class="ew-sr-only">更换 {{ selected.name }} 的头像</span>
-            <input type="file" accept="image/*" class="ew-sr-only" @change="onAvatarPick(selected, $event)" />
+            <input
+              type="file"
+              accept="image/*"
+              class="ew-sr-only"
+              tabindex="-1"
+              :disabled="busy"
+              @change="onAvatarPick(selected, $event)"
+            />
           </label>
           <div>
             <h2>{{ selected.name }}</h2>
@@ -375,10 +477,10 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
                 </template>
               </span>
               <span
-                v-if="!immersive && romanceModeOf(selected) === 'auto' && selected.romance_enabled"
+                v-if="!immersive && isRomanceOn(selected) && (relFor(selected)?.private_interaction_count ?? 0) > 0"
                 class="ew-pill is-accent"
               >
-                恋爱线·自主激活
+                恋爱线·已激活
               </span>
               <span v-if="!immersive && selected.attachment_style" class="ew-pill">
                 {{ ATTACHMENT_STYLE_LABEL[selected.attachment_style] }}
@@ -528,6 +630,23 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
                 时钟 {{ t.clock_progress ?? 0 }}/{{ t.clock_steps }}
               </span>
               <span v-if="t.due_label" class="ew-pill">限 {{ t.due_label }}</span>
+              <span class="ew-spacer"></span>
+              <button
+                type="button"
+                class="ew-btn ew-btn-sm ew-btn-ghost"
+                :disabled="busy"
+                @click="emit('update-thread', t.thread_id, { status: 'completed', result: '玩家手动结案' })"
+              >
+                结案
+              </button>
+              <button
+                type="button"
+                class="ew-btn ew-btn-sm ew-btn-ghost"
+                :disabled="busy"
+                @click="emit('delete-thread', t.thread_id)"
+              >
+                删除
+              </button>
             </div>
             <p>{{ t.content }}</p>
           </div>
@@ -540,7 +659,24 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           </div>
         </section>
 
-        <div v-if="!immersive" class="ew-controls">
+        <div class="ew-controls">
+          <button
+            type="button"
+            class="ew-btn ew-btn-sm"
+            :disabled="busy"
+            @click="editOpen ? (editOpen = false) : openEditForm(selected)"
+          >
+            {{ editOpen ? '收起编辑' : '编辑档案' }}
+          </button>
+          <button
+            v-if="npcs.length >= 2"
+            type="button"
+            class="ew-btn ew-btn-sm"
+            :disabled="busy"
+            @click="mergeOpen = !mergeOpen; mergeTargetId = ''"
+          >
+            合并重复
+          </button>
           <select
             class="ew-select"
             aria-label="性别"
@@ -641,9 +777,143 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           >
             恢复在世
           </button>
+          <button
+            v-if="!confirmDelete"
+            type="button"
+            class="ew-btn ew-btn-sm ew-btn-ghost"
+            :disabled="busy"
+            @click="confirmDelete = true"
+          >
+            删错建档
+          </button>
+          <template v-else>
+            <button
+              type="button"
+              class="ew-btn ew-btn-sm ew-btn-danger"
+              :disabled="busy"
+              @click="confirmDelete = false; emit('delete-entity', selected.entity_id)"
+            >
+              确认删除此人
+            </button>
+            <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="confirmDelete = false">
+              取消
+            </button>
+          </template>
         </div>
 
-        <div v-if="!immersive && deceasedForm.open" class="ew-thread">
+        <div v-if="editOpen" class="ew-edit-box ew-form-block">
+          <h3 class="ew-block-title">手动纠错 · {{ selected.name }}</h3>
+          <div class="ew-fields">
+            <div class="ew-field">
+              <label>正式名称</label>
+              <input v-model="editDraft.name" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>别名/绿灯词（顿号或逗号分隔）</label>
+              <input v-model="editDraft.aliasesText" class="ew-input" placeholder="如：小薇、林大夫" />
+            </div>
+            <div class="ew-field">
+              <label>身份锚点</label>
+              <input v-model="editDraft.identity_anchor" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>位置</label>
+              <input v-model="editDraft.location_detail" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>在做</label>
+              <input v-model="editDraft.doing" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>状态/情绪</label>
+              <input v-model="editDraft.mood_state" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>打算</label>
+              <input v-model="editDraft.next_intent" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>当前目标</label>
+              <input v-model="editDraft.current_goal" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>心事</label>
+              <input v-model="editDraft.inner_burden" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>资源/筹码</label>
+              <input v-model="editDraft.resources" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>核心底线</label>
+              <input v-model="editDraft.core_boundary" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>外貌特征</label>
+              <input v-model="editDraft.appearance" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>核心性格</label>
+              <input v-model="editDraft.personality" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>言行习惯</label>
+              <input v-model="editDraft.speech_habit" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>公开来历</label>
+              <input v-model="editDraft.background" class="ew-input" />
+            </div>
+            <div v-if="!immersive" class="ew-field">
+              <label>暗线账本（仅上帝视角）</label>
+              <input v-model="editDraft.secret_scheme" class="ew-input" />
+            </div>
+          </div>
+          <div class="ew-row">
+            <button
+              type="button"
+              class="ew-btn ew-btn-sm ew-btn-primary"
+              :disabled="busy"
+              @click="submitEditForm(selected)"
+            >
+              保存修改
+            </button>
+            <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editOpen = false">
+              取消
+            </button>
+          </div>
+        </div>
+
+        <div v-if="mergeOpen" class="ew-edit-box ew-form-block">
+          <p class="ew-note">
+            把「{{ selected.name }}」合并进下方目标人物：本名与别名会自动并入对方绿灯词，历史关系与线索一并迁移。
+          </p>
+          <div class="ew-row">
+            <select v-model="mergeTargetId" class="ew-select ew-mid" aria-label="选择合并目标人物">
+              <option value="">选择保留的主档案…</option>
+              <option
+                v-for="other in npcs.filter((x) => x.entity_id !== selected.entity_id)"
+                :key="other.entity_id"
+                :value="other.entity_id"
+              >
+                {{ other.name }}
+              </option>
+            </select>
+            <button
+              type="button"
+              class="ew-btn ew-btn-sm ew-btn-primary"
+              :disabled="busy || !mergeTargetId"
+              @click="submitMerge(selected)"
+            >
+              确认合并
+            </button>
+            <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="mergeOpen = false">
+              取消
+            </button>
+          </div>
+        </div>
+
+        <div v-if="deceasedForm.open" class="ew-thread">
           <div class="ew-row">
             <input
               v-model="deceasedForm.time"
@@ -659,7 +929,12 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             />
           </div>
           <div class="ew-row">
-            <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" @click="submitDeceased(selected)">
+            <button
+              type="button"
+              class="ew-btn ew-btn-sm ew-btn-danger"
+              :disabled="busy"
+              @click="submitDeceased(selected)"
+            >
               确认已故
             </button>
             <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="deceasedForm.open = false">

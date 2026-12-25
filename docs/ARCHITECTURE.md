@@ -136,7 +136,7 @@ sequenceDiagram
 2. **轨道 B · 原貌与原话回溯（`recalled_memories`）**：跳过最新 1 条（已在聊天末尾），固定保底倒数第 2~3 条正面纪要，其余名额从历史记忆 + **未入蓝灯的可达公开传闻与公开日程/事态**统一走三路混合召回：
    - **L1 本地混合粗排**：BM25F + 实体置信池 + 共现图谱（PMI）+ MMR 去重 + 稀有度与时间桶均衡 + 延迟揭晓边双向打通；
    - **L2 Embedding 向量（可选）**：冷表 `memory_vectors` 按 `content_hash` 增量索引，与 L1 做 RRF 融合；
-   - **L3 Gemini Decisions 精排（可选）**：多 Key 轮询批量 0~3 分相关性打分与纯寒暄 0 分闸；任意外部层不可用自动静默降级至下一层。
+   - **L3 Gemini Decisions 精排（可选）**：多 Key 轮询 + 受控并发（4~6 路）两阶段零截断 0~3 分级评判（`≤40` 条全量并发原文细评、`41~240` 条全量并发概要粗筛并剪枝 `<0.5` 无关项后取 Top-40 全文细评、`>240` 条保留 L1/L2 命中并优先补齐铭刻/里程碑/近期至 240 条上限）；以“不知情是否会误解眼前情境或写出 OOC 反应”为分界，配纯寒暄 0 分短路与 `minScore` 门控；另可选开启「绿灯档案语义补亮（`semanticGreenlight`，默认关闭）」与记忆召回并行扫描未命中关键词的活跃人物/重逢/重要物品绿灯（高门槛 ≥2.4、每轮硬限 2 条）；任意外部层不可用自动静默降级至下一层。详细研究依据与取舍见 [RETRIEVAL_DESIGN.md](./RETRIEVAL_DESIGN.md)。
 3. **可观测性**：每次召回发出 `recall:updated` 事件，在「轨迹与设置 → 轨迹」页展示本轮命中条目（标注 `近期保底` / `混合召回`、模式、降级原因与手动刷新按钮）。
 
 ---
@@ -148,7 +148,7 @@ sequenceDiagram
   - `stance`（默认开）：非恋爱 NPC 立场单轴；
   - `romance_auto`（默认开）+ `romance_target_gender`（默认 `opposite`）：自然私聊/暧昧信号自主激活恋爱线，带依恋类型、底线、冷战/吃醋/独处缓冲、T+2 裂痕预警、主动破局离开与单人三态（`auto / on / blocked`）；
   - `faction_turn`（默认关）：每 3 剧情日或高压刻度 ≥75 触发组织级博弈回合；
-  - `backstage_theater`（默认关）：每轮最多自动实演 1 场隔离对手戏（关闭时仍可在「此刻」页手动点「展开这一幕」）；
+  - `backstage_theater`（默认关）：每轮最多自动实演 1 场隔离对手戏（关闭时工具不下发，且「此刻」页的手动展开入口一并隐藏，保持零存在感）；
   - `physiology`（默认关）：女性生理周期与孕期防全知追踪；
   - `skills`（默认关）：主角技能表（蓝灯简目 + 绿灯详情，关闭时零提示词与世界书开销）。
 
@@ -174,7 +174,7 @@ sequenceDiagram
 
 ## 7. 剧情导演预留接口（`src/director-bridge/api.ts`）
 
-通过 `globalThis.ElsewhereWorld = { api, events, engine }` 暴露：
+通过 `globalThis.ElsewhereWorld = { api, events }` 暴露只读边界（不向全局脚本暴露内部 `engine`）：
 
 - **`WorldReadAPI`**：`getCurrentRevision`、`getActiveEntities`、`getActiveThreads`、`getReachableRumors`、`getRelations`、`searchMemories`、`getRecentScenes`。
-- **`WorldEventBus` 事件**：`round:committed`、`recall:updated`、`world:bootstrapped`、`thread:missed`、`secret:revealed`、`relation:shifted`。
+- **`WorldEventBus` 事件**：`round:committed`、`recall:updated`、`world:bootstrapped`、`thread:missed`、`secret:revealed`。

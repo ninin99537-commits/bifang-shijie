@@ -5,10 +5,13 @@ import {
   type BootstrapLoreCatalog,
   type BootstrapLoreSourceKind,
   type GlobalSettings,
+  type InjectionPosition,
+  type InjectionRole,
   type LlmConfig,
   type MemoryRuntimeConfig,
   type WorldbookTarget,
 } from '@/storage/schema';
+import type { SyncTransport } from '@/storage/sync';
 
 const SETTINGS_V2_KEY = 'elsewhere_world_settings_v2';
 const LEGACY_CONFIG_KEY = 'elsewhere_world_llm_config_v1';
@@ -16,8 +19,62 @@ const LEGACY_MEMORY_CFG_KEY = 'elsewhere_world_memory_config_v1';
 const WORLDBOOK_TAG = 'elsewhere_world_entry';
 const MEMORY_PROMPT_KEY = 'elsewhere_world_context';
 const WRITTEN_BOOKS_KEY = 'elsewhere_world_written_books_v1';
+const LAST_CHAR_PRIMARY_KEY = 'elsewhere_world_last_char_primary_v1';
+const ORB_POS_KEY = 'elsewhere_world_orb_pos_v1';
 
-let lastCharPrimaryBook: string | null = null;
+export interface InjectionPlacement {
+  position: InjectionPosition;
+  depth: number;
+  role: InjectionRole;
+}
+
+export interface OrbPosition {
+  x: number;
+  y: number;
+}
+
+export function loadOrbPosition(): OrbPosition | null {
+  try {
+    const raw = localStorage.getItem(ORB_POS_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw) as { x?: unknown; y?: unknown };
+    if (typeof p.x === 'number' && typeof p.y === 'number' && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+      return { x: p.x, y: p.y };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function saveOrbPosition(pos: OrbPosition | null): void {
+  try {
+    if (pos) localStorage.setItem(ORB_POS_KEY, JSON.stringify({ x: Math.round(pos.x), y: Math.round(pos.y) }));
+    else localStorage.removeItem(ORB_POS_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function loadLastCharPrimaryBook(): string | null {
+  try {
+    const v = localStorage.getItem(LAST_CHAR_PRIMARY_KEY);
+    return v && v.trim() ? v.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLastCharPrimaryBook(name: string | null): void {
+  try {
+    if (name && name.trim()) localStorage.setItem(LAST_CHAR_PRIMARY_KEY, name.trim());
+    else localStorage.removeItem(LAST_CHAR_PRIMARY_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+let lastCharPrimaryBook: string | null = loadLastCharPrimaryBook();
 
 export interface HostChatContext {
   chatId: string;
@@ -58,37 +115,44 @@ export interface HostEvents {
   onChatChanged?: (chatId: string | null) => void;
 }
 
+interface SillyTavernCharacter {
+  name?: string;
+  avatar?: string;
+  description?: string;
+  scenario?: string;
+  personality?: string;
+  first_mes?: string;
+  data?: {
+    name?: string;
+    description?: string;
+    scenario?: string;
+    personality?: string;
+    first_mes?: string;
+    extensions?: {
+      world?: string;
+      depth_prompt?: {
+        prompt?: string;
+      };
+    };
+  };
+}
+
 interface SillyTavernGlobal {
   getContext?: () => {
     chatId?: string;
     name1?: string;
     name2?: string;
     characterId?: string | number;
+    groupId?: string | null;
+    groups?: Array<{
+      id?: string;
+      name?: string;
+      members?: string[];
+    }>;
     powerUserSettings?: {
       persona_description?: string;
     };
-    characters?: Record<
-      string | number,
-      {
-        name?: string;
-        description?: string;
-        scenario?: string;
-        personality?: string;
-        first_mes?: string;
-        data?: {
-          name?: string;
-          description?: string;
-          scenario?: string;
-          personality?: string;
-          first_mes?: string;
-          extensions?: {
-            depth_prompt?: {
-              prompt?: string;
-            };
-          };
-        };
-      }
-    >;
+    characters?: Record<string | number, SillyTavernCharacter> | SillyTavernCharacter[];
     chat?: Array<{
       is_user?: boolean;
       mes?: string;
@@ -98,8 +162,10 @@ interface SillyTavernGlobal {
     eventSource?: {
       on: (event: string, fn: (...args: unknown[]) => void) => void;
       removeListener?: (event: string, fn: (...args: unknown[]) => void) => void;
+      off?: (event: string, fn: (...args: unknown[]) => void) => void;
     };
     event_types?: Record<string, string>;
+    getRequestHeaders?: () => Record<string, string>;
     setExtensionPrompt?: (
       key: string,
       value: string,
@@ -108,12 +174,18 @@ interface SillyTavernGlobal {
       scan?: boolean,
       role?: number,
     ) => void;
+    generateRaw?: (opts: {
+      prompt: string;
+      systemPrompt?: string;
+      responseLength?: number;
+      quietToLoud?: boolean;
+    }) => Promise<string>;
   };
 }
 
 interface TavernHelperGlobal {
   getCurrentCharPrimaryLorebook?: () => string | null;
-  getCharWorldbookNames?: (charName: 'current') => { primary: string | null; additional: string[] };
+  getCharWorldbookNames?: (charName: string) => { primary: string | null; additional: string[] };
   getChatWorldbookName?: (chatName: 'current') => string | null;
   rebindChatWorldbook?: (chatName: 'current', worldbookName: string) => Promise<void>;
   deleteWorldbook?: (worldbookName: string) => Promise<boolean>;
@@ -170,6 +242,13 @@ export function loadGlobalSettings(): GlobalSettings {
     memory,
   });
   saveGlobalSettings(migrated);
+  // 迁移完成后立即清理旧版明文密钥键，避免历史密钥长期滞留 localStorage
+  try {
+    localStorage.removeItem(LEGACY_CONFIG_KEY);
+    localStorage.removeItem(LEGACY_MEMORY_CFG_KEY);
+  } catch {
+    // ignore
+  }
   return migrated;
 }
 
@@ -181,44 +260,166 @@ export function saveGlobalSettings(settings: GlobalSettings): void {
   }
 }
 
-export function loadLlmConfig(): LlmConfig {
-  return { ...loadGlobalSettings().llm };
+function encodeUtf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
 }
 
-export function saveLlmConfig(cfg: LlmConfig): void {
-  const cur = loadGlobalSettings();
-  saveGlobalSettings({
-    ...cur,
-    llm: {
-      baseUrl: cfg.baseUrl,
-      apiKey: cfg.apiKey,
-      model: cfg.model,
-      temperature: cfg.temperature ?? 0.3,
-      maxTokens: cfg.maxTokens ?? 4096,
-      ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
+/** SillyTavern Files 跨端同步传输层（位于 Layer 3 host，走原生 /api/files/upload 与 /user/files 并附带 CSRF 头） */
+export function createStFilesTransport(fetchFn: typeof fetch = fetch): SyncTransport {
+  const toFlatName = (relPath: string): string => relPath.replace(/\//g, '__');
+  const getHeaders = (): Record<string, string> => {
+    try {
+      const h = getSt()?.getContext?.()?.getRequestHeaders?.();
+      if (h && typeof h === 'object') return { ...h };
+    } catch {
+      // ignore outside SillyTavern host
+    }
+    return {};
+  };
+  return {
+    async readJson<T>(relPath: string): Promise<T | null> {
+      const flatName = toFlatName(relPath);
+      const res = await fetchFn(`/user/files/${encodeURIComponent(flatName)}?t=${Date.now()}`, {
+        cache: 'no-store',
+      });
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error(`Sync read failed: HTTP ${res.status}`);
+      return (await res.json()) as T;
     },
-  });
+    async writeJson(relPath: string, data: unknown): Promise<void> {
+      const payload = JSON.stringify(data);
+      const b64 =
+        typeof btoa === 'function'
+          ? encodeUtf8ToBase64(payload)
+          : Buffer.from(payload, 'utf8').toString('base64');
+      const flatName = toFlatName(relPath);
+      const res = await fetchFn('/api/files/upload', {
+        method: 'POST',
+        headers: { ...getHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: flatName, data: b64 }),
+      });
+      if (!res.ok) throw new Error(`Sync upload failed: HTTP ${res.status}`);
+    },
+  };
 }
 
-export function loadMemoryConfig(): MemoryRuntimeConfig {
-  return { ...loadGlobalSettings().memory };
+export function canUseHostLlm(): boolean {
+  return typeof getSt()?.getContext?.()?.generateRaw === 'function';
 }
 
-export function saveMemoryConfig(cfg: MemoryRuntimeConfig): void {
-  const cur = loadGlobalSettings();
-  saveGlobalSettings({
-    ...cur,
-    memory: cfg,
-  });
+/** 复用 SillyTavern 当前主接口（免填 API Key，结构兼容 engine LlmCaller） */
+export function createHostLlmCaller() {
+  return async (req: {
+    messages: Array<{ role: string; content: string | null }>;
+    maxTokens?: number;
+    signal?: AbortSignal;
+  }): Promise<{
+    content: string;
+    tool_calls: [];
+    usage: { prompt: number; completion: number; cached: number };
+  }> => {
+    if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
+    const gen = getSt()?.getContext?.()?.generateRaw;
+    if (typeof gen !== 'function') {
+      throw new Error('当前酒馆环境未提供 generateRaw 接口，请关闭「复用酒馆主接口」并配置自定义接口');
+    }
+    const systemPrompt = req.messages
+      .filter((m) => m.role === 'system' && m.content)
+      .map((m) => m.content)
+      .join('\n\n');
+    const prompt = req.messages
+      .filter((m) => m.role !== 'system' && m.content)
+      .map((m) => (m.role === 'assistant' ? `[Assistant]\n${m.content}` : m.content))
+      .join('\n\n');
+    const raw = await gen({
+      prompt,
+      systemPrompt: systemPrompt || undefined,
+      responseLength: req.maxTokens,
+      quietToLoud: false,
+    });
+    if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
+    return {
+      content: String(raw ?? ''),
+      tool_calls: [],
+      usage: { prompt: 0, completion: 0, cached: 0 },
+    };
+  };
+}
+
+/** 在 SillyTavern 扩展菜单 (#extensionsMenu) 挂载入口项，支持隐藏悬浮球后仍可一键呼出 */
+export function mountHostMenuEntry(onOpen: () => void): () => void {
+  const MENU_ITEM_ID = 'elsewhere-world-ext-menu-item';
+  let mounted: HTMLElement | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+  let attempts = 0;
+
+  const tryMount = (): boolean => {
+    const existing = document.getElementById(MENU_ITEM_ID);
+    if (existing) existing.remove();
+    const menu = document.getElementById('extensionsMenu');
+    if (!menu) return false;
+    const item = document.createElement('div');
+    item.id = MENU_ITEM_ID;
+    item.className = 'list-group-item flex-container flexGap5 interactable';
+    item.tabIndex = 0;
+    item.setAttribute('role', 'button');
+    item.title = '打开彼方世界工作台';
+    item.innerHTML =
+      '<div class="fa-solid fa-globe extensionsMenuExtensionButton"></div><span>彼方世界</span>';
+    item.addEventListener('click', () => onOpen());
+    item.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        onOpen();
+      }
+    });
+    menu.appendChild(item);
+    mounted = item;
+    return true;
+  };
+
+  if (!tryMount()) {
+    const retry = () => {
+      if (disposed || attempts >= 15) return;
+      attempts++;
+      if (!tryMount()) timer = setTimeout(retry, 600);
+    };
+    timer = setTimeout(retry, 400);
+  }
+
+  return () => {
+    disposed = true;
+    if (timer) clearTimeout(timer);
+    mounted?.remove();
+    mounted = null;
+  };
+}
+
+function getAllCharactersList(
+  raw: Record<string | number, SillyTavernCharacter> | SillyTavernCharacter[] | undefined,
+): SillyTavernCharacter[] {
+  if (!raw) return [];
+  return Array.isArray(raw) ? raw : Object.values(raw);
 }
 
 export function readCurrentChatContext(): HostChatContext | null {
   const ctx = getSt()?.getContext?.();
   if (!ctx?.chatId || !Array.isArray(ctx.chat)) return null;
   const rawPersona = ctx.powerUserSettings?.persona_description;
+  const activeGroup =
+    ctx.groupId && Array.isArray(ctx.groups)
+      ? ctx.groups.find((g) => g.id === ctx.groupId)
+      : undefined;
   return {
     chatId: ctx.chatId,
-    title: ctx.name2 || ctx.chatId,
+    title: activeGroup?.name?.trim() || ctx.name2 || ctx.chatId,
     playerName: typeof ctx.name1 === 'string' && ctx.name1.trim() ? ctx.name1.trim() : undefined,
     playerPersona: typeof rawPersona === 'string' && rawPersona.trim() ? rawPersona.trim() : undefined,
     messages: ctx.chat.map((m, idx) => ({
@@ -270,27 +471,80 @@ export async function readWorldLoreCatalog(): Promise<BootstrapLoreCatalog | nul
   const ctx = getSt()?.getContext?.();
   if (!ctx?.chatId) return null;
 
+  const activeGroup =
+    ctx.groupId && Array.isArray(ctx.groups)
+      ? ctx.groups.find((g) => g.id === ctx.groupId)
+      : undefined;
+  const allChars = getAllCharactersList(ctx.characters);
+  const groupMemberChars: SillyTavernCharacter[] =
+    activeGroup && Array.isArray(activeGroup.members)
+      ? activeGroup.members
+          .map((memberRef) =>
+            allChars.find(
+              (c) =>
+                (c.avatar && c.avatar === memberRef) ||
+                (c.name && c.name === memberRef) ||
+                (c.data?.name && c.data.name === memberRef),
+            ),
+          )
+          .filter((x): x is SillyTavernCharacter => Boolean(x))
+      : [];
+
   const charObj =
-    ctx.characterId !== undefined && ctx.characters ? ctx.characters[ctx.characterId] : undefined;
+    ctx.characterId !== undefined && ctx.characters
+      ? (ctx.characters as Record<string | number, SillyTavernCharacter>)[ctx.characterId]
+      : undefined;
   const v2 = charObj?.data;
-  const charName = String(charObj?.name ?? v2?.name ?? ctx.name2 ?? '').trim();
-  const charKey = charName || String(ctx.characterId ?? ctx.chatId);
+  const charName =
+    activeGroup?.name?.trim() || String(charObj?.name ?? v2?.name ?? ctx.name2 ?? '').trim();
+  const charKey =
+    (activeGroup?.id ? `group:${activeGroup.id}` : '') ||
+    charName ||
+    String(ctx.characterId ?? ctx.chatId);
   const playerName =
     typeof ctx.name1 === 'string' && ctx.name1.trim() ? ctx.name1.trim() : undefined;
   const rawPersona = ctx.powerUserSettings?.persona_description;
   const playerPersona =
     typeof rawPersona === 'string' && rawPersona.trim() ? rawPersona.trim() : undefined;
-  const baseDesc = String(charObj?.description ?? v2?.description ?? '').trim();
-  const personality = String(charObj?.personality ?? v2?.personality ?? '').trim();
-  const depthPrompt = String(v2?.extensions?.depth_prompt?.prompt ?? '').trim();
-  const description = [
-    baseDesc,
-    personality ? `【角色性格补充】\n${personality}` : '',
-    depthPrompt ? `【角色卡补充设定】\n${depthPrompt}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-  const scenario = String(charObj?.scenario ?? v2?.scenario ?? '').trim();
+
+  let description = '';
+  let scenario = '';
+  if (groupMemberChars.length > 0 && !charObj) {
+    const descParts: string[] = [];
+    const scenParts: string[] = [];
+    for (const mc of groupMemberChars) {
+      const mv2 = mc.data;
+      const mName = String(mc.name ?? mv2?.name ?? '未命名角色').trim();
+      const mDesc = String(mc.description ?? mv2?.description ?? '').trim();
+      const mPers = String(mc.personality ?? mv2?.personality ?? '').trim();
+      const mDepth = String(mv2?.extensions?.depth_prompt?.prompt ?? '').trim();
+      const mScen = String(mc.scenario ?? mv2?.scenario ?? '').trim();
+      const block = [
+        mDesc,
+        mPers ? `性格：${mPers}` : '',
+        mDepth ? `补充设定：${mDepth}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      if (block) descParts.push(`【群成员·${mName}】\n${block}`);
+      if (mScen) scenParts.push(`【${mName}场景】${mScen}`);
+    }
+    description = descParts.join('\n\n');
+    scenario = scenParts.join('\n\n');
+  } else {
+    const baseDesc = String(charObj?.description ?? v2?.description ?? '').trim();
+    const personality = String(charObj?.personality ?? v2?.personality ?? '').trim();
+    const depthPrompt = String(v2?.extensions?.depth_prompt?.prompt ?? '').trim();
+    description = [
+      baseDesc,
+      personality ? `【角色性格补充】\n${personality}` : '',
+      depthPrompt ? `【角色卡补充设定】\n${depthPrompt}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    scenario = String(charObj?.scenario ?? v2?.scenario ?? '').trim();
+  }
+
   const firstMsg = Array.isArray(ctx.chat) ? ctx.chat[0] : undefined;
   const openingText =
     (firstMsg && !firstMsg.is_user ? String(firstMsg.mes ?? '').trim() : '') ||
@@ -312,6 +566,22 @@ export async function readWorldLoreCatalog(): Promise<BootstrapLoreCatalog | nul
     addBook(bound?.primary ?? th.getCurrentCharPrimaryLorebook?.(), 'char_primary');
     for (const extra of bound?.additional ?? []) {
       addBook(extra, 'char_additional');
+    }
+    // 群聊模式：额外收集群内所有成员角色卡绑定的世界书
+    for (const mc of groupMemberChars) {
+      const mName = String(mc.name ?? mc.data?.name ?? '').trim();
+      if (mc.data?.extensions?.world) {
+        addBook(mc.data.extensions.world, 'char_primary');
+      }
+      if (mName && th.getCharWorldbookNames) {
+        try {
+          const mb = th.getCharWorldbookNames(mName);
+          addBook(mb?.primary, 'char_primary');
+          for (const ex of mb?.additional ?? []) addBook(ex, 'char_additional');
+        } catch {
+          // ignore
+        }
+      }
     }
     addBook(th.getChatWorldbookName?.('current'), 'chat');
     for (const globalBook of th.getGlobalWorldbookNames?.() ?? []) {
@@ -397,34 +667,38 @@ export function buildWorldLoreSourceFromCatalog(
   };
 }
 
-/**
- * 读取当前角色卡设定与绑定的原生世界书条目（供首次世界冷启动使用）：
- * - 若传入 selectedKeys 则严格按勾选读取，否则按 default_selected 读取；
- * - 严格保留每条完整原文，绝不做字符截断。
- */
-export async function readWorldLoreSource(
-  selectedKeys?: ReadonlySet<string>,
-): Promise<WorldLoreSource | null> {
-  const catalog = await readWorldLoreCatalog();
-  if (!catalog) return null;
-  return buildWorldLoreSourceFromCatalog(catalog, selectedKeys);
-}
-
 export function fillChatInput(text: string): boolean {
   const el = document.querySelector<HTMLTextAreaElement>('#send_textarea');
   if (!el) return false;
-  el.value = text;
+  const clean = text.trim();
+  const existing = el.value.trim();
+  // 保护玩家未发送草稿：若输入框已有其他内容，换行追加而非粗暴覆写
+  el.value = existing && !existing.includes(clean) ? `${existing}\n${clean}` : clean;
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.focus();
   return true;
 }
 
-/** 写入或清空 SillyTavern 原生内存提示词（零世界书文件污染） */
-export function syncMemoryPrompt(text: string): boolean {
+function resolveInjectionPlacement(placement?: Partial<InjectionPlacement>): InjectionPlacement {
+  const s = loadGlobalSettings();
+  return {
+    position: placement?.position ?? s.injection_position ?? 'in_chat',
+    depth: Math.max(0, Math.min(20, Math.round(placement?.depth ?? s.injection_depth ?? 1))),
+    role: placement?.role ?? s.injection_role ?? 'system',
+  };
+}
+
+/** 写入或清空 SillyTavern 原生内存提示词（支持可配位置/深度/角色，默认 IN_CHAT @ Depth 1 保护主 AI Prompt Cache） */
+export function syncMemoryPrompt(text: string, placement?: Partial<InjectionPlacement>): boolean {
   const ctx = getSt()?.getContext?.();
   if (typeof ctx?.setExtensionPrompt !== 'function') return false;
-  // position=0 (IN_PROMPT), depth=0, scan=false (防递归), role=0 (SYSTEM)
-  ctx.setExtensionPrompt(MEMORY_PROMPT_KEY, text, 0, 0, false, 0);
+  const cfg = resolveInjectionPlacement(placement);
+  // SillyTavern extension_prompt_types: IN_PROMPT=0, IN_CHAT=1, BEFORE_PROMPT=2
+  const stPosition = cfg.position === 'in_chat' ? 1 : cfg.position === 'before_char' ? 2 : 0;
+  const stDepth = cfg.position === 'in_chat' ? cfg.depth : 0;
+  // SillyTavern extension_prompt_roles: SYSTEM=0, USER=1, ASSISTANT=2
+  const stRole = cfg.role === 'user' ? 1 : cfg.role === 'assistant' ? 2 : 0;
+  ctx.setExtensionPrompt(MEMORY_PROMPT_KEY, text, stPosition, stDepth, false, stRole);
   return true;
 }
 
@@ -457,10 +731,35 @@ function isTaggedWorldbookEntry(entry: Record<string, unknown>): boolean {
   return Boolean(extra && extra[WORLDBOOK_TAG] === true);
 }
 
+function buildTargetWorldbookPosition(
+  order: number,
+  placement?: InjectionPlacement,
+): Record<string, unknown> {
+  if (!placement || placement.position === 'after_char') {
+    return { type: 'after_character_definition', order };
+  }
+  if (placement.position === 'before_char') {
+    return { type: 'before_character_definition', order };
+  }
+  return { type: 'at_depth', role: placement.role, depth: placement.depth, order };
+}
+
+function isWorldbookPositionInSync(
+  pos: Record<string, unknown> | undefined,
+  placement?: InjectionPlacement,
+): boolean {
+  if (!placement) return Boolean(pos);
+  if (!pos) return false;
+  if (placement.position === 'after_char') return pos.type === 'after_character_definition';
+  if (placement.position === 'before_char') return pos.type === 'before_character_definition';
+  return pos.type === 'at_depth' && pos.role === placement.role && pos.depth === placement.depth;
+}
+
 function buildWorldbookEntryPayload(
   spec: WorldbookEntrySpec,
   order: number,
   existing?: Record<string, unknown>,
+  placement?: InjectionPlacement,
 ): Record<string, unknown> {
   const prevStrategy = (existing?.strategy as Record<string, unknown> | undefined) ?? {};
   const prevPosition = (existing?.position as Record<string, unknown> | undefined) ?? {};
@@ -474,9 +773,11 @@ function buildWorldbookEntryPayload(
       type: spec.constant ? 'constant' : 'selective',
       keys: spec.constant ? [] : [...spec.keys],
     },
-    position: existing?.position
-      ? prevPosition
-      : { type: 'after_character_definition', order },
+    position: placement
+      ? buildTargetWorldbookPosition(order, placement)
+      : existing?.position
+        ? prevPosition
+        : { type: 'after_character_definition', order },
     content: spec.content,
     recursion: { prevent_incoming: true, prevent_outgoing: true, delay_until: null },
     extra: { ...prevExtra, [WORLDBOOK_TAG]: true, role: spec.role, specId: spec.id },
@@ -486,6 +787,7 @@ function buildWorldbookEntryPayload(
 function isWorldbookEntryInSync(
   entry: Record<string, unknown>,
   spec: WorldbookEntrySpec,
+  placement?: InjectionPlacement,
 ): boolean {
   const strategy = (entry.strategy as { type?: unknown; keys?: unknown } | undefined) ?? {};
   const recursion =
@@ -501,6 +803,7 @@ function isWorldbookEntryInSync(
     entry.content === spec.content &&
     strategy.type === wantType &&
     sameStringKeys(strategy.keys, wantKeys) &&
+    isWorldbookPositionInSync(entry.position as Record<string, unknown> | undefined, placement) &&
     recursion.prevent_incoming === true &&
     recursion.prevent_outgoing === true &&
     (recursion.delay_until ?? null) === null &&
@@ -529,6 +832,7 @@ export interface WorldbookDiffPlan {
 export function planWorldbookDiff(
   existing: ReadonlyArray<Record<string, unknown>>,
   specs: readonly WorldbookEntrySpec[],
+  placement?: InjectionPlacement,
 ): WorldbookDiffPlan {
   const specById = new Map<string, { spec: WorldbookEntrySpec; idx: number }>();
   specs.forEach((spec, idx) => specById.set(spec.id, { spec, idx }));
@@ -552,12 +856,12 @@ export function planWorldbookDiff(
       continue;
     }
     seenSpecIds.add(specId);
-    if (isWorldbookEntryInSync(item, match.spec)) {
+    if (isWorldbookEntryInSync(item, match.spec, placement)) {
       unchanged++;
       nextEntries.push(item);
     } else {
       updated++;
-      nextEntries.push(buildWorldbookEntryPayload(match.spec, 900 + match.idx, item));
+      nextEntries.push(buildWorldbookEntryPayload(match.spec, 900 + match.idx, item, placement));
     }
   }
 
@@ -565,7 +869,7 @@ export function planWorldbookDiff(
   specs.forEach((spec, idx) => {
     if (seenSpecIds.has(spec.id)) return;
     created++;
-    nextEntries.push(buildWorldbookEntryPayload(spec, 900 + idx));
+    nextEntries.push(buildWorldbookEntryPayload(spec, 900 + idx, undefined, placement));
   });
 
   return {
@@ -631,8 +935,17 @@ async function clearTaggedEntriesInBook(
       typeof th.deleteWorldbook === 'function';
 
     if (canDeleteEmptyChatBook) {
-      await th.rebindChatWorldbook?.('current', '').catch(() => {});
-      const deleted = await th.deleteWorldbook!(bookName).catch(() => false);
+      // 仅当解绑聊天世界书明确成功时才删除空书，避免解绑失败导致聊天悬空引用已删世界书
+      let reboundOk = false;
+      if (typeof th.rebindChatWorldbook === 'function') {
+        try {
+          await th.rebindChatWorldbook('current', '');
+          reboundOk = true;
+        } catch {
+          reboundOk = false;
+        }
+      }
+      const deleted = reboundOk ? await th.deleteWorldbook!(bookName).catch(() => false) : false;
       if (!deleted && plan.changed) {
         await th.replaceWorldbook!(bookName, plan.nextEntries, { render: 'debounced' });
       }
@@ -648,6 +961,7 @@ async function clearTaggedEntriesInBook(
 export async function syncWorldbookEntries(
   entries: WorldbookEntrySpec[],
   target: WorldbookTarget = 'chat',
+  placement?: Partial<InjectionPlacement>,
 ): Promise<boolean> {
   if (target === 'off' || target === 'memory') return false;
   const th = getTh();
@@ -664,6 +978,7 @@ export async function syncWorldbookEntries(
       await clearTaggedEntriesInBook(th, lastCharPrimaryBook).catch(() => {});
     }
     lastCharPrimaryBook = bookName;
+    saveLastCharPrimaryBook(bookName);
   } else {
     // chat 模式严格只操作聊天世界书，绝不回退去碰角色卡主世界书
     bookName = th.getChatWorldbookName?.('current') ?? null;
@@ -673,9 +988,10 @@ export async function syncWorldbookEntries(
   }
   if (!bookName) return false;
 
+  const resolvedPlacement = resolveInjectionPlacement(placement);
   return withWorldbookLock(bookName, async () => {
     const existing = await th.getWorldbook!(bookName!);
-    const plan = planWorldbookDiff(existing, entries);
+    const plan = planWorldbookDiff(existing, entries, resolvedPlacement);
     if (plan.changed) {
       await th.replaceWorldbook!(bookName!, plan.nextEntries, { render: 'debounced' });
     }
@@ -702,7 +1018,7 @@ async function clearTaggedEntriesInOtherBooks(
     th.getCharWorldbookNames?.('current')?.primary ?? th.getCurrentCharPrimaryLorebook?.() ?? null;
   const currentChatBook = th.getChatWorldbookName?.('current') ?? null;
 
-  // 只清当前上下文相关的世界书（当前卡主世界书、上一张卡主世界书、当前聊天世界书），绝不误清其它历史聊天的独立聊天世界书
+  // 只清当前上下文相关的世界书（当前卡主世界书、持久化记录的上一张卡主世界书、当前聊天世界书），绝不误清其它历史聊天的独立聊天世界书
   const candidates = new Set<string>();
   if (lastCharPrimaryBook) candidates.add(lastCharPrimaryBook);
   if (primary && (includeUntracked || writtenWorldbooks.has(primary))) candidates.add(primary);
@@ -712,7 +1028,10 @@ async function clearTaggedEntriesInOtherBooks(
   for (const name of candidates) {
     if (name === keepBookName) continue;
     await clearTaggedEntriesInBook(th, name, { deleteEmptyChatBook }).catch(() => {});
-    if (name === lastCharPrimaryBook) lastCharPrimaryBook = null;
+    if (name === lastCharPrimaryBook) {
+      lastCharPrimaryBook = null;
+      saveLastCharPrimaryBook(null);
+    }
   }
 }
 
@@ -730,7 +1049,12 @@ export async function applyWorldInjection(
   entries: WorldbookEntrySpec[],
   target: WorldbookTarget,
   recentText = '',
-  options?: { sweepStaleBooks?: boolean; deleteEmptyChatBook?: boolean },
+  options?: {
+    sweepStaleBooks?: boolean;
+    deleteEmptyChatBook?: boolean;
+    placement?: Partial<InjectionPlacement>;
+    forceActivateIds?: ReadonlySet<string>;
+  },
 ): Promise<boolean> {
   const myGen = ++injectionGen;
   const run = async (): Promise<boolean> => {
@@ -746,6 +1070,8 @@ export async function applyWorldInjection(
       return false;
     }
     if (loadGlobalSettings().enabled === false) return false;
+    const placement = resolveInjectionPlacement(options?.placement);
+    const forceActivateIds = options?.forceActivateIds;
     if (target === 'memory') {
       await clearTaggedEntriesInOtherBooks(
         null,
@@ -753,14 +1079,24 @@ export async function applyWorldInjection(
         Boolean(options?.deleteEmptyChatBook),
       );
       if (myGen !== injectionGen || loadGlobalSettings().enabled === false) return false;
-      return syncMemoryPrompt(renderMemoryPrompt(entries, recentText));
+      return syncMemoryPrompt(renderMemoryPrompt(entries, recentText, forceActivateIds), placement);
     }
-    const transientMemories = entries.filter((e) => e.role === 'memory');
-    const persistentEntries = entries.filter((e) => e.role !== 'memory');
-    syncMemoryPrompt(
-      transientMemories.length > 0 ? renderMemoryPrompt(transientMemories, recentText) : '',
+    const transientMemories = entries.filter(
+      (e) => e.role === 'memory' || Boolean(forceActivateIds?.has(e.id)),
     );
-    const ok = await syncWorldbookEntries(persistentEntries, target);
+    const persistentEntries = entries.filter((e) => e.role !== 'memory');
+    const ok = await syncWorldbookEntries(persistentEntries, target, placement);
+    if (myGen !== injectionGen || loadGlobalSettings().enabled === false) {
+      return false;
+    }
+    if (ok) {
+      syncMemoryPrompt(
+        transientMemories.length > 0
+          ? renderMemoryPrompt(transientMemories, recentText, forceActivateIds)
+          : '',
+        placement,
+      );
+    }
     const th = getTh();
     const activeBook =
       target === 'char_primary'
@@ -788,8 +1124,20 @@ export function subscribeHostEvents(handlers: HostEvents): () => void {
     const bindings: Array<[string, (...args: unknown[]) => void]> = [];
     const bind = (event: string | undefined, fn: (...args: unknown[]) => void) => {
       if (!event) return;
-      bus.on(event, fn);
-      bindings.push([event, fn]);
+      const wrapped = (...args: unknown[]) => {
+        try {
+          const ret = fn(...args) as unknown;
+          if (ret && typeof (ret as Promise<unknown>).catch === 'function') {
+            (ret as Promise<unknown>).catch((err) => {
+              console.warn(`[彼方世界] 宿主事件处理异常(${event}):`, err);
+            });
+          }
+        } catch (err) {
+          console.warn(`[彼方世界] 宿主事件处理异常(${event}):`, err);
+        }
+      };
+      bus.on(event, wrapped);
+      bindings.push([event, wrapped]);
     };
 
     // 切聊/进聊天时的加载静音窗，避免 ST 载入旧楼层或渲染开场白时误发自动推演
@@ -840,7 +1188,8 @@ export function subscribeHostEvents(handlers: HostEvents): () => void {
     return () => {
       for (const [event, fn] of bindings) {
         try {
-          bus.removeListener?.(event, fn);
+          if (typeof bus.removeListener === 'function') bus.removeListener(event, fn);
+          else if (typeof bus.off === 'function') bus.off(event, fn);
         } catch {
           // ignore unbind errors
         }
@@ -857,7 +1206,11 @@ export function subscribeHostEvents(handlers: HostEvents): () => void {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let unbind: (() => void) | null = null;
   const retry = () => {
-    if (disposed || attempts >= 20) return;
+    if (disposed) return;
+    if (attempts >= 20) {
+      console.warn('[彼方世界] 未能在启动窗口内绑定 SillyTavern 事件总线，自动推演与删楼/切页同步暂未生效');
+      return;
+    }
     attempts++;
     unbind = tryBind();
     if (!unbind) timer = setTimeout(retry, 500);

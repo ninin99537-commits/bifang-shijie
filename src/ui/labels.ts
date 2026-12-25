@@ -1,6 +1,9 @@
 import {
   AttachmentStyleSchema,
   EntityGenderSchema,
+  InjectionPositionSchema,
+  InjectionRoleSchema,
+  isEntityRomanceActive,
   RomanceModeSchema,
   RomanceTargetGenderSchema,
   RomanceTemperamentSchema,
@@ -12,6 +15,8 @@ import type {
   EntityGender,
   EntityState,
   EntityStatus,
+  InjectionPosition,
+  InjectionRole,
   MemoryKind,
   MemorySourceType,
   PhysiologyMeta,
@@ -53,15 +58,7 @@ export const ENTITY_STATUS_CLASS: Record<EntityStatus, string> = {
   archived: '',
 };
 
-/** 统一三态恋爱激活判定（供人物页/关系网共用，避免直读旧 romance_enabled 造成口径分裂） */
-export function isEntityRomanceActive(entity: {
-  romance_mode?: RomanceMode;
-  romance_enabled?: boolean;
-}): boolean {
-  const mode = entity.romance_mode ?? (entity.romance_enabled ? 'on' : 'auto');
-  if (mode === 'blocked') return false;
-  return Boolean(entity.romance_enabled || mode === 'on');
-}
+export { isEntityRomanceActive };
 
 /** 一段关系的人话标签：恋爱轴优先，否则立场轴；沉浸见闻下不露数值。人物页与关系网共用。 */
 export function relationLabel(
@@ -210,6 +207,20 @@ export const WORLDBOOK_TARGET_LABEL: Record<WorldbookTarget, string> = {
   char_primary: '角色卡主世界书',
   off: '关闭注入',
 };
+
+export const INJECTION_POSITION_LABEL: Record<InjectionPosition, string> = {
+  in_chat: '聊天流内（推荐 · 保护主 AI 缓存）',
+  after_char: '角色卡定义后（兼容传统）',
+  before_char: '角色卡定义前（置顶）',
+};
+export const INJECTION_POSITION_OPTIONS = InjectionPositionSchema.options;
+
+export const INJECTION_ROLE_LABEL: Record<InjectionRole, string> = {
+  system: '系统（System）',
+  user: '用户（User）',
+  assistant: '助手（Assistant）',
+};
+export const INJECTION_ROLE_OPTIONS = InjectionRoleSchema.options;
 
 export const AUTONOMY_LABEL: Record<AutonomyMode, string> = {
   calm: '静水',

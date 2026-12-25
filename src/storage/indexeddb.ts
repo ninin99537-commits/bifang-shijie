@@ -42,59 +42,63 @@ export class IndexedDbWorldRepository implements WorldRepository {
   private open(): Promise<IDBDatabase> {
     if (this.dbPromise) return this.dbPromise;
     this.dbPromise = new Promise((resolve, reject) => {
+      let settled = false;
       const req = indexedDB.open(this.dbName, DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains('chats')) {
-          const s = db.createObjectStore('chats', { keyPath: 'chat_id' });
-          s.createIndex('updated_at', 'updated_at');
+          db.createObjectStore('chats', { keyPath: 'chat_id' });
         }
         if (!db.objectStoreNames.contains('revisions')) {
           const s = db.createObjectStore('revisions', { keyPath: 'rev_id' });
           s.createIndex('chat_id', 'chat_id');
           s.createIndex('chat_floor_swipe', ['chat_id', 'floor', 'swipe_id']);
-          s.createIndex('parent_rev_id', 'parent_rev_id');
         }
         if (!db.objectStoreNames.contains('memories')) {
           const s = db.createObjectStore('memories', { keyPath: 'memory_id' });
           s.createIndex('chat_id', 'chat_id');
-          s.createIndex('chat_kind', ['chat_id', 'kind']);
-          s.createIndex('chat_reveal', ['chat_id', 'reveal_order']);
-          s.createIndex('chat_rev', ['chat_id', 'created_rev_id']);
-          s.createIndex('content_hash', 'content_hash');
         }
         if (!db.objectStoreNames.contains('memory_vectors')) {
           const s = db.createObjectStore('memory_vectors', {
             keyPath: ['memory_id', 'model'],
           });
           s.createIndex('chat_model', ['chat_id', 'model']);
-          s.createIndex('content_hash', 'content_hash');
         }
         if (!db.objectStoreNames.contains('scenes')) {
           const s = db.createObjectStore('scenes', { keyPath: 'scene_id' });
           s.createIndex('chat_rev', ['chat_id', 'rev_id']);
-          s.createIndex('chat_kind', ['chat_id', 'kind']);
           s.createIndex('chat_created', ['chat_id', 'created_at']);
         }
         if (!db.objectStoreNames.contains('run_traces')) {
           const s = db.createObjectStore('run_traces', { keyPath: 'run_id' });
           s.createIndex('chat_id', 'chat_id');
-          s.createIndex('chat_created', ['chat_id', 'created_at']);
         }
       };
       req.onsuccess = () => {
         const db = req.result;
+        if (settled) {
+          db.close();
+          return;
+        }
+        settled = true;
         db.onversionchange = () => {
           db.close();
+          this.dbPromise = null;
+        };
+        db.onclose = () => {
           this.dbPromise = null;
         };
         resolve(db);
       };
       req.onerror = () => {
+        if (settled) return;
+        settled = true;
         this.dbPromise = null;
         reject(req.error ?? new Error('Failed to open IndexedDB'));
       };
       req.onblocked = () => {
+        if (settled) return;
+        settled = true;
         this.dbPromise = null;
         reject(new Error('IndexedDB upgrade blocked by another tab'));
       };
@@ -123,8 +127,9 @@ export class IndexedDbWorldRepository implements WorldRepository {
   async saveChat(meta: ChatMeta): Promise<void> {
     const db = await this.open();
     const tx = db.transaction('chats', 'readwrite');
+    const done = txDone(tx);
     tx.objectStore('chats').put(structuredClone(meta));
-    await txDone(tx);
+    await done;
   }
 
   async getRevision(revId: string): Promise<Revision | null> {
@@ -140,15 +145,17 @@ export class IndexedDbWorldRepository implements WorldRepository {
     chatId: string,
     floor: number,
     swipeId: number,
+    branchRevIds?: Set<string>,
   ): Promise<Revision | null> {
     const db = await this.open();
     const tx = db.transaction('revisions', 'readonly');
     const all = (await reqToPromise(
       tx.objectStore('revisions').index('chat_floor_swipe').getAll([chatId, floor, swipeId]),
     )) as Revision[];
-    if (!all.length) return null;
-    all.sort((a, b) => b.created_at - a.created_at);
-    return normalizeRevision(all[0]);
+    const filtered = branchRevIds ? all.filter((r) => branchRevIds.has(r.rev_id)) : all;
+    if (!filtered.length) return null;
+    filtered.sort((a, b) => b.created_at - a.created_at);
+    return normalizeRevision(filtered[0]);
   }
 
   async listRevisions(chatId: string): Promise<Revision[]> {
@@ -165,6 +172,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
   async saveRevision(rev: Revision, advanceHead = true): Promise<void> {
     const db = await this.open();
     const tx = db.transaction(['revisions', 'chats'], 'readwrite');
+    const done = txDone(tx);
     tx.objectStore('revisions').put(structuredClone(rev));
     if (advanceHead) {
       const chatStore = tx.objectStore('chats');
@@ -175,12 +183,12 @@ export class IndexedDbWorldRepository implements WorldRepository {
         chatStore.put(existing);
       }
     }
-    await txDone(tx);
+    await done;
   }
 
   async listMemories(
     chatId: string,
-    filter?: { revIds?: Set<string>; maxRevealOrder?: number; includePinned?: boolean },
+    filter?: { revIds?: Set<string>; maxRevealOrder?: number },
   ): Promise<MemoryRecord[]> {
     const db = await this.open();
     const tx = db.transaction('memories', 'readonly');
@@ -204,11 +212,39 @@ export class IndexedDbWorldRepository implements WorldRepository {
     if (!records.length) return;
     const db = await this.open();
     const tx = db.transaction('memories', 'readwrite');
+    const done = txDone(tx);
     const store = tx.objectStore('memories');
     for (const rec of records) {
       store.put(structuredClone(rec));
     }
-    await txDone(tx);
+    await done;
+  }
+
+  async deleteMemory(chatId: string, memoryId: string): Promise<void> {
+    const db = await this.open();
+    const tx = db.transaction(['memories', 'memory_vectors'], 'readwrite');
+    const done = txDone(tx);
+    const memStore = tx.objectStore('memories');
+    const existing = (await reqToPromise(memStore.get(memoryId))) as MemoryRecord | undefined;
+    if (existing && existing.chat_id === chatId) {
+      memStore.delete(memoryId);
+    }
+    const vecStore = tx.objectStore('memory_vectors');
+    const range = IDBKeyRange.bound([chatId, ''], [chatId, '\uffff']);
+    await new Promise<void>((resolve, reject) => {
+      const req = vecStore.index('chat_model').openKeyCursor(range);
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return resolve();
+        const pk = cursor.primaryKey as [string, string];
+        if (Array.isArray(pk) && pk[0] === memoryId) {
+          vecStore.delete(cursor.primaryKey);
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error ?? new Error('Delete memory vector cursor failed'));
+    });
+    await done;
   }
 
   async getVectorsByModel(chatId: string, model: string): Promise<MemoryVector[]> {
@@ -223,38 +259,61 @@ export class IndexedDbWorldRepository implements WorldRepository {
     if (!vectors.length) return;
     const db = await this.open();
     const tx = db.transaction('memory_vectors', 'readwrite');
+    const done = txDone(tx);
     const store = tx.objectStore('memory_vectors');
     for (const v of vectors) {
       store.put(structuredClone(v));
     }
-    await txDone(tx);
+    await done;
   }
 
   async saveScene(scene: SceneRecord): Promise<void> {
     const db = await this.open();
     const tx = db.transaction('scenes', 'readwrite');
+    const done = txDone(tx);
     tx.objectStore('scenes').put(structuredClone(scene));
-    await txDone(tx);
+    await done;
   }
 
-  async listScenes(chatId: string, revId?: string, limit?: number): Promise<SceneRecord[]> {
+  async listScenes(
+    chatId: string,
+    revId?: string,
+    limit?: number,
+    revIds?: Set<string>,
+  ): Promise<SceneRecord[]> {
     const db = await this.open();
     const tx = db.transaction('scenes', 'readonly');
     const store = tx.objectStore('scenes');
-    let all: SceneRecord[];
     if (revId !== undefined) {
-      all = (await reqToPromise(store.index('chat_rev').getAll([chatId, revId]))) as SceneRecord[];
-    } else {
-      const range = IDBKeyRange.bound([chatId, 0], [chatId, Number.MAX_SAFE_INTEGER]);
-      all = (await reqToPromise(store.index('chat_created').getAll(range))) as SceneRecord[];
+      const all = (await reqToPromise(store.index('chat_rev').getAll([chatId, revId]))) as SceneRecord[];
+      const filtered = revIds ? all.filter((s) => revIds.has(s.rev_id)) : all;
+      filtered.sort((a, b) => b.created_at - a.created_at);
+      return limit ? filtered.slice(0, limit) : filtered;
     }
-    all.sort((a, b) => b.created_at - a.created_at);
-    return limit ? all.slice(0, limit) : all;
+    // 使用 chat_created 倒序游标按需读取，避免长聊全量 getAll
+    const range = IDBKeyRange.bound([chatId, 0], [chatId, Number.MAX_SAFE_INTEGER]);
+    const out: SceneRecord[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const req = store.index('chat_created').openCursor(range, 'prev');
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return resolve();
+        const sc = cursor.value as SceneRecord;
+        if (!revIds || revIds.has(sc.rev_id)) {
+          out.push(sc);
+          if (limit && out.length >= limit) return resolve();
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error ?? new Error('Scene cursor failed'));
+    });
+    return out;
   }
 
   async saveRunTrace(trace: RunTrace): Promise<void> {
     const db = await this.open();
     const tx = db.transaction('run_traces', 'readwrite');
+    const done = txDone(tx);
     const store = tx.objectStore('run_traces');
     store.put(structuredClone(trace));
     const all = (await reqToPromise(store.index('chat_id').getAll(trace.chat_id))) as RunTrace[];
@@ -262,7 +321,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
     for (const stale of all.slice(MAX_RUN_TRACES_PER_CHAT)) {
       store.delete(stale.run_id);
     }
-    await txDone(tx);
+    await done;
   }
 
   async listRunTraces(chatId: string, limit = MAX_RUN_TRACES_PER_CHAT): Promise<RunTrace[]> {
@@ -277,15 +336,40 @@ export class IndexedDbWorldRepository implements WorldRepository {
   async clearRunTraces(chatId: string): Promise<void> {
     const db = await this.open();
     const tx = db.transaction('run_traces', 'readwrite');
+    const done = txDone(tx);
     const store = tx.objectStore('run_traces');
     const all = (await reqToPromise(store.index('chat_id').getAll(chatId))) as RunTrace[];
     for (const t of all) store.delete(t.run_id);
-    await txDone(tx);
+    await done;
+  }
+
+  /** 按 chat_model 复合索引范围以键游标清理指定聊天的向量（避免全库扫描与反序列化） */
+  private deleteChatVectors(
+    vecStore: IDBObjectStore,
+    chatId: string,
+    keepMemIds?: ReadonlySet<string>,
+  ): Promise<void> {
+    const range = IDBKeyRange.bound([chatId, ''], [chatId, '\uffff']);
+    return new Promise<void>((resolve, reject) => {
+      const req = vecStore.index('chat_model').openKeyCursor(range);
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return resolve();
+        const pk = cursor.primaryKey as [string, string];
+        const memId = Array.isArray(pk) ? pk[0] : '';
+        if (!keepMemIds || !keepMemIds.has(memId)) {
+          vecStore.delete(cursor.primaryKey);
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error ?? new Error('Vector key cursor failed'));
+    });
   }
 
   async gcOrphans(chatId: string, keepRevIds: Set<string>): Promise<GcResult> {
     const db = await this.open();
     const tx = db.transaction(['revisions', 'memories', 'memory_vectors', 'scenes'], 'readwrite');
+    const done = txDone(tx);
     let deletedRevisions = 0;
     let deletedMemories = 0;
     let deletedScenes = 0;
@@ -314,20 +398,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
       }
     }
 
-    const vecStore = tx.objectStore('memory_vectors');
-    const req = vecStore.openCursor();
-    await new Promise<void>((resolve, reject) => {
-      req.onsuccess = () => {
-        const cursor = req.result;
-        if (!cursor) return resolve();
-        const v = cursor.value as MemoryVector;
-        if (v.chat_id === chatId && !liveMemIds.has(v.memory_id)) {
-          cursor.delete();
-        }
-        cursor.continue();
-      };
-      req.onerror = () => reject(req.error ?? new Error('GC cursor failed'));
-    });
+    await this.deleteChatVectors(tx.objectStore('memory_vectors'), chatId, liveMemIds);
 
     const sceneStore = tx.objectStore('scenes');
     const range = IDBKeyRange.bound([chatId, 0], [chatId, Number.MAX_SAFE_INTEGER]);
@@ -341,7 +412,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
       }
     }
 
-    await txDone(tx);
+    await done;
     return { deletedRevisions, deletedMemories, deletedScenes };
   }
 
@@ -351,6 +422,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
       ['chats', 'revisions', 'memories', 'memory_vectors', 'scenes', 'run_traces'],
       'readwrite',
     );
+    const done = txDone(tx);
 
     const revStore = tx.objectStore('revisions');
     const revs = (await reqToPromise(revStore.index('chat_id').getAll(chatId))) as Revision[];
@@ -360,18 +432,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
     const mems = (await reqToPromise(memStore.index('chat_id').getAll(chatId))) as MemoryRecord[];
     for (const m of mems) memStore.delete(m.memory_id);
 
-    const vecStore = tx.objectStore('memory_vectors');
-    await new Promise<void>((resolve, reject) => {
-      const req = vecStore.openCursor();
-      req.onsuccess = () => {
-        const cursor = req.result;
-        if (!cursor) return resolve();
-        const v = cursor.value as MemoryVector;
-        if (v.chat_id === chatId) cursor.delete();
-        cursor.continue();
-      };
-      req.onerror = () => reject(req.error ?? new Error('Vector reset cursor failed'));
-    });
+    await this.deleteChatVectors(tx.objectStore('memory_vectors'), chatId);
 
     const sceneStore = tx.objectStore('scenes');
     const range = IDBKeyRange.bound([chatId, 0], [chatId, Number.MAX_SAFE_INTEGER]);
@@ -395,24 +456,36 @@ export class IndexedDbWorldRepository implements WorldRepository {
       chatStore.put(existing);
     }
 
-    await txDone(tx);
+    await done;
   }
 
+  /** 单只读事务导出全部 4 表，保证并发推演下备份快照内部一致 */
   async exportChatBundle(chatId: string): Promise<ChatBackup | null> {
-    const chat = await this.getChat(chatId);
-    if (!chat) return null;
-    const [revisions, memories, scenes] = await Promise.all([
-      this.listRevisions(chatId),
-      this.listMemories(chatId),
-      this.listScenes(chatId),
-    ]);
+    const db = await this.open();
+    const tx = db.transaction(['chats', 'revisions', 'memories', 'scenes'], 'readonly');
+    const rawChat = (await reqToPromise(tx.objectStore('chats').get(chatId))) as
+      | ChatMeta
+      | undefined;
+    if (!rawChat) return null;
+    const chat: ChatMeta = {
+      ...rawChat,
+      switches: { ...ChatSwitchesSchema.parse({}), ...(rawChat.switches ?? {}) },
+    };
+    const sceneRange = IDBKeyRange.bound([chatId, 0], [chatId, Number.MAX_SAFE_INTEGER]);
+    const [rawRevs, rawMems, rawScenes] = (await Promise.all([
+      reqToPromise(tx.objectStore('revisions').index('chat_id').getAll(chatId)),
+      reqToPromise(tx.objectStore('memories').index('chat_id').getAll(chatId)),
+      reqToPromise(tx.objectStore('scenes').index('chat_created').getAll(sceneRange)),
+    ])) as [Revision[], MemoryRecord[], SceneRecord[]];
     return {
       version: 1,
       exported_at: Date.now(),
       chat,
-      revisions,
-      memories,
-      scenes,
+      revisions: rawRevs
+        .sort((a, b) => a.floor - b.floor || a.created_at - b.created_at)
+        .map(normalizeRevision),
+      memories: rawMems.sort((a, b) => a.created_at - b.created_at),
+      scenes: rawScenes.sort((a, b) => b.created_at - a.created_at),
     };
   }
 
@@ -423,6 +496,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
       ['chats', 'revisions', 'memories', 'memory_vectors', 'scenes', 'run_traces'],
       'readwrite',
     );
+    const done = txDone(tx);
 
     const revStore = tx.objectStore('revisions');
     const oldRevs = (await reqToPromise(revStore.index('chat_id').getAll(chatId))) as Revision[];
@@ -432,18 +506,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
     const oldMems = (await reqToPromise(memStore.index('chat_id').getAll(chatId))) as MemoryRecord[];
     for (const m of oldMems) memStore.delete(m.memory_id);
 
-    const vecStore = tx.objectStore('memory_vectors');
-    await new Promise<void>((resolve, reject) => {
-      const req = vecStore.openCursor();
-      req.onsuccess = () => {
-        const cursor = req.result;
-        if (!cursor) return resolve();
-        const v = cursor.value as MemoryVector;
-        if (v.chat_id === chatId) cursor.delete();
-        cursor.continue();
-      };
-      req.onerror = () => reject(req.error ?? new Error('Vector cleanup cursor failed'));
-    });
+    await this.deleteChatVectors(tx.objectStore('memory_vectors'), chatId);
 
     const sceneStore = tx.objectStore('scenes');
     const range = IDBKeyRange.bound([chatId, 0], [chatId, Number.MAX_SAFE_INTEGER]);
@@ -457,10 +520,10 @@ export class IndexedDbWorldRepository implements WorldRepository {
     for (const t of oldTraces) traceStore.delete(t.run_id);
 
     tx.objectStore('chats').put(structuredClone(bundle.chat));
-    for (const r of bundle.revisions) revStore.put(structuredClone(r));
+    for (const r of bundle.revisions) revStore.put(structuredClone(normalizeRevision(r)));
     for (const m of bundle.memories) memStore.put(structuredClone(m));
     for (const s of bundle.scenes) sceneStore.put(structuredClone(s));
 
-    await txDone(tx);
+    await done;
   }
 }

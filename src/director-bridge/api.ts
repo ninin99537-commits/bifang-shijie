@@ -1,15 +1,16 @@
 import { collectAncestorRevIds, type WorldRepository } from '@/storage/repository';
 import { WorldEventBus, type WorldEventMap } from '@/storage/events';
 import { searchMemoriesL1, type MemorySearchResult } from '@/memory/retrieval';
-import type {
-  EntityKind,
-  EntityRecord,
-  MemoryKind,
-  RelationEdge,
-  Revision,
-  RumorRecord,
-  SceneRecord,
-  ThreadRecord,
+import {
+  collectReachablePublicRumors as collectReachableRumorsSSOT,
+  type EntityKind,
+  type EntityRecord,
+  type MemoryKind,
+  type RelationEdge,
+  type Revision,
+  type RumorRecord,
+  type SceneRecord,
+  type ThreadRecord,
 } from '@/storage/schema';
 
 export { WorldEventBus, type WorldEventMap };
@@ -54,15 +55,18 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
     },
 
     async getReachableRumors(chatId, regionId) {
-      const head = await getHead(chatId);
+      const chat = await repo.getChat(chatId);
+      if (!chat?.head_rev_id) return [];
+      const head = await repo.getRevision(chat.head_rev_id);
       if (!head) return [];
-      const reg = regionId ?? head.player_region_id;
-      return head.snapshot.rumors.filter(
-        (r) =>
-          r.visibility === 'public' &&
-          r.status === 'ripe' &&
-          (r.channels.length === 0 || (reg !== null && r.channels.includes(reg))),
-      );
+      const reg = regionId !== undefined ? regionId : head.player_region_id;
+      return collectReachableRumorsSSOT(
+        head.snapshot.rumors,
+        reg,
+        head.snapshot.entities,
+        head.story_day,
+        chat.comm_speed,
+      ).map((x) => x.rumor);
     },
 
     async getRelations(chatId, entityId) {
@@ -88,11 +92,11 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
       const mems = await repo.listMemories(chatId, {
         revIds: ancestorIds,
         maxRevealOrder: head.story_order,
-        includePinned: true,
       });
       return searchMemoriesL1(mems, head.snapshot.disclosure_edges, {
         query: req.query,
         entity_ids: req.entity_ids,
+        entities: head.snapshot.entities,
         kinds: req.kinds,
         limit: req.limit,
         max_order: head.story_order,
@@ -105,8 +109,7 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
       if (!head) return [];
       const revs = await repo.listRevisions(chatId);
       const ancestorIds = collectAncestorRevIds(revs, head.rev_id);
-      const all = await repo.listScenes(chatId, undefined, Math.max(limit * 3, 30));
-      return all.filter((s) => ancestorIds.has(s.rev_id)).slice(0, limit);
+      return repo.listScenes(chatId, undefined, limit, ancestorIds);
     },
   };
 }

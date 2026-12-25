@@ -1247,8 +1247,6 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
           stance: true,
           romance_auto: true,
           romance_target_gender: 'opposite',
-          sync_enabled: false,
-          sync_vectors: false,
           max_turns: 4,
           min_reply_chars: 100,
           update_every_n: 1,

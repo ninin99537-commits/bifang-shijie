@@ -514,7 +514,6 @@ function earlierSnapshot(head: WorldSnapshot, keepFloors: number): WorldSnapshot
     .map((e) => ({ ...e, state: { ...e.state, changed_fields: [], proactive_reach: null } }));
   clone.threads = clone.threads.filter((t) => t.thread_id !== 'T6' && t.status !== 'missed').slice(0, 4);
   clone.rumors = clone.rumors.filter((r) => r.rumor_id !== 'rum_4');
-  clone.place_traces = clone.place_traces.slice(0, 1);
   clone.last_round_highlights = clone.last_round_highlights.slice(0, 1);
   clone.last_faction_turn_day = null;
   return clone;

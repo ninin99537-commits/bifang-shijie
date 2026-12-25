@@ -48,7 +48,28 @@ export interface BootstrapLoreAutoSelectResult {
   usage: TokenUsage;
 }
 
-const DEFAULT_BATCH_CHAR_BUDGET = 10_000;
+export const DEFAULT_BOOTSTRAP_BATCH_CHARS = 60_000;
+
+export class BootstrapBatchError extends Error {
+  readonly completedOutputs: BootstrapBatchOutput[];
+  readonly failedBatchIndex: number;
+  readonly totalBatches: number;
+
+  constructor(
+    message: string,
+    info: {
+      completedOutputs: BootstrapBatchOutput[];
+      failedBatchIndex: number;
+      totalBatches: number;
+    },
+  ) {
+    super(message);
+    this.name = 'BootstrapBatchError';
+    this.completedOutputs = info.completedOutputs;
+    this.failedBatchIndex = info.failedBatchIndex;
+    this.totalBatches = info.totalBatches;
+  }
+}
 
 /**
  * 构建世界书智能筛选消息（借鉴 shujuku worldbook-auto-select，强化短线索以区分带 mvu 前缀的真实设定）：
@@ -196,7 +217,7 @@ export async function selectWorldLoreEntriesWithAi(
  */
 export function partitionLoreEntries(
   entries: readonly BootstrapLoreEntry[],
-  maxBatchChars = DEFAULT_BATCH_CHAR_BUDGET,
+  maxBatchChars = DEFAULT_BOOTSTRAP_BATCH_CHARS,
 ): BootstrapLoreEntry[][] {
   if (entries.length === 0) return [];
   const batches: BootstrapLoreEntry[][] = [];
@@ -352,11 +373,20 @@ function isPlayerSelfName(name: string, playerName?: string): boolean {
   return Boolean(playerName?.trim() && clean.toLowerCase() === playerName.trim().toLowerCase());
 }
 
+function cleanField(val: string | undefined): string | undefined {
+  const s = String(val ?? '').trim();
+  return s && !isPlaceholderText(s) ? s : undefined;
+}
+
 function mergeAliases(existing: string[], extra: string[] | undefined, canonical: string): string[] {
-  const set = new Set(existing.map((a) => a.trim()).filter(Boolean));
+  const set = new Set(
+    existing
+      .map((a) => a.trim())
+      .filter((a) => a && a !== canonical && !isPlaceholderText(a)),
+  );
   for (const a of extra ?? []) {
     const clean = a.trim();
-    if (clean && clean !== canonical) set.add(clean);
+    if (clean && clean !== canonical && !isPlaceholderText(clean)) set.add(clean);
   }
   return [...set];
 }
@@ -443,15 +473,19 @@ export function mergeBootstrapOutputs(
   const pendingRegionLinks: Array<{ entityId: string; regionName: string }> = [];
   const pendingAdjacentLinks: Array<{ entityId: string; adjacentNames: string[] }> = [];
 
+  // 跨批预扫 storyTime 与 playerLocation，确保无论哪一批提供初始日期，所有批次的 NPC 均可正确推导生日
   for (const b of batches) {
-    if (b.world_baseline_fragment.trim()) {
-      baselineParts.push(b.world_baseline_fragment.trim());
-    }
-    if (!storyTime && b.initial_story_time?.trim()) {
+    if (!storyTime && b.initial_story_time?.trim() && !isPlaceholderText(b.initial_story_time)) {
       storyTime = clampStoryTime(b.initial_story_time, '').storyTime;
     }
     if (!playerLocation && b.player_location?.trim() && !isPlaceholderText(b.player_location)) {
       playerLocation = b.player_location.trim();
+    }
+  }
+
+  for (const b of batches) {
+    if (b.world_baseline_fragment.trim()) {
+      baselineParts.push(b.world_baseline_fragment.trim());
     }
 
     if (b.protagonist) {
@@ -549,24 +583,33 @@ export function mergeBootstrapOutputs(
     for (const r of b.regions) {
       const name = r.name.trim();
       if (!name || isPlaceholderText(name)) continue;
+      const anchor = cleanField(r.identity_anchor);
+      const appearance = cleanField(r.appearance);
+      const background = cleanField(r.background);
+      const situation = cleanField(r.situation);
+      const controller = cleanField(r.controller);
+      const externalRelations = cleanField(r.external_relations);
+      const locationDetail = cleanField(r.location_detail);
       const hit = findEntityLoose(snap.entities, name, r.aliases, 'region');
       if (hit) {
         hit.aliases = mergeAliases(hit.aliases, r.aliases, hit.name);
-        if ((!hit.identity_anchor || hit.identity_anchor === hit.name) && r.identity_anchor) {
-          hit.identity_anchor = r.identity_anchor;
+        if ((!hit.identity_anchor || hit.identity_anchor === hit.name) && anchor) {
+          hit.identity_anchor = anchor;
         }
-        if (!hit.appearance && r.appearance) hit.appearance = r.appearance;
-        if (!hit.background && r.background) hit.background = r.background;
-        if (!hit.situation && r.situation) hit.situation = r.situation;
-        if (!hit.controller && r.controller) hit.controller = r.controller;
-        if (!hit.external_relations && r.external_relations) hit.external_relations = r.external_relations;
+        if (!hit.appearance && appearance) hit.appearance = appearance;
+        if (!hit.background && background) hit.background = background;
+        if (!hit.situation && situation) hit.situation = situation;
+        if (!hit.controller && controller) hit.controller = controller;
+        if (!hit.external_relations && externalRelations) hit.external_relations = externalRelations;
         if (r.visibility === 'secret' || (!hit.visibility && r.visibility)) {
           hit.visibility = r.visibility;
         }
-        if (r.location_detail && (!hit.state.location_detail || hit.state.location_detail === hit.name)) {
-          hit.state.location_detail = r.location_detail;
+        if (locationDetail && (!hit.state.location_detail || hit.state.location_detail === hit.name)) {
+          hit.state.location_detail = locationDetail;
         }
-        if (r.parent_name) pendingParentLinks.push({ entityId: hit.entity_id, parentName: r.parent_name, kind: 'region' });
+        if (cleanField(r.parent_name)) {
+          pendingParentLinks.push({ entityId: hit.entity_id, parentName: r.parent_name!.trim(), kind: 'region' });
+        }
         if (r.adjacent_names?.length) pendingAdjacentLinks.push({ entityId: hit.entity_id, adjacentNames: r.adjacent_names });
         continue;
       }
@@ -576,12 +619,13 @@ export function mergeBootstrapOutputs(
         kind: 'region',
         name,
         aliases: mergeAliases([], r.aliases, name),
-        identity_anchor: r.identity_anchor || name,
-        ...(r.appearance ? { appearance: r.appearance } : {}),
-        ...(r.background ? { background: r.background } : {}),
-        ...(r.situation ? { situation: r.situation } : {}),
-        ...(r.controller ? { controller: r.controller } : {}),
-        ...(r.external_relations ? { external_relations: r.external_relations } : {}),
+        merged_from_ids: [],
+        identity_anchor: anchor || name,
+        ...(appearance ? { appearance } : {}),
+        ...(background ? { background } : {}),
+        ...(situation ? { situation } : {}),
+        ...(controller ? { controller } : {}),
+        ...(externalRelations ? { external_relations: externalRelations } : {}),
         ...(r.visibility ? { visibility: r.visibility } : {}),
         locked_fields: [],
         status: 'active',
@@ -589,7 +633,7 @@ export function mergeBootstrapOutputs(
         last_mentioned_day: null,
         state: {
           location_region_id: null,
-          location_detail: r.location_detail ?? name,
+          location_detail: locationDetail ?? name,
           doing: '',
           mood_state: '',
           next_intent: '',
@@ -598,37 +642,55 @@ export function mergeBootstrapOutputs(
           changed_fields: [],
         },
       });
-      if (r.parent_name) pendingParentLinks.push({ entityId: id, parentName: r.parent_name, kind: 'region' });
+      if (cleanField(r.parent_name)) {
+        pendingParentLinks.push({ entityId: id, parentName: r.parent_name!.trim(), kind: 'region' });
+      }
       if (r.adjacent_names?.length) pendingAdjacentLinks.push({ entityId: id, adjacentNames: r.adjacent_names });
     }
 
     for (const f of b.factions) {
       const name = f.name.trim();
       if (!name || isPlaceholderText(name)) continue;
+      const anchor = cleanField(f.identity_anchor);
+      const appearance = cleanField(f.appearance);
+      const background = cleanField(f.background);
+      const doctrine = cleanField(f.doctrine);
+      const leverage = cleanField(f.leverage);
+      const factionGoal = cleanField(f.faction_goal);
+      const territory = cleanField(f.territory);
+      const leaderName = cleanField(f.leader_name);
+      const externalRelations = cleanField(f.external_relations);
+      const locationDetail = cleanField(f.location_detail);
+      const doing = cleanField(f.doing);
+      const moodState = cleanField(f.mood_state);
       const hit = findEntityLoose(snap.entities, name, f.aliases, 'faction');
       if (hit) {
         hit.aliases = mergeAliases(hit.aliases, f.aliases, hit.name);
-        if ((!hit.identity_anchor || hit.identity_anchor === hit.name) && f.identity_anchor) {
-          hit.identity_anchor = f.identity_anchor;
+        if ((!hit.identity_anchor || hit.identity_anchor === hit.name) && anchor) {
+          hit.identity_anchor = anchor;
         }
-        if (!hit.appearance && f.appearance) hit.appearance = f.appearance;
-        if (!hit.background && f.background) hit.background = f.background;
-        if (!hit.doctrine && f.doctrine) hit.doctrine = f.doctrine;
-        if (!hit.leverage && f.leverage) hit.leverage = f.leverage;
-        if (!hit.faction_goal && f.faction_goal) hit.faction_goal = f.faction_goal;
-        if (!hit.territory && f.territory) hit.territory = f.territory;
-        if (!hit.leader_name && f.leader_name) hit.leader_name = f.leader_name;
-        if (!hit.external_relations && f.external_relations) hit.external_relations = f.external_relations;
+        if (!hit.appearance && appearance) hit.appearance = appearance;
+        if (!hit.background && background) hit.background = background;
+        if (!hit.doctrine && doctrine) hit.doctrine = doctrine;
+        if (!hit.leverage && leverage) hit.leverage = leverage;
+        if (!hit.faction_goal && factionGoal) hit.faction_goal = factionGoal;
+        if (!hit.territory && territory) hit.territory = territory;
+        if (!hit.leader_name && leaderName) hit.leader_name = leaderName;
+        if (!hit.external_relations && externalRelations) hit.external_relations = externalRelations;
         if (f.visibility === 'secret' || (!hit.visibility && f.visibility)) {
           hit.visibility = f.visibility;
         }
-        if (!hit.state.location_detail && f.location_detail) {
-          hit.state.location_detail = f.location_detail;
+        if (!hit.state.location_detail && locationDetail) {
+          hit.state.location_detail = locationDetail;
         }
-        if (!hit.state.doing && f.doing) hit.state.doing = f.doing;
-        if (!hit.state.mood_state && f.mood_state) hit.state.mood_state = f.mood_state;
-        if (f.parent_name) pendingParentLinks.push({ entityId: hit.entity_id, parentName: f.parent_name, kind: 'faction' });
-        if (f.region_name) pendingRegionLinks.push({ entityId: hit.entity_id, regionName: f.region_name });
+        if (!hit.state.doing && doing) hit.state.doing = doing;
+        if (!hit.state.mood_state && moodState) hit.state.mood_state = moodState;
+        if (cleanField(f.parent_name)) {
+          pendingParentLinks.push({ entityId: hit.entity_id, parentName: f.parent_name!.trim(), kind: 'faction' });
+        }
+        if (cleanField(f.region_name)) {
+          pendingRegionLinks.push({ entityId: hit.entity_id, regionName: f.region_name!.trim() });
+        }
         continue;
       }
       const id = makeId('faction');
@@ -637,15 +699,16 @@ export function mergeBootstrapOutputs(
         kind: 'faction',
         name,
         aliases: mergeAliases([], f.aliases, name),
-        identity_anchor: f.identity_anchor,
-        ...(f.appearance ? { appearance: f.appearance } : {}),
-        ...(f.background ? { background: f.background } : {}),
-        doctrine: f.doctrine,
-        leverage: f.leverage,
-        ...(f.faction_goal ? { faction_goal: f.faction_goal } : {}),
-        ...(f.territory ? { territory: f.territory } : {}),
-        ...(f.leader_name ? { leader_name: f.leader_name } : {}),
-        ...(f.external_relations ? { external_relations: f.external_relations } : {}),
+        merged_from_ids: [],
+        identity_anchor: anchor || '',
+        ...(appearance ? { appearance } : {}),
+        ...(background ? { background } : {}),
+        ...(doctrine ? { doctrine } : {}),
+        ...(leverage ? { leverage } : {}),
+        ...(factionGoal ? { faction_goal: factionGoal } : {}),
+        ...(territory ? { territory } : {}),
+        ...(leaderName ? { leader_name: leaderName } : {}),
+        ...(externalRelations ? { external_relations: externalRelations } : {}),
         ...(f.visibility ? { visibility: f.visibility } : {}),
         locked_fields: [],
         status: 'active',
@@ -653,73 +716,95 @@ export function mergeBootstrapOutputs(
         last_mentioned_day: null,
         state: {
           location_region_id: null,
-          location_detail: f.location_detail ?? '',
-          doing: f.doing ?? '',
-          mood_state: f.mood_state ?? '',
+          location_detail: locationDetail ?? '',
+          doing: doing ?? '',
+          mood_state: moodState ?? '',
           next_intent: '',
           core_changed_at_time: storyTime,
           core_stagnant_rounds: 0,
           changed_fields: [],
         },
       });
-      if (f.parent_name) pendingParentLinks.push({ entityId: id, parentName: f.parent_name, kind: 'faction' });
-      if (f.region_name) pendingRegionLinks.push({ entityId: id, regionName: f.region_name });
+      if (cleanField(f.parent_name)) {
+        pendingParentLinks.push({ entityId: id, parentName: f.parent_name!.trim(), kind: 'faction' });
+      }
+      if (cleanField(f.region_name)) {
+        pendingRegionLinks.push({ entityId: id, regionName: f.region_name!.trim() });
+      }
     }
 
     for (const n of b.npcs) {
       const name = n.name.trim();
       if (!name || isPlaceholderText(name) || isPlayerSelfName(name, options?.playerName)) continue;
-      const hit = findEntityLoose(snap.entities, name, n.aliases, 'npc');
+      const anchor = cleanField(n.identity_anchor);
+      const speechHabit = cleanField(n.speech_habit);
+      const appearance = cleanField(n.appearance);
+      const personality = cleanField(n.personality);
+      const background = cleanField(n.background);
+      const age = cleanField(n.age);
+      const birthDate = cleanField(n.birth_date);
+      const coreBoundary = cleanField(n.core_boundary);
+      const locationDetail = cleanField(n.location_detail);
+      const currentGoal = cleanField(n.current_goal);
+      const innerBurden = cleanField(n.inner_burden);
+      const secretScheme = cleanField(n.secret_scheme);
+      const resources = cleanField(n.resources);
+      const attireItems = cleanField(n.attire_items);
+      const safeAliases = (n.aliases ?? []).filter((a) => !isPlayerSelfName(a, options?.playerName));
+      const hit = findEntityLoose(snap.entities, name, safeAliases, 'npc');
       if (hit) {
-        hit.aliases = mergeAliases(hit.aliases, n.aliases, hit.name);
-        if ((!hit.identity_anchor || hit.identity_anchor === hit.name) && n.identity_anchor) {
-          hit.identity_anchor = n.identity_anchor;
+        hit.aliases = mergeAliases(hit.aliases, safeAliases, hit.name);
+        if ((!hit.identity_anchor || hit.identity_anchor === hit.name) && anchor) {
+          hit.identity_anchor = anchor;
         }
-        if (!hit.speech_habit && n.speech_habit) hit.speech_habit = n.speech_habit;
-        if (!hit.appearance && n.appearance) hit.appearance = n.appearance;
-        if (!hit.personality && n.personality) hit.personality = n.personality;
-        if (!hit.background && n.background) hit.background = n.background;
-        if (!hit.age && n.age) hit.age = n.age;
+        if (!hit.speech_habit && speechHabit) hit.speech_habit = speechHabit;
+        if (!hit.appearance && appearance) hit.appearance = appearance;
+        if (!hit.personality && personality) hit.personality = personality;
+        if (!hit.background && background) hit.background = background;
+        if (!hit.age && age) hit.age = age;
         const derivedHitBirth = deriveBirthDateFromAge(
-          n.age ?? hit.age,
-          n.birth_date ?? hit.birth_date,
+          age ?? hit.age,
+          birthDate ?? hit.birth_date,
           storyTime,
           `boot:${hit.name}`,
         );
         if (derivedHitBirth) hit.birth_date = derivedHitBirth;
         if ((!hit.gender || hit.gender === 'other') && n.gender) hit.gender = n.gender;
         if (!hit.attachment_style && n.attachment_style) hit.attachment_style = n.attachment_style;
-        if (!hit.core_boundary && n.core_boundary) hit.core_boundary = n.core_boundary;
-        if (!hit.state.location_detail && n.location_detail) {
-          hit.state.location_detail = n.location_detail;
+        if (!hit.core_boundary && coreBoundary) hit.core_boundary = coreBoundary;
+        if (!hit.state.location_detail && locationDetail) {
+          hit.state.location_detail = locationDetail;
         }
-        if (!hit.state.current_goal && n.current_goal) hit.state.current_goal = n.current_goal;
-        if (!hit.state.inner_burden && n.inner_burden) hit.state.inner_burden = n.inner_burden;
-        if (!hit.state.secret_scheme && n.secret_scheme) hit.state.secret_scheme = n.secret_scheme;
-        if (!hit.state.resources && n.resources) hit.state.resources = n.resources;
-        if (!hit.state.attire_items && n.attire_items) hit.state.attire_items = n.attire_items;
+        if (!hit.state.current_goal && currentGoal) hit.state.current_goal = currentGoal;
+        if (!hit.state.inner_burden && innerBurden) hit.state.inner_burden = innerBurden;
+        if (!hit.state.secret_scheme && secretScheme) hit.state.secret_scheme = secretScheme;
+        if (!hit.state.resources && resources) hit.state.resources = resources;
+        if (!hit.state.attire_items && attireItems) hit.state.attire_items = attireItems;
         if (n.appeared_in_opening && hit.status === 'unintroduced') {
           hit.status = 'active';
         }
-        if (n.region_name) pendingRegionLinks.push({ entityId: hit.entity_id, regionName: n.region_name });
+        if (cleanField(n.region_name)) {
+          pendingRegionLinks.push({ entityId: hit.entity_id, regionName: n.region_name!.trim() });
+        }
         continue;
       }
       const id = makeId('npc');
-      const derivedBirth = deriveBirthDateFromAge(n.age, n.birth_date, storyTime, `boot:${name}`);
+      const derivedBirth = deriveBirthDateFromAge(age, birthDate, storyTime, `boot:${name}`);
       snap.entities.push({
         entity_id: id,
         kind: 'npc',
         name,
-        aliases: mergeAliases([], n.aliases, name),
-        identity_anchor: n.identity_anchor,
-        ...(n.appearance ? { appearance: n.appearance } : {}),
-        ...(n.personality ? { personality: n.personality } : {}),
-        ...(n.background ? { background: n.background } : {}),
-        ...(n.age ? { age: n.age } : {}),
-        speech_habit: n.speech_habit,
+        aliases: mergeAliases([], safeAliases, name),
+        merged_from_ids: [],
+        identity_anchor: anchor || '',
+        ...(appearance ? { appearance } : {}),
+        ...(personality ? { personality } : {}),
+        ...(background ? { background } : {}),
+        ...(age ? { age } : {}),
+        speech_habit: speechHabit,
         ...(n.gender ? { gender: n.gender } : {}),
         ...(n.attachment_style ? { attachment_style: n.attachment_style } : {}),
-        ...(n.core_boundary ? { core_boundary: n.core_boundary } : {}),
+        ...(coreBoundary ? { core_boundary: coreBoundary } : {}),
         ...(derivedBirth ? { birth_date: derivedBirth } : {}),
         locked_fields: [],
         status: n.appeared_in_opening ? 'active' : 'unintroduced',
@@ -727,21 +812,23 @@ export function mergeBootstrapOutputs(
         last_mentioned_day: null,
         state: {
           location_region_id: null,
-          location_detail: n.location_detail ?? '',
+          location_detail: locationDetail ?? '',
           doing: '',
           mood_state: '',
           next_intent: '',
-          ...(n.current_goal ? { current_goal: n.current_goal } : {}),
-          ...(n.inner_burden ? { inner_burden: n.inner_burden } : {}),
-          ...(n.secret_scheme ? { secret_scheme: n.secret_scheme } : {}),
-          ...(n.resources ? { resources: n.resources } : {}),
-          ...(n.attire_items ? { attire_items: n.attire_items } : {}),
+          ...(currentGoal ? { current_goal: currentGoal } : {}),
+          ...(innerBurden ? { inner_burden: innerBurden } : {}),
+          ...(secretScheme ? { secret_scheme: secretScheme } : {}),
+          ...(resources ? { resources } : {}),
+          ...(attireItems ? { attire_items: attireItems } : {}),
           core_changed_at_time: storyTime,
           core_stagnant_rounds: 0,
           changed_fields: [],
         },
       });
-      if (n.region_name) pendingRegionLinks.push({ entityId: id, regionName: n.region_name });
+      if (cleanField(n.region_name)) {
+        pendingRegionLinks.push({ entityId: id, regionName: n.region_name!.trim() });
+      }
     }
 
     // initial_rumors / initial_metrics 均延后至全部批次实体聚合后统一解析，确保跨批实体 ID 命中
@@ -800,9 +887,13 @@ export function mergeBootstrapOutputs(
       const fact = rm.core_fact.trim();
       if (!fact) continue;
       if (snap.rumors.some((x) => x.core_fact === fact)) continue;
-      const channels = (rm.channels ?? [])
-        .map((c) => findEntityLoose(snap.entities, c)?.entity_id ?? c)
-        .filter(Boolean);
+      const channels = [
+        ...new Set(
+          (rm.channels ?? [])
+            .map((c) => findEntityLoose(snap.entities, c)?.entity_id)
+            .filter((x): x is string => Boolean(x)),
+        ),
+      ];
       const originRegion = channels.find((c) => byId.get(c)?.kind === 'region') ?? null;
       snap.rumors.push({
         rumor_id: makeId('rum'),
@@ -1015,7 +1106,7 @@ export function mergeBootstrapOutputs(
   };
 }
 
-/** 执行世界冷启动（按完整条目分批提炼角色卡与世界书，绝不截断单条内容） */
+/** 执行世界冷启动（按完整条目分批提炼角色卡与世界书，绝不截断单条内容；支持单批自动重试与断点续跑） */
 export async function runWorldBootstrap(
   llm: LlmCaller,
   source: BootstrapSource,
@@ -1023,12 +1114,14 @@ export async function runWorldBootstrap(
     maxBatchChars?: number;
     cacheKey?: string;
     skillsEnabled?: boolean;
+    resumeOutputs?: readonly BootstrapBatchOutput[];
+    onBatchComplete?: (batchIndex: number, output: BootstrapBatchOutput, totalBatches: number) => void;
     signal?: AbortSignal;
     onProgress?: (stage: string) => void;
   },
 ): Promise<BootstrapResult> {
   const hasCardText = Boolean(source.description.trim() || source.scenario.trim() || source.openingText.trim());
-  const batches = partitionLoreEntries(source.entries, options?.maxBatchChars);
+  const batches = partitionLoreEntries(source.entries, options?.maxBatchChars ?? DEFAULT_BOOTSTRAP_BATCH_CHARS);
   const effectiveBatches: BootstrapLoreEntry[][] =
     batches.length > 0 ? batches : hasCardText ? [[]] : [];
 
@@ -1050,7 +1143,28 @@ export async function runWorldBootstrap(
   const openingAppearedNames: string[] = [];
   const totalUsage: TokenUsage = { prompt: 0, completion: 0, cached: 0 };
 
-  for (let i = 0; i < effectiveBatches.length; i++) {
+  const recordParsedNames = (parsed: BootstrapBatchOutput) => {
+    for (const r of parsed.regions) if (r.name && !seenNames.includes(r.name)) seenNames.push(r.name);
+    for (const f of parsed.factions) if (f.name && !seenNames.includes(f.name)) seenNames.push(f.name);
+    for (const n of parsed.npcs) {
+      if (n.name) {
+        if (!seenNames.includes(n.name)) seenNames.push(n.name);
+        if (n.appeared_in_opening && !openingAppearedNames.includes(n.name)) {
+          openingAppearedNames.push(n.name);
+        }
+      }
+    }
+  };
+
+  // 断点续跑：恢复此前已成功解析的批次
+  const resumed = (options?.resumeOutputs ?? []).slice(0, effectiveBatches.length);
+  for (const prev of resumed) {
+    outputs.push(prev);
+    recordParsedNames(prev);
+  }
+
+  for (let i = outputs.length; i < effectiveBatches.length; i++) {
+    if (options?.signal?.aborted) throw new DOMException('已中断', 'AbortError');
     options?.onProgress?.(`世界冷启动 · 读取设定 (${i + 1}/${effectiveBatches.length})…`);
     const messages = buildBootstrapMessages({
       batchIndex: i,
@@ -1066,27 +1180,48 @@ export async function runWorldBootstrap(
       openingAppearedNames,
       skillsEnabled: options?.skillsEnabled,
     });
-    const resp = await llm({
-      messages,
-      cacheKey: options?.cacheKey,
-      signal: options?.signal,
-    });
-    totalUsage.prompt += resp.usage.prompt;
-    totalUsage.completion += resp.usage.completion;
-    totalUsage.cached += resp.usage.cached;
 
-    const parsed = BootstrapBatchOutputSchema.parse(extractJsonObject(resp.content));
-    outputs.push(parsed);
-    for (const r of parsed.regions) if (r.name) seenNames.push(r.name);
-    for (const f of parsed.factions) if (f.name) seenNames.push(f.name);
-    for (const n of parsed.npcs) {
-      if (n.name) {
-        seenNames.push(n.name);
-        if (n.appeared_in_opening && !openingAppearedNames.includes(n.name)) {
-          openingAppearedNames.push(n.name);
+    let parsed: BootstrapBatchOutput | null = null;
+    let lastBatchErr: unknown = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      if (options?.signal?.aborted) throw new DOMException('已中断', 'AbortError');
+      try {
+        if (attempt > 1) {
+          options?.onProgress?.(
+            `世界冷启动 · 第 ${i + 1}/${effectiveBatches.length} 批重试中…`,
+          );
         }
+        const resp = await llm({
+          messages,
+          cacheKey: options?.cacheKey,
+          signal: options?.signal,
+        });
+        totalUsage.prompt += resp.usage.prompt;
+        totalUsage.completion += resp.usage.completion;
+        totalUsage.cached += resp.usage.cached;
+        parsed = BootstrapBatchOutputSchema.parse(extractJsonObject(resp.content));
+        break;
+      } catch (err) {
+        if (options?.signal?.aborted) throw err;
+        lastBatchErr = err;
       }
     }
+
+    if (!parsed) {
+      const msg = lastBatchErr instanceof Error ? lastBatchErr.message : String(lastBatchErr);
+      throw new BootstrapBatchError(
+        `冷启动第 ${i + 1}/${effectiveBatches.length} 批失败（前 ${outputs.length} 批已保留，可继续剩余批次）：${msg}`,
+        {
+          completedOutputs: [...outputs],
+          failedBatchIndex: i,
+          totalBatches: effectiveBatches.length,
+        },
+      );
+    }
+
+    outputs.push(parsed);
+    recordParsedNames(parsed);
+    options?.onBatchComplete?.(i, parsed, effectiveBatches.length);
   }
 
   const merged = mergeBootstrapOutputs(outputs, {

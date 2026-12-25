@@ -1,4 +1,4 @@
-import type { ChatMeta, WorldSnapshot } from '@/storage/schema';
+import { isEntityRomanceActive, type ChatMeta, type WorldSnapshot } from '@/storage/schema';
 
 export interface ModulePlugin {
   id: string;
@@ -26,10 +26,10 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
       snapshot.entities.some(
         (e) =>
           e.kind === 'npc' &&
+          e.status !== 'unintroduced' &&
           e.status !== 'deceased' &&
           e.status !== 'archived' &&
-          e.romance_mode !== 'blocked' &&
-          Boolean(e.romance_enabled || e.romance_mode === 'on'),
+          isEntityRomanceActive(e),
       ),
     stage1Prompt: () =>
       [
@@ -62,11 +62,16 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
       if (!chat.switches.faction_turn) return false;
       const hasFactions = snapshot.entities.some((e) => e.kind === 'faction' && e.status === 'active');
       if (!hasFactions) return false;
-      if (snapshot.last_faction_turn_day === null) return true;
-      if (storyDay !== null && storyDay - snapshot.last_faction_turn_day >= FACTION_TURN_INTERVAL_DAYS) {
-        return true;
+      const highPressure = snapshot.metrics.some((m) => m.kind === 'pressure' && m.value >= 75);
+      if (storyDay === null) {
+        // 无数值日历时仅在首轮或高压刻度触发，避免每轮无条件刷势力回合
+        return snapshot.last_faction_turn_day === null ? true : highPressure;
       }
-      return snapshot.metrics.some((m) => m.kind === 'pressure' && m.value >= 75);
+      if (snapshot.last_faction_turn_day === null) return true;
+      const elapsed = storyDay - snapshot.last_faction_turn_day;
+      if (elapsed >= FACTION_TURN_INTERVAL_DAYS) return true;
+      // 高压刻度可提前触发，但同一剧情日内仍保持冷却防连环刷屏
+      return highPressure && elapsed >= 1;
     },
     stage2Prompt: (snapshot) => {
       const lines = snapshot.entities
@@ -83,6 +88,16 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
     },
   },
 ];
+
+export function isPluginEnabled(
+  id: string,
+  chat: ChatMeta,
+  snapshot: WorldSnapshot,
+  storyDay: number | null,
+): boolean {
+  const plugin = BUILTIN_PLUGINS.find((p) => p.id === id);
+  return plugin ? plugin.isEnabled(chat, snapshot, storyDay) : false;
+}
 
 export function collectStage1PluginPrompts(
   chat: ChatMeta,

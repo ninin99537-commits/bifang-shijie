@@ -1,36 +1,57 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { WorldEngine } from '@/engine/pipeline';
+import { BootstrapBatchError, type BootstrapSource } from '@/engine/bootstrap';
 import { createOpenAiCaller, fetchModelList } from '@/engine/llm-client';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 import { collectAncestorRevIds, isMemoryInvalidatedInBranch } from '@/storage/repository';
 import type { MainAiRecallSnapshot } from '@/storage/events';
-import { createStFilesTransport, syncChatPull, syncChatPush } from '@/storage/sync';
+import { checkRemoteSyncUpdate, syncChatPull, syncChatPush } from '@/storage/sync';
 import {
   ChatBackupSchema,
+  GlobalSettingsSchema,
   hashText,
+  type BootstrapBatchOutput,
   type BootstrapLoreCatalog,
   type ChatMeta,
+  type ClueRecord,
   type EntityRecord,
   type GlobalSettings,
+  type InjectionPosition,
+  type InjectionRole,
+  type KeyItemRecord,
   type LlmConfig,
+  type MemoryKind,
   type MemoryRecord,
   type MemoryRuntimeConfig,
+  type ProtagonistSkill,
+  type ProtagonistState,
   type Revision,
+  type RumorRecord,
   type RunTrace,
   type SceneRecord,
+  type ThreadRecord,
+  type WorldMetric,
   type WorldbookTarget,
 } from '@/storage/schema';
 import {
   applyWorldInjection,
   buildWorldLoreSourceFromCatalog,
+  canUseHostLlm,
+  createHostLlmCaller,
+  createStFilesTransport,
   currentChatId,
   fillChatInput,
   loadGlobalSettings,
+  loadOrbPosition,
+  mountHostMenuEntry,
   readCurrentChatContext,
   readWorldLoreCatalog,
   saveGlobalSettings,
+  saveOrbPosition,
   subscribeHostEvents,
+  type HostChatContext,
+  type OrbPosition,
 } from '@/host/st-host';
 import NowPage from './pages/NowPage.vue';
 import CharactersPage from './pages/CharactersPage.vue';
@@ -59,6 +80,8 @@ const activeTab = ref<TabId>('now');
 const immersive = ref(true);
 const busy = ref(false);
 const progressText = ref('');
+const progressIsError = ref(false);
+const testingLlm = ref(false);
 const globalSettings = ref<GlobalSettings>(loadGlobalSettings());
 const pluginEnabled = computed(() => globalSettings.value.enabled !== false);
 const llmConfig = computed<LlmConfig>(() => globalSettings.value.llm);
@@ -73,11 +96,135 @@ const lastRecall = ref<MainAiRecallSnapshot | null>(null);
 const recallRefreshing = ref(false);
 const syncStatusText = ref('');
 const syncConflict = ref<{ local_head: string | null; remote_head: string | null } | null>(null);
+const remoteUpdateAvailable = ref(false);
+const hostLlmAvailable = computed(() => canUseHostLlm());
 const bootstrapCatalog = ref<BootstrapLoreCatalog | null>(null);
 const bootstrapSelectedKeys = ref<string[]>([]);
 const bootstrapExcludedReasons = ref<Record<string, string>>({});
 const bootstrapAiBusy = ref(false);
 const bootstrapHasSavedSelection = ref(false);
+const bootstrapResumeState = ref<{
+  chatId: string;
+  title: string;
+  source: BootstrapSource;
+  completedOutputs: BootstrapBatchOutput[];
+  totalBatches: number;
+  error: string;
+} | null>(null);
+const bootstrapResumeInfo = computed(() =>
+  bootstrapResumeState.value && bootstrapResumeState.value.chatId === chat.value?.chat_id
+    ? {
+        completed: bootstrapResumeState.value.completedOutputs.length,
+        total: bootstrapResumeState.value.totalBatches,
+        error: bootstrapResumeState.value.error,
+      }
+    : null,
+);
+const unprocessedAiFloors = ref<number[]>([]);
+
+const toast = ref<{ text: string; tone: 'info' | 'warn' | 'error'; tab?: TabId } | null>(null);
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+function showToast(text: string, tone: 'info' | 'warn' | 'error' = 'info', tab?: TabId): void {
+  if (toastTimer) clearTimeout(toastTimer);
+  toast.value = { text, tone, tab };
+  if (tone !== 'error') {
+    toastTimer = setTimeout(() => {
+      toast.value = null;
+      toastTimer = null;
+    }, 5000);
+  }
+}
+
+function dismissToast(): void {
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = null;
+  toast.value = null;
+}
+
+function openFromToast(): void {
+  const targetTab = toast.value?.tab;
+  dismissToast();
+  if (targetTab) activeTab.value = targetTab;
+  open.value = true;
+}
+
+// 可拖拽悬浮球位置（持久化到 localStorage，自动约束在视口内）
+const orbPos = ref<OrbPosition | null>(loadOrbPosition());
+let orbDragState: {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  origX: number;
+  origY: number;
+  moved: boolean;
+} | null = null;
+let suppressNextOrbClick = false;
+
+const orbStyle = computed(() => {
+  if (!orbPos.value) return {};
+  return {
+    left: `${orbPos.value.x}px`,
+    top: `${orbPos.value.y}px`,
+    right: 'auto',
+    bottom: 'auto',
+  };
+});
+
+function clampOrbPos(x: number, y: number): OrbPosition {
+  const size = 46;
+  const pad = 8;
+  const maxX = Math.max(pad, window.innerWidth - size - pad);
+  const maxY = Math.max(pad, window.innerHeight - size - pad);
+  return {
+    x: Math.max(pad, Math.min(maxX, x)),
+    y: Math.max(pad, Math.min(maxY, y)),
+  };
+}
+
+function onOrbPointerDown(ev: PointerEvent): void {
+  if (ev.button !== 0 || !orbEl.value) return;
+  const rect = orbEl.value.getBoundingClientRect();
+  orbDragState = {
+    pointerId: ev.pointerId,
+    startX: ev.clientX,
+    startY: ev.clientY,
+    origX: rect.left,
+    origY: rect.top,
+    moved: false,
+  };
+  orbEl.value.setPointerCapture?.(ev.pointerId);
+}
+
+function onOrbPointerMove(ev: PointerEvent): void {
+  if (!orbDragState || ev.pointerId !== orbDragState.pointerId) return;
+  const dx = ev.clientX - orbDragState.startX;
+  const dy = ev.clientY - orbDragState.startY;
+  if (!orbDragState.moved && Math.hypot(dx, dy) > 6) {
+    orbDragState.moved = true;
+  }
+  if (orbDragState.moved) {
+    orbPos.value = clampOrbPos(orbDragState.origX + dx, orbDragState.origY + dy);
+  }
+}
+
+function onOrbPointerUp(ev: PointerEvent): void {
+  if (!orbDragState || ev.pointerId !== orbDragState.pointerId) return;
+  const wasMoved = orbDragState.moved;
+  orbDragState = null;
+  if (wasMoved && orbPos.value) {
+    suppressNextOrbClick = true;
+    saveOrbPosition(orbPos.value);
+  }
+}
+
+function onOrbClick(): void {
+  if (suppressNextOrbClick) {
+    suppressNextOrbClick = false;
+    return;
+  }
+  open.value = !open.value;
+}
 
 const chat = ref<ChatMeta | null>(null);
 const revisions = ref<Revision[]>([]);
@@ -88,12 +235,28 @@ const traces = ref<RunTrace[]>([]);
 
 let epoch = 0;
 let refreshSeq = 0;
+let swipeSeq = 0;
 let pendingAutoRun = false;
 let abortCtrl: AbortController | null = null;
 let autoTimer: ReturnType<typeof setTimeout> | null = null;
+let bootRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let disposeEvents: (() => void) | null = null;
 let disposeRecallEvent: (() => void) | null = null;
+let disposeMenuEntry: (() => void) | null = null;
 const syncTransport = createStFilesTransport();
+
+function setProgress(msg: string, isError = false): void {
+  progressText.value = msg;
+  progressIsError.value = isError;
+}
+
+async function runUiAction(label: string, fn: () => Promise<void>): Promise<void> {
+  try {
+    await fn();
+  } catch (err) {
+    setProgress(`${label}失败：${err instanceof Error ? err.message : String(err)}`, true);
+  }
+}
 
 const hasUnreadReach = computed(() =>
   (revision.value?.snapshot.entities ?? []).some(
@@ -102,13 +265,23 @@ const hasUnreadReach = computed(() =>
 );
 
 const worldbookPreview = computed(() =>
-  pluginEnabled.value && revision.value
+  open.value &&
+  activeTab.value === 'trace' &&
+  pluginEnabled.value &&
+  globalSettings.value.worldbook_target !== 'off' &&
+  revision.value
     ? projectWorldbookEntries(revision.value, {
+        stanceEnabled: chat.value?.switches.stance ?? true,
         physiologyEnabled: Boolean(chat.value?.switches.physiology),
         skillsEnabled: Boolean(chat.value?.switches.skills),
         commSpeed: chat.value?.comm_speed,
         chronicleIndex: memories.value
-          .filter((m) => m.kind === 'chronicle' && !m.invalidated_rev_id)
+          .filter(
+            (m) =>
+              m.kind === 'chronicle' &&
+              !m.invalidated_rev_id &&
+              !(m.invalidated_rev_ids?.length),
+          )
           .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at),
         recalledMemories:
           lastRecall.value && lastRecall.value.chatId === chat.value?.chat_id
@@ -131,18 +304,95 @@ function invalidateInFlight(): void {
   bootstrapAiBusy.value = false;
 }
 
+function hasStage1ModelReady(settings = globalSettings.value): boolean {
+  if (settings.use_host_llm && canUseHostLlm()) return true;
+  return Boolean(settings.llm.baseUrl.trim() && settings.llm.model.trim());
+}
+
 function syncEngineLlmCallers(settings: GlobalSettings): void {
-  props.engine.setLlmCaller(createOpenAiCaller(settings.llm));
-  props.engine.setModelName(settings.llm.model);
+  const useHost = Boolean(settings.use_host_llm && canUseHostLlm());
+  props.engine.setLlmCaller(useHost ? createHostLlmCaller() : createOpenAiCaller(settings.llm));
+  props.engine.setModelName(useHost ? '酒馆当前主接口' : settings.llm.model);
   const bs = settings.backstage_llm;
   if (bs?.baseUrl?.trim() && bs?.model?.trim()) {
     props.engine.setBackstageLlmCaller(createOpenAiCaller(bs));
     props.engine.setStage2ModelName(bs.model);
+  } else if (useHost && settings.llm.baseUrl.trim() && settings.llm.model.trim()) {
+    props.engine.setBackstageLlmCaller(createOpenAiCaller(settings.llm));
+    props.engine.setStage2ModelName(settings.llm.model);
   } else {
     props.engine.setBackstageLlmCaller(undefined);
     props.engine.setStage2ModelName('');
   }
   props.engine.setMemoryConfig(settings.memory);
+}
+
+/** 打包单楼或多楼连续剧情（修 update_every_n > 1 跳楼丢档 & 供老存档批量补录共用） */
+function buildFloorRangePayload(
+  messages: HostChatContext['messages'],
+  fromFloorExclusive: number,
+  toFloorInclusive: number,
+): {
+  latestReply: string;
+  latestFloorRawText: string;
+  userInput: string;
+  recentContext: string;
+  isMultiFloorBatch: boolean;
+} {
+  const rangeMsgs = messages.filter(
+    (m) => m.floor > fromFloorExclusive && m.floor <= toFloorInclusive,
+  );
+  const aiInRange = rangeMsgs.filter((m) => !m.isUser);
+  const targetAi = aiInRange[aiInRange.length - 1];
+  const latestFloorRawText = targetAi?.text ?? '';
+
+  if (aiInRange.length <= 1) {
+    const prevUser = [...messages]
+      .reverse()
+      .find((m) => m.isUser && m.floor < (targetAi?.floor ?? toFloorInclusive));
+    const recentContext = messages
+      .filter((m) => m.floor < (targetAi?.floor ?? toFloorInclusive) && m.floor !== prevUser?.floor)
+      .slice(-3)
+      .map((m) => `${m.isUser ? '玩家' : '正文'}（第 ${m.floor} 楼）：${m.text}`)
+      .join('\n\n');
+    return {
+      latestReply: latestFloorRawText,
+      latestFloorRawText,
+      userInput: prevUser?.text ?? '',
+      recentContext,
+      isMultiFloorBatch: false,
+    };
+  }
+
+  const combined = rangeMsgs
+    .map((m) => `【第 ${m.floor} 楼 · ${m.isUser ? '玩家输入' : 'AI 正文'}】\n${m.text}`)
+    .join('\n\n');
+  const recentContext = messages
+    .filter((m) => m.floor <= fromFloorExclusive)
+    .slice(-3)
+    .map((m) => `${m.isUser ? '玩家' : '正文'}（第 ${m.floor} 楼）：${m.text}`)
+    .join('\n\n');
+  return {
+    latestReply: combined,
+    latestFloorRawText,
+    userInput: '',
+    recentContext,
+    isMultiFloorBatch: true,
+  };
+}
+
+async function probeRemoteSync(chatId: string): Promise<void> {
+  try {
+    const res = await checkRemoteSyncUpdate(props.engine.repo, syncTransport, chatId);
+    if (currentChatId() !== chatId) return;
+    remoteUpdateAvailable.value = res.hasUpdate;
+    if (res.hasUpdate && !open.value) {
+      showToast('检测到远端有更新的世界进度，点此打开拉取', 'warn', 'trace');
+    }
+  } catch {
+    // 非同步环境或未开启 ST Files 时静默跳过
+    remoteUpdateAvailable.value = false;
+  }
 }
 
 function persistSettings(next: GlobalSettings): void {
@@ -162,15 +412,16 @@ async function refresh(): Promise<void> {
     if (seq !== refreshSeq || currentChatId() !== ctx.chatId) return;
     const head = meta.head_rev_id ? (revs.find((r) => r.rev_id === meta.head_rev_id) ?? null) : null;
     const ancestors = head ? collectAncestorRevIds(revs, head.rev_id) : new Set<string>();
-    const [mems, rawScenes, trs] = await Promise.all([
+    const [mems, ancScenes, trs] = await Promise.all([
       head
         ? props.engine.repo.listMemories(ctx.chatId, {
             revIds: ancestors,
             maxRevealOrder: head.story_order,
-            includePinned: true,
           })
         : Promise.resolve<MemoryRecord[]>([]),
-      head ? props.engine.repo.listScenes(ctx.chatId, undefined, 50) : Promise.resolve<SceneRecord[]>([]),
+      head
+        ? props.engine.repo.listScenes(ctx.chatId, undefined, 25, ancestors)
+        : Promise.resolve<SceneRecord[]>([]),
       props.engine.repo.listRunTraces(ctx.chatId, 30),
     ]);
     if (seq !== refreshSeq || currentChatId() !== ctx.chatId) return;
@@ -183,8 +434,12 @@ async function refresh(): Promise<void> {
         ? m
         : { ...m, invalidated_rev_id: null, invalidated_rev_ids: undefined },
     );
-    scenes.value = rawScenes.filter((s) => ancestors.has(s.rev_id)).slice(0, 25);
+    scenes.value = ancScenes;
     traces.value = trs;
+    const baseFloor = Math.max(head?.floor ?? 0, meta.cleared_after_floor ?? 0);
+    unprocessedAiFloors.value = ctx.messages
+      .filter((m) => !m.isUser && m.floor > 0 && m.floor > baseFloor)
+      .map((m) => m.floor);
   } catch (err) {
     if (seq !== refreshSeq) return;
     // 读不出来时要说出来，而不是让界面一直停在空状态
@@ -205,9 +460,10 @@ async function runUpdate(manual = true): Promise<void> {
   }
   const ctx = readCurrentChatContext();
   if (!ctx || ctx.messages.length === 0) return;
-  if (!llmConfig.value.baseUrl.trim() || !llmConfig.value.model.trim()) {
-    progressText.value = '请先在「轨迹与设置」填写主接口地址与模型名';
+  if (!hasStage1ModelReady()) {
+    setProgress('请先在「轨迹与设置」填写主接口地址与模型名，或开启复用酒馆主接口', true);
     if (manual) activeTab.value = 'trace';
+    else if (!open.value) showToast('请先配置主接口模型再运行推演', 'warn', 'trace');
     return;
   }
 
@@ -228,36 +484,40 @@ async function runUpdate(manual = true): Promise<void> {
     const latestAi = targetList[targetList.length - 1];
     if (!latestAi) return;
 
+    const headRev = meta.head_rev_id ? await props.engine.repo.getRevision(meta.head_rev_id) : null;
+    if (ticket !== epoch || currentChatId() !== startedChatId) return;
+    const baseFloor = Math.max(headRev?.floor ?? 0, meta.cleared_after_floor ?? 0);
+    const unprocessedAi = targetList.filter((m) => m.floor > 0 && m.floor > baseFloor);
+
     // 自动触发走严格幂等守卫（开场白 / 字数闸 / 频率闸 / 重复楼层 / 非最新楼层）
     if (!manual) {
-      const headRev = meta.head_rev_id ? await props.engine.repo.getRevision(meta.head_rev_id) : null;
-      const baseFloor = Math.max(headRev?.floor ?? 0, meta.cleared_after_floor ?? 0);
-      const unprocessedAiCount = targetList.filter((m) => m.floor > baseFloor).length;
       const guard = await props.engine.shouldAutoRun({
         chatId: startedChatId,
         floor: latestAi.floor,
         swipeId: latestAi.swipeId,
         text: latestAi.text,
-        unprocessedAiCount,
+        unprocessedAiCount: unprocessedAi.length,
       });
       if (ticket !== epoch || currentChatId() !== startedChatId) return;
       if (!guard.ok) {
         lastSkip.value = { time: Date.now(), floor: latestAi.floor, reason: guard.reason };
+        if (!open.value && !guard.reason.includes('已推演过') && !guard.reason.includes('开场白')) {
+          showToast(`第 ${latestAi.floor} 楼跳过：${guard.reason}`, 'info', 'trace');
+        }
         return;
       }
       lastSkip.value = null;
     }
 
-    const prevUser = [...ctx.messages].reverse().find((m) => m.isUser && m.floor < latestAi.floor);
-    // 提取前 2~3 楼简短前情供 Stage 1 消解代词指代（跳过当前最新回复本身）
-    const recentContext = ctx.messages
-      .filter((m) => m.floor < latestAi.floor && m.floor !== prevUser?.floor)
-      .slice(-3)
-      .map((m) => `${m.isUser ? '玩家' : '正文'}（第 ${m.floor} 楼）：${m.text}`)
-      .join('\n\n');
+    // 当 update_every_n > 1 且存在多楼未处理时，把 baseFloor 之后所有楼层完整合批喂给 Stage 1，彻底防止跳楼丢剧情
+    const packFromFloor =
+      !manual && meta.switches.update_every_n > 1 && unprocessedAi.length > 1
+        ? baseFloor
+        : latestAi.floor - 1;
+    const floorPayload = buildFloorRangePayload(ctx.messages, packFromFloor, latestAi.floor);
     const needBootstrap = !meta.head_rev_id && !meta.bootstrapped_at;
 
-    progressText.value = '正在准备推演…';
+    setProgress('正在准备推演…');
     syncEngineLlmCallers(globalSettings.value);
 
     let bootstrapSource = undefined;
@@ -271,7 +531,7 @@ async function runUpdate(manual = true): Promise<void> {
         } else {
           const defaultCandidates = catalog.entries.filter((e) => e.default_selected);
           if (defaultCandidates.length > 0) {
-            progressText.value = '首次建档 · 正在用 AI 剔除非设定世界书条目…';
+            setProgress('首次建档 · 正在用 AI 剔除非设定世界书条目…');
             try {
               const filtered = await props.engine.selectBootstrapLoreWithAi(
                 defaultCandidates,
@@ -300,27 +560,42 @@ async function runUpdate(manual = true): Promise<void> {
         }
       }
     }
-    await props.engine.runRound({
+    const roundRes = await props.engine.runRound({
       chatId: startedChatId,
       floor: latestAi.floor,
       swipeId: latestAi.swipeId,
-      latestReply: latestAi.text,
-      userInput: prevUser?.text ?? '',
+      latestReply: floorPayload.latestReply,
+      latestFloorRawText: floorPayload.latestFloorRawText,
+      isMultiFloorBatch: floorPayload.isMultiFloorBatch,
+      userInput: floorPayload.userInput,
       playerName: ctx.playerName,
       playerPersona: ctx.playerPersona,
-      recentContext: recentContext || undefined,
+      recentContext: floorPayload.recentContext || undefined,
       bootstrapSource,
+      bootstrapMaxBatchChars: globalSettings.value.bootstrap_batch_chars,
       signal: abortCtrl.signal,
       onProgress: (stage) => {
-        if (ticket === epoch) progressText.value = stage;
+        if (ticket === epoch) setProgress(stage);
       },
     });
     if (ticket !== epoch || currentChatId() !== startedChatId) return;
-    progressText.value = '本轮推演已完成';
+    setProgress('本轮推演已完成');
     await refresh();
+    if (!open.value) {
+      const reaches = roundRes.revision.snapshot.entities.filter(
+        (e) => e.kind === 'npc' && e.status === 'active' && Boolean(e.state.proactive_reach),
+      );
+      if (roundRes.trace.degrade_reasons.length > 0) {
+        showToast(`第 ${latestAi.floor} 楼推演降级：${roundRes.trace.degrade_reasons[0]}`, 'warn', 'trace');
+      } else if (reaches.length > 0) {
+        showToast(`收到 ${reaches[0].name} 的彼方来信`, 'info', 'now');
+      }
+    }
   } catch (err) {
     if (ticket !== epoch) return;
-    progressText.value = `推演失败：${err instanceof Error ? err.message : String(err)}`;
+    const errMsg = `推演失败：${err instanceof Error ? err.message : String(err)}`;
+    setProgress(errMsg, true);
+    if (!open.value) showToast(errMsg, 'error', 'trace');
     await refresh();
   } finally {
     if (ticket === epoch) {
@@ -330,6 +605,107 @@ async function runUpdate(manual = true): Promise<void> {
         pendingAutoRun = false;
         scheduleAutoRun();
       }
+    }
+  }
+}
+
+async function onBatchCatchup(payload: { startFloor: number; batchSize: number }): Promise<void> {
+  if (!pluginEnabled.value || busy.value || bootstrapAiBusy.value) return;
+  const ctx = readCurrentChatContext();
+  if (!ctx) return;
+  if (!hasStage1ModelReady()) {
+    setProgress('请先配置主接口模型或开启复用酒馆主接口', true);
+    activeTab.value = 'trace';
+    return;
+  }
+
+  const targetFloors = ctx.messages
+    .filter((m) => !m.isUser && m.floor >= payload.startFloor && m.floor > 0)
+    .map((m) => m.floor);
+  if (targetFloors.length === 0) return;
+
+  const ticket = epoch;
+  const startedChatId = ctx.chatId;
+  busy.value = true;
+  abortCtrl = new AbortController();
+  syncEngineLlmCallers(globalSettings.value);
+
+  try {
+    const meta = await props.engine.ensureChat(startedChatId, ctx.title);
+    if (ticket !== epoch || currentChatId() !== startedChatId) return;
+    if (!meta.head_rev_id && !meta.bootstrapped_at) {
+      const catalog = await readWorldLoreCatalog();
+      if (ticket !== epoch || currentChatId() !== startedChatId) return;
+      if (catalog) {
+        const saved = globalSettings.value.bootstrap_lore_selection[catalog.char_key];
+        const source = buildWorldLoreSourceFromCatalog(
+          catalog,
+          Array.isArray(saved) ? new Set(saved) : undefined,
+        );
+        await props.engine.bootstrapWorld({
+          chatId: startedChatId,
+          title: ctx.title,
+          source,
+          maxBatchChars: globalSettings.value.bootstrap_batch_chars,
+          signal: abortCtrl.signal,
+          onProgress: (stage) => {
+            if (ticket === epoch) setProgress(`补录前建档 · ${stage}`);
+          },
+        });
+      }
+    }
+
+    const batchSize = Math.max(1, Math.min(10, Math.round(payload.batchSize) || 1));
+    const groups: number[][] = [];
+    for (let i = 0; i < targetFloors.length; i += batchSize) {
+      groups.push(targetFloors.slice(i, i + batchSize));
+    }
+
+    let prevBoundary = payload.startFloor - 1;
+    let doneCount = 0;
+    for (let idx = 0; idx < groups.length; idx++) {
+      if (ticket !== epoch || currentChatId() !== startedChatId || abortCtrl.signal.aborted) break;
+      const group = groups[idx];
+      const endFloor = group[group.length - 1];
+      const endMsg = ctx.messages.find((m) => m.floor === endFloor);
+      if (!endMsg) continue;
+      const floorPayload = buildFloorRangePayload(ctx.messages, prevBoundary, endFloor);
+      setProgress(
+        `批量补录 (${idx + 1}/${groups.length}) · 第 ${group[0]}–${endFloor} 楼…`,
+      );
+      await props.engine.runRound({
+        chatId: startedChatId,
+        floor: endFloor,
+        swipeId: endMsg.swipeId,
+        latestReply: floorPayload.latestReply,
+        latestFloorRawText: floorPayload.latestFloorRawText,
+        isMultiFloorBatch: floorPayload.isMultiFloorBatch,
+        userInput: floorPayload.userInput,
+        playerName: ctx.playerName,
+        playerPersona: ctx.playerPersona,
+        recentContext: floorPayload.recentContext || undefined,
+        signal: abortCtrl.signal,
+        onProgress: (stage) => {
+          if (ticket === epoch) {
+            setProgress(`批量补录 (${idx + 1}/${groups.length}) · ${stage}`);
+          }
+        },
+      });
+      prevBoundary = endFloor;
+      doneCount += group.length;
+      await refresh();
+    }
+    if (ticket === epoch && currentChatId() === startedChatId) {
+      setProgress(`批量补录完成：已处理 ${doneCount} 条历史楼层`);
+    }
+  } catch (err) {
+    if (ticket !== epoch) return;
+    setProgress(`批量补录中止（已完成楼层已保留）：${err instanceof Error ? err.message : String(err)}`, true);
+    await refresh();
+  } finally {
+    if (ticket === epoch) {
+      busy.value = false;
+      abortCtrl = null;
     }
   }
 }
@@ -371,8 +747,8 @@ async function onAiFilterBootstrap(targetKeys: string[]): Promise<void> {
     return;
   }
   if (busy.value || bootstrapAiBusy.value || !bootstrapCatalog.value) return;
-  if (!llmConfig.value.baseUrl.trim() || !llmConfig.value.model.trim()) {
-    progressText.value = '请先在「轨迹与设置」填写主接口地址与模型名';
+  if (!hasStage1ModelReady()) {
+    setProgress('请先在「轨迹与设置」填写主接口地址与模型名，或开启复用酒馆主接口', true);
     activeTab.value = 'trace';
     return;
   }
@@ -407,16 +783,86 @@ async function onAiFilterBootstrap(targetKeys: string[]): Promise<void> {
   }
 }
 
+async function executeBootstrapRun(opts: {
+  chatId: string;
+  title: string;
+  source: BootstrapSource;
+  resumeOutputs?: BootstrapBatchOutput[];
+}): Promise<void> {
+  const ticket = epoch;
+  const startedChatId = opts.chatId;
+  busy.value = true;
+  setProgress(
+    opts.resumeOutputs?.length
+      ? `继续冷启动剩余批次（已保留 ${opts.resumeOutputs.length} 批）…`
+      : `正在读取角色卡与 ${opts.source.entries.length} 条世界书初始化世界…`,
+  );
+  abortCtrl = new AbortController();
+  syncEngineLlmCallers(globalSettings.value);
+  const completedAcc: BootstrapBatchOutput[] = [...(opts.resumeOutputs ?? [])];
+  try {
+    const { result } = await props.engine.bootstrapWorld({
+      chatId: startedChatId,
+      title: opts.title,
+      source: opts.source,
+      maxBatchChars: globalSettings.value.bootstrap_batch_chars,
+      resumeOutputs: opts.resumeOutputs,
+      onBatchComplete: (_idx, out) => {
+        completedAcc.push(out);
+      },
+      signal: abortCtrl.signal,
+      onProgress: (stage) => {
+        if (ticket === epoch) setProgress(stage);
+      },
+    });
+    if (ticket !== epoch || readCurrentChatContext()?.chatId !== startedChatId) return;
+    bootstrapResumeState.value = null;
+    setProgress(result.notes[0] ?? '世界冷启动初始化已完成');
+    await refresh();
+  } catch (err) {
+    if (ticket !== epoch) return;
+    if (err instanceof BootstrapBatchError) {
+      bootstrapResumeState.value = {
+        chatId: startedChatId,
+        title: opts.title,
+        source: opts.source,
+        completedOutputs: err.completedOutputs,
+        totalBatches: err.totalBatches,
+        error: err.message,
+      };
+      setProgress(err.message, true);
+    } else if (completedAcc.length > 0 && abortCtrl?.signal.aborted) {
+      bootstrapResumeState.value = {
+        chatId: startedChatId,
+        title: opts.title,
+        source: opts.source,
+        completedOutputs: completedAcc,
+        totalBatches: Math.max(completedAcc.length + 1, 1),
+        error: '已手动中断，可点击继续剩余批次',
+      };
+      setProgress(`已中断冷启动，已保留 ${completedAcc.length} 批结果`);
+    } else {
+      setProgress(`初始化失败：${err instanceof Error ? err.message : String(err)}`, true);
+    }
+    await refresh();
+  } finally {
+    if (ticket === epoch) {
+      busy.value = false;
+      abortCtrl = null;
+    }
+  }
+}
+
 async function onConfirmBootstrap(): Promise<void> {
   if (!pluginEnabled.value) {
-    progressText.value = '彼方世界已全局关闭，请先开启顶栏总开关';
+    setProgress('彼方世界已全局关闭，请先开启顶栏总开关');
     return;
   }
   if (busy.value || bootstrapAiBusy.value || !bootstrapCatalog.value) return;
   const ctx = readCurrentChatContext();
   if (!ctx) return;
-  if (!llmConfig.value.baseUrl.trim() || !llmConfig.value.model.trim()) {
-    progressText.value = '请先在「轨迹与设置」填写主接口地址与模型名';
+  if (!hasStage1ModelReady()) {
+    setProgress('请先在「轨迹与设置」填写主接口地址与模型名，或开启复用酒馆主接口', true);
     activeTab.value = 'trace';
     return;
   }
@@ -431,35 +877,99 @@ async function onConfirmBootstrap(): Promise<void> {
   });
   const source = buildWorldLoreSourceFromCatalog(catalog, new Set(pickedKeys));
   bootstrapCatalog.value = null;
+  bootstrapResumeState.value = null;
+  await executeBootstrapRun({ chatId: ctx.chatId, title: ctx.title, source });
+}
 
-  const ticket = epoch;
-  const startedChatId = ctx.chatId;
-  busy.value = true;
-  progressText.value = `正在读取角色卡与 ${source.entries.length} 条世界书初始化世界…`;
-  abortCtrl = new AbortController();
-  syncEngineLlmCallers(globalSettings.value);
-  try {
-    const { result } = await props.engine.bootstrapWorld({
-      chatId: startedChatId,
-      title: ctx.title,
-      source,
-      signal: abortCtrl.signal,
-      onProgress: (stage) => {
-        if (ticket === epoch) progressText.value = stage;
-      },
+async function onResumeBootstrap(): Promise<void> {
+  if (!pluginEnabled.value || busy.value || bootstrapAiBusy.value) return;
+  const state = bootstrapResumeState.value;
+  if (!state) return;
+  await executeBootstrapRun({
+    chatId: state.chatId,
+    title: state.title,
+    source: state.source,
+    resumeOutputs: state.completedOutputs,
+  });
+}
+
+function onDiscardBootstrapResume(): void {
+  bootstrapResumeState.value = null;
+}
+
+function onSaveBootstrapBatchChars(chars: number): void {
+  const safe = Math.max(10_000, Math.min(300_000, Math.round(chars) || 60_000));
+  persistSettings({ ...globalSettings.value, bootstrap_batch_chars: safe });
+  setProgress(`冷启动单批字数上限已设为 ${Math.round(safe / 1000)}k 字`);
+}
+
+function onToggleHostLlm(on: boolean): void {
+  persistSettings({ ...globalSettings.value, use_host_llm: on });
+  setProgress(on ? '已开启复用酒馆当前主接口' : '已切换为自定义主接口');
+}
+
+async function onSaveInjectionPlacement(cfg: {
+  position: InjectionPosition;
+  depth: number;
+  role: InjectionRole;
+}): Promise<void> {
+  await runUiAction('保存注入位置', async () => {
+    persistSettings({
+      ...globalSettings.value,
+      injection_position: cfg.position,
+      injection_depth: Math.max(0, Math.min(20, Math.round(cfg.depth))),
+      injection_role: cfg.role,
     });
-    if (ticket !== epoch || readCurrentChatContext()?.chatId !== startedChatId) return;
-    progressText.value = result.notes[0] ?? '世界冷启动初始化已完成';
-    await refresh();
-  } catch (err) {
-    if (ticket !== epoch) return;
-    progressText.value = `初始化失败：${err instanceof Error ? err.message : String(err)}`;
-    await refresh();
-  } finally {
-    if (ticket === epoch) {
-      busy.value = false;
-      abortCtrl = null;
+    setProgress('注入位置与深度已更新');
+    if (pluginEnabled.value && chat.value) {
+      await props.engine.syncWorldbookForChat(chat.value.chat_id);
     }
+  });
+}
+
+function onToggleHideOrb(hide: boolean): void {
+  persistSettings({ ...globalSettings.value, hide_orb: hide });
+  setProgress(hide ? '已隐藏页面悬浮球（可从酒馆扩展菜单打开彼方世界）' : '已显示页面悬浮球');
+}
+
+function onResetOrbPos(): void {
+  orbPos.value = null;
+  saveOrbPosition(null);
+  setProgress('已重置悬浮球到默认位置');
+}
+
+function onExportSettings(includeKeys: boolean): void {
+  const copy = structuredClone(globalSettings.value);
+  if (!includeKeys) {
+    copy.llm.apiKey = '';
+    if (copy.backstage_llm) copy.backstage_llm.apiKey = '';
+    for (const key of Object.keys(copy.presets)) {
+      copy.presets[key].apiKey = '';
+    }
+    if (copy.memory.embedding) copy.memory.embedding.apiKey = '';
+    if (copy.memory.decisions) copy.memory.decisions.keysRaw = '';
+  }
+  const blob = new Blob([JSON.stringify(copy, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `elsewhere-settings${includeKeys ? '-with-keys' : ''}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+  setProgress(includeKeys ? '已导出全局配置（含密钥）' : '已导出全局配置（已脱敏密钥）');
+}
+
+async function onImportSettings(file: File): Promise<void> {
+  try {
+    const raw = JSON.parse(await file.text());
+    const parsed = GlobalSettingsSchema.parse(raw);
+    persistSettings(parsed);
+    setProgress('已导入全局配置并生效');
+    if (pluginEnabled.value && chat.value) {
+      await props.engine.syncWorldbookForChat(chat.value.chat_id);
+    }
+  } catch (err) {
+    setProgress(`导入全局配置失败：${err instanceof Error ? err.message : String(err)}`, true);
   }
 }
 
@@ -544,55 +1054,60 @@ function onSaveMemoryCfg(cfg: MemoryRuntimeConfig): void {
 }
 
 async function onSaveWorldbookTarget(target: WorldbookTarget): Promise<void> {
-  const prevTarget = globalSettings.value.worldbook_target;
-  persistSettings({ ...globalSettings.value, worldbook_target: target });
-  progressText.value = `注入方式已切至：${WORLDBOOK_TARGET_LABEL[target]}`;
-  if (!pluginEnabled.value) return;
-  if ((prevTarget === 'chat' || prevTarget === 'char_primary') && prevTarget !== target) {
-    await applyWorldInjection([], 'off', '', {
-      sweepStaleBooks: true,
-      deleteEmptyChatBook: prevTarget === 'chat',
-    }).catch(() => {});
-  }
-  if (chat.value) await props.engine.syncWorldbookForChat(chat.value.chat_id);
+  await runUiAction('切换注入方式', async () => {
+    const prevTarget = globalSettings.value.worldbook_target;
+    persistSettings({ ...globalSettings.value, worldbook_target: target });
+    setProgress(`注入方式已切至：${WORLDBOOK_TARGET_LABEL[target]}`);
+    if (!pluginEnabled.value) return;
+    if ((prevTarget === 'chat' || prevTarget === 'char_primary') && prevTarget !== target) {
+      await applyWorldInjection([], 'off', '', {
+        sweepStaleBooks: true,
+        deleteEmptyChatBook: prevTarget === 'chat',
+      }).catch(() => {});
+    }
+    if (chat.value) await props.engine.syncWorldbookForChat(chat.value.chat_id);
+  });
 }
 
 async function onToggleEnabled(next: boolean): Promise<void> {
-  persistSettings({ ...globalSettings.value, enabled: next });
-  if (!next) {
-    invalidateInFlight();
-    lastRecall.value = null;
-    await applyWorldInjection([], 'off', '', {
-      sweepStaleBooks: true,
-      deleteEmptyChatBook: true,
-    }).catch(() => {});
-    progressText.value = '已关闭彼方世界：不再调用模型，已清理当前世界书条目与内存注入（历史数据完整保留）';
-    return;
-  }
-  progressText.value = '已开启彼方世界，正在恢复当前聊天注入…';
-  const ctx = readCurrentChatContext();
-  if (ctx) {
-    const meta = await props.engine.repo.getChat(ctx.chatId);
-    const head = meta?.head_rev_id ? await props.engine.repo.getRevision(meta.head_rev_id) : null;
-    const maxFloor = Math.max(-1, ctx.messages.length - 1);
-    // 若关闭期间删过楼层，先将 head_rev_id 回退至当前实际最大楼层，避免把已删时间线注入并卡死自动更新
-    if (head && head.floor > maxFloor) {
-      await props.engine.rollbackFloorDelete(ctx.chatId, maxFloor);
+  await runUiAction(next ? '开启扩展' : '关闭扩展', async () => {
+    persistSettings({ ...globalSettings.value, enabled: next });
+    if (!next) {
+      invalidateInFlight();
+      lastRecall.value = null;
+      await applyWorldInjection([], 'off', '', {
+        sweepStaleBooks: true,
+        deleteEmptyChatBook: true,
+      }).catch(() => {});
+      setProgress('已关闭彼方世界：不再调用模型，已清理当前世界书条目与内存注入（历史数据完整保留）');
+      return;
     }
-  }
-  await refresh();
-  const id = currentChatId();
-  if (id) {
-    await props.engine.syncWorldbookForChat(id);
-  }
-  progressText.value = '彼方世界已恢复运行';
+    setProgress('已开启彼方世界，正在恢复当前聊天注入…');
+    const ctx = readCurrentChatContext();
+    if (ctx) {
+      const meta = await props.engine.repo.getChat(ctx.chatId);
+      const head = meta?.head_rev_id ? await props.engine.repo.getRevision(meta.head_rev_id) : null;
+      const maxFloor = Math.max(-1, ctx.messages.length - 1);
+      if (head && head.floor > maxFloor) {
+        await props.engine.rollbackFloorDelete(ctx.chatId, maxFloor);
+      }
+    }
+    await refresh();
+    const id = currentChatId();
+    if (id) {
+      await props.engine.syncWorldbookForChat(id);
+    }
+    setProgress('彼方世界已恢复运行');
+  });
 }
 
 async function onRefreshRecall(): Promise<void> {
   if (!pluginEnabled.value || !chat.value || recallRefreshing.value) return;
   recallRefreshing.value = true;
   try {
-    await props.engine.syncWorldbookForChat(chat.value.chat_id);
+    await runUiAction('刷新召回', async () => {
+      await props.engine.syncWorldbookForChat(chat.value!.chat_id, { runRecall: true });
+    });
   } finally {
     recallRefreshing.value = false;
   }
@@ -659,56 +1174,74 @@ async function onFetchBackstageModels(cfg: LlmConfig): Promise<void> {
 }
 
 async function onTestLlm(cfg: LlmConfig): Promise<void> {
+  if (testingLlm.value) return;
+  testingLlm.value = true;
+  setProgress('正在测试接口连接…');
   try {
     const caller = createOpenAiCaller(cfg);
     await caller({
       messages: [{ role: 'user', content: '回复OK' }],
       maxTokens: 8,
     });
-    progressText.value = '连接测试成功';
+    setProgress('连接测试成功');
   } catch (err) {
-    progressText.value = `连接测试失败：${err instanceof Error ? err.message : String(err)}`;
+    setProgress(`连接测试失败：${err instanceof Error ? err.message : String(err)}`, true);
+  } finally {
+    testingLlm.value = false;
   }
 }
 
 async function onSaveSwitches(switches: ChatMeta['switches']): Promise<void> {
   if (!chat.value) return;
   const chatId = chat.value.chat_id;
-  // 乐观更新本地开关，底层串行读最新 ChatMeta 仅合并 switches，绝不覆写推演中的 head_rev_id
-  chat.value = { ...chat.value, switches, updated_at: Date.now() };
-  const saved = await props.engine.updateChatSwitches(chatId, switches);
-  if (saved && chat.value?.chat_id === chatId) {
-    chat.value = saved;
-  }
+  await runUiAction('保存单聊规则', async () => {
+    chat.value = { ...chat.value!, switches, updated_at: Date.now() };
+    const saved = await props.engine.updateChatSwitches(chatId, switches);
+    if (saved && chat.value?.chat_id === chatId) {
+      chat.value = saved;
+    }
+  });
 }
 
 async function onCheckoutRev(revId: string): Promise<void> {
   if (!chat.value) return;
-  invalidateInFlight();
-  await props.engine.checkoutRevision(chat.value.chat_id, revId);
-  progressText.value = '已切换到所选快照并重刷世界书';
-  await refresh();
+  const chatId = chat.value.chat_id;
+  await runUiAction('切换快照', async () => {
+    invalidateInFlight();
+    await props.engine.checkoutRevision(chatId, revId);
+    setProgress('已切换到所选快照并重刷世界书');
+    await refresh();
+  });
 }
 
 async function onGcOrphans(): Promise<void> {
   if (!chat.value) return;
-  const res = await props.engine.gcChatOrphans(chat.value.chat_id);
-  progressText.value = `已清理：${res.deletedRevisions} 快照 / ${res.deletedMemories} 记忆 / ${res.deletedScenes} 纪要`;
-  await refresh();
+  const chatId = chat.value.chat_id;
+  await runUiAction('清理孤儿分支', async () => {
+    const res = await props.engine.gcChatOrphans(chatId);
+    setProgress(
+      `已清理：${res.deletedRevisions} 快照 / ${res.deletedMemories} 记忆 / ${res.deletedScenes} 纪要`,
+    );
+    await refresh();
+  });
 }
 
 async function onExportChat(): Promise<void> {
   if (!chat.value) return;
-  const bundle = await props.engine.repo.exportChatBundle(chat.value.chat_id);
-  if (!bundle) return;
-  const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `elsewhere-${chat.value.title.replace(/[\\/:*?"<>|]/g, '_')}.json`;
-  a.click();
-  URL.revokeObjectURL(url);
-  progressText.value = '已导出当前聊快照 JSON';
+  const chatId = chat.value.chat_id;
+  const title = chat.value.title;
+  await runUiAction('导出快照', async () => {
+    const bundle = await props.engine.repo.exportChatBundle(chatId);
+    if (!bundle) return;
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `elsewhere-${title.replace(/[\\/:*?"<>|]/g, '_')}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setProgress('已导出当前聊快照 JSON');
+  });
 }
 
 async function onImportChat(file: File): Promise<void> {
@@ -721,30 +1254,36 @@ async function onImportChat(file: File): Promise<void> {
     if (bundle.chat.chat_id === currentChatId()) {
       await props.engine.syncWorldbookForChat(bundle.chat.chat_id);
     }
-    progressText.value = `已导入 ${bundle.revisions.length} 个快照 / ${bundle.memories.length} 条记忆`;
+    setProgress(`已导入 ${bundle.revisions.length} 个快照 / ${bundle.memories.length} 条记忆`);
     await refresh();
   } catch (err) {
-    progressText.value = `导入失败：${err instanceof Error ? err.message : String(err)}`;
+    setProgress(`导入失败：${err instanceof Error ? err.message : String(err)}`, true);
   }
 }
 
 async function onClearChat(): Promise<void> {
   const ctx = readCurrentChatContext();
   if (!chat.value) return;
-  invalidateInFlight();
-  const maxFloor = ctx ? Math.max(-1, ctx.messages.length - 1) : null;
-  await props.engine.clearChatData(chat.value.chat_id, maxFloor);
-  lastSkip.value = null;
-  progressText.value = '已清空本聊世界数据';
-  await refresh();
+  const chatId = chat.value.chat_id;
+  await runUiAction('清空世界数据', async () => {
+    invalidateInFlight();
+    const maxFloor = ctx ? Math.max(-1, ctx.messages.length - 1) : null;
+    await props.engine.clearChatData(chatId, maxFloor);
+    lastSkip.value = null;
+    setProgress('已清空本聊世界数据');
+    await refresh();
+  });
 }
 
 async function onClearTraces(): Promise<void> {
   if (!chat.value) return;
-  await props.engine.repo.clearRunTraces(chat.value.chat_id);
-  lastSkip.value = null;
-  traces.value = [];
-  progressText.value = '已清空运行日志';
+  const chatId = chat.value.chat_id;
+  await runUiAction('清空运行日志', async () => {
+    await props.engine.repo.clearRunTraces(chatId);
+    lastSkip.value = null;
+    traces.value = [];
+    setProgress('已清空运行日志');
+  });
 }
 
 async function onCopyReport(): Promise<void> {
@@ -772,25 +1311,213 @@ async function onCopyReport(): Promise<void> {
 async function onUpdateEntity(
   entityId: string,
   patch: Partial<
-    Pick<
-      EntityRecord,
-      | 'avatar_ref'
-      | 'gender'
-      | 'romance_enabled'
-      | 'romance_mode'
-      | 'romance_temperament'
-      | 'attachment_style'
-      | 'core_boundary'
-      | 'locked_fields'
-      | 'status'
-      | 'deceased_at'
-      | 'deceased_reason'
-    >
+    Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
+      state?: Partial<EntityRecord['state']>;
+    }
   >,
 ): Promise<void> {
   if (!chat.value || busy.value) return;
-  await props.engine.updateEntityPatch(chat.value.chat_id, entityId, patch);
-  await refresh();
+  const chatId = chat.value.chat_id;
+  await runUiAction('更新档案', async () => {
+    await props.engine.updateEntityPatch(chatId, entityId, patch);
+    setProgress('已保存档案修改');
+    await refresh();
+  });
+}
+
+async function onMergeEntities(sourceId: string, targetId: string): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('合并重复档案', async () => {
+    await props.engine.mergeEntities(chatId, sourceId, targetId);
+    setProgress('已合并重复档案并迁移关系与别名');
+    await refresh();
+  });
+}
+
+async function onDeleteEntity(entityId: string): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('删除档案', async () => {
+    await props.engine.deleteEntity(chatId, entityId);
+    setProgress('已删除所选档案');
+    await refresh();
+  });
+}
+
+async function onUpdateProtagonist(patch: Partial<ProtagonistState>): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('更新主角近况', async () => {
+    await props.engine.updateProtagonist(chatId, patch);
+    setProgress('已更新主角近况');
+    await refresh();
+  });
+}
+
+async function onUpdateContinuations(points: string[]): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('更新待接续', async () => {
+    await props.engine.updateContinuationPoints(chatId, points);
+    setProgress('已更新待接续列表');
+    await refresh();
+  });
+}
+
+async function onUpsertSnapshotRecord(
+  kind: 'item' | 'skill' | 'clue',
+  record:
+    | (Partial<KeyItemRecord> & { name: string })
+    | (Partial<ProtagonistSkill> & { name: string })
+    | (Partial<ClueRecord> & { title: string; question: string }),
+): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('保存记录', async () => {
+    await props.engine.upsertSnapshotRecord(chatId, kind, record);
+    setProgress('已保存记录');
+    await refresh();
+  });
+}
+
+async function onUpdateThread(threadId: string, patch: Partial<ThreadRecord>): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('更新线索/承诺', async () => {
+    await props.engine.updateThread(chatId, threadId, patch);
+    setProgress('已更新推进项');
+    await refresh();
+  });
+}
+
+async function onDeleteThread(threadId: string): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('删除推进项', async () => {
+    await props.engine.deleteThread(chatId, threadId);
+    setProgress('已删除推进项');
+    await refresh();
+  });
+}
+
+async function onUpdateMetric(metricId: string, patch: Partial<WorldMetric>): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('更新局势刻度', async () => {
+    await props.engine.updateMetric(chatId, metricId, patch);
+    setProgress('已更新局势刻度');
+    await refresh();
+  });
+}
+
+async function onDeleteMetric(metricId: string): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('删除局势刻度', async () => {
+    await props.engine.deleteMetric(chatId, metricId);
+    setProgress('已删除局势刻度');
+    await refresh();
+  });
+}
+
+async function onUpdateRumor(rumorId: string, patch: Partial<RumorRecord>): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('更新传闻', async () => {
+    await props.engine.updateRumor(chatId, rumorId, patch);
+    setProgress('已更新传闻');
+    await refresh();
+  });
+}
+
+async function onDeleteRumor(rumorId: string): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('删除传闻', async () => {
+    await props.engine.deleteRumor(chatId, rumorId);
+    setProgress('已删除传闻');
+    await refresh();
+  });
+}
+
+async function onUpdateRelation(
+  fromId: string,
+  toId: string,
+  patch: { relation_type?: string; summary?: string },
+): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('更新关系', async () => {
+    await props.engine.updateRelation(chatId, fromId, toId, patch);
+    setProgress('已更新关系描述');
+    await refresh();
+  });
+}
+
+async function onDeleteRelation(fromId: string, toId: string): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('删除关系', async () => {
+    await props.engine.deleteRelation(chatId, fromId, toId);
+    setProgress('已删除关系边');
+    await refresh();
+  });
+}
+
+async function onRemoveRelationModifier(
+  fromId: string,
+  toId: string,
+  modifierId: string,
+): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('移除印记', async () => {
+    await props.engine.removeRelationModifier(chatId, fromId, toId, modifierId);
+    setProgress('已移除关系印记');
+    await refresh();
+  });
+}
+
+async function onUpdateMemory(
+  memoryId: string,
+  patch: Partial<Pick<MemoryRecord, 'summary' | 'full_text' | 'key_dialogue' | 'location' | 'story_time' | 'kind'>>,
+): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('编辑记忆', async () => {
+    await props.engine.updateMemory(chatId, memoryId, patch);
+    setProgress('已保存记忆修改');
+    await refresh();
+  });
+}
+
+async function onDeleteMemory(memoryId: string): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('删除记忆', async () => {
+    await props.engine.deleteMemory(chatId, memoryId);
+    setProgress('已删除记忆');
+    await refresh();
+  });
+}
+
+async function onAddMemory(draft: {
+  summary: string;
+  full_text?: string;
+  key_dialogue?: string;
+  location?: string;
+  story_time?: string;
+  kind?: MemoryKind;
+  pinned?: boolean;
+}): Promise<void> {
+  if (!chat.value || busy.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('补录记忆', async () => {
+    await props.engine.addManualMemory(chatId, draft);
+    setProgress('已手动补录记忆');
+    await refresh();
+  });
 }
 
 async function onToggleMemory(
@@ -798,29 +1525,44 @@ async function onToggleMemory(
   patch: { pinned?: boolean; locked?: boolean },
 ): Promise<void> {
   if (!chat.value || busy.value) return;
-  await props.engine.toggleMemoryFlag(chat.value.chat_id, memoryId, patch);
-  await refresh();
+  const chatId = chat.value.chat_id;
+  await runUiAction('更新记忆标记', async () => {
+    await props.engine.toggleMemoryFlag(chatId, memoryId, patch);
+    await refresh();
+  });
 }
 
 async function onToggleDisclosureLock(edgeId: string): Promise<void> {
   if (!chat.value || busy.value) return;
-  await props.engine.toggleDisclosureLock(chat.value.chat_id, edgeId);
-  await refresh();
+  const chatId = chat.value.chat_id;
+  await runUiAction('切换揭晓边锁定', async () => {
+    await props.engine.toggleDisclosureLock(chatId, edgeId);
+    await refresh();
+  });
 }
 
 async function onRemoveSnapshotRecord(kind: 'item' | 'skill' | 'clue', id: string): Promise<void> {
   if (!chat.value || busy.value) return;
-  await props.engine.removeSnapshotRecord(chat.value.chat_id, kind, id);
-  await refresh();
+  const chatId = chat.value.chat_id;
+  await runUiAction('移除记录', async () => {
+    await props.engine.removeSnapshotRecord(chatId, kind, id);
+    await refresh();
+  });
 }
 
-async function onSyncPull(): Promise<void> {
+async function onSyncPull(force = false): Promise<void> {
   if (!chat.value) return;
   const targetChatId = chat.value.chat_id;
   invalidateInFlight();
   try {
-    const res = await syncChatPull(props.engine.repo, syncTransport, targetChatId);
+    const res = await syncChatPull(props.engine.repo, syncTransport, targetChatId, { force });
+    if (res.status === 'conflict') {
+      syncConflict.value = { local_head: res.local_head, remote_head: res.remote_head };
+      syncStatusText.value = '拉取检测到本地有未同步进度，已阻止覆盖';
+      return;
+    }
     syncConflict.value = null;
+    remoteUpdateAvailable.value = false;
     syncStatusText.value =
       res.status === 'noop' ? '已是最新' : `已拉取 ${res.status === 'synced' ? res.files_count : 0} 个文件`;
     await refresh();
@@ -849,14 +1591,26 @@ async function onSyncPush(force = false): Promise<void> {
 
 async function onUndoEntity(entityId: string): Promise<void> {
   if (!chat.value || busy.value) return;
-  await props.engine.undoEntityInHead(chat.value.chat_id, entityId);
-  await refresh();
+  const chatId = chat.value.chat_id;
+  await runUiAction('撤销人物变动', async () => {
+    await props.engine.undoEntityInHead(chatId, entityId);
+    await refresh();
+  });
 }
 
 async function onClearReach(entityId: string): Promise<void> {
   if (!chat.value || busy.value) return;
-  await props.engine.clearProactiveReach(chat.value.chat_id, entityId);
-  await refresh();
+  const chatId = chat.value.chat_id;
+  await runUiAction('清除来信', async () => {
+    await props.engine.clearProactiveReach(chatId, entityId);
+    await refresh();
+  });
+}
+
+function onFillInput(text: string): void {
+  const ok = fillChatInput(text);
+  if (ok) setProgress('已写入酒馆输入框');
+  else setProgress('未找到酒馆输入框（#send_textarea）', true);
 }
 
 function scheduleAutoRun(): void {
@@ -883,6 +1637,11 @@ function tabbable(root: HTMLElement): HTMLElement[] {
 function onKeydown(ev: KeyboardEvent): void {
   if (!open.value) return;
   if (ev.key === 'Escape') {
+    // 优先收起已展开的子面板（如冷启动预检），再关闭整个工作台
+    if (bootstrapCatalog.value && !bootstrapAiBusy.value && !busy.value) {
+      bootstrapCatalog.value = null;
+      return;
+    }
     open.value = false;
     return;
   }
@@ -925,12 +1684,17 @@ onMounted(() => {
     }
     lastRecall.value = payload;
   });
+  disposeMenuEntry = mountHostMenuEntry(() => {
+    open.value = !open.value;
+  });
   void refresh().then(() => {
     if (!pluginEnabled.value) {
       void applyWorldInjection([], 'off', '', {
         sweepStaleBooks: true,
         deleteEmptyChatBook: true,
       }).catch(() => {});
+    } else if (chat.value) {
+      void probeRemoteSync(chat.value.chat_id);
     }
   });
   scheduleBootRetry();
@@ -944,33 +1708,39 @@ onMounted(() => {
       const ctx = readCurrentChatContext();
       if (!ctx) return;
       invalidateInFlight();
-      await props.engine.rollbackFloorDelete(ctx.chatId, maxFloor);
-      await refresh();
+      await runUiAction('删楼回退', async () => {
+        await props.engine.rollbackFloorDelete(ctx.chatId, maxFloor);
+        await refresh();
+      });
     },
     onMessageSwiped: async (floor, swipeId) => {
       if (!pluginEnabled.value) return;
       const ctx = readCurrentChatContext();
       if (!ctx) return;
       const targetChatId = ctx.chatId;
-      const meta = await props.engine.ensureChat(targetChatId, ctx.title);
-      if (currentChatId() !== targetChatId || !pluginEnabled.value) return;
-      const latestAiFloor = [...ctx.messages].reverse().find((m) => !m.isUser)?.floor ?? -1;
-      const headRev = meta.head_rev_id
-        ? await props.engine.repo.getRevision(meta.head_rev_id)
-        : null;
-      if (currentChatId() !== targetChatId || !pluginEnabled.value) return;
-      const headFloor = headRev?.floor ?? -1;
-      // lag_one_floor 下仅当最新楼尚未被手动推演过时才忽略其 swipe；若已推演到该楼则必须正常回退
-      if (meta.switches.lag_one_floor && floor === latestAiFloor && headFloor < floor) return;
+      // 在首个 await 前立刻中断在途推演并分配单调序号，防止快速连点 Swipe 乱序覆盖
       invalidateInFlight();
-      const res = await props.engine.switchSwipe(targetChatId, floor, swipeId);
-      if (currentChatId() !== targetChatId) return;
-      await refresh();
-      if (currentChatId() !== targetChatId || !pluginEnabled.value) return;
-      const swipedMsg = ctx.messages.find((m) => m.floor === floor && !m.isUser);
-      if (!res.matched && swipedMsg && swipedMsg.text.trim() && meta.switches.auto_update) {
-        scheduleAutoRun();
-      }
+      const mySwipeSeq = ++swipeSeq;
+      await runUiAction('切换分支', async () => {
+        const meta = await props.engine.ensureChat(targetChatId, ctx.title);
+        if (mySwipeSeq !== swipeSeq || currentChatId() !== targetChatId || !pluginEnabled.value) return;
+        const latestAiFloor = [...ctx.messages].reverse().find((m) => !m.isUser)?.floor ?? -1;
+        const headRev = meta.head_rev_id
+          ? await props.engine.repo.getRevision(meta.head_rev_id)
+          : null;
+        if (mySwipeSeq !== swipeSeq || currentChatId() !== targetChatId || !pluginEnabled.value) return;
+        const headFloor = headRev?.floor ?? -1;
+        // lag_one_floor 下仅当最新楼尚未被手动推演过时才忽略其 swipe；若已推演到该楼则必须正常回退
+        if (meta.switches.lag_one_floor && floor === latestAiFloor && headFloor < floor) return;
+        const res = await props.engine.switchSwipe(targetChatId, floor, swipeId);
+        if (mySwipeSeq !== swipeSeq || currentChatId() !== targetChatId) return;
+        await refresh();
+        if (mySwipeSeq !== swipeSeq || currentChatId() !== targetChatId || !pluginEnabled.value) return;
+        const swipedMsg = ctx.messages.find((m) => m.floor === floor && !m.isUser);
+        if (!res.matched && swipedMsg && swipedMsg.text.trim() && meta.switches.auto_update) {
+          scheduleAutoRun();
+        }
+      });
     },
     onMessageEdited: async (floor, newText) => {
       if (!pluginEnabled.value) return;
@@ -979,31 +1749,36 @@ onMounted(() => {
       const targetChatId = ctx.chatId;
       const wasBusy = busy.value;
       if (wasBusy) invalidateInFlight();
-      const res = await props.engine.invalidateEditedFloor(targetChatId, floor, hashText(newText));
-      if (currentChatId() !== targetChatId || !pluginEnabled.value) return;
-      if (res.invalidated) {
-        invalidateInFlight();
-        await refresh();
-      } else if (wasBusy) {
-        const meta = await props.engine.repo.getChat(targetChatId);
-        const headRev = meta?.head_rev_id
-          ? await props.engine.repo.getRevision(meta.head_rev_id)
-          : null;
+      await runUiAction('编辑楼层回退', async () => {
+        const res = await props.engine.invalidateEditedFloor(targetChatId, floor, hashText(newText));
         if (currentChatId() !== targetChatId || !pluginEnabled.value) return;
-        if (floor >= (headRev?.floor ?? -1) && meta?.switches.auto_update) {
-          scheduleAutoRun();
+        if (res.invalidated) {
+          invalidateInFlight();
+          setProgress(`检测到第 ${floor} 楼已修改，已自动回退至修改前快照，可点击「立即推演本楼」重算`);
+          await refresh();
+        } else if (wasBusy) {
+          const meta = await props.engine.repo.getChat(targetChatId);
+          const headRev = meta?.head_rev_id
+            ? await props.engine.repo.getRevision(meta.head_rev_id)
+            : null;
+          if (currentChatId() !== targetChatId || !pluginEnabled.value) return;
+          if (floor >= (headRev?.floor ?? -1) && meta?.switches.auto_update) {
+            scheduleAutoRun();
+          }
         }
-      }
+      });
     },
     onBeforeGenerate: async () => {
       if (!pluginEnabled.value) return;
       const ctx = readCurrentChatContext();
-      if (ctx) await props.engine.syncWorldbookForChat(ctx.chatId);
+      // 仅在用户点击发送前触发一次完整混合召回（L1/L2/L3）
+      if (ctx) await props.engine.syncWorldbookForChat(ctx.chatId, { runRecall: true });
     },
     onChatChanged: async (chatId) => {
       invalidateInFlight();
       lastSkip.value = null;
       lastRecall.value = null;
+      remoteUpdateAvailable.value = false;
       bootstrapCatalog.value = null;
       bootstrapExcludedReasons.value = {};
       if (!chatId) {
@@ -1014,6 +1789,7 @@ onMounted(() => {
         memories.value = [];
         scenes.value = [];
         traces.value = [];
+        unprocessedAiFloors.value = [];
         await applyWorldInjection([], 'off', '').catch(() => {});
         return;
       }
@@ -1027,6 +1803,7 @@ onMounted(() => {
         return;
       }
       await props.engine.syncWorldbookForChat(chatId);
+      void probeRemoteSync(chatId);
     },
   });
 });
@@ -1036,7 +1813,9 @@ let bootRetries = 0;
 function scheduleBootRetry(): void {
   if (chat.value || bootRetries >= 8) return;
   bootRetries++;
-  window.setTimeout(() => {
+  if (bootRetryTimer) clearTimeout(bootRetryTimer);
+  bootRetryTimer = setTimeout(() => {
+    bootRetryTimer = null;
     void refresh().then(() => {
       if (chat.value && !pluginEnabled.value) {
         void applyWorldInjection([], 'off', '', {
@@ -1106,30 +1885,51 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown);
   if (chatWatchTimer) clearInterval(chatWatchTimer);
   chatWatchTimer = null;
+  if (bootRetryTimer) clearTimeout(bootRetryTimer);
+  bootRetryTimer = null;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = null;
   invalidateInFlight();
   disposeEvents?.();
   disposeEvents = null;
   disposeRecallEvent?.();
   disposeRecallEvent = null;
+  disposeMenuEntry?.();
+  disposeMenuEntry = null;
 });
 </script>
 
 <template>
+  <div v-if="!open && toast" class="ew-toast" :class="`is-${toast.tone}`" role="status" aria-live="polite">
+    <button type="button" class="ew-toast-body" @click="openFromToast">
+      {{ toast.text }}
+    </button>
+    <button type="button" class="ew-toast-x" aria-label="关闭提示" @click="dismissToast">
+      ×
+    </button>
+  </div>
+
   <button
+    v-if="!globalSettings.hide_orb"
     ref="orbEl"
     type="button"
     class="ew-orb"
     :class="{ 'is-paused': !pluginEnabled }"
+    :style="orbStyle"
     :aria-expanded="open"
     :aria-label="
       !pluginEnabled
         ? '彼方世界工作台（已全局关闭）'
         : hasUnreadReach
           ? '彼方世界工作台（有未读来信）'
-          : '彼方世界工作台'
+          : '彼方世界工作台（可拖拽移动）'
     "
-    :title="pluginEnabled ? '彼方世界' : '彼方世界（已关闭）'"
-    @click="open = !open"
+    :title="pluginEnabled ? '彼方世界（点击打开，按住可拖拽）' : '彼方世界（已关闭）'"
+    @pointerdown="onOrbPointerDown"
+    @pointermove="onOrbPointerMove"
+    @pointerup="onOrbPointerUp"
+    @pointercancel="onOrbPointerUp"
+    @click="onOrbClick"
   >
     <svg class="ew-mark" viewBox="0 0 20 20" aria-hidden="true">
       <circle cx="10" cy="10" r="8.25" />
@@ -1138,7 +1938,7 @@ onUnmounted(() => {
     <svg v-if="busy" class="ew-orb-ring" viewBox="0 0 48 48" aria-hidden="true">
       <circle cx="24" cy="24" r="23" />
     </svg>
-    <span v-if="pluginEnabled && hasUnreadReach" class="ew-orb-dot" aria-hidden="true" />
+    <span v-if="pluginEnabled && (hasUnreadReach || remoteUpdateAvailable)" class="ew-orb-dot" aria-hidden="true" />
   </button>
 
   <div v-if="open" class="ew-overlay" @click.self="open = false">
@@ -1215,14 +2015,14 @@ onUnmounted(() => {
       </header>
 
       <div class="ew-body">
-        <div v-if="progressText" class="ew-status" :class="{ 'is-busy': busy }">
+        <div v-if="progressText" class="ew-status" :class="{ 'is-busy': busy, 'is-error': progressIsError }">
           <p class="ew-status-text" role="status" aria-live="polite">{{ progressText }}</p>
           <button
             v-if="!busy"
             type="button"
             class="ew-status-x"
             aria-label="关闭提示"
-            @click="progressText = ''"
+            @click="setProgress('')"
           >
             <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true">
               <path d="M5 5l6 6M11 5l-6 6" />
@@ -1244,17 +2044,28 @@ onUnmounted(() => {
           :bootstrap-excluded-reasons="bootstrapExcludedReasons"
           :bootstrap-ai-busy="bootstrapAiBusy"
           :bootstrap-has-saved-selection="bootstrapHasSavedSelection"
+          :bootstrap-batch-chars="globalSettings.bootstrap_batch_chars ?? 60000"
+          :bootstrap-resume-info="bootstrapResumeInfo"
+          :unprocessed-ai-floors="unprocessedAiFloors"
           @run-update="runUpdate(true)"
           @open-bootstrap-picker="onOpenBootstrapPicker"
           @close-bootstrap-picker="onCloseBootstrapPicker"
           @update-bootstrap-selection="onUpdateBootstrapSelection"
+          @update-bootstrap-batch-chars="onSaveBootstrapBatchChars"
           @ai-filter-bootstrap="onAiFilterBootstrap"
           @confirm-bootstrap="onConfirmBootstrap"
+          @resume-bootstrap="onResumeBootstrap"
+          @discard-bootstrap-resume="onDiscardBootstrapResume"
+          @batch-catchup="onBatchCatchup"
           @abort="abortCtrl?.abort()"
-          @fill-input="fillChatInput"
+          @fill-input="onFillInput"
           @clear-reach="onClearReach"
           @undo-entity="onUndoEntity"
+          @update-protagonist="onUpdateProtagonist"
+          @update-continuations="onUpdateContinuations"
+          @upsert-item="(item) => onUpsertSnapshotRecord('item', item)"
           @remove-item="(id) => onRemoveSnapshotRecord('item', id)"
+          @upsert-skill="(skill) => onUpsertSnapshotRecord('skill', skill)"
           @remove-skill="(id) => onRemoveSnapshotRecord('skill', id)"
           @expand-scene="onExpandScene"
           @go-settings="activeTab = 'trace'"
@@ -1267,6 +2078,10 @@ onUnmounted(() => {
           :physiology-enabled="Boolean(chat?.switches.physiology)"
           :busy="busy"
           @update-entity="onUpdateEntity"
+          @merge-entities="onMergeEntities"
+          @delete-entity="onDeleteEntity"
+          @update-thread="onUpdateThread"
+          @delete-thread="onDeleteThread"
         />
         <WorldPage
           v-else-if="activeTab === 'world'"
@@ -1274,14 +2089,30 @@ onUnmounted(() => {
           :immersive="immersive"
           :comm-speed="chat?.comm_speed"
           :busy="busy"
+          @update-entity="onUpdateEntity"
+          @delete-entity="onDeleteEntity"
+          @update-metric="onUpdateMetric"
+          @delete-metric="onDeleteMetric"
+          @update-rumor="onUpdateRumor"
+          @delete-rumor="onDeleteRumor"
+          @upsert-clue="(clue) => onUpsertSnapshotRecord('clue', clue)"
           @remove-clue="(id) => onRemoveSnapshotRecord('clue', id)"
+          @update-thread="onUpdateThread"
+          @delete-thread="onDeleteThread"
         />
         <GraphMemoryPage
           v-else-if="activeTab === 'graph'"
           :revision="revision"
           :memories="memories"
           :immersive="immersive"
+          :busy="busy"
           @toggle-memory="onToggleMemory"
+          @update-memory="onUpdateMemory"
+          @delete-memory="onDeleteMemory"
+          @add-memory="onAddMemory"
+          @update-relation="onUpdateRelation"
+          @delete-relation="onDeleteRelation"
+          @remove-relation-modifier="onRemoveRelationModifier"
           @toggle-disclosure-lock="onToggleDisclosureLock"
         />
         <TraceSettingsPage
@@ -1304,8 +2135,17 @@ onUnmounted(() => {
           :fetching-backstage-models="fetchingBackstageModels"
           :sync-status-text="syncStatusText"
           :sync-conflict="syncConflict"
+          :remote-update-available="remoteUpdateAvailable"
+          :host-llm-available="hostLlmAvailable"
           :busy="busy"
           @toggle-enabled="onToggleEnabled"
+          @toggle-host-llm="onToggleHostLlm"
+          @save-injection-placement="onSaveInjectionPlacement"
+          @save-bootstrap-batch-chars="onSaveBootstrapBatchChars"
+          @toggle-hide-orb="onToggleHideOrb"
+          @reset-orb-pos="onResetOrbPos"
+          @export-settings="onExportSettings"
+          @import-settings="onImportSettings"
           @refresh-recall="onRefreshRecall"
           @save-llm="onSaveLlm"
           @save-backstage-llm="onSaveBackstageLlm"

@@ -159,7 +159,7 @@ describe('确定性规则引擎', () => {
   it('立场衰减止步于「路人」；恋爱名分缺依据拒改、病娇情欲回落按粘性折算', () => {
     const entities = [
       makeNpc('n1', '沈言'),
-      makeNpc('n2', '苏璃', { romance_enabled: true, romance_temperament: '病娇' }),
+      makeNpc('n2', '苏璃', { romance_mode: 'on', romance_temperament: '病娇' }),
     ];
     const relations: RelationEdge[] = [];
 

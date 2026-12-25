@@ -25,20 +25,27 @@ export interface WorldRepository {
     chatId: string,
     floor: number,
     swipeId: number,
+    branchRevIds?: Set<string>,
   ): Promise<Revision | null>;
   listRevisions(chatId: string): Promise<Revision[]>;
   saveRevision(rev: Revision, advanceHead?: boolean): Promise<void>;
 
   listMemories(
     chatId: string,
-    filter?: { revIds?: Set<string>; maxRevealOrder?: number; includePinned?: boolean },
+    filter?: { revIds?: Set<string>; maxRevealOrder?: number },
   ): Promise<MemoryRecord[]>;
   upsertMemories(records: MemoryRecord[]): Promise<void>;
+  deleteMemory(chatId: string, memoryId: string): Promise<void>;
   getVectorsByModel(chatId: string, model: string): Promise<MemoryVector[]>;
   upsertVectors(vectors: MemoryVector[]): Promise<void>;
 
   saveScene(scene: SceneRecord): Promise<void>;
-  listScenes(chatId: string, revId?: string, limit?: number): Promise<SceneRecord[]>;
+  listScenes(
+    chatId: string,
+    revId?: string,
+    limit?: number,
+    revIds?: Set<string>,
+  ): Promise<SceneRecord[]>;
   saveRunTrace(trace: RunTrace): Promise<void>;
   listRunTraces(chatId: string, limit?: number): Promise<RunTrace[]>;
   clearRunTraces(chatId: string): Promise<void>;
@@ -48,19 +55,52 @@ export interface WorldRepository {
   importChatBundle(bundle: ChatBackup): Promise<void>;
 }
 
-/** 统一兼容旧版 IndexedDB / 同步快照：补齐新增快照数组字段默认值，防止升级后空指针崩溃 */
+/** 统一兼容旧版 IndexedDB / 同步快照：补齐新增快照及实体/关系数组默认值，并将历史 romance_enabled 一次性归一为 romance_mode */
 export function normalizeRevision(rev: Revision): Revision {
   const s = (rev.snapshot ?? {}) as Partial<Revision['snapshot']>;
+  const entities = (Array.isArray(s.entities) ? s.entities : []).map((raw) => {
+    const legacy = raw as unknown as Record<string, unknown>;
+    const legacyRomance = legacy.romance_enabled;
+    const romanceMode =
+      raw.romance_mode ??
+      (legacyRomance === true ? 'on' : legacyRomance === false ? undefined : undefined);
+    const { romance_enabled: _drop, ...clean } = legacy;
+    void _drop;
+    return {
+      ...(clean as unknown as Revision['snapshot']['entities'][number]),
+      aliases: Array.isArray(raw.aliases) ? raw.aliases : [],
+      merged_from_ids: Array.isArray(raw.merged_from_ids) ? raw.merged_from_ids : [],
+      locked_fields: Array.isArray(raw.locked_fields) ? raw.locked_fields : [],
+      ...(romanceMode ? { romance_mode: romanceMode } : {}),
+      state: {
+        ...raw.state,
+        location_region_id: raw.state?.location_region_id ?? null,
+        location_detail: raw.state?.location_detail ?? '',
+        doing: raw.state?.doing ?? '',
+        mood_state: raw.state?.mood_state ?? '',
+        next_intent: raw.state?.next_intent ?? '',
+        core_changed_at_time: raw.state?.core_changed_at_time ?? '',
+        core_stagnant_rounds: raw.state?.core_stagnant_rounds ?? 0,
+        changed_fields: Array.isArray(raw.state?.changed_fields) ? raw.state.changed_fields : [],
+      },
+    };
+  });
+  const relations = (Array.isArray(s.relations) ? s.relations : []).map((rel) => ({
+    ...rel,
+    summary: rel.summary ?? '',
+    tags: Array.isArray(rel.tags) ? rel.tags : [],
+    modifiers: Array.isArray(rel.modifiers) ? rel.modifiers : [],
+    history_points: Array.isArray(rel.history_points) ? rel.history_points : [],
+  }));
   return {
     ...rev,
     snapshot: {
-      entities: Array.isArray(s.entities) ? s.entities : [],
+      entities,
       metrics: Array.isArray(s.metrics) ? s.metrics : [],
       threads: Array.isArray(s.threads) ? s.threads : [],
-      relations: Array.isArray(s.relations) ? s.relations : [],
+      relations,
       rumors: Array.isArray(s.rumors) ? s.rumors : [],
       disclosure_edges: Array.isArray(s.disclosure_edges) ? s.disclosure_edges : [],
-      place_traces: Array.isArray(s.place_traces) ? s.place_traces : [],
       continuation_points: Array.isArray(s.continuation_points) ? s.continuation_points : [],
       ...(s.protagonist ? { protagonist: s.protagonist } : {}),
       items: Array.isArray(s.items) ? s.items : [],
@@ -168,7 +208,14 @@ export function resolveRollbackOnEdit(
     cur = rev.parent_rev_id;
   }
   const hitIndex = chain.findIndex((r) => r.floor === editedFloor);
-  if (hitIndex < 0) return { target: chain[0] ?? null, invalidated: false };
+  if (hitIndex < 0) {
+    // 编辑了未单独建 Revision 的楼层（如用户发言楼或被跳过的 AI 楼层）：
+    // 若祖先链中存在 floor > editedFloor 的后续推演，必须回退至最近一个 floor < editedFloor 的未受影响祖先
+    const hasLaterRev = chain.some((r) => r.floor > editedFloor);
+    if (!hasLaterRev) return { target: chain[0] ?? null, invalidated: false };
+    const earlier = chain.find((r) => r.floor < editedFloor) ?? null;
+    return { target: earlier, invalidated: true };
+  }
   const hit = chain[hitIndex];
   if (hit.floor_content_hash === newContentHash) {
     return { target: chain[0] ?? null, invalidated: false };
@@ -209,12 +256,13 @@ export class MemoryWorldRepository implements WorldRepository {
     chatId: string,
     floor: number,
     swipeId: number,
+    branchRevIds?: Set<string>,
   ): Promise<Revision | null> {
     let best: Revision | null = null;
     for (const r of this.revisions.values()) {
-      if (r.chat_id === chatId && r.floor === floor && r.swipe_id === swipeId) {
-        if (!best || r.created_at >= best.created_at) best = r;
-      }
+      if (r.chat_id !== chatId || r.floor !== floor || r.swipe_id !== swipeId) continue;
+      if (branchRevIds && !branchRevIds.has(r.rev_id)) continue;
+      if (!best || r.created_at >= best.created_at) best = r;
     }
     return best ? normalizeRevision(structuredClone(best)) : null;
   }
@@ -239,7 +287,7 @@ export class MemoryWorldRepository implements WorldRepository {
 
   async listMemories(
     chatId: string,
-    filter?: { revIds?: Set<string>; maxRevealOrder?: number; includePinned?: boolean },
+    filter?: { revIds?: Set<string>; maxRevealOrder?: number },
   ): Promise<MemoryRecord[]> {
     return [...this.memories.values()]
       .filter((m) => {
@@ -262,6 +310,18 @@ export class MemoryWorldRepository implements WorldRepository {
     }
   }
 
+  async deleteMemory(chatId: string, memoryId: string): Promise<void> {
+    const existing = this.memories.get(memoryId);
+    if (existing && existing.chat_id === chatId) {
+      this.memories.delete(memoryId);
+    }
+    for (const [key, v] of this.vectors) {
+      if (v.chat_id === chatId && v.memory_id === memoryId) {
+        this.vectors.delete(key);
+      }
+    }
+  }
+
   async getVectorsByModel(chatId: string, model: string): Promise<MemoryVector[]> {
     return [...this.vectors.values()]
       .filter((v) => v.chat_id === chatId && v.model === model)
@@ -278,9 +338,19 @@ export class MemoryWorldRepository implements WorldRepository {
     this.scenes.set(scene.scene_id, structuredClone(scene));
   }
 
-  async listScenes(chatId: string, revId?: string, limit?: number): Promise<SceneRecord[]> {
+  async listScenes(
+    chatId: string,
+    revId?: string,
+    limit?: number,
+    revIds?: Set<string>,
+  ): Promise<SceneRecord[]> {
     const arr = [...this.scenes.values()]
-      .filter((s) => s.chat_id === chatId && (revId === undefined || s.rev_id === revId))
+      .filter(
+        (s) =>
+          s.chat_id === chatId &&
+          (revId === undefined || s.rev_id === revId) &&
+          (!revIds || revIds.has(s.rev_id)),
+      )
       .sort((a, b) => b.created_at - a.created_at);
     return (limit ? arr.slice(0, limit) : arr).map((s) => structuredClone(s));
   }

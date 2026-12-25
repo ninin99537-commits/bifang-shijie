@@ -1,5 +1,11 @@
 import type { MemoryRecord } from './schema';
 
+export interface SemanticGreenlightRecallHit {
+  id: string;
+  comment: string;
+  score: number;
+}
+
 export interface MainAiRecallSnapshot {
   chatId: string;
   revId: string | null;
@@ -9,6 +15,7 @@ export interface MainAiRecallSnapshot {
   chronicleIndexCount: number;
   fixedIds: string[];
   recalledMemories: MemoryRecord[];
+  semanticGreenlightHits?: SemanticGreenlightRecallHit[];
 }
 
 export interface WorldEventMap {
@@ -33,14 +40,6 @@ export interface WorldEventMap {
     subject: string;
     object: string;
   };
-  'relation:shifted': {
-    chatId: string;
-    revId: string;
-    fromId: string;
-    toId: string;
-    axis: string;
-    delta: number;
-  };
 }
 
 export class WorldEventBus {
@@ -59,6 +58,12 @@ export class WorldEventBus {
   emit<K extends keyof WorldEventMap>(event: K, payload: WorldEventMap[K]): void {
     const set = this.listeners.get(event);
     if (!set) return;
-    for (const fn of set) fn(payload);
+    for (const fn of [...set]) {
+      try {
+        fn(payload);
+      } catch (err) {
+        console.warn(`[ElsewhereWorld] event listener error (${String(event)}):`, err);
+      }
+    }
   }
 }

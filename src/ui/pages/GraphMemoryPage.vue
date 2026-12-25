@@ -14,15 +14,128 @@ const props = defineProps<{
   revision: Revision | null;
   memories: MemoryRecord[];
   immersive: boolean;
+  busy?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'toggle-memory', memoryId: string, patch: { pinned?: boolean; locked?: boolean }): void;
+  (
+    e: 'update-memory',
+    memoryId: string,
+    patch: Partial<Pick<MemoryRecord, 'summary' | 'full_text' | 'key_dialogue' | 'location' | 'story_time' | 'kind'>>,
+  ): void;
+  (e: 'delete-memory', memoryId: string): void;
+  (
+    e: 'add-memory',
+    draft: {
+      summary: string;
+      full_text?: string;
+      key_dialogue?: string;
+      location?: string;
+      story_time?: string;
+      kind?: MemoryKind;
+      pinned?: boolean;
+    },
+  ): void;
+  (e: 'update-relation', fromId: string, toId: string, patch: { relation_type?: string; summary?: string }): void;
+  (e: 'delete-relation', fromId: string, toId: string): void;
+  (e: 'remove-relation-modifier', fromId: string, toId: string, modifierId: string): void;
   (e: 'toggle-disclosure-lock', edgeId: string): void;
 }>();
 
+const editingMemId = ref<string | null>(null);
+const memDraft = ref<{
+  summary: string;
+  full_text: string;
+  key_dialogue: string;
+  location: string;
+  story_time: string;
+  kind: MemoryKind;
+  pinned: boolean;
+}>({
+  summary: '',
+  full_text: '',
+  key_dialogue: '',
+  location: '',
+  story_time: '',
+  kind: 'chronicle',
+  pinned: false,
+});
+
+function openMemEdit(m?: MemoryRecord): void {
+  editingMemId.value = m ? m.memory_id : '__new__';
+  memDraft.value = {
+    summary: m?.summary ?? '',
+    full_text: m?.full_text ?? '',
+    key_dialogue: m?.key_dialogue ?? '',
+    location: m?.location ?? '',
+    story_time: m?.story_time ?? props.revision?.story_time ?? '',
+    kind: m?.kind ?? 'chronicle',
+    pinned: m?.pinned ?? false,
+  };
+}
+
+function saveMemEdit(): void {
+  if (!memDraft.value.summary.trim()) return;
+  if (editingMemId.value === '__new__') {
+    emit('add-memory', {
+      summary: memDraft.value.summary.trim(),
+      full_text: memDraft.value.full_text.trim() || undefined,
+      key_dialogue: memDraft.value.key_dialogue.trim() || undefined,
+      location: memDraft.value.location.trim() || undefined,
+      story_time: memDraft.value.story_time.trim() || undefined,
+      kind: memDraft.value.kind,
+      pinned: memDraft.value.pinned,
+    });
+  } else if (editingMemId.value) {
+    emit('update-memory', editingMemId.value, {
+      summary: memDraft.value.summary.trim(),
+      full_text: memDraft.value.full_text.trim(),
+      key_dialogue: memDraft.value.key_dialogue.trim(),
+      location: memDraft.value.location.trim(),
+      story_time: memDraft.value.story_time.trim(),
+      kind: memDraft.value.kind,
+    });
+  }
+  editingMemId.value = null;
+}
+
+const editingRelKey = ref<string | null>(null);
+const relDraft = ref({ fromId: '', toId: '', relation_type: '', summary: '' });
+
+function openRelEdit(fromId: string, toId: string, relationType: string, summary: string): void {
+  editingRelKey.value = `${fromId}->${toId}`;
+  relDraft.value = { fromId, toId, relation_type: relationType, summary };
+}
+
+function saveRelEdit(): void {
+  emit('update-relation', relDraft.value.fromId, relDraft.value.toId, {
+    relation_type: relDraft.value.relation_type.trim() || undefined,
+    summary: relDraft.value.summary.trim(),
+  });
+  editingRelKey.value = null;
+}
+
 const query = ref('');
+const debouncedQuery = ref('');
+let queryDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+const MEMORY_PAGE_SIZE = 50;
+const memoryPageLimit = ref(MEMORY_PAGE_SIZE);
+watch(query, (val) => {
+  if (queryDebounceTimer) clearTimeout(queryDebounceTimer);
+  queryDebounceTimer = setTimeout(() => {
+    debouncedQuery.value = val;
+    memoryPageLimit.value = MEMORY_PAGE_SIZE;
+  }, 150);
+});
+onUnmounted(() => {
+  if (queryDebounceTimer) clearTimeout(queryDebounceTimer);
+});
+
 const kindFilter = ref<'all' | MemoryKind>('all');
+watch(kindFilter, () => {
+  memoryPageLimit.value = MEMORY_PAGE_SIZE;
+});
 const selectedMemoryId = ref<string | null>(null);
 const knowCardEl = ref<HTMLElement | null>(null);
 const panelEl = ref<HTMLElement | null>(null);
@@ -64,6 +177,12 @@ const graphEntities = computed(() =>
         (!props.immersive || e.visibility !== 'secret')),
   ),
 );
+const entityById = computed(
+  () => new Map((props.revision?.snapshot.entities ?? []).map((e) => [e.entity_id, e])),
+);
+const graphEntityById = computed(
+  () => new Map(graphEntities.value.map((e) => [e.entity_id, e])),
+);
 const relations = computed(() => props.revision?.snapshot.relations ?? []);
 
 /** 与主角的那条关系：关系网的排序、连线与人物面板都用它 */
@@ -73,13 +192,13 @@ function relToPlayer(npc: EntityRecord): RelationEdge | undefined {
 
 /** 沉浸见闻下屏蔽信念结晶、保密记忆与已推翻失效旧账 */
 function playerCanSee(m: MemoryRecord): boolean {
-  if (m.invalidated_rev_id) return false;
+  if (m.invalidated_rev_id || (m.invalidated_rev_ids?.length ?? 0) > 0) return false;
   if (!props.immersive) return true;
   return m.kind !== 'reflection' && m.visibility !== 'secret';
 }
 
 const visibleMemories = computed(() => {
-  const q = query.value.trim().toLowerCase();
+  const q = debouncedQuery.value.trim().toLowerCase();
   return props.memories
     .filter((m) => {
       if (!playerCanSee(m)) return false;
@@ -94,6 +213,10 @@ const visibleMemories = computed(() => {
     .slice()
     .reverse();
 });
+const pagedMemories = computed(() => visibleMemories.value.slice(0, memoryPageLimit.value));
+const remainingMemoryCount = computed(() =>
+  Math.max(0, visibleMemories.value.length - pagedMemories.value.length),
+);
 
 /** 当前这条记忆：点过的那条；没点过就是最新的一条，页面一进来就有内容可看 */
 const activeMemory = computed(
@@ -161,7 +284,7 @@ interface NetNode {
 
 function nodeOf(id: string): NetNode | null {
   if (id === 'PLAYER') return { id, name: '你', entity: null };
-  const e = graphEntities.value.find((x) => x.entity_id === id);
+  const e = graphEntityById.value.get(id);
   return e ? { id, name: e.name, entity: e } : null;
 }
 
@@ -299,7 +422,7 @@ const edges = computed<NetEdge[]>(() => {
 
 function nameOf(id: string): string {
   if (id === 'PLAYER') return '你';
-  return props.revision?.snapshot.entities.find((e) => e.entity_id === id)?.name ?? id;
+  return entityById.value.get(id)?.name ?? id;
 }
 
 /** 面板里那份往来一览：中心这个人的全部往来（图上只画了最亲近的一圈） */
@@ -316,6 +439,8 @@ const relationRows = computed(() => {
       const otherId = outgoing ? r.to_id : r.from_id;
       return {
         key: `${r.from_id}->${r.to_id}#${i}`,
+        fromId: r.from_id,
+        toId: r.to_id,
         direction: `${outgoing ? '→' : '←'} ${nameOf(otherId)}`,
         relationType: r.relation_type ?? '',
         summary: r.summary,
@@ -385,6 +510,8 @@ const focusedPeers = computed(() => {
       );
       return {
         key: `${r.from_id}->${r.to_id}`,
+        fromId: r.from_id,
+        toId: r.to_id,
         direction: outgoing ? `→ ${nameOf(otherId)}` : `← ${nameOf(otherId)}`,
         relationType: r.relation_type ?? '',
         summary: r.summary,
@@ -618,6 +745,15 @@ function sourceText(m: MemoryRecord): string {
                 :class="mod.polarity === 'negative' ? 'is-warn' : mod.polarity === 'positive' ? 'is-ok' : ''"
               >
                 {{ mod.label }}
+                <button
+                  type="button"
+                  class="ew-pill-x"
+                  :disabled="busy"
+                  :aria-label="`移除印记 ${mod.label}`"
+                  @click="emit('remove-relation-modifier', focused.entity_id, 'PLAYER', mod.modifier_id)"
+                >
+                  ×
+                </button>
               </span>
             </div>
 
@@ -626,22 +762,70 @@ function sourceText(m: MemoryRecord): string {
                 非对称人际与阵营网<span class="ew-count">{{ focusedPeers.length }}</span>
               </h4>
               <div v-for="p in visiblePeers" :key="p.key" class="ew-thread">
-                <div class="ew-row">
-                  <b>{{ p.direction }}</b>
-                  <span v-if="p.relationType" class="ew-pill">{{ p.relationType }}</span>
-                  <span v-if="p.trust !== null" class="ew-muted">信任 {{ p.trust }}</span>
+                <div v-if="editingRelKey === `${p.fromId}->${p.toId}`" class="ew-edit-box ew-form-block">
+                  <div class="ew-fields">
+                    <div class="ew-field">
+                      <label>关系定位</label>
+                      <input v-model="relDraft.relation_type" class="ew-input" placeholder="如：闺蜜/死对头" />
+                    </div>
+                    <div class="ew-field">
+                      <label>摘要</label>
+                      <input v-model="relDraft.summary" class="ew-input" />
+                    </div>
+                  </div>
+                  <div class="ew-row">
+                    <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveRelEdit">
+                      保存
+                    </button>
+                    <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingRelKey = null">
+                      取消
+                    </button>
+                  </div>
                 </div>
-                <p>{{ p.summary || '—' }}</p>
-                <div v-if="p.modifiers.length > 0" class="ew-row">
-                  <span
-                    v-for="mod in p.modifiers"
-                    :key="mod.modifier_id"
-                    class="ew-pill"
-                    :class="mod.polarity === 'negative' ? 'is-warn' : mod.polarity === 'positive' ? 'is-ok' : ''"
-                  >
-                    {{ mod.label }}
-                  </span>
-                </div>
+                <template v-else>
+                  <div class="ew-row">
+                    <b>{{ p.direction }}</b>
+                    <span v-if="p.relationType" class="ew-pill">{{ p.relationType }}</span>
+                    <span v-if="p.trust !== null" class="ew-muted">信任 {{ p.trust }}</span>
+                    <span class="ew-spacer"></span>
+                    <button
+                      type="button"
+                      class="ew-btn ew-btn-sm ew-btn-ghost"
+                      :disabled="busy"
+                      @click="openRelEdit(p.fromId, p.toId, p.relationType, p.summary)"
+                    >
+                      改
+                    </button>
+                    <button
+                      type="button"
+                      class="ew-btn ew-btn-sm ew-btn-ghost"
+                      :disabled="busy"
+                      @click="emit('delete-relation', p.fromId, p.toId)"
+                    >
+                      删
+                    </button>
+                  </div>
+                  <p>{{ p.summary || '—' }}</p>
+                  <div v-if="p.modifiers.length > 0" class="ew-row">
+                    <span
+                      v-for="mod in p.modifiers"
+                      :key="mod.modifier_id"
+                      class="ew-pill"
+                      :class="mod.polarity === 'negative' ? 'is-warn' : mod.polarity === 'positive' ? 'is-ok' : ''"
+                    >
+                      {{ mod.label }}
+                      <button
+                        type="button"
+                        class="ew-pill-x"
+                        :disabled="busy"
+                        :aria-label="`移除印记 ${mod.label}`"
+                        @click="emit('remove-relation-modifier', p.fromId, p.toId, mod.modifier_id)"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  </div>
+                </template>
               </div>
               <button
                 v-if="focusedPeers.length > ROWS_PREVIEW"
@@ -801,6 +985,7 @@ function sourceText(m: MemoryRecord): string {
         <button
           type="button"
           class="ew-btn ew-btn-sm"
+          :disabled="busy"
           :aria-pressed="d.locked"
           @click="emit('toggle-disclosure-lock', d.edge_id)"
         >
@@ -813,6 +998,15 @@ function sourceText(m: MemoryRecord): string {
       <div class="ew-head-row">
         <h2 class="ew-h">统一记忆库<span class="ew-count">{{ visibleMemories.length }}</span></h2>
         <div class="ew-toolbar">
+          <button
+            v-if="revision"
+            type="button"
+            class="ew-btn ew-btn-sm"
+            :disabled="busy"
+            @click="openMemEdit()"
+          >
+            + 补录记忆
+          </button>
           <div class="ew-search">
             <input
               v-model="query"
@@ -850,10 +1044,56 @@ function sourceText(m: MemoryRecord): string {
         </div>
       </div>
 
+      <div v-if="editingMemId === '__new__'" class="ew-edit-box ew-form-block">
+        <h3 class="ew-block-title">手动补录记忆</h3>
+        <div class="ew-fields">
+          <div class="ew-field">
+            <label>类型</label>
+            <select v-model="memDraft.kind" class="ew-select">
+              <option value="chronicle">剧情纪要</option>
+              <option value="episodic">亲历</option>
+              <option value="pinned">铭刻</option>
+              <option value="rumor">传闻</option>
+            </select>
+          </div>
+          <div class="ew-field">
+            <label>时刻</label>
+            <input v-model="memDraft.story_time" class="ew-input" />
+          </div>
+          <div class="ew-field">
+            <label>地点</label>
+            <input v-model="memDraft.location" class="ew-input" />
+          </div>
+        </div>
+        <div class="ew-field">
+          <label>概要</label>
+          <input v-model="memDraft.summary" class="ew-input" placeholder="一句话概括发生了什么" />
+        </div>
+        <div class="ew-field">
+          <label>完整经过（选填）</label>
+          <textarea v-model="memDraft.full_text" class="ew-textarea" rows="2" />
+        </div>
+        <div class="ew-field">
+          <label>重要原话（选填）</label>
+          <input v-model="memDraft.key_dialogue" class="ew-input" />
+        </div>
+        <div class="ew-row">
+          <label class="ew-check-inline">
+            <input v-model="memDraft.pinned" type="checkbox" />
+            <span>直接铭刻</span>
+          </label>
+          <span class="ew-spacer"></span>
+          <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveMemEdit">
+            保存补录
+          </button>
+          <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingMemId = null">取消</button>
+        </div>
+      </div>
+
       <p v-if="visibleMemories.length === 0" class="ew-empty">暂无匹配记忆</p>
       <div v-else class="ew-stack">
         <article
-          v-for="m in visibleMemories"
+          v-for="m in pagedMemories"
           :key="m.memory_id"
           class="ew-mem"
           :class="{ 'is-active': activeMemory?.memory_id === m.memory_id }"
@@ -867,23 +1107,71 @@ function sourceText(m: MemoryRecord): string {
               <button
                 type="button"
                 class="ew-btn ew-btn-sm"
+                :disabled="busy"
                 :aria-pressed="m.pinned"
                 @click="emit('toggle-memory', m.memory_id, { pinned: !m.pinned })"
               >
                 {{ m.pinned ? '已铭刻' : '铭刻' }}
               </button>
               <button
-                v-if="!immersive"
                 type="button"
                 class="ew-btn ew-btn-sm"
+                :disabled="busy"
                 :aria-pressed="m.locked"
                 @click="emit('toggle-memory', m.memory_id, { locked: !m.locked })"
               >
                 {{ m.locked ? '已锁' : '锁定' }}
               </button>
+              <button
+                type="button"
+                class="ew-btn ew-btn-sm ew-btn-ghost"
+                :disabled="busy"
+                @click="openMemEdit(m)"
+              >
+                编辑
+              </button>
+              <button
+                type="button"
+                class="ew-btn ew-btn-sm ew-btn-ghost"
+                :disabled="busy"
+                @click="emit('delete-memory', m.memory_id)"
+              >
+                删除
+              </button>
             </span>
           </div>
+          <div v-if="editingMemId === m.memory_id" class="ew-edit-box ew-form-block">
+            <div class="ew-fields">
+              <div class="ew-field">
+                <label>时刻</label>
+                <input v-model="memDraft.story_time" class="ew-input" />
+              </div>
+              <div class="ew-field">
+                <label>地点</label>
+                <input v-model="memDraft.location" class="ew-input" />
+              </div>
+            </div>
+            <div class="ew-field">
+              <label>概要</label>
+              <input v-model="memDraft.summary" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>完整经过</label>
+              <textarea v-model="memDraft.full_text" class="ew-textarea" rows="2" />
+            </div>
+            <div class="ew-field">
+              <label>重要原话</label>
+              <input v-model="memDraft.key_dialogue" class="ew-input" />
+            </div>
+            <div class="ew-row">
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveMemEdit">
+                保存
+              </button>
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingMemId = null">取消</button>
+            </div>
+          </div>
           <button
+            v-else
             type="button"
             class="ew-mem-toggle"
             :aria-current="activeMemory?.memory_id === m.memory_id ? 'true' : undefined"
@@ -894,6 +1182,14 @@ function sourceText(m: MemoryRecord): string {
             <span v-if="sourceText(m)" class="ew-mem-source">来源：{{ sourceText(m) }}</span>
           </button>
         </article>
+        <button
+          v-if="remainingMemoryCount > 0"
+          type="button"
+          class="ew-btn ew-btn-sm"
+          @click="memoryPageLimit += MEMORY_PAGE_SIZE"
+        >
+          加载更多记忆（剩余 {{ remainingMemoryCount }} 条）
+        </button>
       </div>
     </section>
   </div>

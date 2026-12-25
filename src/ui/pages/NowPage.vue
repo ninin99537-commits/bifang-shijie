@@ -4,6 +4,9 @@ import type {
   BootstrapLoreCandidate,
   BootstrapLoreCatalog,
   EntityRecord,
+  KeyItemRecord,
+  ProtagonistSkill,
+  ProtagonistState,
   Revision,
   SceneRecord,
 } from '@/storage/schema';
@@ -26,6 +29,9 @@ const props = defineProps<{
   bootstrapExcludedReasons: Record<string, string>;
   bootstrapAiBusy: boolean;
   bootstrapHasSavedSelection: boolean;
+  bootstrapBatchChars: number;
+  bootstrapResumeInfo: { completed: number; total: number; error: string } | null;
+  unprocessedAiFloors: number[];
 }>();
 
 const emit = defineEmits<{
@@ -33,13 +39,21 @@ const emit = defineEmits<{
   (e: 'open-bootstrap-picker'): void;
   (e: 'close-bootstrap-picker'): void;
   (e: 'update-bootstrap-selection', keys: string[]): void;
+  (e: 'update-bootstrap-batch-chars', chars: number): void;
   (e: 'ai-filter-bootstrap', targetKeys: string[]): void;
   (e: 'confirm-bootstrap'): void;
+  (e: 'resume-bootstrap'): void;
+  (e: 'discard-bootstrap-resume'): void;
+  (e: 'batch-catchup', payload: { startFloor: number; batchSize: number }): void;
   (e: 'abort'): void;
   (e: 'fill-input', text: string): void;
   (e: 'clear-reach', entityId: string): void;
   (e: 'undo-entity', entityId: string): void;
+  (e: 'update-protagonist', patch: Partial<ProtagonistState>): void;
+  (e: 'update-continuations', points: string[]): void;
+  (e: 'upsert-item', item: Partial<KeyItemRecord> & { name: string }): void;
   (e: 'remove-item', itemId: string): void;
+  (e: 'upsert-skill', skill: Partial<ProtagonistSkill> & { name: string }): void;
   (e: 'remove-skill', skillId: string): void;
   (e: 'expand-scene', payload: { participantIds: string[]; location: string; premise: string }): void;
   (e: 'go-settings'): void;
@@ -52,6 +66,132 @@ const scenePremise = ref('');
 const loreSearch = ref('');
 const showDisabledLore = ref(false);
 const showGlobalLore = ref(false);
+
+const catchupOpen = ref(false);
+const catchupStartFloor = ref<number>(1);
+const catchupBatchSize = ref<number>(1);
+
+watch(
+  () => props.unprocessedAiFloors,
+  (floors) => {
+    if (floors.length > 0 && !floors.includes(catchupStartFloor.value)) {
+      catchupStartFloor.value = floors[0];
+    }
+  },
+  { immediate: true },
+);
+
+const editingProto = ref(false);
+const protoDraft = ref<ProtagonistState>({ identity: '', outfit: '', status: '', resources: '' });
+const editingCont = ref(false);
+const contDraftText = ref('');
+
+const editingItemId = ref<string | null>(null);
+const itemDraft = ref<{
+  item_id?: string;
+  name: string;
+  owner: string;
+  location: string;
+  brief: string;
+  detail: string;
+  status: string;
+  quantity: number;
+}>({ name: '', owner: '主角', location: '', brief: '', detail: '', status: '', quantity: 1 });
+
+const editingSkillId = ref<string | null>(null);
+const skillDraft = ref<{
+  skill_id?: string;
+  name: string;
+  kind: string;
+  level: string;
+  brief: string;
+  effect: string;
+}>({ name: '', kind: '', level: '', brief: '', effect: '' });
+
+function openProtoEdit(): void {
+  const p = protagonist.value;
+  protoDraft.value = {
+    identity: p?.identity ?? '',
+    outfit: p?.outfit ?? '',
+    status: p?.status ?? '',
+    resources: p?.resources ?? '',
+  };
+  editingProto.value = true;
+}
+
+function saveProtoEdit(): void {
+  emit('update-protagonist', { ...protoDraft.value });
+  editingProto.value = false;
+}
+
+function openContEdit(): void {
+  contDraftText.value = continuationPoints.value.join('\n');
+  editingCont.value = true;
+}
+
+function saveContEdit(): void {
+  const lines = contDraftText.value
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  emit('update-continuations', lines);
+  editingCont.value = false;
+}
+
+function openItemEdit(it?: KeyItemRecord): void {
+  editingItemId.value = it ? it.item_id : '__new__';
+  itemDraft.value = {
+    item_id: it?.item_id,
+    name: it?.name ?? '',
+    owner: it?.owner ?? '主角',
+    location: it?.location ?? '',
+    brief: it?.brief ?? '',
+    detail: it?.detail ?? '',
+    status: it?.status ?? '',
+    quantity: it?.quantity ?? 1,
+  };
+}
+
+function saveItemEdit(): void {
+  if (!itemDraft.value.name.trim()) return;
+  emit('upsert-item', { ...itemDraft.value });
+  editingItemId.value = null;
+}
+
+function openSkillEdit(sk?: ProtagonistSkill): void {
+  editingSkillId.value = sk ? sk.skill_id : '__new__';
+  skillDraft.value = {
+    skill_id: sk?.skill_id,
+    name: sk?.name ?? '',
+    kind: sk?.kind ?? '',
+    level: sk?.level ?? '',
+    brief: sk?.brief ?? '',
+    effect: sk?.effect ?? '',
+  };
+}
+
+function saveSkillEdit(): void {
+  if (!skillDraft.value.name.trim()) return;
+  emit('upsert-skill', { ...skillDraft.value });
+  editingSkillId.value = null;
+}
+
+function replyToReach(
+  npc: EntityRecord & { state: { proactive_reach: NonNullable<EntityRecord['state']['proactive_reach']> } },
+): void {
+  const reach = npc.state.proactive_reach;
+  const medium = reach.medium?.trim() || '消息';
+  const promptText = `（收到${npc.name}通过${medium}发来的消息：“${reach.message.trim()}”）\n我回复${npc.name}：`;
+  emit('fill-input', promptText);
+}
+
+function submitCatchup(): void {
+  emit('batch-catchup', {
+    startFloor: catchupStartFloor.value,
+    batchSize: Math.max(1, Math.min(10, Math.round(catchupBatchSize.value) || 1)),
+  });
+  catchupOpen.value = false;
+}
 
 const selectedLoreSet = computed(() => new Set(props.bootstrapSelectedKeys));
 
@@ -99,7 +239,19 @@ const selectedLoreStats = computed(() => {
   const entries = props.bootstrapCatalog?.entries ?? [];
   const picked = entries.filter((e) => selectedLoreSet.value.has(e.entry_key));
   const totalChars = picked.reduce((acc, e) => acc + e.char_count, 0);
-  const estBatches = Math.max(1, Math.ceil(totalChars / 10_000));
+  const budget = Math.max(10_000, props.bootstrapBatchChars || 60_000);
+  let batches = 0;
+  let cur = 0;
+  for (const e of picked) {
+    const len = e.name.length + e.char_count + 24;
+    if (cur > 0 && cur + len > budget) {
+      batches++;
+      cur = 0;
+    }
+    cur += len;
+  }
+  if (cur > 0) batches++;
+  const estBatches = Math.max(1, batches);
   return {
     selectedCount: picked.length,
     totalCount: entries.length,
@@ -245,6 +397,16 @@ function submitExpand(): void {
       </div>
       <div class="ew-row">
         <button
+          v-if="unprocessedAiFloors.length > 1"
+          type="button"
+          class="ew-btn ew-btn-ghost"
+          :aria-expanded="catchupOpen"
+          :disabled="busy || bootstrapAiBusy"
+          @click="catchupOpen = !catchupOpen"
+        >
+          补录历史（{{ unprocessedAiFloors.length }}楼）
+        </button>
+        <button
           v-if="theaterEnabled && activeNpcs.length >= 2"
           type="button"
           class="ew-btn ew-btn-ghost"
@@ -254,14 +416,72 @@ function submitExpand(): void {
         >
           展开这一幕
         </button>
-        <button v-if="busy" type="button" class="ew-btn ew-btn-danger" @click="emit('abort')">
+        <button v-if="busy || bootstrapAiBusy" type="button" class="ew-btn ew-btn-danger" @click="emit('abort')">
           中断
         </button>
-        <button type="button" class="ew-btn ew-btn-primary" :disabled="busy" @click="emit('run-update')">
+        <button type="button" class="ew-btn ew-btn-primary" :disabled="busy || bootstrapAiBusy" @click="emit('run-update')">
           {{ busy ? '推演中…' : '立即推演本楼' }}
         </button>
       </div>
     </header>
+
+    <section v-if="bootstrapResumeInfo" class="ew-card ew-notice-card">
+      <div class="ew-head-row">
+        <h2 class="ew-h">
+          冷启动中断 · 已保留 {{ bootstrapResumeInfo.completed }} / {{ bootstrapResumeInfo.total }} 批
+        </h2>
+      </div>
+      <p class="ew-note">{{ bootstrapResumeInfo.error }}</p>
+      <div class="ew-row">
+        <button
+          type="button"
+          class="ew-btn ew-btn-primary"
+          :disabled="busy || bootstrapAiBusy"
+          @click="emit('resume-bootstrap')"
+        >
+          继续剩余批次
+        </button>
+        <button
+          type="button"
+          class="ew-btn ew-btn-ghost"
+          :disabled="busy || bootstrapAiBusy"
+          @click="emit('discard-bootstrap-resume')"
+        >
+          放弃断点
+        </button>
+      </div>
+    </section>
+
+    <section v-if="catchupOpen && unprocessedAiFloors.length > 0" class="ew-card" aria-label="批量补录历史楼层">
+      <h2 class="ew-h">批量补录历史楼层</h2>
+      <p class="ew-note">
+        检测到 {{ unprocessedAiFloors.length }} 条尚未推演的历史 AI 回复（第 {{ unprocessedAiFloors[0] }} 楼至第
+        {{ unprocessedAiFloors[unprocessedAiFloors.length - 1] }} 楼）。可逐楼或按每批多楼合并追平，随时可点「中断」保留已完成进度。
+      </p>
+      <div class="ew-fields ew-form-block">
+        <div class="ew-field">
+          <label for="ew-catchup-start">起始楼层</label>
+          <select id="ew-catchup-start" v-model.number="catchupStartFloor" class="ew-select">
+            <option v-for="fl in unprocessedAiFloors" :key="fl" :value="fl">第 {{ fl }} 楼起</option>
+          </select>
+        </div>
+        <div class="ew-field">
+          <label for="ew-catchup-batch">每批合并 AI 楼数</label>
+          <select id="ew-catchup-batch" v-model.number="catchupBatchSize" class="ew-select">
+            <option :value="1">逐楼精细补录（每批 1 楼）</option>
+            <option :value="2">每批 2 楼合并</option>
+            <option :value="3">每批 3 楼合并</option>
+            <option :value="5">每批 5 楼合并（省流快速）</option>
+          </select>
+        </div>
+      </div>
+      <div class="ew-row">
+        <button type="button" class="ew-btn ew-btn-primary" :disabled="busy" @click="submitCatchup">
+          开始补录
+        </button>
+        <button type="button" class="ew-btn ew-btn-ghost" @click="catchupOpen = false">取消</button>
+      </div>
+    </section>
 
     <section v-if="!revision && !bootstrapCatalog" class="ew-card ew-firstrun">
       <h2 class="ew-h">这个世界还没有被推演过</h2>
@@ -299,9 +519,27 @@ function submitExpand(): void {
           </p>
           <p class="ew-note">
             世界书已选 <strong>{{ selectedLoreStats.selectedCount }}</strong> / {{ selectedLoreStats.totalCount }} 条（共
-            {{ selectedLoreStats.totalChars }} 字，预计 {{ selectedLoreStats.estBatches }} 批无截断建档；仅在插件内部生效，不改动酒馆原世界书）
+            {{ selectedLoreStats.totalChars }} 字，按单批 {{ Math.round(bootstrapBatchChars / 1000) }}k 字预计
+            {{ selectedLoreStats.estBatches }} 批，绝不截断任何单条；仅在插件内部生效，不改动酒馆原世界书）
           </p>
         </div>
+      </div>
+
+      <div class="ew-row ew-lore-budget">
+        <label for="ew-boot-budget" class="ew-muted">单批字数上限</label>
+        <select
+          id="ew-boot-budget"
+          class="ew-select ew-narrow"
+          :value="bootstrapBatchChars"
+          :disabled="busy || bootstrapAiBusy"
+          @change="emit('update-bootstrap-batch-chars', Number(($event.target as HTMLSelectElement).value))"
+        >
+          <option :value="30000">3 万字 / 批</option>
+          <option :value="60000">6 万字 / 批（默认）</option>
+          <option :value="100000">10 万字 / 批</option>
+          <option :value="150000">15 万字 / 批</option>
+          <option :value="250000">25 万字 / 批（几乎单批扫完）</option>
+        </select>
       </div>
 
       <div class="ew-lore-toolbar">
@@ -471,17 +709,92 @@ function submitExpand(): void {
       </ul>
     </section>
 
-    <section v-if="continuationPoints.length > 0" class="ew-card">
-      <h2 class="ew-h">待接续<span class="ew-count">{{ continuationPoints.length }}</span></h2>
-      <ul class="ew-list">
+    <section v-if="revision && (continuationPoints.length > 0 || editingCont)" class="ew-card">
+      <div class="ew-head-row">
+        <h2 class="ew-h">待接续<span class="ew-count">{{ continuationPoints.length }}</span></h2>
+        <button
+          type="button"
+          class="ew-btn ew-btn-sm ew-btn-ghost"
+          :disabled="busy"
+          @click="editingCont ? (editingCont = false) : openContEdit()"
+        >
+          {{ editingCont ? '取消' : '编辑' }}
+        </button>
+      </div>
+      <div v-if="editingCont" class="ew-form-block">
+        <textarea
+          v-model="contDraftText"
+          class="ew-textarea"
+          rows="3"
+          placeholder="每行一条未回应的话茬或待接动作，清空保存即全部清除"
+          aria-label="编辑待接续条目"
+        />
+        <div class="ew-row">
+          <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveContEdit">
+            保存
+          </button>
+        </div>
+      </div>
+      <ul v-else class="ew-list">
         <li v-for="(pt, idx) in continuationPoints" :key="idx">{{ pt }}</li>
       </ul>
     </section>
 
-    <section v-if="hasProtagonistSection" class="ew-card">
-      <h2 class="ew-h">主角近况与随身</h2>
+    <section v-if="revision && (hasProtagonistSection || editingProto || editingItemId || editingSkillId)" class="ew-card">
+      <div class="ew-head-row">
+        <h2 class="ew-h">主角近况与随身</h2>
+        <div class="ew-row">
+          <button
+            type="button"
+            class="ew-btn ew-btn-sm ew-btn-ghost"
+            :disabled="busy"
+            @click="editingProto ? (editingProto = false) : openProtoEdit()"
+          >
+            {{ editingProto ? '取消' : '改近况' }}
+          </button>
+          <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="openItemEdit()">
+            + 物品
+          </button>
+          <button
+            v-if="skillsEnabled"
+            type="button"
+            class="ew-btn ew-btn-sm ew-btn-ghost"
+            :disabled="busy"
+            @click="openSkillEdit()"
+          >
+            + 技能
+          </button>
+        </div>
+      </div>
+
+      <div v-if="editingProto" class="ew-form-block">
+        <div class="ew-fields">
+          <div class="ew-field">
+            <label>当前身份</label>
+            <input v-model="protoDraft.identity" class="ew-input" placeholder="如：游历账房" />
+          </div>
+          <div class="ew-field">
+            <label>衣着</label>
+            <input v-model="protoDraft.outfit" class="ew-input" placeholder="如：湿透的青布长衫" />
+          </div>
+          <div class="ew-field">
+            <label>身体/状态</label>
+            <input v-model="protoDraft.status" class="ew-input" placeholder="留空表示正常" />
+          </div>
+          <div class="ew-field">
+            <label>随身资源</label>
+            <input v-model="protoDraft.resources" class="ew-input" placeholder="如：碎银三两" />
+          </div>
+        </div>
+        <div class="ew-row">
+          <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveProtoEdit">
+            保存主角近况
+          </button>
+        </div>
+      </div>
+
       <dl
-        v-if="
+        v-else-if="
           protagonist &&
           (protagonist.identity || protagonist.outfit || protagonist.status || protagonist.resources)
         "
@@ -509,6 +822,49 @@ function submitExpand(): void {
           <dd>{{ protagonist.resources }}</dd>
         </template>
       </dl>
+
+      <div v-if="editingItemId" class="ew-form-block ew-edit-box">
+        <h3 class="ew-block-title">{{ editingItemId === '__new__' ? '新增重要物品' : '编辑重要物品' }}</h3>
+        <div class="ew-fields">
+          <div class="ew-field">
+            <label>物品名</label>
+            <input v-model="itemDraft.name" class="ew-input" placeholder="如：青铜钥匙" />
+          </div>
+          <div class="ew-field">
+            <label>归属</label>
+            <input v-model="itemDraft.owner" class="ew-input" placeholder="主角" />
+          </div>
+          <div class="ew-field">
+            <label>存放处</label>
+            <input v-model="itemDraft.location" class="ew-input" placeholder="随身/行囊" />
+          </div>
+          <div class="ew-field">
+            <label>状态</label>
+            <input v-model="itemDraft.status" class="ew-input" placeholder="如：已装备/破损" />
+          </div>
+          <div class="ew-field">
+            <label>数量</label>
+            <input v-model.number="itemDraft.quantity" type="number" min="0" class="ew-input" />
+          </div>
+        </div>
+        <div class="ew-fields">
+          <div class="ew-field">
+            <label>一句话简介（入蓝灯）</label>
+            <input v-model="itemDraft.brief" class="ew-input" />
+          </div>
+          <div class="ew-field">
+            <label>详情（选填，入绿灯）</label>
+            <input v-model="itemDraft.detail" class="ew-input" />
+          </div>
+        </div>
+        <div class="ew-row">
+          <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveItemEdit">
+            保存物品
+          </button>
+          <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingItemId = null">取消</button>
+        </div>
+      </div>
+
       <div v-if="protagonistItems.length > 0" class="ew-block">
         <h3 class="ew-block-title">重要物品<span class="ew-count">{{ protagonistItems.length }}</span></h3>
         <div v-for="it in protagonistItems" :key="it.item_id" class="ew-entry">
@@ -522,6 +878,14 @@ function submitExpand(): void {
               type="button"
               class="ew-btn ew-btn-sm ew-btn-ghost"
               :disabled="busy"
+              @click="openItemEdit(it)"
+            >
+              编辑
+            </button>
+            <button
+              type="button"
+              class="ew-btn ew-btn-sm ew-btn-ghost"
+              :disabled="busy"
               @click="emit('remove-item', it.item_id)"
             >
               移除
@@ -531,6 +895,41 @@ function submitExpand(): void {
           <p v-if="it.detail" class="ew-note">{{ it.detail }}</p>
         </div>
       </div>
+
+      <div v-if="skillsEnabled && editingSkillId" class="ew-form-block ew-edit-box">
+        <h3 class="ew-block-title">{{ editingSkillId === '__new__' ? '新增主角技能' : '编辑主角技能' }}</h3>
+        <div class="ew-fields">
+          <div class="ew-field">
+            <label>技能名</label>
+            <input v-model="skillDraft.name" class="ew-input" />
+          </div>
+          <div class="ew-field">
+            <label>类别</label>
+            <input v-model="skillDraft.kind" class="ew-input" placeholder="主动/被动" />
+          </div>
+          <div class="ew-field">
+            <label>阶段/等级</label>
+            <input v-model="skillDraft.level" class="ew-input" />
+          </div>
+        </div>
+        <div class="ew-fields">
+          <div class="ew-field">
+            <label>简介（入蓝灯）</label>
+            <input v-model="skillDraft.brief" class="ew-input" />
+          </div>
+          <div class="ew-field">
+            <label>详细效果（选填，入绿灯）</label>
+            <input v-model="skillDraft.effect" class="ew-input" />
+          </div>
+        </div>
+        <div class="ew-row">
+          <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveSkillEdit">
+            保存技能
+          </button>
+          <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingSkillId = null">取消</button>
+        </div>
+      </div>
+
       <div v-if="protagonistSkills.length > 0" class="ew-block">
         <h3 class="ew-block-title">主角技能<span class="ew-count">{{ protagonistSkills.length }}</span></h3>
         <div v-for="sk in protagonistSkills" :key="sk.skill_id" class="ew-entry">
@@ -539,6 +938,14 @@ function submitExpand(): void {
             <span v-if="sk.kind" class="ew-pill">{{ sk.kind }}</span>
             <span v-if="sk.level" class="ew-pill is-accent">{{ sk.level }}</span>
             <span class="ew-spacer"></span>
+            <button
+              type="button"
+              class="ew-btn ew-btn-sm ew-btn-ghost"
+              :disabled="busy"
+              @click="openSkillEdit(sk)"
+            >
+              编辑
+            </button>
             <button
               type="button"
               class="ew-btn ew-btn-sm ew-btn-ghost"
@@ -571,9 +978,9 @@ function submitExpand(): void {
             <button
               type="button"
               class="ew-btn ew-btn-sm"
-              @click="emit('fill-input', npc.state.proactive_reach.message)"
+              @click="replyToReach(npc)"
             >
-              回复写进输入框
+              写回信进输入框
             </button>
             <button
               type="button"
@@ -581,7 +988,7 @@ function submitExpand(): void {
               :disabled="busy"
               @click="emit('clear-reach', npc.entity_id)"
             >
-              清除
+              已阅清除
             </button>
           </div>
           <p class="ew-letter-body">“{{ npc.state.proactive_reach.message }}”</p>
@@ -589,12 +996,20 @@ function submitExpand(): void {
       </div>
     </section>
 
-    <section v-if="!immersive && changedNpcs.length > 0" class="ew-card">
+    <section v-if="changedNpcs.length > 0" class="ew-card">
       <h2 class="ew-h">本轮人物变动</h2>
       <div v-for="npc in changedNpcs" :key="npc.entity_id" class="ew-change">
         <div>
           <strong>{{ npc.name }}</strong>
-          <span class="ew-muted">　{{ changedText(npc.state.changed_fields) }}</span>
+          <span class="ew-muted">
+            　{{
+              changedText(
+                immersive
+                  ? npc.state.changed_fields.filter((f) => f !== 'secret_scheme')
+                  : npc.state.changed_fields,
+              ) || '状态变动'
+            }}
+          </span>
         </div>
         <button
           type="button"

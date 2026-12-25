@@ -90,9 +90,9 @@ describe('IndexedDB 6 表存储与指针回滚', () => {
     ]);
 
     const revs = await repo.listRevisions(chatId);
-    // 当前 head 是 r3b，祖先链应只含 r1, r2, r3b（即使 includePinned=true 也不得泄漏分支A里程碑）
+    // 当前 head 是 r3b，祖先链应只含 r1, r2, r3b（不得泄漏分支A里程碑）
     const ancB = collectAncestorRevIds(revs, 'r3b');
-    const memsB = await repo.listMemories(chatId, { revIds: ancB, includePinned: true });
+    const memsB = await repo.listMemories(chatId, { revIds: ancB });
     expect(memsB.map((m) => m.memory_id).sort()).toEqual(['m1', 'm3b', 'mpin_main']);
 
     // 切回旧 Swipe (floor 6, swipe 0) -> 命中 r3a

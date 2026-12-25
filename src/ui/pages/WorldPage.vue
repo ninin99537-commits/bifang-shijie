@@ -1,6 +1,15 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import type { CommSpeed, EntityRecord, Revision, RumorStatus, WorldMetric } from '@/storage/schema';
+import type {
+  ClueRecord,
+  CommSpeed,
+  EntityRecord,
+  Revision,
+  RumorRecord,
+  RumorStatus,
+  ThreadRecord,
+  WorldMetric,
+} from '@/storage/schema';
 import { collectReachablePublicRumors } from '@/projection/worldbook';
 import {
   CLUE_KIND_LABEL,
@@ -19,8 +28,232 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
+  (
+    e: 'update-entity',
+    entityId: string,
+    patch: Partial<
+      Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
+        state?: Partial<EntityRecord['state']>;
+      }
+    >,
+  ): void;
+  (e: 'delete-entity', entityId: string): void;
+  (e: 'update-metric', metricId: string, patch: Partial<WorldMetric>): void;
+  (e: 'delete-metric', metricId: string): void;
+  (e: 'update-rumor', rumorId: string, patch: Partial<RumorRecord>): void;
+  (e: 'delete-rumor', rumorId: string): void;
+  (e: 'upsert-clue', clue: Partial<ClueRecord> & { title: string; question: string }): void;
   (e: 'remove-clue', clueId: string): void;
+  (e: 'update-thread', threadId: string, patch: Partial<ThreadRecord>): void;
+  (e: 'delete-thread', threadId: string): void;
 }>();
+
+const editingEntityId = ref<string | null>(null);
+const entityDraft = ref({
+  name: '',
+  aliasesText: '',
+  identity_anchor: '',
+  controller: '',
+  situation: '',
+  leader_name: '',
+  faction_goal: '',
+  doing: '',
+  doctrine: '',
+  leverage: '',
+  parent_id: '',
+});
+
+function openEntityEdit(e: EntityRecord): void {
+  editingEntityId.value = e.entity_id;
+  entityDraft.value = {
+    name: e.name,
+    aliasesText: e.aliases.join('、'),
+    identity_anchor: e.identity_anchor || '',
+    controller: e.controller || '',
+    situation: e.situation || '',
+    leader_name: e.leader_name || '',
+    faction_goal: e.faction_goal || '',
+    doing: e.state.doing || '',
+    doctrine: e.doctrine || '',
+    leverage: e.leverage || '',
+    parent_id: e.parent_id || '',
+  };
+}
+
+function saveEntityEdit(e: EntityRecord): void {
+  const name = entityDraft.value.name.trim() || e.name;
+  const aliases = entityDraft.value.aliasesText
+    .split(/[,，、;；]/)
+    .map((s) => s.trim())
+    .filter((s) => s && s !== name);
+  const patch: Partial<
+    Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & { state?: Partial<EntityRecord['state']> }
+  > = {
+    name,
+    aliases,
+    identity_anchor: entityDraft.value.identity_anchor.trim(),
+    parent_id: entityDraft.value.parent_id || null,
+  };
+  if (e.kind === 'region') {
+    patch.controller = entityDraft.value.controller.trim() || undefined;
+    patch.situation = entityDraft.value.situation.trim() || undefined;
+  } else if (e.kind === 'faction') {
+    patch.leader_name = entityDraft.value.leader_name.trim() || undefined;
+    patch.faction_goal = entityDraft.value.faction_goal.trim() || undefined;
+    patch.state = { doing: entityDraft.value.doing.trim() };
+    if (!props.immersive) {
+      patch.doctrine = entityDraft.value.doctrine.trim() || undefined;
+      patch.leverage = entityDraft.value.leverage.trim() || undefined;
+    }
+  }
+  emit('update-entity', e.entity_id, patch);
+  editingEntityId.value = null;
+}
+
+const editingMetricId = ref<string | null>(null);
+const metricDraft = ref<{ name: string; value: number; trend: WorldMetric['trend']; rationale: string }>({
+  name: '',
+  value: 50,
+  trend: 'stable',
+  rationale: '',
+});
+
+function openMetricEdit(m: WorldMetric): void {
+  editingMetricId.value = m.metric_id;
+  metricDraft.value = { name: m.name, value: m.value, trend: m.trend, rationale: m.rationale };
+}
+
+function saveMetricEdit(m: WorldMetric): void {
+  emit('update-metric', m.metric_id, {
+    name: metricDraft.value.name.trim() || m.name,
+    value: metricDraft.value.value,
+    trend: metricDraft.value.trend,
+    rationale: metricDraft.value.rationale.trim(),
+  });
+  editingMetricId.value = null;
+}
+
+const editingRumorId = ref<string | null>(null);
+const rumorDraft = ref<{ mutated_text: string; core_fact: string; status: RumorStatus }>({
+  mutated_text: '',
+  core_fact: '',
+  status: 'ripe',
+});
+
+function openRumorEdit(rm: RumorRecord): void {
+  editingRumorId.value = rm.rumor_id;
+  rumorDraft.value = {
+    mutated_text: rm.mutated_text,
+    core_fact: rm.core_fact,
+    status: rm.status,
+  };
+}
+
+function saveRumorEdit(rm: RumorRecord): void {
+  const patch: Partial<RumorRecord> = {
+    mutated_text: rumorDraft.value.mutated_text.trim() || rm.mutated_text,
+    status: rumorDraft.value.status,
+  };
+  if (!props.immersive) {
+    patch.core_fact = rumorDraft.value.core_fact.trim() || rm.core_fact;
+  }
+  emit('update-rumor', rm.rumor_id, patch);
+  editingRumorId.value = null;
+}
+
+const editingClueId = ref<string | null>(null);
+const clueDraft = ref<{
+  clue_id?: string;
+  title: string;
+  kind: ClueRecord['kind'];
+  question: string;
+  knowersText: string;
+  misinformedText: string;
+  confirmedText: string;
+  next_step: string;
+}>({
+  title: '',
+  kind: 'clue',
+  question: '',
+  knowersText: '',
+  misinformedText: '',
+  confirmedText: '',
+  next_step: '',
+});
+
+function openClueEdit(c?: ClueRecord): void {
+  editingClueId.value = c ? c.clue_id : '__new__';
+  clueDraft.value = {
+    clue_id: c?.clue_id,
+    title: c?.title ?? '',
+    kind: c?.kind ?? 'clue',
+    question: c?.question ?? '',
+    knowersText: (c?.knowers ?? []).join('、'),
+    misinformedText: (c?.misinformed ?? []).join('、'),
+    confirmedText: (c?.confirmed_facts ?? []).join('；'),
+    next_step: c?.next_step ?? '',
+  };
+}
+
+function saveClueEdit(): void {
+  if (!clueDraft.value.title.trim() || !clueDraft.value.question.trim()) return;
+  const splitList = (s: string) =>
+    s
+      .split(/[,，、;；]/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+  emit('upsert-clue', {
+    clue_id: clueDraft.value.clue_id,
+    title: clueDraft.value.title.trim(),
+    kind: clueDraft.value.kind,
+    question: clueDraft.value.question.trim(),
+    knowers: splitList(clueDraft.value.knowersText),
+    misinformed: splitList(clueDraft.value.misinformedText),
+    confirmed_facts: clueDraft.value.confirmedText
+      .split(/[;；\n]/)
+      .map((x) => x.trim())
+      .filter(Boolean),
+    next_step: clueDraft.value.next_step.trim() || undefined,
+  });
+  editingClueId.value = null;
+}
+
+const editingThreadId = ref<string | null>(null);
+const threadDraft = ref<{
+  title: string;
+  content: string;
+  status: ThreadRecord['status'];
+  due_label: string;
+  result: string;
+}>({
+  title: '',
+  content: '',
+  status: 'active',
+  due_label: '',
+  result: '',
+});
+
+function openThreadEdit(t: ThreadRecord): void {
+  editingThreadId.value = t.thread_id;
+  threadDraft.value = {
+    title: t.title,
+    content: t.content,
+    status: t.status,
+    due_label: t.due_label ?? '',
+    result: t.result ?? '',
+  };
+}
+
+function saveThreadEdit(t: ThreadRecord): void {
+  emit('update-thread', t.thread_id, {
+    title: threadDraft.value.title.trim() || t.title,
+    content: threadDraft.value.content.trim() || t.content,
+    status: threadDraft.value.status,
+    due_label: threadDraft.value.due_label.trim() || undefined,
+    result: threadDraft.value.result.trim() || undefined,
+  });
+  editingThreadId.value = null;
+}
 
 interface TreeRow {
   entity: EntityRecord;
@@ -117,7 +350,7 @@ function toggled(set: Set<string>, id: string): Set<string> {
 }
 
 function expandableIds(rows: TreeRow[]): Set<string> {
-  return new Set(rows.filter((r) => r.childCount > 0).map((r) => r.entity.entity_id));
+  return new Set(rows.map((r) => r.entity.entity_id));
 }
 
 /** 收起的节点连同它的后代一起隐藏（行是深度优先排的，父节点一定在子节点前面） */
@@ -281,9 +514,54 @@ function clockDots(progress: number | undefined, steps: number): string {
               >
                 <i :style="{ width: `${m.value}%` }"></i>
               </div>
-              <p v-if="openMetricId === m.metric_id" class="ew-note">
-                {{ m.rationale || '这条刻度还没有说明。' }}
-              </p>
+              <div v-if="openMetricId === m.metric_id" class="ew-form-block">
+                <p class="ew-note">{{ m.rationale || '这条刻度还没有说明。' }}</p>
+                <div v-if="editingMetricId === m.metric_id" class="ew-edit-box">
+                  <div class="ew-fields">
+                    <div class="ew-field">
+                      <label>名称</label>
+                      <input v-model="metricDraft.name" class="ew-input" />
+                    </div>
+                    <div class="ew-field">
+                      <label>数值（0–100）</label>
+                      <input v-model.number="metricDraft.value" type="number" min="0" max="100" class="ew-input" />
+                    </div>
+                    <div class="ew-field">
+                      <label>趋势</label>
+                      <select v-model="metricDraft.trend" class="ew-select">
+                        <option value="rising">上升</option>
+                        <option value="stable">平稳</option>
+                        <option value="falling">回落</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="ew-field">
+                    <label>说明</label>
+                    <input v-model="metricDraft.rationale" class="ew-input" />
+                  </div>
+                  <div class="ew-row">
+                    <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveMetricEdit(m)">
+                      保存
+                    </button>
+                    <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingMetricId = null">
+                      取消
+                    </button>
+                  </div>
+                </div>
+                <div v-else class="ew-row">
+                  <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="openMetricEdit(m)">
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    class="ew-btn ew-btn-sm ew-btn-ghost"
+                    :disabled="busy"
+                    @click="emit('delete-metric', m.metric_id)"
+                  >
+                    删除
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -362,6 +640,74 @@ function clockDots(progress: number | undefined, steps: number): string {
                     <dd>{{ adjacentLabels(row.entity) }}</dd>
                   </template>
                 </dl>
+                <div v-if="editingEntityId === row.entity.entity_id" class="ew-edit-box ew-form-block">
+                  <div class="ew-fields">
+                    <div class="ew-field">
+                      <label>地区名</label>
+                      <input v-model="entityDraft.name" class="ew-input" />
+                    </div>
+                    <div class="ew-field">
+                      <label>别名/绿灯词</label>
+                      <input v-model="entityDraft.aliasesText" class="ew-input" />
+                    </div>
+                    <div class="ew-field">
+                      <label>上级地区</label>
+                      <select v-model="entityDraft.parent_id" class="ew-select">
+                        <option value="">顶层地区</option>
+                        <option
+                          v-for="cand in regions.filter((r) => r.entity_id !== row.entity.entity_id)"
+                          :key="cand.entity_id"
+                          :value="cand.entity_id"
+                        >
+                          {{ cand.name }}
+                        </option>
+                      </select>
+                    </div>
+                    <div class="ew-field">
+                      <label>主事方</label>
+                      <input v-model="entityDraft.controller" class="ew-input" />
+                    </div>
+                    <div class="ew-field">
+                      <label>概况</label>
+                      <input v-model="entityDraft.identity_anchor" class="ew-input" />
+                    </div>
+                    <div class="ew-field">
+                      <label>局势</label>
+                      <input v-model="entityDraft.situation" class="ew-input" />
+                    </div>
+                  </div>
+                  <div class="ew-row">
+                    <button
+                      type="button"
+                      class="ew-btn ew-btn-sm ew-btn-primary"
+                      :disabled="busy"
+                      @click="saveEntityEdit(row.entity)"
+                    >
+                      保存
+                    </button>
+                    <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingEntityId = null">
+                      取消
+                    </button>
+                  </div>
+                </div>
+                <div v-else class="ew-row">
+                  <button
+                    type="button"
+                    class="ew-btn ew-btn-sm ew-btn-ghost"
+                    :disabled="busy"
+                    @click="openEntityEdit(row.entity)"
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    class="ew-btn ew-btn-sm ew-btn-ghost"
+                    :disabled="busy"
+                    @click="emit('delete-entity', row.entity.entity_id)"
+                  >
+                    删除
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -458,6 +804,73 @@ function clockDots(progress: number | undefined, steps: number): string {
                     <dd>{{ row.entity.leverage }}</dd>
                   </template>
                 </dl>
+                <div v-if="editingEntityId === row.entity.entity_id" class="ew-edit-box ew-form-block">
+                  <div class="ew-fields">
+                    <div class="ew-field">
+                      <label>组织名</label>
+                      <input v-model="entityDraft.name" class="ew-input" />
+                    </div>
+                    <div class="ew-field">
+                      <label>别名/绿灯词</label>
+                      <input v-model="entityDraft.aliasesText" class="ew-input" />
+                    </div>
+                    <div class="ew-field">
+                      <label>负责人</label>
+                      <input v-model="entityDraft.leader_name" class="ew-input" />
+                    </div>
+                    <div class="ew-field">
+                      <label>定位</label>
+                      <input v-model="entityDraft.identity_anchor" class="ew-input" />
+                    </div>
+                    <div class="ew-field">
+                      <label>诉求</label>
+                      <input v-model="entityDraft.faction_goal" class="ew-input" />
+                    </div>
+                    <div class="ew-field">
+                      <label>近期动向</label>
+                      <input v-model="entityDraft.doing" class="ew-input" />
+                    </div>
+                    <div v-if="!immersive" class="ew-field">
+                      <label>底线</label>
+                      <input v-model="entityDraft.doctrine" class="ew-input" />
+                    </div>
+                    <div v-if="!immersive" class="ew-field">
+                      <label>筹码</label>
+                      <input v-model="entityDraft.leverage" class="ew-input" />
+                    </div>
+                  </div>
+                  <div class="ew-row">
+                    <button
+                      type="button"
+                      class="ew-btn ew-btn-sm ew-btn-primary"
+                      :disabled="busy"
+                      @click="saveEntityEdit(row.entity)"
+                    >
+                      保存
+                    </button>
+                    <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingEntityId = null">
+                      取消
+                    </button>
+                  </div>
+                </div>
+                <div v-else class="ew-row">
+                  <button
+                    type="button"
+                    class="ew-btn ew-btn-sm ew-btn-ghost"
+                    :disabled="busy"
+                    @click="openEntityEdit(row.entity)"
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    class="ew-btn ew-btn-sm ew-btn-ghost"
+                    :disabled="busy"
+                    @click="emit('delete-entity', row.entity.entity_id)"
+                  >
+                    删除
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -470,16 +883,101 @@ function clockDots(progress: number | undefined, steps: number): string {
         <div v-for="g in rumorGroups" :key="g.status" class="ew-rumor-group">
           <h3 class="ew-block-title">{{ g.label }}<span class="ew-count">{{ g.items.length }}</span></h3>
           <div v-for="rm in g.items" :key="rm.rumor_id" class="ew-entry">
-            <p>{{ rm.mutated_text }}</p>
-            <p v-if="!immersive && rm.core_fact !== rm.mutated_text" class="ew-note">
-              真相内核：{{ rm.core_fact }}
-            </p>
+            <div v-if="editingRumorId === rm.rumor_id" class="ew-edit-box ew-form-block">
+              <div class="ew-field">
+                <label>流传文本</label>
+                <input v-model="rumorDraft.mutated_text" class="ew-input" />
+              </div>
+              <div v-if="!immersive" class="ew-field">
+                <label>真相内核</label>
+                <input v-model="rumorDraft.core_fact" class="ew-input" />
+              </div>
+              <div class="ew-row">
+                <select v-model="rumorDraft.status" class="ew-select ew-narrow">
+                  <option value="latent">未传开</option>
+                  <option value="ripe">正在流传</option>
+                  <option value="adopted">已采信</option>
+                  <option value="dead">已平息</option>
+                </select>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveRumorEdit(rm)">
+                  保存
+                </button>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingRumorId = null">
+                  取消
+                </button>
+              </div>
+            </div>
+            <template v-else>
+              <div class="ew-row">
+                <p>{{ rm.mutated_text }}</p>
+                <span class="ew-spacer"></span>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="openRumorEdit(rm)">
+                  编辑
+                </button>
+                <button
+                  type="button"
+                  class="ew-btn ew-btn-sm ew-btn-ghost"
+                  :disabled="busy"
+                  @click="emit('delete-rumor', rm.rumor_id)"
+                >
+                  删除
+                </button>
+              </div>
+              <p v-if="!immersive && rm.core_fact !== rm.mutated_text" class="ew-note">
+                真相内核：{{ rm.core_fact }}
+              </p>
+            </template>
           </div>
         </div>
       </section>
 
-      <section v-if="clues.length > 0" class="ew-card">
-        <h2 class="ew-h">未解线索与信息差<span class="ew-count">{{ clues.length }}</span></h2>
+      <section v-if="clues.length > 0 || editingClueId" class="ew-card">
+        <div class="ew-head-row">
+          <h2 class="ew-h">未解线索与信息差<span class="ew-count">{{ clues.length }}</span></h2>
+          <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="openClueEdit()">
+            + 线索
+          </button>
+        </div>
+        <div v-if="editingClueId" class="ew-edit-box ew-form-block">
+          <div class="ew-fields">
+            <div class="ew-field">
+              <label>标题</label>
+              <input v-model="clueDraft.title" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>类型</label>
+              <select v-model="clueDraft.kind" class="ew-select">
+                <option value="clue">线索</option>
+                <option value="info_gap">信息差</option>
+                <option value="foreshadow">伏笔</option>
+              </select>
+            </div>
+          </div>
+          <div class="ew-field">
+            <label>核心问题</label>
+            <input v-model="clueDraft.question" class="ew-input" />
+          </div>
+          <div class="ew-fields">
+            <div class="ew-field">
+              <label>知情者（顿号分隔）</label>
+              <input v-model="clueDraft.knowersText" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>未知/误解者（顿号分隔）</label>
+              <input v-model="clueDraft.misinformedText" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>待推进</label>
+              <input v-model="clueDraft.next_step" class="ew-input" />
+            </div>
+          </div>
+          <div class="ew-row">
+            <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveClueEdit">
+              保存线索
+            </button>
+            <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingClueId = null">取消</button>
+          </div>
+        </div>
         <div class="ew-scroll">
           <div v-for="c in clues" :key="c.clue_id" class="ew-entry">
             <div class="ew-row">
@@ -487,6 +985,14 @@ function clockDots(progress: number | undefined, steps: number): string {
               <span v-if="c.visibility === 'secret'" class="ew-pill is-warn">幕后保密</span>
               <b>{{ c.title }}</b>
               <span class="ew-spacer"></span>
+              <button
+                type="button"
+                class="ew-btn ew-btn-sm ew-btn-ghost"
+                :disabled="busy"
+                @click="openClueEdit(c)"
+              >
+                编辑
+              </button>
               <button
                 type="button"
                 class="ew-btn ew-btn-sm ew-btn-ghost"
@@ -531,21 +1037,74 @@ function clockDots(progress: number | undefined, steps: number): string {
         <h2 class="ew-h">世界暗线与日程<span class="ew-count">{{ worldThreads.length }}</span></h2>
         <div class="ew-scroll">
           <div v-for="t in worldThreads" :key="t.thread_id" class="ew-entry">
-            <div class="ew-row">
-              <span class="ew-pill">{{ THREAD_KIND_LABEL[t.kind] }}</span>
-              <span class="ew-pill" :class="threadClass(t.status)">{{ THREAD_STATUS_LABEL[t.status] }}</span>
-              <span
-                v-if="t.clock_steps"
-                class="ew-pill"
-                :class="(t.clock_progress ?? 0) >= t.clock_steps ? 'is-warn' : ''"
-              >
-                时钟 {{ clockDots(t.clock_progress, t.clock_steps) }}
-              </span>
-              <span v-if="t.due_label" class="ew-pill">限 {{ t.due_label }}</span>
-              <b>{{ t.title }}</b>
+            <div v-if="editingThreadId === t.thread_id" class="ew-edit-box ew-form-block">
+              <div class="ew-fields">
+                <div class="ew-field">
+                  <label>标题</label>
+                  <input v-model="threadDraft.title" class="ew-input" />
+                </div>
+                <div class="ew-field">
+                  <label>状态</label>
+                  <select v-model="threadDraft.status" class="ew-select">
+                    <option value="active">进行中</option>
+                    <option value="incubating">酝酿中</option>
+                    <option value="converging">将至</option>
+                    <option value="completed">已了结</option>
+                    <option value="missed">已错过</option>
+                    <option value="cancelled">已作废</option>
+                  </select>
+                </div>
+                <div class="ew-field">
+                  <label>期限标签</label>
+                  <input v-model="threadDraft.due_label" class="ew-input" />
+                </div>
+              </div>
+              <div class="ew-field">
+                <label>内容</label>
+                <input v-model="threadDraft.content" class="ew-input" />
+              </div>
+              <div class="ew-field">
+                <label>结果（选填）</label>
+                <input v-model="threadDraft.result" class="ew-input" />
+              </div>
+              <div class="ew-row">
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveThreadEdit(t)">
+                  保存
+                </button>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingThreadId = null">
+                  取消
+                </button>
+              </div>
             </div>
-            <p>{{ t.content }}</p>
-            <p v-if="t.result">结果：{{ t.result }}</p>
+            <template v-else>
+              <div class="ew-row">
+                <span class="ew-pill">{{ THREAD_KIND_LABEL[t.kind] }}</span>
+                <span class="ew-pill" :class="threadClass(t.status)">{{ THREAD_STATUS_LABEL[t.status] }}</span>
+                <span
+                  v-if="t.clock_steps"
+                  class="ew-pill"
+                  :class="(t.clock_progress ?? 0) >= t.clock_steps ? 'is-warn' : ''"
+                >
+                  时钟 {{ clockDots(t.clock_progress, t.clock_steps) }}
+                </span>
+                <span v-if="t.due_label" class="ew-pill">限 {{ t.due_label }}</span>
+                <b>{{ t.title }}</b>
+                <span class="ew-spacer"></span>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="openThreadEdit(t)">
+                  编辑
+                </button>
+                <button
+                  type="button"
+                  class="ew-btn ew-btn-sm ew-btn-ghost"
+                  :disabled="busy"
+                  @click="emit('delete-thread', t.thread_id)"
+                >
+                  删除
+                </button>
+              </div>
+              <p>{{ t.content }}</p>
+              <p v-if="t.result">结果：{{ t.result }}</p>
+            </template>
           </div>
         </div>
       </section>

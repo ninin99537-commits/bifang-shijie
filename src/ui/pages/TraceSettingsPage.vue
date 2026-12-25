@@ -4,6 +4,8 @@ import type {
   AutonomyMode,
   ChatMeta,
   GlobalSettings,
+  InjectionPosition,
+  InjectionRole,
   LlmConfig,
   MemoryRuntimeConfig,
   Revision,
@@ -15,6 +17,10 @@ import type { MainAiRecallSnapshot } from '@/storage/events';
 import type { WorldbookEntrySpec } from '@/projection/worldbook';
 import {
   AUTONOMY_LABEL,
+  INJECTION_POSITION_LABEL,
+  INJECTION_POSITION_OPTIONS,
+  INJECTION_ROLE_LABEL,
+  INJECTION_ROLE_OPTIONS,
   MEMORY_KIND_LABEL,
   MEMORY_MODE_LABEL,
   ROMANCE_TARGET_GENDER_LABEL,
@@ -43,11 +49,20 @@ const props = defineProps<{
   fetchingBackstageModels: boolean;
   syncStatusText: string;
   syncConflict: { local_head: string | null; remote_head: string | null } | null;
+  remoteUpdateAvailable: boolean;
+  hostLlmAvailable: boolean;
   busy: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'toggle-enabled', enabled: boolean): void;
+  (e: 'toggle-host-llm', enabled: boolean): void;
+  (e: 'save-injection-placement', cfg: { position: InjectionPosition; depth: number; role: InjectionRole }): void;
+  (e: 'save-bootstrap-batch-chars', chars: number): void;
+  (e: 'toggle-hide-orb', hide: boolean): void;
+  (e: 'reset-orb-pos'): void;
+  (e: 'export-settings', includeKeys: boolean): void;
+  (e: 'import-settings', file: File): void;
   (e: 'refresh-recall'): void;
   (e: 'save-llm', cfg: LlmConfig): void;
   (e: 'save-backstage-llm', cfg: LlmConfig | null): void;
@@ -114,12 +129,53 @@ const memForm = reactive({
   decBaseUrl: props.memoryConfig.decisions?.baseUrl ?? '',
   decKeysRaw: props.memoryConfig.decisions?.keysRaw ?? '',
   decModel: props.memoryConfig.decisions?.model ?? '',
+  decMinScore: props.memoryConfig.decisions?.minScore ?? 1.8,
+  decSemanticGreenlight: Boolean(props.memoryConfig.decisions?.semanticGreenlight),
 });
 const confirmClear = ref(false);
 const confirmGc = ref(false);
 const confirmForce = ref(false);
 const importInput = ref<HTMLInputElement | null>(null);
+const importSettingsInput = ref<HTMLInputElement | null>(null);
+const exportWithKeys = ref(false);
 const previewTabByRun = reactive<Record<string, 's1req' | 's1res' | 's2req' | 's2delta' | ''>>({});
+
+const cumulativeStats = computed(() => {
+  let runs = props.traces.length;
+  let prompt = 0;
+  let cached = 0;
+  let completion = 0;
+  let totalMs = 0;
+  for (const t of props.traces) {
+    prompt += t.stage1_usage?.prompt ?? 0;
+    cached += t.stage1_usage?.cached ?? 0;
+    completion += t.stage1_usage?.completion ?? 0;
+    for (const turn of t.stage2_turns) {
+      prompt += turn.usage.prompt;
+      cached += turn.usage.cached;
+      completion += turn.usage.completion;
+    }
+    totalMs += t.duration_ms ?? 0;
+  }
+  const hitRate = prompt > 0 ? Math.round((cached / prompt) * 100) : 0;
+  const avgMs = runs > 0 ? Math.round(totalMs / runs) : 0;
+  return { runs, prompt, cached, completion, hitRate, avgMs };
+});
+
+function onSettingsFileChange(ev: Event): void {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (file) emit('import-settings', file);
+  input.value = '';
+}
+
+function updateInjectionPlacement(patch: Partial<{ position: InjectionPosition; depth: number; role: InjectionRole }>): void {
+  emit('save-injection-placement', {
+    position: patch.position ?? props.globalSettings.injection_position ?? 'in_chat',
+    depth: Math.max(0, Math.min(20, Math.round(patch.depth ?? props.globalSettings.injection_depth ?? 1))),
+    role: patch.role ?? props.globalSettings.injection_role ?? 'system',
+  });
+}
 
 const presetNames = computed(() => Object.keys(props.globalSettings.presets ?? {}));
 const stripTagsText = computed(() => (props.chat?.switches.strip_tags ?? []).join(', '));
@@ -200,6 +256,8 @@ watch(
     memForm.decBaseUrl = v.decisions?.baseUrl ?? '';
     memForm.decKeysRaw = v.decisions?.keysRaw ?? '';
     memForm.decModel = v.decisions?.model ?? '';
+    memForm.decMinScore = v.decisions?.minScore ?? 1.8;
+    memForm.decSemanticGreenlight = Boolean(v.decisions?.semanticGreenlight);
   },
   { deep: true },
 );
@@ -238,6 +296,16 @@ function toggleBackstageEnabled(on: boolean): void {
   }
 }
 
+function saveBackstage(): void {
+  const payload = currentBackstagePayload();
+  if (!payload.baseUrl || !payload.model) {
+    backstageEnabled.value = false;
+    emit('save-backstage-llm', null);
+    return;
+  }
+  emit('save-backstage-llm', payload);
+}
+
 function applyPresetToBackstage(name: string): void {
   const preset = props.globalSettings.presets[name];
   if (!preset) return;
@@ -248,29 +316,40 @@ function applyPresetToBackstage(name: string): void {
     timeoutMs: preset.timeoutMs ?? 120_000,
   });
   backstageTimeoutSec.value = Math.round((preset.timeoutMs ?? 120_000) / 1000);
+  // 填入预设后同步保存，与主接口“加载预设”行为一致，避免用户误以为已生效
+  saveBackstage();
 }
 
 function saveMem(): void {
   const prevEmb = props.memoryConfig.embedding;
   const prevDec = props.memoryConfig.decisions;
+  const embBaseUrl = memForm.embBaseUrl.trim();
+  const embModel = memForm.embModel.trim();
+  const decBaseUrl = memForm.decBaseUrl.trim();
+  const decModel = memForm.decModel.trim();
+  const minScoreRaw = Number(memForm.decMinScore);
+  const minScore = Number.isFinite(minScoreRaw)
+    ? Math.max(0, Math.min(3, Math.round(minScoreRaw * 10) / 10))
+    : 1.8;
   emit('save-memory-cfg', {
     embedding:
-      memForm.embBaseUrl.trim() && memForm.embModel.trim()
+      embBaseUrl && embModel
         ? {
-            baseUrl: memForm.embBaseUrl,
-            apiKey: memForm.embApiKey,
-            model: memForm.embModel,
+            baseUrl: embBaseUrl,
+            apiKey: memForm.embApiKey.trim(),
+            model: embModel,
             ...(prevEmb?.timeoutMs !== undefined ? { timeoutMs: prevEmb.timeoutMs } : {}),
           }
         : undefined,
     decisions:
-      memForm.decBaseUrl.trim() && memForm.decModel.trim()
+      decBaseUrl && decModel
         ? {
-            baseUrl: memForm.decBaseUrl,
-            keysRaw: memForm.decKeysRaw,
-            model: memForm.decModel,
+            baseUrl: decBaseUrl,
+            keysRaw: memForm.decKeysRaw.trim(),
+            model: decModel,
+            minScore,
+            ...(memForm.decSemanticGreenlight ? { semanticGreenlight: true } : {}),
             ...(prevDec?.timeoutMs !== undefined ? { timeoutMs: prevDec.timeoutMs } : {}),
-            ...(prevDec?.minScore !== undefined ? { minScore: prevDec.minScore } : {}),
           }
         : undefined,
   });
@@ -380,6 +459,25 @@ function stage2Class(t: RunTrace): string {
           <p>Stage 1 现场书记员与世界冷启动用模型。若未启用下方独立幕后模型，Stage 2 也会共用此接口。</p>
         </div>
         <div class="ew-set-body">
+          <label class="ew-switch-row">
+            <span class="ew-switch-text">
+              <b>复用酒馆当前主接口（免填密钥）</b>
+              <span>
+                {{
+                  hostLlmAvailable
+                    ? '已检测到酒馆 generateRaw：开启后 Stage 1 与冷启动将直接复用酒馆当前连接；Stage 2 幕后主脑需要原生工具调用，建议在下方配置 OpenAI 兼容接口。'
+                    : '当前环境未检测到酒馆 generateRaw 接口，请填写下方自定义 OpenAI 兼容接口。'
+                }}
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              class="ew-switch"
+              :disabled="!hostLlmAvailable && !globalSettings.use_host_llm"
+              :checked="Boolean(globalSettings.use_host_llm)"
+              @change="emit('toggle-host-llm', ($event.target as HTMLInputElement).checked)"
+            />
+          </label>
           <div class="ew-row">
             <input
               v-model="presetName"
@@ -700,7 +798,7 @@ function stage2Class(t: RunTrace): string {
               <button
                 type="button"
                 class="ew-btn ew-btn-primary"
-                @click="emit('save-backstage-llm', currentBackstagePayload())"
+                @click="saveBackstage"
               >
                 保存幕后模型
               </button>
@@ -805,6 +903,18 @@ function stage2Class(t: RunTrace): string {
                 placeholder="gemini-2.5-flash"
               />
             </div>
+            <div class="ew-field">
+              <label for="ew-dec-min-score">最低入选分（0–3，默认 1.8）</label>
+              <input
+                id="ew-dec-min-score"
+                v-model.number="memForm.decMinScore"
+                type="number"
+                step="0.1"
+                min="0"
+                max="3"
+                class="ew-input"
+              />
+            </div>
           </div>
           <div class="ew-field">
             <label for="ew-dec-keys">精排密钥池（一行一个，# 开头为注释）</label>
@@ -819,6 +929,23 @@ function stage2Class(t: RunTrace): string {
               placeholder="key1&#10;key2"
             />
           </div>
+          <label class="ew-switch-row">
+            <span class="ew-switch-text">
+              <b>绿灯档案语义补亮（实验性）</b>
+              <span>
+                默认关闭（零请求）。开启后发送前与记忆召回并行扫描未命中关键词的活跃人物明细、阔别重逢与重要物品详情，采用高门槛（≥2.4）且每轮最多补亮 2 条，避免过度加戏。
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              class="ew-switch"
+              :checked="memForm.decSemanticGreenlight"
+              @change="
+                memForm.decSemanticGreenlight = ($event.target as HTMLInputElement).checked;
+                if (memForm.decBaseUrl.trim() && memForm.decModel.trim()) saveMem();
+              "
+            />
+          </label>
           <div class="ew-row">
             <button type="button" class="ew-btn ew-btn-primary" @click="saveMem">保存记忆增强</button>
           </div>
@@ -827,12 +954,20 @@ function stage2Class(t: RunTrace): string {
 
       <section class="ew-set">
         <div class="ew-set-head">
-          <h2>跨端同步</h2>
-          <p>通过 SillyTavern 文件在电脑与手机之间搬运当前聊天的世界数据。</p>
+          <h2>跨端同步与全局配置搬家</h2>
+          <p>通过 SillyTavern 文件同步当前聊天数据，或导出/导入全局预设与规则。</p>
         </div>
         <div class="ew-set-body">
           <p v-if="!chat" class="ew-empty">尚未进入聊天。</p>
           <template v-else>
+            <div v-if="remoteUpdateAvailable" class="ew-notice">
+              检测到远端有比本机更新的世界进度，建议先拉取再继续聊天，避免两端分叉。
+              <div class="ew-row">
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="emit('sync-pull')">
+                  立即拉取远端进度
+                </button>
+              </div>
+            </div>
             <div class="ew-row">
               <button type="button" class="ew-btn" :disabled="busy" @click="emit('sync-pull')">从远端拉取</button>
               <button type="button" class="ew-btn" :disabled="busy" @click="emit('sync-push', false)">推送到远端</button>
@@ -865,6 +1000,26 @@ function stage2Class(t: RunTrace): string {
               </div>
             </div>
           </template>
+          <div class="ew-row">
+            <button type="button" class="ew-btn ew-btn-sm" @click="emit('export-settings', exportWithKeys)">
+              导出全局配置
+            </button>
+            <button type="button" class="ew-btn ew-btn-sm" @click="importSettingsInput?.click()">
+              导入全局配置
+            </button>
+            <label class="ew-check-inline">
+              <input v-model="exportWithKeys" type="checkbox" />
+              <span>导出时包含 API 密钥</span>
+            </label>
+            <input
+              ref="importSettingsInput"
+              type="file"
+              accept="application/json"
+              class="ew-sr-only"
+              tabindex="-1"
+              @change="onSettingsFileChange"
+            />
+          </div>
         </div>
       </section>
     </template>
@@ -891,7 +1046,103 @@ function stage2Class(t: RunTrace): string {
           </label>
         </div>
       </section>
-      <p v-if="!chat" class="ew-empty">尚未进入聊天。</p>
+      <section class="ew-set">
+        <div class="ew-set-head">
+          <h2>世界信息注入</h2>
+          <p>全局设置：决定把投影出的世界状态送到主 AI 的哪条通道（未进聊天也可修改）。</p>
+        </div>
+        <div class="ew-set-body">
+          <div class="ew-fields">
+            <div class="ew-field">
+              <label for="ew-wb-target">注入方式</label>
+              <select
+                id="ew-wb-target"
+                class="ew-select"
+                :value="globalSettings.worldbook_target"
+                @change="emit('save-worldbook-target', ($event.target as HTMLSelectElement).value as WorldbookTarget)"
+              >
+                <option v-for="t in worldbookTargets" :key="t" :value="t">{{ WORLDBOOK_TARGET_LABEL[t] }}</option>
+              </select>
+            </div>
+            <div class="ew-field">
+              <label for="ew-inj-pos">注入位置</label>
+              <select
+                id="ew-inj-pos"
+                class="ew-select"
+                :value="globalSettings.injection_position ?? 'in_chat'"
+                @change="updateInjectionPlacement({ position: ($event.target as HTMLSelectElement).value as InjectionPosition })"
+              >
+                <option v-for="p in INJECTION_POSITION_OPTIONS" :key="p" :value="p">
+                  {{ INJECTION_POSITION_LABEL[p] }}
+                </option>
+              </select>
+            </div>
+            <div v-if="(globalSettings.injection_position ?? 'in_chat') === 'in_chat'" class="ew-field">
+              <label for="ew-inj-depth">注入深度（0=最底，1=最新消息前）</label>
+              <input
+                id="ew-inj-depth"
+                type="number"
+                min="0"
+                max="20"
+                class="ew-input"
+                :value="globalSettings.injection_depth ?? 1"
+                @change="updateInjectionPlacement({ depth: Number(($event.target as HTMLInputElement).value) })"
+              />
+            </div>
+            <div class="ew-field">
+              <label for="ew-inj-role">注入角色</label>
+              <select
+                id="ew-inj-role"
+                class="ew-select"
+                :value="globalSettings.injection_role ?? 'system'"
+                @change="updateInjectionPlacement({ role: ($event.target as HTMLSelectElement).value as InjectionRole })"
+              >
+                <option v-for="r in INJECTION_ROLE_OPTIONS" :key="r" :value="r">
+                  {{ INJECTION_ROLE_LABEL[r] }}
+                </option>
+              </select>
+            </div>
+          </div>
+          <p class="ew-note">
+            默认「聊天流内 @ 深度 1」可避免每轮更新击穿主 AI 的长上下文 Prompt Cache；混合记忆召回仅在你点击发送时触发。
+          </p>
+          <div class="ew-fields">
+            <div class="ew-field">
+              <label for="ew-boot-chars">冷启动单批字数上限（绝不截断单条）</label>
+              <select
+                id="ew-boot-chars"
+                class="ew-select"
+                :value="globalSettings.bootstrap_batch_chars ?? 60000"
+                @change="emit('save-bootstrap-batch-chars', Number(($event.target as HTMLSelectElement).value))"
+              >
+                <option :value="30000">3 万字 / 批</option>
+                <option :value="60000">6 万字 / 批（默认）</option>
+                <option :value="100000">10 万字 / 批</option>
+                <option :value="150000">15 万字 / 批</option>
+                <option :value="250000">25 万字 / 批</option>
+              </select>
+            </div>
+          </div>
+          <label class="ew-switch-row">
+            <span class="ew-switch-text">
+              <b>隐藏页面悬浮球</b>
+              <span>隐藏后仍可从酒馆扩展菜单打开「彼方世界」（悬浮球未隐藏时可直接拖拽移动位置）。</span>
+            </span>
+            <input
+              type="checkbox"
+              class="ew-switch"
+              :checked="Boolean(globalSettings.hide_orb)"
+              @change="emit('toggle-hide-orb', ($event.target as HTMLInputElement).checked)"
+            />
+          </label>
+          <div v-if="!globalSettings.hide_orb" class="ew-row">
+            <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="emit('reset-orb-pos')">
+              重置悬浮球位置
+            </button>
+          </div>
+        </div>
+      </section>
+      <p v-if="!chat" class="ew-empty">尚未进入聊天（下方单聊规则进入聊天后可配置）。</p>
       <template v-else>
         <section class="ew-set">
           <div class="ew-set-head">
@@ -1097,29 +1348,6 @@ function stage2Class(t: RunTrace): string {
             </div>
           </div>
         </section>
-
-        <section class="ew-set">
-          <div class="ew-set-head">
-            <h2>世界信息注入</h2>
-            <p>把投影出的世界状态送到主 AI 的哪条通道。</p>
-          </div>
-          <div class="ew-set-body">
-            <div class="ew-field">
-              <label for="ew-wb-target">注入方式</label>
-              <select
-                id="ew-wb-target"
-                class="ew-select ew-mid"
-                :value="globalSettings.worldbook_target"
-                @change="emit('save-worldbook-target', ($event.target as HTMLSelectElement).value as WorldbookTarget)"
-              >
-                <option v-for="t in worldbookTargets" :key="t" :value="t">{{ WORLDBOOK_TARGET_LABEL[t] }}</option>
-              </select>
-            </div>
-            <p class="ew-note">
-              原生内存注入不写世界书文件；两种世界书方式供第三方插件读取。切换时旧位置的条目会被清掉。
-            </p>
-          </div>
-        </section>
       </template>
     </template>
 
@@ -1141,6 +1369,7 @@ function stage2Class(t: RunTrace): string {
                 type="file"
                 accept="application/json"
                 class="ew-sr-only"
+                tabindex="-1"
                 @change="onFileChange"
               />
             </div>
@@ -1230,6 +1459,25 @@ function stage2Class(t: RunTrace): string {
           <p>每轮推演的耗时、缓存命中与降级原因。</p>
         </div>
         <div class="ew-set-body">
+          <label class="ew-switch-row">
+            <span class="ew-switch-text">
+              <b>复用酒馆当前主接口（免填密钥）</b>
+              <span>
+                {{
+                  hostLlmAvailable
+                    ? '已检测到酒馆 generateRaw：开启后 Stage 1 与冷启动将直接复用酒馆当前连接；Stage 2 幕后主脑需要原生工具调用，建议在下方配置 OpenAI 兼容接口。'
+                    : '当前环境未检测到酒馆 generateRaw 接口，请填写下方自定义 OpenAI 兼容接口。'
+                }}
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              class="ew-switch"
+              :disabled="!hostLlmAvailable && !globalSettings.use_host_llm"
+              :checked="Boolean(globalSettings.use_host_llm)"
+              @change="emit('toggle-host-llm', ($event.target as HTMLInputElement).checked)"
+            />
+          </label>
           <div class="ew-row">
             <button
               type="button"
@@ -1243,6 +1491,29 @@ function stage2Class(t: RunTrace): string {
             <button type="button" class="ew-btn ew-btn-ghost" @click="emit('clear-traces')">清空日志</button>
           </div>
 
+          <div v-if="cumulativeStats.runs > 0" class="ew-stats-bar">
+            <div>
+              <span class="ew-muted">近期推演</span>
+              <b>{{ cumulativeStats.runs }} 次</b>
+            </div>
+            <div>
+              <span class="ew-muted">累计输入</span>
+              <b>{{ cumulativeStats.prompt.toLocaleString() }}</b>
+            </div>
+            <div>
+              <span class="ew-muted">缓存命中</span>
+              <b>{{ cumulativeStats.hitRate }}%</b>
+            </div>
+            <div>
+              <span class="ew-muted">累计输出</span>
+              <b>{{ cumulativeStats.completion.toLocaleString() }}</b>
+            </div>
+            <div>
+              <span class="ew-muted">平均耗时</span>
+              <b>{{ fmtDuration(cumulativeStats.avgMs) }}</b>
+            </div>
+          </div>
+
           <p v-if="!pluginEnabled" class="ew-notice">
             彼方世界当前已全局关闭：已停止一切模型调用与世界书/内存注入。
           </p>
@@ -1253,7 +1524,16 @@ function stage2Class(t: RunTrace): string {
             >）：{{ lastSkip.reason }}
           </p>
 
-          <details class="ew-preview" :open="Boolean(lastRecall && lastRecall.recalledMemories.length > 0)">
+          <details
+            class="ew-preview"
+            :open="
+              Boolean(
+                lastRecall &&
+                  (lastRecall.recalledMemories.length > 0 ||
+                    (lastRecall.semanticGreenlightHits?.length ?? 0) > 0),
+              )
+            "
+          >
             <summary>
               本轮主 AI 记忆召回（{{ lastRecall ? `${lastRecall.recalledMemories.length} 条` : '尚未触发' }}）
               <template v-if="lastRecall">
@@ -1262,7 +1542,7 @@ function stage2Class(t: RunTrace): string {
             </summary>
             <div class="ew-preview-body">
               <p v-if="!lastRecall" class="ew-empty">
-                每次发送消息给主 AI 前或推演落盘后会自动记录本轮直接注入主 AI 的召回条目，也可点击上方「刷新本轮召回」立即查看。
+                仅在你点击发送消息给主 AI 前会自动触发本轮混合召回并在此展示明细，也可点击上方「刷新本轮召回」立即试跑。
               </p>
               <template v-else>
                 <p class="ew-note">
@@ -1271,6 +1551,24 @@ function stage2Class(t: RunTrace): string {
                 <p v-if="lastRecall.degradeReasons.length" class="ew-turn-log is-warn">
                   召回降级：{{ lastRecall.degradeReasons.join('；') }}
                 </p>
+                <div
+                  v-if="lastRecall.semanticGreenlightHits?.length"
+                  class="ew-recall-item"
+                >
+                  <div class="ew-rev-meta">
+                    <span class="ew-pill is-accent">绿灯语义补亮</span>
+                    <span class="ew-muted">
+                      本轮无关键词补亮 {{ lastRecall.semanticGreenlightHits.length }} 条
+                    </span>
+                  </div>
+                  <p class="ew-recall-text">
+                    {{
+                      lastRecall.semanticGreenlightHits
+                        .map((h) => `${h.comment}（${h.score}分）`)
+                        .join('；')
+                    }}
+                  </p>
+                </div>
                 <p v-if="lastRecall.recalledMemories.length === 0" class="ew-empty">
                   本轮未命中额外历史记忆条目（可能刚开局、当前对话为纯寒暄，或暂无可回溯旧账）。
                 </p>

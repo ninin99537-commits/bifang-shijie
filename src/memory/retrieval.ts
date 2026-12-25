@@ -1,9 +1,17 @@
-import type { DisclosureEdge, EntityRecord, MemoryKind, MemoryRecord } from '@/storage/schema';
+import {
+  expandMergedEntityIds,
+  type DisclosureEdge,
+  type EntityRecord,
+  type MemoryKind,
+  type MemoryRecord,
+} from '@/storage/schema';
 import { isMemoryInvalidatedInBranch } from '@/storage/repository';
 
 export interface MemorySearchRequest {
   query: string;
   entity_ids?: string[];
+  /** 是否将结果严格限定在 entity_ids（含合并谱系与已揭晓等价类）内；默认 false 允许 2-hop 图扩散捞出共享概念的关联旧账 */
+  strict_entity_scope?: boolean;
   /** 可选当前快照实体表：用于自动把人名/别名解析为 entity_id，并从 query 文本里识别提及实体 */
   entities?: readonly EntityRecord[];
   kinds?: MemoryKind[];
@@ -132,7 +140,7 @@ export function expandEntitiesWithDisclosures(
   return visited;
 }
 
-/** 将传入的 entity_ids（可能混入人名/别名）与 query 中提及的实体表面词统一解析为 entity_id */
+/** 将传入的 entity_ids（可能混入人名/别名，大小写不敏感）与 query 中提及的实体表面词统一解析为 entity_id（含合并谱系） */
 export function resolveQueryEntityIds(
   rawRefs: readonly string[] | undefined,
   query: string,
@@ -144,12 +152,15 @@ export function resolveQueryEntityIds(
   for (const raw of rawRefs ?? []) {
     const clean = raw.trim();
     if (!clean) continue;
+    const cleanLow = clean.toLowerCase();
     if (entities?.length) {
       const hit = entities.find(
         (e) =>
           e.entity_id === clean ||
-          e.name === clean ||
-          e.aliases.includes(clean),
+          e.entity_id.toLowerCase() === cleanLow ||
+          e.name.toLowerCase() === cleanLow ||
+          e.aliases.some((a) => a.toLowerCase() === cleanLow) ||
+          (e.merged_from_ids ?? []).includes(clean),
       );
       resolved.add(hit ? hit.entity_id : clean);
     } else {
@@ -167,6 +178,9 @@ export function resolveQueryEntityIds(
     }
   }
 
+  if (entities?.length && resolved.size > 0) {
+    return [...expandMergedEntityIds(resolved, entities)];
+  }
   return [...resolved];
 }
 
@@ -185,6 +199,8 @@ function runHeteroGraphPpr(
   visible: readonly MemoryRecord[],
   seedEntities: Set<string>,
   seedConcepts: Set<string>,
+  disclosureEdges: readonly DisclosureEdge[] = [],
+  maxOrder?: number,
 ): Float64Array {
   const n = visible.length;
   const scores = new Float64Array(n);
@@ -232,7 +248,17 @@ function runHeteroGraphPpr(
     for (const di of docs) docMass[di] += w;
   }
 
-  // Hop 2：记忆节点 → 共享非 hub 实体/概念 → 邻接记忆节点
+  // Hop 2：记忆节点 → 共享非 hub 实体（含已揭晓等价实体桥接）/ 概念 → 邻接记忆节点
+  const unlockedAdj = new Map<string, Set<string>>();
+  for (const e of disclosureEdges) {
+    if (maxOrder !== undefined && e.reveal_order > maxOrder) continue;
+    const s1 = unlockedAdj.get(e.subject_id) ?? new Set<string>();
+    s1.add(e.object_id);
+    unlockedAdj.set(e.subject_id, s1);
+    const s2 = unlockedAdj.get(e.object_id) ?? new Set<string>();
+    s2.add(e.subject_id);
+    unlockedAdj.set(e.object_id, s2);
+  }
   const entMass = new Map<string, number>();
   const conMass = new Map<string, number>();
   for (let i = 0; i < n; i++) {
@@ -240,9 +266,11 @@ function runHeteroGraphPpr(
     if (dm <= 0) continue;
     scores[i] += (1 - PPR_DAMPING) * dm;
     const m = visible[i];
-    const ents = [...new Set([...m.owner_ids, ...m.entity_ids])].filter(
-      (id) => (entDocs.get(id)?.length ?? 0) <= maxEntDf,
-    );
+    const baseEnts = new Set([...m.owner_ids, ...m.entity_ids]);
+    for (const id of [...baseEnts]) {
+      for (const peer of unlockedAdj.get(id) ?? []) baseEnts.add(peer);
+    }
+    const ents = [...baseEnts].filter((id) => (entDocs.get(id)?.length ?? 0) <= maxEntDf);
     const cons = [
       ...new Set([...m.concepts, ...(m.open_hooks ?? [])].map((c) => c.trim().toLowerCase())),
     ].filter((c) => c && (conDocs.get(c)?.length ?? 0) <= maxConDf);
@@ -282,8 +310,21 @@ export function searchMemoriesL1(
   const limit = Math.max(1, Math.min(req.limit ?? 8, 300));
   const sortBy = req.sort_by ?? 'hybrid';
 
-  // 1. 硬门禁过滤：分支祖先链 + 失效门禁 + reveal_order 防剧透 + 类型过滤
-  const visible = filterVisibleMemories(allMemories, req.ancestor_rev_ids, req.max_order, req.kinds);
+  // 1. 硬门禁过滤：分支祖先链 + 失效门禁 + reveal_order 防剧透 + 类型过滤 + 可选严格实体隔离过滤
+  const baseVisible = filterVisibleMemories(allMemories, req.ancestor_rev_ids, req.max_order, req.kinds);
+  const explicitEntityScope =
+    req.strict_entity_scope && req.entity_ids?.length
+      ? expandEntitiesWithDisclosures(
+          resolveQueryEntityIds(req.entity_ids, '', req.entities),
+          disclosureEdges,
+          req.max_order,
+        )
+      : null;
+  const visible = explicitEntityScope
+    ? baseVisible.filter((m) =>
+        [...m.owner_ids, ...m.entity_ids].some((id) => explicitEntityScope.has(id)),
+      )
+    : baseVisible;
 
   if (visible.length === 0) {
     return {
@@ -294,7 +335,7 @@ export function searchMemoriesL1(
     };
   }
 
-  // 2. 实体解析（ID + 名称 + 别名 + query 自动抽取）与延迟揭晓等价类扩展
+  // 2. 实体解析（ID + 名称 + 别名 + query 自动抽取 + 合并谱系）与延迟揭晓等价类扩展
   const resolvedSeeds = resolveQueryEntityIds(req.entity_ids, req.query, req.entities);
   const expandedEntities = resolvedSeeds.length
     ? expandEntitiesWithDisclosures(resolvedSeeds, disclosureEdges, req.max_order)
@@ -338,7 +379,13 @@ export function searchMemoriesL1(
   }
 
   // 4. 异构图 2-hop PPR
-  const pprScores = runHeteroGraphPpr(visible, expandedEntities, queryConcepts);
+  const pprScores = runHeteroGraphPpr(
+    visible,
+    expandedEntities,
+    queryConcepts,
+    disclosureEdges,
+    req.max_order,
+  );
 
   // 5. 逐条四路打分
   const scored: MemorySearchHit[] = [];
@@ -424,7 +471,9 @@ export function searchMemoriesL1(
       (s) => s >= RESONANCE_THRESHOLD,
     ).length;
     const resonance = activeChannels >= 2 ? RESONANCE_BOOST : 1.0;
-    const prior = SALIENCE_PRIOR[m.salience] + (m.pinned ? 0.25 : 0);
+    const hasQuerySignal =
+      bm25Score > 0 || entityScore > 0 || conceptScore > 0 || graphScore > 0.08;
+    const prior = SALIENCE_PRIOR[m.salience] + (m.pinned && hasQuerySignal ? 0.18 : 0);
 
     const core =
       (entityScore * WEIGHTS.entity +
@@ -439,14 +488,9 @@ export function searchMemoriesL1(
         : core + prior + rarityBoost * 0.1;
 
     if (queryTokens.length === 0 && expandedEntities.size === 0 && queryConcepts.size === 0) {
-      scored.push({ memory: m, score: prior + m.reveal_order * 0.002, reasons: ['近况先验'] });
-    } else if (
-      bm25Score > 0 ||
-      entityScore > 0 ||
-      conceptScore > 0 ||
-      graphScore > 0.08 ||
-      (m.pinned && sortBy !== 'rarity')
-    ) {
+      const emptyPrior = SALIENCE_PRIOR[m.salience] + (m.pinned ? 0.25 : 0);
+      scored.push({ memory: m, score: emptyPrior + m.reveal_order * 0.002, reasons: ['近况先验'] });
+    } else if (hasQuerySignal) {
       scored.push({ memory: m, score: total, reasons });
     }
   }
@@ -485,7 +529,7 @@ export function searchMemoriesL1(
       if (picked.length >= limit) break;
       const tset = docAllSets[idxById.get(cand.memory.memory_id)!];
       const dup = selectedSets.some((s) => jaccard(s, tset) > 0.65);
-      if (dup && picked.length >= Math.floor(limit / 2)) continue;
+      if (dup) continue;
       picked.push(cand);
       selectedSets.push(tset);
     }

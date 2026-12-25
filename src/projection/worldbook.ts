@@ -1,7 +1,10 @@
 import {
   computeBirthdayReminder,
   computeDisplayAge,
+  evaluateRumorPropagation,
   hashText,
+  isEntityRomanceActive,
+  resolveRegionChain,
   type AttachmentStyle,
   type CommSpeed,
   type EntityGender,
@@ -20,6 +23,8 @@ export interface WorldbookEntrySpec {
   constant: boolean;
   content: string;
   role: 'overview' | 'detail' | 'archive' | 'reunion' | 'chronicle_index' | 'memory';
+  /** 是否允许在开启「绿灯语义补亮」开关时参与未命中关键词的克制语义补亮（仅活跃人物明细/阔别重逢/重要物品详情） */
+  semanticEligible?: boolean;
 }
 
 export const WORLDBOOK_PREFIX = '【彼方世界】';
@@ -54,11 +59,12 @@ const ATTACHMENT_LABEL: Record<AttachmentStyle, string> = {
   disorganized: '混乱型',
 };
 
-function formatRelationAnchorLine(npc: EntityRecord, rel: RelationEdge | undefined): string {
-  const romanceOn =
-    npc.romance_mode === 'blocked'
-      ? false
-      : Boolean(npc.romance_enabled || npc.romance_mode === 'on');
+function formatRelationAnchorLine(
+  npc: EntityRecord,
+  rel: RelationEdge | undefined,
+  stanceEnabled = true,
+): string {
+  const romanceOn = isEntityRomanceActive(npc);
   if (!rel && !npc.core_boundary) return '';
   const attach = npc.attachment_style ? `（${ATTACHMENT_LABEL[npc.attachment_style]}）` : '';
   const parts: string[] = [];
@@ -70,7 +76,7 @@ function formatRelationAnchorLine(npc: EntityRecord, rel: RelationEdge | undefin
   } else if (romanceOn && rel?.affection_stage) {
     const title = rel.formal_title && rel.formal_title !== '无' ? `${rel.formal_title}·` : '';
     parts.push(`关系：${title}${rel.affection_stage}${attach}`);
-  } else if (rel?.stance_stage) {
+  } else if (stanceEnabled && rel?.stance_stage) {
     parts.push(`立场：${rel.stance_stage}${attach}`);
   }
 
@@ -121,15 +127,7 @@ export function collectReachablePublicRumors(
 } {
   const snap = rev.snapshot;
   const entityById = new Map(snap.entities.map((e) => [e.entity_id, e]));
-  const playerRegion = rev.player_region_id ? entityById.get(rev.player_region_id) : undefined;
-  const playerRegionChain: EntityRecord[] = [];
-  let cur: EntityRecord | undefined = playerRegion;
-  const seen = new Set<string>();
-  while (cur && !seen.has(cur.entity_id)) {
-    seen.add(cur.entity_id);
-    playerRegionChain.unshift(cur);
-    cur = cur.parent_id ? entityById.get(cur.parent_id) : undefined;
-  }
+  const playerRegionChain = resolveRegionChain(rev.player_region_id, entityById).reverse();
 
   const reachable = snap.rumors
     .filter((r) => r.visibility === 'public' && r.status === 'ripe')
@@ -299,23 +297,34 @@ function cleanLeaderName(raw?: string): string {
   return s;
 }
 
-function visibleAliasesForEntity(entity: EntityRecord, rev: Revision): string[] {
+function visibleAliasesForEntity(
+  entity: EntityRecord,
+  rev: Revision,
+  entityById?: ReadonlyMap<string, EntityRecord>,
+): string[] {
   const names = new Set([entity.name, ...entity.aliases]);
-  // 仅合并已到达 reveal_order 的揭晓边，绝不提前泄漏马甲别名
+  const map = entityById ?? new Map(rev.snapshot.entities.map((e) => [e.entity_id, e]));
+  // 仅合并已到达 reveal_order 的身份等价揭晓边（实为/曝光为），严禁串触发隶属组织或泄露 secret/archived 实体名
   for (const edge of rev.snapshot.disclosure_edges) {
     if (edge.reveal_order > rev.story_order) continue;
+    if (edge.relation !== '实为' && edge.relation !== '曝光为') continue;
     if (edge.subject_id === entity.entity_id) {
-      const target = rev.snapshot.entities.find((e) => e.entity_id === edge.object_id);
-      if (target) names.add(target.name);
+      const target = map.get(edge.object_id);
+      if (target && target.visibility !== 'secret' && target.status !== 'archived') {
+        names.add(target.name);
+      }
     } else if (edge.object_id === entity.entity_id) {
-      const src = rev.snapshot.entities.find((e) => e.entity_id === edge.subject_id);
-      if (src) names.add(src.name);
+      const src = map.get(edge.subject_id);
+      if (src && src.visibility !== 'secret' && src.status !== 'archived') {
+        names.add(src.name);
+      }
     }
   }
   return [...names].filter(Boolean);
 }
 
 export interface WorldbookOptions {
+  stanceEnabled?: boolean;
   physiologyEnabled?: boolean;
   skillsEnabled?: boolean;
   reunionFloorGap?: number;
@@ -328,81 +337,6 @@ export interface WorldbookOptions {
   recalledMemories?: readonly MemoryRecord[];
 }
 
-const COMM_DELAY_DAYS: Record<CommSpeed, { adjacent: number; far: number }> = {
-  ancient: { adjacent: 4, far: 7 },
-  early_modern: { adjacent: 1, far: 2 },
-  modern: { adjacent: 0, far: 0 },
-};
-
-/** 判定一条公开传闻相对于玩家所在地的地缘关系与传播时滞 */
-function evaluateRumorPropagation(
-  rumor: RumorRecord,
-  playerRegionChain: readonly EntityRecord[],
-  entityById: ReadonlyMap<string, EntityRecord>,
-  storyDay: number | null,
-  commSpeed: CommSpeed | undefined,
-): { reachable: boolean; delayDays: number; relation: 'local' | 'adjacent' | 'far' } {
-  const playerIds = new Set(playerRegionChain.map((r) => r.entity_id));
-  const originId = rumor.origin_region_id ?? rumor.channels.find((c) => entityById.has(c)) ?? null;
-  const originRegion = originId ? entityById.get(originId) : undefined;
-
-  // 1. 地缘关系：本地 / 邻近 / 远方
-  let relation: 'local' | 'adjacent' | 'far' = 'local';
-  if (playerRegionChain.length === 0) {
-    // 玩家尚未定位到已知地区时，本地传闻不可默认当作“就在身边”全域放送
-    if (rumor.spread_scope === 'local') {
-      return { reachable: false, delayDays: 0, relation: 'far' };
-    }
-    relation = 'far';
-  } else {
-    const isLocal =
-      (originId === null && rumor.channels.length === 0) ||
-      (originId !== null && playerIds.has(originId)) ||
-      rumor.channels.some((c) => playerIds.has(c)) ||
-      playerRegionChain.some((reg) =>
-        rumor.channels.some(
-          (c) => c === reg.name || reg.state.location_detail.includes(c) || c.includes(reg.name),
-        ),
-      );
-    if (isLocal) {
-      relation = 'local';
-    } else if (originRegion) {
-      const isAdj = playerRegionChain.some(
-        (reg) =>
-          reg.adjacent_region_ids?.includes(originRegion.entity_id) ||
-          originRegion.adjacent_region_ids?.includes(reg.entity_id) ||
-          Boolean(reg.external_relations?.includes(originRegion.name)) ||
-          Boolean(originRegion.external_relations?.includes(reg.name)),
-      );
-      relation = isAdj ? 'adjacent' : 'far';
-    } else {
-      relation = 'adjacent';
-    }
-  }
-
-  // 2. 本地范围传不出本地；未选传讯速度或无日期时不阻塞（但仍尊重 local 作用域）
-  if (rumor.spread_scope === 'local' && relation !== 'local') {
-    return { reachable: false, delayDays: 0, relation };
-  }
-  if (!commSpeed || commSpeed === 'modern' || relation === 'local') {
-    return { reachable: true, delayDays: 0, relation };
-  }
-  if (rumor.spread_scope === 'regional' && relation === 'far') {
-    return { reachable: false, delayDays: 0, relation };
-  }
-  const table = COMM_DELAY_DAYS[commSpeed];
-  const delayDays = relation === 'adjacent' ? table.adjacent : table.far;
-  if (
-    storyDay !== null &&
-    rumor.created_day !== null &&
-    rumor.created_day !== undefined &&
-    rumor.created_day + delayDays > storyDay
-  ) {
-    return { reachable: false, delayDays, relation };
-  }
-  return { reachable: true, delayDays, relation };
-}
-
 /** 纯函数：从不可变 Revision 快照投影出零剧透的世界书条目 */
 export function projectWorldbookEntries(
   rev: Revision,
@@ -413,10 +347,9 @@ export function projectWorldbookEntries(
 
   const entityById = new Map(snap.entities.map((e) => [e.entity_id, e]));
   const nameById = new Map(snap.entities.map((e) => [e.entity_id, e.name]));
+  // 覆盖全部三类实体（npc / faction / region）的保密过滤，防保密 NPC 泄露到蓝灯/绿灯
   const secretEntityIds = new Set(
-    snap.entities
-      .filter((e) => (e.kind === 'faction' || e.kind === 'region') && e.visibility === 'secret')
-      .map((e) => e.entity_id),
+    snap.entities.filter((e) => e.visibility === 'secret').map((e) => e.entity_id),
   );
   const isEntityPublicVisible = (id: string): boolean => {
     if (id === 'PLAYER') return true;
@@ -425,25 +358,25 @@ export function projectWorldbookEntries(
     return !ent || ent.status !== 'archived';
   };
   const nameOf = (id: string) => (id === 'PLAYER' ? '你' : (nameById.get(id) ?? id));
-  const activeNpcs = snap.entities.filter((e) => e.kind === 'npc' && e.status === 'active');
-  const unintroducedNpcs = snap.entities.filter((e) => e.kind === 'npc' && e.status === 'unintroduced');
-  const sleepingNpcs = snap.entities.filter(
-    (e) => e.kind === 'npc' && (e.status === 'sleeping_auto' || e.status === 'sleeping_manual'),
+  const activeNpcs = snap.entities.filter(
+    (e) => e.kind === 'npc' && e.status === 'active' && e.visibility !== 'secret',
   );
-  const deceasedNpcs = snap.entities.filter((e) => e.kind === 'npc' && e.status === 'deceased');
+  const unintroducedNpcs = snap.entities.filter(
+    (e) => e.kind === 'npc' && e.status === 'unintroduced' && e.visibility !== 'secret',
+  );
+  const sleepingNpcs = snap.entities.filter(
+    (e) =>
+      e.kind === 'npc' &&
+      (e.status === 'sleeping_auto' || e.status === 'sleeping_manual') &&
+      e.visibility !== 'secret',
+  );
+  const deceasedNpcs = snap.entities.filter(
+    (e) => e.kind === 'npc' && e.status === 'deceased' && e.visibility !== 'secret',
+  );
   const playerRegion = rev.player_region_id ? entityById.get(rev.player_region_id) : undefined;
 
   // 沿 parent_id 向上收集玩家所在地区及全部祖先地区（用于完整路径显示与父大区传闻可达性）
-  const playerRegionChain: EntityRecord[] = [];
-  {
-    let cur: EntityRecord | undefined = playerRegion;
-    const seen = new Set<string>();
-    while (cur && !seen.has(cur.entity_id)) {
-      seen.add(cur.entity_id);
-      playerRegionChain.unshift(cur);
-      cur = cur.parent_id ? entityById.get(cur.parent_id) : undefined;
-    }
-  }
+  const playerRegionChain = resolveRegionChain(rev.player_region_id, entityById).reverse();
   const playerRegionIdSet = new Set(playerRegionChain.map((r) => r.entity_id));
 
   // 1. 蓝灯总览（对齐烟火公开摘要 + 彼方概要：现实阻力、当前地、本地异象、本地3条底噪传闻、近期公开日程、全公开名录）
@@ -530,35 +463,43 @@ export function projectWorldbookEntries(
       };
       const localParts = [
         visibleCurrent.identity_anchor ? `概况：${visibleCurrent.identity_anchor}` : '',
+        visibleCurrent.appearance ? `风貌：${visibleCurrent.appearance}` : '',
+        visibleCurrent.background ? `渊源：${visibleCurrent.background}` : '',
         visibleController(visibleCurrent) ? `主事：${visibleController(visibleCurrent)}` : '',
         visibleCurrent.situation ? `此地局势：${visibleCurrent.situation}` : '',
         visibleCurrent.external_relations ? `外部关系：${visibleCurrent.external_relations}` : '',
         visibleAdj.length ? `邻近：${visibleAdj.map(nameOf).join('、')}` : '',
+        visibleCurrent.state.location_detail &&
+        visibleCurrent.state.location_detail !== visibleCurrent.name
+          ? `细处：${visibleCurrent.state.location_detail}`
+          : '',
       ].filter(Boolean);
       if (localParts.length > 0) overviewLines.push(localParts.join('｜'));
     }
   }
 
-  // 本地异象（零剧透暗流：仅输出主角所在地区保密暗线/传闻的外在反常表象，绝不泄底牌）
+  // 本地异象（零剧透暗流：仅当玩家所在地区明确且暗线/传闻锚定于本地区链时输出外在反常表象，绝不跨地泄露）
   const localAnomalies: string[] = [];
-  for (const t of snap.threads) {
-    if (
-      t.visibility === 'secret' &&
-      (t.status === 'active' || t.status === 'incubating' || t.status === 'converging') &&
-      t.external_sign?.trim() &&
-      (!t.location_region_id || playerRegionIdSet.has(t.location_region_id))
-    ) {
-      localAnomalies.push(t.external_sign.trim());
+  if (playerRegionIdSet.size > 0) {
+    for (const t of snap.threads) {
+      if (
+        t.visibility === 'secret' &&
+        (t.status === 'active' || t.status === 'incubating' || t.status === 'converging') &&
+        t.external_sign?.trim() &&
+        Boolean(t.location_region_id && playerRegionIdSet.has(t.location_region_id))
+      ) {
+        localAnomalies.push(t.external_sign.trim());
+      }
     }
-  }
-  for (const r of snap.rumors) {
-    if (
-      r.visibility === 'secret' &&
-      r.status === 'ripe' &&
-      r.external_sign?.trim() &&
-      (!r.origin_region_id || playerRegionIdSet.has(r.origin_region_id))
-    ) {
-      localAnomalies.push(r.external_sign.trim());
+    for (const r of snap.rumors) {
+      if (
+        r.visibility === 'secret' &&
+        r.status === 'ripe' &&
+        r.external_sign?.trim() &&
+        Boolean(r.origin_region_id && playerRegionIdSet.has(r.origin_region_id))
+      ) {
+        localAnomalies.push(r.external_sign.trim());
+      }
     }
   }
   if (localAnomalies.length > 0) {
@@ -664,6 +605,19 @@ export function projectWorldbookEntries(
         npc.state.afterglow_note ? `(${npc.state.afterglow_note})` : '',
       ].filter(Boolean);
       overviewLines.push(`- ${parts.join('｜')}`);
+    }
+  }
+
+  // 未读「彼方来信」闭环注入主 AI（仅活跃公开人物，让主 AI 知道 NPC 主动发来过消息以便自然承接）
+  const unreadReaches = activeNpcs.filter((npc) => Boolean(npc.state.proactive_reach?.message?.trim()));
+  if (unreadReaches.length > 0) {
+    overviewLines.push('【彼方来信（尚未回应，可在合适时机自然写进剧情接收或回应）】');
+    for (const npc of unreadReaches) {
+      const reach = npc.state.proactive_reach!;
+      const stageTag = reach.stage === 'escalated' ? '·催促' : '';
+      overviewLines.push(
+        `- ${npc.name}（经${reach.medium || '口信'}${stageTag}）：“${reach.message.trim()}”`,
+      );
     }
   }
 
@@ -799,7 +753,7 @@ export function projectWorldbookEntries(
       npc.state.resources ? `筹码：${npc.state.resources}` : '',
       npc.state.injury_stamina ? `身体：${npc.state.injury_stamina}` : '',
       npc.state.attire_items ? `随身：${npc.state.attire_items}` : '',
-      formatRelationAnchorLine(npc, rel),
+      formatRelationAnchorLine(npc, rel, opts?.stanceEnabled !== false),
       peerRels.length > 0
         ? `人际：${peerRels.slice(0, 6).map((r) => `${nameOf(r.to_id)}(${r.relation_type || r.summary})`).join('；')}`
         : '',
@@ -826,6 +780,7 @@ export function projectWorldbookEntries(
       constant: false,
       content: lines.join('\n'),
       role: 'detail',
+      semanticEligible: true,
     });
 
     // 阔别重逢桥接条目（达到楼层/天数阈值且有值得回响的状态或承诺）
@@ -851,6 +806,7 @@ export function projectWorldbookEntries(
         constant: false,
         content: rLines.join('\n'),
         role: 'reunion',
+        semanticEligible: true,
       });
     }
   }
@@ -934,7 +890,6 @@ export function projectWorldbookEntries(
       npc.background ? `来历：${npc.background}` : '',
       npc.speech_habit ? `言行：${npc.speech_habit}` : '',
       npc.state.current_goal ? `目标：${npc.state.current_goal}` : '',
-      npc.state.inner_burden ? `心事：${npc.state.inner_burden}` : '',
       npc.state.resources ? `筹码：${npc.state.resources}` : '',
       peerRels.length > 0
         ? `人际：${peerRels.slice(0, 4).map((r) => `${nameOf(r.to_id)}(${r.relation_type || r.summary})`).join('；')}`
@@ -943,7 +898,7 @@ export function projectWorldbookEntries(
     entries.push({
       id: `archive:${npc.entity_id}`,
       comment: `${WORLDBOOK_PREFIX}未照面档案·${npc.name}`,
-      keys: visibleAliasesForEntity(npc, rev),
+      keys: visibleAliasesForEntity(npc, rev, entityById),
       constant: false,
       content: lines.join('\n'),
       role: 'archive',
@@ -952,7 +907,7 @@ export function projectWorldbookEntries(
 
   // 3. 绿灯冷档 / 已故档案
   for (const npc of snap.entities) {
-    if (npc.kind !== 'npc') continue;
+    if (npc.kind !== 'npc' || npc.visibility === 'secret') continue;
     if (npc.status === 'deceased') {
       entries.push({
         id: `archive:${npc.entity_id}`,
@@ -1003,6 +958,7 @@ export function projectWorldbookEntries(
       constant: false,
       content: lines.join('\n'),
       role: 'detail',
+      semanticEligible: true,
     });
   }
 
@@ -1075,20 +1031,58 @@ export function projectWorldbookEntries(
   return entries;
 }
 
-/** 纯函数：将投影条目按常驻蓝灯 + 最近正文关键词命中拼装为原生内存注入文本 */
-export function renderMemoryPrompt(entries: WorldbookEntrySpec[], recentText: string): string {
+const ASCII_WORD_RE = /^[a-z0-9_]+$/;
+const ASCII_CHAR_RE = /[a-z0-9_]/;
+
+/** 关键词匹配：纯 ASCII 英文/数字词强制独立词边界（防止 Al/Ed/An/Li 在 and/want 等词里误触发），中文或混合词走子串匹配 */
+export function matchesKeywordInText(haystackLower: string, rawKeyword: string): boolean {
+  const needle = rawKeyword.trim().toLowerCase();
+  if (!needle) return false;
+  if (!ASCII_WORD_RE.test(needle)) {
+    return haystackLower.includes(needle);
+  }
+  let idx = haystackLower.indexOf(needle);
+  while (idx >= 0) {
+    const before = idx > 0 ? haystackLower[idx - 1] : '';
+    const after = idx + needle.length < haystackLower.length ? haystackLower[idx + needle.length] : '';
+    if ((!before || !ASCII_CHAR_RE.test(before)) && (!after || !ASCII_CHAR_RE.test(after))) {
+      return true;
+    }
+    idx = haystackLower.indexOf(needle, idx + 1);
+  }
+  return false;
+}
+
+/** 收集未被最近文本关键词命中的高价值绿灯候选（供 L3 可选语义补亮使用） */
+export function collectUnmatchedGreenlightCandidates(
+  entries: readonly WorldbookEntrySpec[],
+  recentText: string,
+): WorldbookEntrySpec[] {
+  const haystack = String(recentText ?? '').toLowerCase();
+  return entries.filter(
+    (entry) =>
+      !entry.constant &&
+      entry.semanticEligible &&
+      entry.content.trim().length > 0 &&
+      !entry.keys.some((k) => matchesKeywordInText(haystack, k)),
+  );
+}
+
+/** 纯函数：将投影条目按常驻蓝灯 + 最近正文关键词命中（及可选 L3 语义补亮 ID）拼装为原生内存注入文本 */
+export function renderMemoryPrompt(
+  entries: WorldbookEntrySpec[],
+  recentText: string,
+  forceActivateIds?: ReadonlySet<string>,
+): string {
   if (!entries.length) return '';
   const haystack = String(recentText ?? '').toLowerCase();
   const picked: string[] = [];
   for (const entry of entries) {
-    if (entry.constant) {
+    if (entry.constant || forceActivateIds?.has(entry.id)) {
       if (entry.content.trim()) picked.push(`### ${entry.comment}\n${entry.content.trim()}`);
       continue;
     }
-    const matched = entry.keys.some((k) => {
-      const needle = k.trim().toLowerCase();
-      return needle.length > 0 && haystack.includes(needle);
-    });
+    const matched = entry.keys.some((k) => matchesKeywordInText(haystack, k));
     if (matched && entry.content.trim()) {
       picked.push(`### ${entry.comment}\n${entry.content.trim()}`);
     }

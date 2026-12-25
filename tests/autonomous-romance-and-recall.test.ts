@@ -134,14 +134,14 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
       snap = res.snapshot;
       if (floor < 4) {
         // 第 1 轮是公事，前 3 轮累计私聊只有 2 轮，尚未激活
-        expect(snap.entities.find((e) => e.entity_id === 'npc_luna')?.romance_enabled).toBeFalsy();
+        expect(snap.entities.find((e) => e.entity_id === 'npc_luna')?.romance_mode).not.toBe('on');
       }
     }
 
     // 凯文（男）与琳达（已屏蔽）绝不被自动激活；露娜（女）在第 4 轮满 3 次私聊自然激活且承接底子
-    expect(snap.entities.find((e) => e.entity_id === 'npc_kevin')?.romance_enabled).toBeFalsy();
-    expect(snap.entities.find((e) => e.entity_id === 'npc_blk')?.romance_enabled).toBeFalsy();
-    expect(snap.entities.find((e) => e.entity_id === 'npc_luna')?.romance_enabled).toBe(true);
+    expect(snap.entities.find((e) => e.entity_id === 'npc_kevin')?.romance_mode).not.toBe('on');
+    expect(snap.entities.find((e) => e.entity_id === 'npc_blk')?.romance_mode).toBe('blocked');
+    expect(snap.entities.find((e) => e.entity_id === 'npc_luna')?.romance_mode).toBe('on');
     const lunaRel = snap.relations.find((r) => r.from_id === 'npc_luna' && r.to_id === 'PLAYER');
     expect(lunaRel?.affection_value).toBeGreaterThanOrEqual(16);
   });
@@ -149,7 +149,6 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
   it('2. 卡点门控、同质边际递减、轻浮锁信解锁、有限情绪态期满清除', () => {
     const npc = makeNpc('npc_a', '苏璃', {
       gender: 'female',
-      romance_enabled: true,
       romance_mode: 'on',
       attachment_style: 'anxious',
       core_boundary: '绝不接受欺骗隐瞒',
@@ -219,7 +218,6 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     const snap = createEmptySnapshot();
     const npc = makeNpc('npc_m', '麦克斯', {
       gender: 'female',
-      romance_enabled: true,
       romance_mode: 'on',
       attachment_style: 'avoidant',
       core_boundary: '讨厌被单方面冷落无视',
@@ -405,14 +403,16 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
       });
     }
 
-    // 写入 1 条场所痕迹
-    snap.place_traces.push({
-      trace_id: 'trc_1',
-      place_key: '旧天文台楼梯间',
-      source_entity_id: null,
-      description: '铁门锁扣留有新鲜撬痕与半枚泥鞋印',
-      expires_day: 105,
-    });
+    // 模拟旧快照遗留的已废弃 place_traces 字段（应被安全忽略不投影）
+    (snap as unknown as Record<string, unknown>).place_traces = [
+      {
+        trace_id: 'trc_1',
+        place_key: '旧天文台楼梯间',
+        source_entity_id: null,
+        description: '铁门锁扣留有新鲜撬痕与半枚泥鞋印',
+        expires_day: 105,
+      },
+    ];
 
     const rev: Revision = {
       rev_id: 'rev_1',
@@ -499,8 +499,8 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
 
     // 5b. 破局冻结态不可被同轮正向/情绪或跨轮 boundary 覆写；情绪态触发当轮不缩水、静默轮次自然期满
     const snap = createEmptySnapshot();
-    const npcA = makeNpc('npc_a', '林薇', { gender: 'female', romance_mode: 'on', romance_enabled: true });
-    const npcBlocked = makeNpc('npc_blk', '老王', { gender: 'male', romance_mode: 'blocked', romance_enabled: false });
+    const npcA = makeNpc('npc_a', '林薇', { gender: 'female', romance_mode: 'on' });
+    const npcBlocked = makeNpc('npc_blk', '老王', { gender: 'male', romance_mode: 'blocked' });
     snap.entities.push(npcA, npcBlocked);
     snap.relations.push({
       from_id: 'npc_a',
@@ -597,7 +597,6 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     const npcR = makeNpc('npc_r', '苏晴', {
       gender: 'female',
       romance_mode: 'on',
-      romance_enabled: true,
       state: {
         location_region_id: null,
         location_detail: '宿舍',
@@ -967,7 +966,6 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     const lover = makeNpc('npc_lover', '苏青', {
       gender: 'female',
       romance_mode: 'on',
-      romance_enabled: true,
       attachment_style: 'anxious',
     });
     const friend = makeNpc('npc_friend', '周衡', {

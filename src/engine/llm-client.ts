@@ -69,6 +69,32 @@ export function normalizeModelsEndpoint(baseUrl: string): string {
   return `${clean}/v1/models`;
 }
 
+function sanitizeErrorText(text: string, apiKey?: string, maxLen = 220): string {
+  let out = String(text ?? '').trim().replace(/\s+/g, ' ');
+  const key = apiKey?.trim();
+  if (key && key.length >= 6 && out.includes(key)) {
+    out = out.split(key).join('***');
+  }
+  return out.length > maxLen ? `${out.slice(0, maxLen)}…` : out;
+}
+
+function extractMessageContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') {
+          return (part as { text: string }).text;
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('');
+  }
+  return '';
+}
+
 export async function fetchModelList(
   config: { baseUrl: string; apiKey?: string; timeoutMs?: number },
   fetchFn: typeof fetch = fetch,
@@ -76,7 +102,11 @@ export async function fetchModelList(
   const url = normalizeModelsEndpoint(config.baseUrl);
   if (!url) throw new Error('接口地址为空');
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(new Error('拉取模型超时')), config.timeoutMs ?? 15_000);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ctrl.abort(new Error('拉取模型超时'));
+  }, config.timeoutMs ?? 15_000);
   try {
     const res = await fetchFn(url, {
       method: 'GET',
@@ -87,7 +117,7 @@ export async function fetchModelList(
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      throw new Error(`HTTP ${res.status}: ${text.slice(0, 180)}`);
+      throw new Error(`HTTP ${res.status}: ${sanitizeErrorText(text, config.apiKey, 180)}`);
     }
     const data = (await res.json()) as { data?: Array<{ id?: unknown }> };
     const list = Array.isArray(data?.data) ? data.data : [];
@@ -95,6 +125,9 @@ export async function fetchModelList(
       .map((item) => (typeof item?.id === 'string' ? item.id.trim() : ''))
       .filter(Boolean);
     return [...new Set(ids)].sort((a, b) => a.localeCompare(b));
+  } catch (err) {
+    if (timedOut) throw new Error('拉取模型超时');
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -127,17 +160,21 @@ export function extractTokenUsage(rawUsage: unknown): TokenUsage {
   };
 }
 
-/** 为 Claude 静态前缀及多跳 tool 尾精确附加 ephemeral 缓存断点，其它模型保持纯字符串并剥离内部元数据 */
+/** 为 Claude 静态前缀及多跳 tool/user 尾精确附加 ephemeral 缓存断点，其它模型保持纯字符串并剥离内部元数据 */
 export function formatMessagesForModel(
   model: string,
   messages: LlmMessage[],
 ): Array<Record<string, unknown>> {
   const needsBreakpoints = /claude/i.test(model) && messages.length >= 2;
-  let lastUserIdx = -1;
+  let lastTailIdx = -1;
   if (needsBreakpoints && messages.length > 2) {
     for (let i = messages.length - 1; i >= 2; i--) {
-      if (messages[i].role === 'user') {
-        lastUserIdx = i;
+      if (
+        (messages[i].role === 'user' || messages[i].role === 'tool') &&
+        typeof messages[i].content === 'string' &&
+        messages[i].content!.length > 0
+      ) {
+        lastTailIdx = i;
         break;
       }
     }
@@ -179,7 +216,7 @@ export function formatMessagesForModel(
       }
       return msg as unknown as Record<string, unknown>;
     }
-    if (idx === lastUserIdx && msg.content.length > 0) {
+    if (idx === lastTailIdx && msg.content.length > 0) {
       return {
         ...msg,
         content: [{ type: 'text', text: msg.content, cache_control: { type: 'ephemeral' } }],
@@ -201,10 +238,10 @@ function tryParseJsonObject(text: string): Record<string, unknown> | null {
   return null;
 }
 
-/** 宽松提取 JSON 对象（剥离思维链、兼容多围栏与前后说明文字） */
+/** 宽松提取 JSON 对象（剥离思维链、兼容多围栏与前后说明文字，优先取尾部最终对象） */
 export function extractJsonObject(raw: string): Record<string, unknown> {
   const stripped = String(raw ?? '')
-    .replace(/<(think|thought|reasoning)>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(think|thought|thinking|reasoning)>[\s\S]*?<\/\1>/gi, '')
     .trim();
 
   // 1. 优先尝试直接解析全文
@@ -218,11 +255,16 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
     if (hit) return hit;
   }
 
-  // 3. 括号平衡扫描提取最外层合法 JSON 对象（防正文杂散花括号破坏首尾匹配）
-  for (let start = stripped.indexOf('{'); start >= 0; start = stripped.indexOf('{', start + 1)) {
+  // 3. 括号平衡扫描提取所有顶层合法 JSON 对象并优先返回最后一个（避免前言示例小对象抢占正文）
+  const objects: Record<string, unknown>[] = [];
+  let cursor = 0;
+  while (cursor < stripped.length) {
+    const start = stripped.indexOf('{', cursor);
+    if (start < 0) break;
     let depth = 0;
     let inStr = false;
     let escaped = false;
+    let matchedEnd = -1;
     for (let i = start; i < stripped.length; i++) {
       const ch = stripped[i];
       if (inStr) {
@@ -236,15 +278,43 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
       else if (ch === '}') {
         depth--;
         if (depth === 0) {
-          const hit = tryParseJsonObject(stripped.slice(start, i + 1));
-          if (hit) return hit;
+          matchedEnd = i;
           break;
         }
       }
     }
+    if (matchedEnd >= 0) {
+      const hit = tryParseJsonObject(stripped.slice(start, matchedEnd + 1));
+      if (hit) {
+        objects.push(hit);
+        cursor = matchedEnd + 1;
+        continue;
+      }
+    }
+    cursor = start + 1;
+  }
+  if (objects.length > 0) {
+    return objects[objects.length - 1];
   }
 
   throw new Error('模型输出无法解析为 JSON 对象');
+}
+
+const RETRYABLE_HTTP = new Set([429, 502, 503, 504]);
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new DOMException('已中断', 'AbortError'));
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(new DOMException('已中断', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fetch): LlmCaller {
@@ -253,80 +323,125 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
     if (!url || !config.model.trim()) {
       throw new Error('接口地址或模型名为空');
     }
-    const ctrl = new AbortController();
-    const timeoutMs = config.timeoutMs ?? 120_000;
-    const timer = setTimeout(() => ctrl.abort(new Error('请求超时')), timeoutMs);
-    const onOuterAbort = () => ctrl.abort(req.signal?.reason);
-    if (req.signal) {
-      if (req.signal.aborted) ctrl.abort(req.signal.reason);
-      else req.signal.addEventListener('abort', onOuterAbort, { once: true });
-    }
+    const maxAttempts = 2;
+    let lastError: unknown;
 
-    try {
-      const body: Record<string, unknown> = {
-        model: config.model.trim(),
-        messages: formatMessagesForModel(config.model, req.messages),
-        temperature: req.temperature ?? config.temperature ?? 0.3,
-        max_tokens: req.maxTokens ?? config.maxTokens ?? 4096,
-      };
-      if (req.tools?.length) {
-        // 按工具名确定性排序，避免列表顺序抖动破坏前缀缓存
-        body.tools = [...req.tools].sort((a, b) => a.function.name.localeCompare(b.function.name));
-        body.tool_choice = req.tool_choice ?? 'auto';
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
+      const ctrl = new AbortController();
+      const timeoutMs = config.timeoutMs ?? 120_000;
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        ctrl.abort(new Error('请求超时'));
+      }, timeoutMs);
+      const onOuterAbort = () => ctrl.abort(req.signal?.reason);
+      if (req.signal) {
+        req.signal.addEventListener('abort', onOuterAbort, { once: true });
       }
-      const res = await fetchFn(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(config.apiKey.trim() ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
-          ...(req.cacheKey?.trim() ? { 'x-session-id': req.cacheKey.trim() } : {}),
-        },
-        body: JSON.stringify(body),
-        signal: ctrl.signal,
-      });
-      if (!res.ok) {
-        const text = await res.text().catch(() => '');
-        throw new Error(`HTTP ${res.status}: ${text.slice(0, 240)}`);
-      }
-      const data = (await res.json()) as {
-        choices?: Array<{
-          finish_reason?: string | null;
-          message?: {
-            content?: string | null;
-            reasoning_content?: string | null;
-            tool_calls?: LlmToolCall[];
-          };
-        }>;
-        usage?: unknown;
-      };
-      const choice = data.choices?.[0];
-      const msg = choice?.message;
-      const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
-      const hasBrokenToolArgs = toolCalls.some((tc) => {
-        try {
-          JSON.parse(tc.function?.arguments || '{}');
-          return false;
-        } catch {
-          return true;
+
+      try {
+        const body: Record<string, unknown> = {
+          model: config.model.trim(),
+          messages: formatMessagesForModel(config.model, req.messages),
+          temperature: req.temperature ?? config.temperature ?? 0.3,
+          max_tokens: req.maxTokens ?? config.maxTokens ?? 4096,
+        };
+        if (req.tools?.length) {
+          // 按工具名确定性排序，避免列表顺序抖动破坏前缀缓存
+          body.tools = [...req.tools].sort((a, b) => a.function.name.localeCompare(b.function.name));
+          body.tool_choice = req.tool_choice ?? 'auto';
         }
-      });
-      if (choice?.finish_reason === 'length' && (toolCalls.length === 0 || hasBrokenToolArgs)) {
-        throw new Error(
-          `模型输出达到 max_tokens(${body.max_tokens}) 上限被截断，请在「轨迹与设置」调大最大输出 Token 后重试`,
-        );
+        const res = await fetchFn(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(config.apiKey.trim() ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
+            ...(req.cacheKey?.trim() ? { 'x-session-id': req.cacheKey.trim() } : {}),
+          },
+          body: JSON.stringify(body),
+          signal: ctrl.signal,
+        });
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          const err = new Error(`HTTP ${res.status}: ${sanitizeErrorText(text, config.apiKey, 240)}`);
+          if (attempt < maxAttempts && RETRYABLE_HTTP.has(res.status) && !req.signal?.aborted) {
+            lastError = err;
+            await sleepAbortable(600 * attempt, req.signal);
+            continue;
+          }
+          throw err;
+        }
+        const data = (await res.json()) as {
+          error?: { message?: unknown; type?: unknown } | string;
+          choices?: Array<{
+            finish_reason?: string | null;
+            message?: {
+              content?: unknown;
+              reasoning_content?: string | null;
+              tool_calls?: LlmToolCall[];
+            };
+          }>;
+          usage?: unknown;
+        };
+        // 拦截中转站 HTTP 200 + { error: ... } 或缺失 choices 的隐式失败，避免伪装成空输出
+        if (data?.error) {
+          const rawMsg =
+            typeof data.error === 'string'
+              ? data.error
+              : typeof data.error.message === 'string'
+                ? data.error.message
+                : JSON.stringify(data.error);
+          throw new Error(`接口返回错误: ${sanitizeErrorText(rawMsg, config.apiKey, 240)}`);
+        }
+        if (!Array.isArray(data?.choices) || data.choices.length === 0) {
+          throw new Error('接口返回缺少有效 choices');
+        }
+        const choice = data.choices[0];
+        const msg = choice?.message;
+        const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+        const hasBrokenToolArgs = toolCalls.some((tc) => {
+          try {
+            JSON.parse(tc.function?.arguments || '{}');
+            return false;
+          } catch {
+            return true;
+          }
+        });
+        if (choice?.finish_reason === 'length' && (toolCalls.length === 0 || hasBrokenToolArgs)) {
+          throw new Error(
+            `模型输出达到 max_tokens(${body.max_tokens}) 上限被截断，请在「轨迹与设置」调大最大输出 Token 后重试`,
+          );
+        }
+        return {
+          content: extractMessageContent(msg?.content),
+          ...(typeof msg?.reasoning_content === 'string' && msg.reasoning_content
+            ? { reasoning_content: msg.reasoning_content }
+            : {}),
+          tool_calls: toolCalls,
+          usage: extractTokenUsage(data.usage),
+          raw: data,
+        };
+      } catch (err) {
+        // 明确区分超时与用户手动中断：超时抛普通 Error 供 Stage 2 降级保底，绝不伪装 AbortError 触发回滚
+        if (timedOut && !req.signal?.aborted) {
+          throw new Error(`请求超时（>${Math.round(timeoutMs / 1000)}s）`);
+        }
+        if (req.signal?.aborted) {
+          throw new DOMException('已中断', 'AbortError');
+        }
+        const isTransientNet = err instanceof TypeError && attempt < maxAttempts;
+        if (isTransientNet) {
+          lastError = err;
+          await sleepAbortable(600 * attempt, req.signal);
+          continue;
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+        req.signal?.removeEventListener('abort', onOuterAbort);
       }
-      return {
-        content: typeof msg?.content === 'string' ? msg.content : '',
-        ...(typeof msg?.reasoning_content === 'string' && msg.reasoning_content
-          ? { reasoning_content: msg.reasoning_content }
-          : {}),
-        tool_calls: toolCalls,
-        usage: extractTokenUsage(data.usage),
-        raw: data,
-      };
-    } finally {
-      clearTimeout(timer);
-      req.signal?.removeEventListener('abort', onOuterAbort);
     }
+    throw lastError instanceof Error ? lastError : new Error('LLM 请求失败');
   };
 }

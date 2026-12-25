@@ -28,7 +28,8 @@ import { mergeBootstrapOutputs } from '@/engine/bootstrap';
 import { WorldEngine } from '@/engine/pipeline';
 import { MemoryWorldRepository, normalizeRevision } from '@/storage/repository';
 import { searchMemoriesHybrid } from '@/memory/hybrid-retriever';
-import { createStFilesTransport, syncChatPull, syncChatPush } from '@/storage/sync';
+import { syncChatPull, syncChatPush } from '@/storage/sync';
+import { createStFilesTransport } from '@/host/st-host';
 
 function makeNpc(id: string, name: string, extra?: Partial<EntityRecord>): EntityRecord {
   return {
@@ -393,7 +394,7 @@ describe('三视角深度审计修复回归集', () => {
 
   it('5. 生理同日防连掷与孕6周自动转疑似、恋爱负向同义词识别与情欲时间衰减防二次扣减', () => {
     const npc = makeNpc('npc_f', '克洛伊', {
-      romance_enabled: true,
+      romance_mode: 'on',
       physiology: {
         applicable: true,
         cycle_length_days: 28,
@@ -949,7 +950,7 @@ describe('三视角深度审计修复回归集', () => {
   });
 
   it('12. 关系边界：单次越界不双扣 crisis_strikes、tags 增量合并保留旧标签、非恋爱决裂不误标恋爱', () => {
-    const npc = makeNpc('n1', '沈薇', { romance_mode: 'on', romance_enabled: true });
+    const npc = makeNpc('n1', '沈薇', { romance_mode: 'on' });
     const edge: RelationEdge = {
       from_id: 'n1',
       to_id: 'PLAYER',

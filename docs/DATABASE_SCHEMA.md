@@ -19,12 +19,12 @@
 
 | # | Store 名 | 冷/热 | 主键 `keyPath` | 核心索引 | 职责 |
 |---|---|---|---|---|---|
-| 1 | `chats` | 热 | `chat_id` | `updated_at` | 聊天元信息、`head_rev_id`、`world_baseline`、`comm_speed`、单聊 `switches`、同步游标 |
-| 2 | `revisions` | 热 | `rev_id` | `[chat_id, floor, swipe_id]`, `chat_id`, `parent_rev_id` | 楼层 / Swipe 版本树节点 + **整包不可变 `WorldSnapshot`** |
-| 3 | `memories` | 温 | `memory_id` | `[chat_id, kind]`, `[chat_id, reveal_order]`, `[chat_id, created_rev_id]`, `content_hash` | 统一记忆库（`chronicle` 正面剧情纪要 / `episodic` / `rumor` / `reflection` / `pinned`） |
-| 4 | `memory_vectors` | **冷** | `[memory_id, model]` | `[chat_id, model]`, `content_hash` | Embedding 向量分片（`f32b64` Base64 + 维度 + 指纹） |
-| 5 | `scenes` | **冷** | `scene_id` | `[chat_id, rev_id]`, `[chat_id, kind]`, `[chat_id, created_at]` | 幕后台账（`round_note`）与隔离小剧场实录（`backstage_theater` / `on_demand_theater`） |
-| 6 | `run_traces` | **冷** | `run_id` | `[chat_id, rev_id]`, `[chat_id, created_at]` | Agent 工具轨迹、`prompt/completion/cached` 统计、降级原因与请求/响应预览（每聊滚动保留最近 30 条） |
+| 1 | `chats` | 热 | `chat_id` | （主键直查） | 聊天元信息、`head_rev_id`、`world_baseline`、`comm_speed`、单聊 `switches`、同步游标 |
+| 2 | `revisions` | 热 | `rev_id` | `[chat_id, floor, swipe_id]`, `chat_id` | 楼层 / Swipe 版本树节点 + **整包不可变 `WorldSnapshot`** |
+| 3 | `memories` | 温 | `memory_id` | `chat_id` | 统一记忆库（`chronicle` 正面剧情纪要 / `episodic` / `rumor` / `reflection` / `pinned`） |
+| 4 | `memory_vectors` | **冷** | `[memory_id, model]` | `[chat_id, model]` | Embedding 向量分片（`f32b64` Base64 + 维度 + 指纹） |
+| 5 | `scenes` | **冷** | `scene_id` | `[chat_id, rev_id]`, `[chat_id, created_at]` | 幕后台账（`round_note`）与隔离小剧场实录（`backstage_theater` / `on_demand_theater`） |
+| 6 | `run_traces` | **冷** | `run_id` | `[chat_id, created_at]` | Agent 工具轨迹、`prompt/completion/cached` 统计、降级原因与请求/响应预览（每聊滚动保留最近 30 条） |
 
 ---
 
@@ -32,10 +32,10 @@
 
 ### 3.1 `ChatMeta` 与 `ChatSwitches`
 - `ChatMeta`：`chat_id`、`title`、`head_rev_id`、`cleared_after_floor`、`world_baseline`（冷启动固定世界观基线）、`comm_speed`（`ancient | early_modern | modern`）、`bootstrapped_at`、`switches`、`sync_cursor`、`updated_at`。
-- `ChatSwitches`：`auto_update`、`lag_one_floor`、`faction_turn`、`backstage_theater`、`physiology`、`skills`（默认 `false`）、`stance`、`romance_auto`、`romance_target_gender`（`opposite | female | male | any`）、`sync_enabled`、`sync_vectors`、`max_turns`（2~12，默认 8）、`min_reply_chars`、`update_every_n`、`strip_tags`、`autonomy`（`calm | living | wild`）。
+- `ChatSwitches`：`auto_update`、`lag_one_floor`、`faction_turn`、`backstage_theater`、`physiology`、`skills`（默认 `false`）、`stance`、`romance_auto`、`romance_target_gender`（`opposite | female | male | any`）、`max_turns`（2~12，默认 8）、`min_reply_chars`、`update_every_n`、`strip_tags`、`autonomy`（`calm | living | wild`）。
 
 ### 3.2 `WorldSnapshot`（内嵌于 `Revision.snapshot`）
-- `entities: EntityRecord[]`：统一承载 `npc` / `faction` / `region`。含 `aliases`、`identity_anchor`、`appearance`、`personality`、`background`、`age`、`birth_date`、`speech_habit`、`parent_id`（父子地区/组织树）、`visibility`、`status`（含 `unintroduced` 待登场 / `deceased` 已故）、`sim_tier`（三层 LOD）、组织与地区专有字段（`doctrine` / `leverage` / `faction_goal` / `leader_name` / `controller` / `situation` / `adjacent_region_ids`）、恋爱三态与依恋底线（`gender` / `romance_mode` / `attachment_style` / `core_boundary`）、可选 `physiology` 与动态 `state`（含 `current_goal` / `inner_burden` / `secret_scheme` / `anomaly_trace` / `resources` / `proactive_reach` / `changed_fields`）。
+- `entities: EntityRecord[]`：统一承载 `npc` / `faction` / `region`。含 `aliases`、`merged_from_ids`（改名合并谱系）、`identity_anchor`、`appearance`、`personality`、`background`、`age`、`birth_date`、`speech_habit`、`parent_id`（父子地区/组织树）、`visibility`、`status`（含 `unintroduced` 待登场 / `deceased` 已故）、`sim_tier`（三层 LOD）、组织与地区专有字段（`doctrine` / `leverage` / `faction_goal` / `leader_name` / `controller` / `situation` / `adjacent_region_ids`）、恋爱三态与依恋底线（`gender` / `romance_mode` / `attachment_style` / `core_boundary`）、可选 `physiology` 与动态 `state`（含 `current_goal` / `inner_burden` / `secret_scheme` / `anomaly_trace` / `resources` / `proactive_reach` / `changed_fields`）。
 - `metrics: WorldMetric[]`：`pressure` / `growth` 宏观局势刻度（含 `last_burst_day` 危机爆发冷却）。
 - `threads: ThreadRecord[]`：`promise`（写下即 `frozen`）/ `personal_plot` / `world_plot` / `schedule`，支持 `clock_steps` / `clock_progress` 进度时钟、`due_day`、`missed_outcome`、`external_sign`（保密暗线外在征兆）、`ended_day`。
 - `relations: RelationEdge[]`：全实体有向关系边，含 `relation_type`、`stance_*`、`trust_value`、`respect_fear_value`、`affection_*`、`desire_*`、`formal_title`、`former_title`、`tags`、具名心结/恩情 `modifiers`、忽视度与自主情绪态（`neglect_rounds` / `emotion_state` / `crisis_strikes` / `trust_locked` / `unlocked_milestones`）及 `history_points`。
@@ -47,13 +47,12 @@
 - `clues: ClueRecord[]`：未解线索与信息差活账本（`kind: clue | info_gap | foreshadow`、`visibility: public | secret`、`knowers` / `misinformed` / `confirmed_facts`，结案即移出）。
 - `skills: ProtagonistSkill[]`：主角技能列表（受 `switches.skills` 门控）。
 - `weather` / `weather_day`（跨日未重提自动失效）、`last_round_highlights`、`last_faction_turn_day`、`last_major_change_day`。
-- `place_traces`：已从提示词、工具与世界书投影移除，仅在快照 Schema 保留默认空数组以兼容历史存档解析。
 
 ### 3.3 `MemoryRecord`（双时态演化）
 - 核心字段：`kind`（`chronicle | episodic | rumor | reflection | pinned`）、`owner_ids`、`entity_ids`、`focal_entity_ids`、`concepts`、`open_hooks`、`location`、`summary`、`full_text`、`key_dialogue`、`propagation_path`（知情传播跳）、`source_type`、`source_detail`、`visibility`、`is_fallible`、`truth_ref_id`、`salience`、`pinned`、`locked`。
 - **双时态与分支门禁**：
   - `created_rev_id` + `reveal_order`：仅返回属于当前 `head_rev_id` 祖先链且 `reveal_order <= head.story_order` 的记忆；
-  - `invalidated_rev_id`：被新事实推翻时标记失效锚点而不物理删除；**回滚到失效前的楼层时旧记忆自动复活**。
+  - `invalidated_rev_id` / `invalidated_rev_ids`：被新事实推翻时按分支记录失效锚点而不物理删除（支持多分支独立失效）；**回滚到失效前的楼层时旧记忆自动复活**。知情传播同样生成不可变派生记忆（`created_rev_id` + `truth_ref_id`），绝不原地改写历史记忆记录。
 
 ### 3.4 全局设置与单聊备份（`localStorage` / JSON）
 - `GlobalSettingsSchema`（存 `localStorage`）：`enabled`（全局总开关）、`llm`（主接口）、`backstage_llm`（可选独立幕后接口）、`presets`、`worldbook_target`（`memory | chat | char_primary | off`）、`memory`（Embedding / Decisions 配置）、`bootstrap_lore_selection`（按角色卡记忆的世界书勾选键）。
@@ -75,18 +74,17 @@ rev_a (floor 10, swipe 0)
 | **删除楼层**（末层降至 `maxFloor`） | 沿 `head_rev_id` 祖先链退回 `floor <= maxFloor` 的最近有效节点并重投世界书 |
 | **重 roll / 新 Swipe** | 挂回上一楼祖先创建平行新节点，绝不覆写旧 Swipe |
 | **切回旧 Swipe** | 按 `[chat_id, floor, swipe_id]` 命中旧节点，瞬时切指针并重投世界书（0 API） |
-| **编辑楼层文本** | `floor_content_hash` 变化 → 回退至该楼层父节点并提示可重新推演 |
-| **异步孤儿 GC** | 清理不在当前 `head_rev_id` 祖先链内的 `revisions` / `memories` / `memory_vectors` / `scenes`，同时重置指向已清理分支的 `invalidated_rev_id` |
+| **编辑楼层文本** | 若该楼层有节点且 `floor_content_hash` 变化，回退至其父节点；若编辑的是无自有节点的中间/玩家楼层但后续已有更新节点，回退至该楼层之前的最近有效节点并提示用户重新推演 |
+| **异步孤儿 GC** | 清理不在当前 `head_rev_id` 祖先链内的 `revisions` / `memories` / `memory_vectors` / `scenes`，同时清理指向已删除分支的 `invalidated_rev_id` / `invalidated_rev_ids` |
 
 ---
 
-## 5. ST Files 跨端增量同步协议（`src/storage/sync.ts`）
+## 5. ST Files 跨端增量同步协议（`src/storage/sync.ts` + `src/host/st-host.ts`）
 
-远端路径：`user/files/elsewhere_world/<chat_id_safe>/`（`manifest.json` + `head-snapshot.json` + `memories.json` + `scenes/*.json` + 可选 `vectors/*.json`）。
+远端文件采用平铺命名存储在酒馆 `user/files/` 下：`elsewhere_world__<chat_slug>_<hash>__<file>`（`manifest.json` + 不可变版本化分片 `chat-meta_<etag>.json` / `head-snapshot_<etag>.json` / `revisions_<etag>.json` / `memories_<etag>.json` + 按 `scene_id` 去重的 `scene_<id>.json`）。ST Files 传输适配器（`createStFilesTransport`）位于 Layer 3 `src/host/st-host.ts`，保持 Layer 0 零宿主依赖。
 
-1. 拉取前比对 `manifest.json` 的 ETag / 校验和，无变更即 `noop`；
-2. 推送时先写数据文件、最后写 `manifest.json` 作为原子提交点；
-3. 若远端 `head_rev_id` 与本地非祖先关系，触发冲突保护并交由用户选择「以远端为准」或「强制覆盖远端」。
+1. **拉取（Pull）**：先校验 `manifest.json`（Zod `SyncManifestSchema`）并比对 `etag`，无变更即 `noop`；若检测到本地存在未推送分叉修改且未指定 `force`，返回 `conflict` 交由用户决定；否则先完整下载并校验所有远端分片（仅拉取本地缺失的 `scenes`），校验通过后再原子写入本地；
+2. **推送（Push）**：先探测远端 `manifest.json`，若存在本地未见过的远端版本且未指定 `force` 则返回 `conflict`；通过后先写入不可变版本化分片文件，最后写 `manifest.json` 作为原子提交点，避免半写覆盖导致读到不一致快照。
 
 ---
 

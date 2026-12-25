@@ -116,7 +116,7 @@ export async function runIsolatedBackstageScene(
       totalUsage.completion += resp.usage.completion;
       totalUsage.cached += resp.usage.cached;
 
-      let text = resp.content.trim();
+      let text = '';
       let reflection: string | undefined;
       try {
         const parsed = extractJsonObject(resp.content);
@@ -125,8 +125,22 @@ export async function runIsolatedBackstageScene(
           reflection = parsed.private_reflection.trim();
         }
       } catch {
-        // 模型若直接输出台词则保留原文
+        // 回退前先剥离思维链标签，且若疑似截断 JSON 则仅提取可见 text 字段，绝不把 private_reflection 泄露给对手
+        const cleaned = resp.content
+          .replace(/<(think|thought|thinking|reasoning)>[\s\S]*?<\/\1>/gi, '')
+          .trim();
+        const partialText = cleaned.match(/"text"\s*:\s*"((?:\\.|[^"\\])*)"/)?.[1];
+        if (partialText) {
+          try {
+            text = JSON.parse(`"${partialText}"`);
+          } catch {
+            text = partialText;
+          }
+        } else {
+          text = cleaned.replace(/"private_reflection"\s*:[\s\S]*$/i, '').trim();
+        }
       }
+      if (!text) text = '（沉默片刻，未再多言）';
 
       transcript.push({
         speaker_id: actor.entity_id,
