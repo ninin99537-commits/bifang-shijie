@@ -172,7 +172,7 @@ const orbStyle = computed(() => {
 });
 
 function clampOrbPos(x: number, y: number): OrbPosition {
-  const size = 46;
+  const size = 48;
   const pad = 8;
   const maxX = Math.max(pad, window.innerWidth - size - pad);
   const maxY = Math.max(pad, window.innerHeight - size - pad);
@@ -263,6 +263,15 @@ const hasUnreadReach = computed(() =>
     (e) => e.kind === 'npc' && e.status === 'active' && Boolean(e.state.proactive_reach),
   ),
 );
+
+const sideSummary = computed(() => {
+  if (!pluginEnabled.value) return '已暂停运行';
+  if (!revision.value) return '幕后世界工作台';
+  const activeCount = revision.value.snapshot.entities.filter(
+    (e) => e.kind === 'npc' && e.status === 'active',
+  ).length;
+  return `第 ${revision.value.floor} 楼 · ${activeCount} 位活跃`;
+});
 
 const worldbookPreview = computed(() =>
   open.value &&
@@ -1901,6 +1910,7 @@ onUnmounted(() => {
 
 <template>
   <div v-if="!open && toast" class="ew-toast" :class="`is-${toast.tone}`" role="status" aria-live="polite">
+    <span class="ew-toast-dot" aria-hidden="true" />
     <button type="button" class="ew-toast-body" @click="openFromToast">
       {{ toast.text }}
     </button>
@@ -1914,7 +1924,12 @@ onUnmounted(() => {
     ref="orbEl"
     type="button"
     class="ew-orb"
-    :class="{ 'is-paused': !pluginEnabled }"
+    :class="{
+      'is-paused': !pluginEnabled,
+      'is-busy': busy,
+      'is-alert': pluginEnabled && (hasUnreadReach || remoteUpdateAvailable),
+      'is-open': open,
+    }"
     :style="orbStyle"
     :aria-expanded="open"
     :aria-label="
@@ -1931,12 +1946,14 @@ onUnmounted(() => {
     @pointercancel="onOrbPointerUp"
     @click="onOrbClick"
   >
-    <svg class="ew-mark" viewBox="0 0 20 20" aria-hidden="true">
-      <circle cx="10" cy="10" r="8.25" />
-      <path class="ew-mark-lit" d="M10 1.75a8.25 8.25 0 0 0 0 16.5 4.2 8.25 0 0 1 0-16.5z" />
+    <svg class="ew-mark" viewBox="0 0 24 24" aria-hidden="true">
+      <circle class="ew-mark-orbit" cx="12" cy="12" r="10" />
+      <circle cx="12" cy="12" r="7.2" />
+      <path class="ew-mark-lit" d="M12 4.8a7.2 7.2 0 0 0 0 14.4 4.1 7.2 0 0 1 0-14.4z" />
+      <circle class="ew-mark-star" cx="16.2" cy="8.4" r="1.15" />
     </svg>
-    <svg v-if="busy" class="ew-orb-ring" viewBox="0 0 48 48" aria-hidden="true">
-      <circle cx="24" cy="24" r="23" />
+    <svg v-if="busy" class="ew-orb-ring" viewBox="0 0 52 52" aria-hidden="true">
+      <circle cx="26" cy="26" r="25" />
     </svg>
     <span v-if="pluginEnabled && (hasUnreadReach || remoteUpdateAvailable)" class="ew-orb-dot" aria-hidden="true" />
   </button>
@@ -1952,11 +1969,16 @@ onUnmounted(() => {
     >
       <aside class="ew-side">
         <div class="ew-wordmark">
-          <svg class="ew-mark" viewBox="0 0 20 20" aria-hidden="true">
-            <circle cx="10" cy="10" r="8.25" />
-            <path class="ew-mark-lit" d="M10 1.75a8.25 8.25 0 0 0 0 16.5 4.2 8.25 0 0 1 0-16.5z" />
+          <svg class="ew-mark" viewBox="0 0 24 24" aria-hidden="true">
+            <circle class="ew-mark-orbit" cx="12" cy="12" r="10" />
+            <circle cx="12" cy="12" r="7.2" />
+            <path class="ew-mark-lit" d="M12 4.8a7.2 7.2 0 0 0 0 14.4 4.1 7.2 0 0 1 0-14.4z" />
+            <circle class="ew-mark-star" cx="16.2" cy="8.4" r="1.15" />
           </svg>
-          <span>彼方世界</span>
+          <div class="ew-wordmark-text">
+            <span class="ew-wordmark-title">彼方世界</span>
+            <span class="ew-wordmark-sub">{{ sideSummary }}</span>
+          </div>
         </div>
         <nav class="ew-nav" aria-label="主导航">
           <button
@@ -1971,6 +1993,37 @@ onUnmounted(() => {
             "
             @click="activeTab = tab.id"
           >
+            <svg class="ew-nav-ico" viewBox="0 0 20 20" aria-hidden="true">
+              <template v-if="tab.id === 'now'">
+                <circle cx="10" cy="10" r="7.2" />
+                <path d="M10 6v4.2l2.8 1.6" />
+              </template>
+              <template v-else-if="tab.id === 'characters'">
+                <circle cx="8" cy="7" r="3" />
+                <path d="M2.8 16.2c.6-2.6 2.6-4.1 5.2-4.1s4.6 1.5 5.2 4.1" />
+                <circle cx="14.2" cy="7.6" r="2.1" />
+                <path d="M14.2 12c1.7.1 3.1 1.2 3.5 3.2" />
+              </template>
+              <template v-else-if="tab.id === 'world'">
+                <circle cx="10" cy="10" r="7.2" />
+                <ellipse cx="10" cy="10" rx="3.4" ry="7.2" />
+                <path d="M3.2 10h13.6" />
+              </template>
+              <template v-else-if="tab.id === 'graph'">
+                <circle cx="10" cy="10" r="2.2" />
+                <circle cx="4.5" cy="5.2" r="1.7" />
+                <circle cx="15.8" cy="6" r="1.7" />
+                <circle cx="14.8" cy="15.2" r="1.7" />
+                <circle cx="4.8" cy="14.8" r="1.7" />
+                <path d="M8.3 8.5 5.8 6.4M11.8 8.7l2.6-1.8M11.6 11.7l2.1 2.2M8.2 11.5l-2.2 2.1" />
+              </template>
+              <template v-else>
+                <path d="M3.5 6h13M3.5 10h13M3.5 14h13" />
+                <circle cx="7.2" cy="6" r="1.6" fill="currentColor" />
+                <circle cx="13.2" cy="10" r="1.6" fill="currentColor" />
+                <circle cx="8.8" cy="14" r="1.6" fill="currentColor" />
+              </template>
+            </svg>
             <span class="ew-nav-full" aria-hidden="true">{{ tab.label }}</span>
             <span class="ew-nav-short" aria-hidden="true">{{ tab.short }}</span>
             <span v-if="tab.id === 'now' && hasUnreadReach" class="ew-nav-dot" aria-hidden="true" />
@@ -1980,9 +2033,11 @@ onUnmounted(() => {
 
       <header class="ew-top">
         <div class="ew-scope">
-          <svg class="ew-mark ew-scope-mark" viewBox="0 0 20 20" aria-hidden="true">
-            <circle cx="10" cy="10" r="8.25" />
-            <path class="ew-mark-lit" d="M10 1.75a8.25 8.25 0 0 0 0 16.5 4.2 8.25 0 0 1 0-16.5z" />
+          <svg class="ew-mark ew-scope-mark" viewBox="0 0 24 24" aria-hidden="true">
+            <circle class="ew-mark-orbit" cx="12" cy="12" r="10" />
+            <circle cx="12" cy="12" r="7.2" />
+            <path class="ew-mark-lit" d="M12 4.8a7.2 7.2 0 0 0 0 14.4 4.1 7.2 0 0 1 0-14.4z" />
+            <circle class="ew-mark-star" cx="16.2" cy="8.4" r="1.15" />
           </svg>
           <span class="ew-scope-name">{{ chat?.title || '尚未进入聊天' }}</span>
         </div>

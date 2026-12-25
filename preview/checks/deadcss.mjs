@@ -8,7 +8,10 @@ const walk = (dir) =>
     return statSync(p).isDirectory() ? walk(p) : [p];
   });
 
-const css = readFileSync('src/ui/styles.css', 'utf8');
+const css = walk('src/ui')
+  .filter((f) => f.endsWith('.css'))
+  .map((f) => readFileSync(f, 'utf8'))
+  .join('\n');
 const src = walk('src/ui')
   .filter((f) => !f.endsWith('.css'))
   .map((f) => readFileSync(f, 'utf8'))

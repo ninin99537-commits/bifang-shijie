@@ -1,0 +1,189 @@
+/* ── 彼方世界 · 玄墨鎏金（Obsidian Ink & Astrolabe Brass）令牌系统 ──
+   深松烟墨分层（底层 → 侧栏 → 卡片 → 浮起面 → 悬停面）配合 1px 温润星铜细边；
+   鎏金古铜作为主交互与星象聚焦色，玉翠 / 琥珀 / 朱砂 / 星蓝严格区分语义；
+   所有文字与交互表面均按 WCAG AA (≥4.5:1) 校验对比度；
+   全部选择器限定在 #elsewhere-world-root 下，与 SillyTavern 宿主样式零串扰。 */
+
+:root {
+  /* 深松烟墨明度阶梯 */
+  --ew-ground: #0c0e13;
+  --ew-shell-bg: rgba(13, 15, 21, 0.94);
+  --ew-side-bg: #10131a;
+  --ew-surface: #151922;
+  --ew-raised: #1e2330;
+  --ew-hover: #282e3e;
+  --ew-input-bg: #0f1219;
+
+  /* 星铜微光细边与分隔线 */
+  --ew-rule: rgba(235, 222, 196, 0.08);
+  --ew-edge: rgba(235, 222, 196, 0.11);
+  --ew-edge-strong: rgba(223, 176, 96, 0.36);
+  --ew-edge-top: rgba(255, 246, 226, 0.13);
+  --ew-control: #5d6272;
+
+  /* 温润宣白与石银文字阶梯 */
+  --ew-text: #f3efe7;
+  --ew-muted: #b5b3ad;
+  --ew-faint: #9b9a96;
+
+  /* 鎏金古铜主色与状态语义色 */
+  --ew-primary: #dfb060;
+  --ew-primary-hi: #eac176;
+  --ew-primary-lo: #cc9a46;
+  --ew-primary-ink: #0c0e13;
+  --ew-primary-hover: #f0cb85;
+  --ew-accent: #e6ba6c;
+  --ew-accent-soft: rgba(223, 176, 96, 0.13);
+  --ew-accent-glow: rgba(223, 176, 96, 0.22);
+
+  --ew-positive: #4cc98d;
+  --ew-negative: #f27c90;
+  --ew-warning: #e8b552;
+  --ew-info: #7ab8eb;
+
+  /* 语义徽章深井底色 */
+  --ew-pill-positive-bg: #12281f;
+  --ew-pill-negative-bg: #2e161d;
+  --ew-pill-warning-bg: #2a2112;
+  --ew-pill-neutral-bg: #202533;
+
+  /* 遮罩、悬浮球与材质光影 */
+  --ew-scrim: rgba(6, 7, 11, 0.72);
+  --ew-orb-bg: rgba(18, 21, 30, 0.9);
+  --ew-orb-line: rgba(223, 176, 96, 0.38);
+  --ew-orb-line-hover: rgba(235, 193, 120, 0.76);
+  --ew-orb-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.54),
+    inset 0 1px 0 rgba(255, 245, 224, 0.18),
+    0 0 0 1px var(--ew-orb-line);
+  --ew-orb-shadow-hover:
+    0 14px 34px rgba(0, 0, 0, 0.6),
+    0 0 22px var(--ew-accent-glow),
+    inset 0 1px 0 rgba(255, 245, 224, 0.28),
+    0 0 0 1px var(--ew-orb-line-hover);
+  --ew-danger-line: rgba(242, 124, 144, 0.48);
+  --ew-dialog-shadow:
+    0 28px 90px rgba(0, 0, 0, 0.68),
+    0 0 0 1px var(--ew-edge),
+    inset 0 1px 0 var(--ew-edge-top);
+  --ew-focus-ring: 0 0 0 3px rgba(223, 176, 96, 0.18);
+
+  /* 几何尺寸与圆角体系 */
+  --ew-r-shell: 18px;
+  --ew-r-card: 14px;
+  --ew-r-field: 10px;
+  --ew-r-pill: 999px;
+  --ew-gap: 16px;
+  --ew-pad: 22px;
+  --ew-side-w: 224px;
+  --ew-top-h: 60px;
+  --ew-ctl-h: 36px;
+  --ew-field-h: 40px;
+
+  /* 字号带 rem 下限：浏览器放大默认字号与 200% 缩放时自然重排 */
+  --ew-fs-title: max(20px, 1.25rem);
+  --ew-fs-section: max(16px, 1rem);
+  --ew-fs-kpi: max(24px, 1.5rem);
+  --ew-fs-body: max(14px, 0.875rem);
+  --ew-fs-small: max(12px, 0.75rem);
+
+  --ew-font: 'Noto Sans SC', 'Noto Sans', 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei',
+    system-ui, sans-serif;
+  --ew-voice: 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', 'STSong', SimSun, serif;
+  --ew-mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Consolas, 'Noto Sans Mono', monospace;
+}
+
+#elsewhere-world-root,
+#elsewhere-world-root *,
+#elsewhere-world-root *::before,
+#elsewhere-world-root *::after {
+  box-sizing: border-box;
+}
+
+#elsewhere-world-root {
+  color-scheme: dark;
+  font-family: var(--ew-font);
+  font-size: var(--ew-fs-body);
+  line-height: 1.5;
+  color: var(--ew-text);
+  text-align: left;
+  letter-spacing: 0;
+  text-transform: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-text-size-adjust: 100%;
+}
+
+/* 触屏去双击延迟与系统蓝色高亮 */
+#elsewhere-world-root button,
+#elsewhere-world-root label,
+#elsewhere-world-root summary {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* 浏览器原生表面统一纳入玄墨鎏金体系 */
+#elsewhere-world-root ::selection {
+  background: rgba(223, 176, 96, 0.28);
+  color: var(--ew-text);
+}
+#elsewhere-world-root .ew-input,
+#elsewhere-world-root .ew-textarea {
+  caret-color: var(--ew-accent);
+}
+
+/* 动态变化与对齐数字使用等宽字形 */
+#elsewhere-world-root .ew-meter-value,
+#elsewhere-world-root .ew-count,
+#elsewhere-world-root .ew-plot-y,
+#elsewhere-world-root .ew-plot-x,
+#elsewhere-world-root .ew-chart-head,
+#elsewhere-world-root .ew-mem-head,
+#elsewhere-world-root .ew-rev-meta,
+#elsewhere-world-root .ew-turn-log,
+#elsewhere-world-root .ew-trace > summary,
+#elsewhere-world-root .ew-preview > summary,
+#elsewhere-world-root .ew-stats-bar,
+#elsewhere-world-root .ew-lore-len {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 标题均分断行、段落避免单字成行 */
+#elsewhere-world-root .ew-head h1,
+#elsewhere-world-root .ew-lead,
+#elsewhere-world-root .ew-h,
+#elsewhere-world-root .ew-set-head h2,
+#elsewhere-world-root .ew-person-head h2,
+#elsewhere-world-root .ew-scene-head h3 {
+  text-wrap: balance;
+}
+#elsewhere-world-root p,
+#elsewhere-world-root li {
+  text-wrap: pretty;
+}
+
+/* 自定义暗色细滚动条 */
+#elsewhere-world-root ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+#elsewhere-world-root ::-webkit-scrollbar-track {
+  background: transparent;
+}
+#elsewhere-world-root ::-webkit-scrollbar-thumb {
+  border-radius: var(--ew-r-pill);
+  background: rgba(181, 179, 173, 0.22);
+}
+#elsewhere-world-root ::-webkit-scrollbar-thumb:hover {
+  background: rgba(223, 176, 96, 0.42);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #elsewhere-world-root *,
+  #elsewhere-world-root *::before,
+  #elsewhere-world-root *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -646,6 +646,7 @@ function sourceText(m: MemoryRecord): string {
                 </marker>
               </defs>
               <circle class="ew-net-ring" :cx="center" :cy="center" :r="radius" />
+              <circle class="ew-net-ring-inner" :cx="center" :cy="center" :r="Math.round(radius * 0.56)" />
               <path
                 v-for="e in edges"
                 :key="e.key"
@@ -930,8 +931,9 @@ function sourceText(m: MemoryRecord): string {
           </p>
         </div>
         <div class="ew-lanes">
-          <div v-for="lane in lanes" :key="lane.key" class="ew-lane">
+          <div v-for="lane in lanes" :key="lane.key" class="ew-lane" :class="`is-${lane.key}`">
             <div class="ew-lane-head">
+              <span class="ew-lane-dot" aria-hidden="true" />
               <span class="ew-lane-label">{{ lane.label }}</span>
               <span class="ew-count">{{ lane.people.length }}</span>
             </div>

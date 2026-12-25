@@ -1016,6 +1016,7 @@ function stage2Class(t: RunTrace): string {
               type="file"
               accept="application/json"
               class="ew-sr-only"
+              aria-label="导入全局配置文件"
               tabindex="-1"
               @change="onSettingsFileChange"
             />
@@ -1369,6 +1370,7 @@ function stage2Class(t: RunTrace): string {
                 type="file"
                 accept="application/json"
                 class="ew-sr-only"
+                aria-label="导入聊天快照文件"
                 tabindex="-1"
                 @change="onFileChange"
               />

@@ -88,7 +88,13 @@ function mkMem(id: string, revId: string, summary: string, extra?: Partial<Memor
 
 describe('全维度深度审计回归测试集', () => {
   it('P0-1: styles.css 复选框选择器不覆写 .ew-switch 且无未定义 CSS 变量', () => {
-    const css = readFileSync(resolve(__dirname, '../src/ui/styles.css'), 'utf8');
+    const entryPath = resolve(__dirname, '../src/ui/styles.css');
+    const entryDir = resolve(__dirname, '../src/ui');
+    const entryCss = readFileSync(entryPath, 'utf8');
+    const importedCss = [...entryCss.matchAll(/@import\s+['"](.+?)['"]\s*;/g)]
+      .map((m) => readFileSync(resolve(entryDir, m[1]), 'utf8'))
+      .join('\n');
+    const css = `${entryCss}\n${importedCss}`;
     const checkboxLines = css
       .split(/\r?\n/)
       .filter((l) => l.includes("input[type='checkbox']"));
@@ -98,6 +104,7 @@ describe('全维度深度审计回归测试集', () => {
     }
     expect(css).not.toContain('var(--ew-ok');
     expect(css).not.toContain('var(--ew-r-sm');
+    expect(css).not.toContain('var(--ew-danger)');
   });
 
   it('P0-2: 高信任角色越界后 crisis_strikes 绝不同轮归零，二次越界稳定升格 crisis', () => {

@@ -269,18 +269,29 @@ function curvePoints(npc: EntityRecord): RelationPoint[] {
 
 /** viewBox 固定 220×100、y = 100 - 值；容器拉伸时用 non-scaling-stroke 保持线宽 */
 /** 横轴按楼层等比排布；同一楼里有多个点（楼层跨度为 0）时才退回按序号等分 */
-function polylineFor(pts: RelationPoint[]): string {
-  if (pts.length < 2) return '';
+function pointCoordsFor(pts: RelationPoint[]): Array<{ x: number; y: number }> {
+  if (pts.length < 2) return [];
   const { min, max } = floorRange(pts);
   const span = max - min;
-  return pts
-    .map((p, i) => {
-      const t = span > 0 ? (p.floor - min) / span : i / (pts.length - 1);
-      const x = 4 + t * 212;
-      const y = 100 - p.value;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
+  return pts.map((p, i) => {
+    const t = span > 0 ? (p.floor - min) / span : i / (pts.length - 1);
+    return { x: +(4 + t * 212).toFixed(1), y: +(100 - p.value).toFixed(1) };
+  });
+}
+
+function polylineFor(pts: RelationPoint[]): string {
+  return pointCoordsFor(pts)
+    .map((p) => `${p.x},${p.y}`)
     .join(' ');
+}
+
+function areaPathFor(pts: RelationPoint[]): string {
+  const coords = pointCoordsFor(pts);
+  if (coords.length < 2) return '';
+  const line = coords.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x},${p.y}`).join(' ');
+  const first = coords[0];
+  const last = coords[coords.length - 1];
+  return `${line} L${last.x},100 L${first.x},100 Z`;
 }
 
 function floorRange(pts: RelationPoint[]): { min: number; max: number } {
@@ -603,9 +614,24 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             <div v-if="!immersive" class="ew-plot-y" aria-hidden="true"><span>100</span><span>50</span><span>0</span></div>
             <svg class="ew-plot-svg" viewBox="0 0 220 100" preserveAspectRatio="none" role="img"
               :aria-label="`${selected.name}的${AXIS_LABEL[curveAxis(selected)]}走势，共 ${curvePoints(selected).length} 个拐点`">
+              <defs>
+                <linearGradient id="ew-grad-stance" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#e6ba6c" stop-opacity="0.28" />
+                  <stop offset="100%" stop-color="#e6ba6c" stop-opacity="0" />
+                </linearGradient>
+                <linearGradient id="ew-grad-romance" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#f27c90" stop-opacity="0.3" />
+                  <stop offset="100%" stop-color="#f27c90" stop-opacity="0" />
+                </linearGradient>
+              </defs>
               <line x1="0" y1="0" x2="220" y2="0" />
               <line x1="0" y1="50" x2="220" y2="50" />
               <line x1="0" y1="100" x2="220" y2="100" />
+              <path
+                class="ew-plot-area"
+                :class="{ 'is-romance': curveAxis(selected) === 'affection' }"
+                :d="areaPathFor(curvePoints(selected))"
+              />
               <polyline
                 :class="{ 'is-romance': curveAxis(selected) === 'affection' }"
                 :points="polylineFor(curvePoints(selected))"
