@@ -72,6 +72,7 @@ const editDraft = ref({
   identity_anchor: '',
   appearance: '',
   personality: '',
+  scarsText: '',
   background: '',
   speech_habit: '',
   core_boundary: '',
@@ -92,6 +93,7 @@ function openEditForm(npc: EntityRecord): void {
     identity_anchor: npc.identity_anchor || '',
     appearance: npc.appearance || '',
     personality: npc.personality || '',
+    scarsText: (npc.scars ?? []).join('；'),
     background: npc.background || '',
     speech_habit: npc.speech_habit || '',
     core_boundary: npc.core_boundary || '',
@@ -131,12 +133,22 @@ function submitEditForm(npc: EntityRecord): void {
     identity_anchor: editDraft.value.identity_anchor.trim(),
     appearance: editDraft.value.appearance.trim() || undefined,
     personality: editDraft.value.personality.trim() || undefined,
+    scars: editDraft.value.scarsText
+      .split(/[;；\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 3),
     background: editDraft.value.background.trim() || undefined,
     speech_habit: editDraft.value.speech_habit.trim() || undefined,
     core_boundary: editDraft.value.core_boundary.trim() || undefined,
     state: statePatch,
   });
   editOpen.value = false;
+}
+
+function removeScar(npc: EntityRecord, idx: number): void {
+  const next = (npc.scars ?? []).filter((_, i) => i !== idx);
+  emit('update-entity', npc.entity_id, { scars: next });
 }
 
 function submitMerge(npc: EntityRecord): void {
@@ -169,8 +181,19 @@ const detailEl = ref<HTMLElement | null>(null);
 
 const npcs = computed(() =>
   (props.revision?.snapshot.entities ?? []).filter(
-    (e): e is EntityRecord => e.kind === 'npc' && e.status !== 'archived',
+    (e): e is EntityRecord =>
+      e.kind === 'npc' && e.status !== 'archived' && (!props.immersive || e.visibility !== 'secret'),
   ),
+);
+
+watch(
+  () => props.revision?.chat_id,
+  () => {
+    deceasedForm.value.open = false;
+    editOpen.value = false;
+    mergeOpen.value = false;
+    confirmDelete.value = false;
+  },
 );
 
 watch(
@@ -207,7 +230,7 @@ const hiddenEntityIds = computed(() => {
   const set = new Set<string>();
   for (const e of props.revision?.snapshot.entities ?? []) {
     if (e.status === 'archived') set.add(e.entity_id);
-    if (props.immersive && (e.kind === 'faction' || e.kind === 'region') && e.visibility === 'secret') {
+    if (props.immersive && e.visibility === 'secret') {
       set.add(e.entity_id);
     }
   }
@@ -220,6 +243,7 @@ function peerRelationsFor(entityId: string) {
       (r) =>
         r.from_id === entityId &&
         r.to_id !== 'PLAYER' &&
+        (!props.immersive || r.visibility !== 'secret') &&
         !hiddenEntityIds.value.has(r.to_id) &&
         (r.relation_type || r.summary),
     )
@@ -319,14 +343,15 @@ function visibleThreads(entityId: string) {
   });
 }
 
-function reflectionsFor(entityId: string) {
+function reflectionsFor(entity: EntityRecord) {
+  const idSet = new Set([entity.entity_id, ...(entity.merged_from_ids ?? [])]);
   return props.memories
     .filter(
       (m) =>
         m.kind === 'reflection' &&
         !m.invalidated_rev_id &&
         !(m.invalidated_rev_ids?.length) &&
-        m.owner_ids.includes(entityId),
+        m.owner_ids.some((id) => idSet.has(id)),
     )
     .slice(-2);
 }
@@ -452,7 +477,6 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
               type="file"
               accept="image/*"
               class="ew-sr-only"
-              tabindex="-1"
               :disabled="busy"
               @change="onAvatarPick(selected, $event)"
             />
@@ -564,6 +588,25 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             <dt>核心性格</dt>
             <dd>{{ selected.personality }}</dd>
           </template>
+          <template v-if="selected.scars?.length">
+            <dt>经历留痕</dt>
+            <dd>
+              <div class="ew-row">
+                <span v-for="(sc, idx) in selected.scars" :key="`${sc}-${idx}`" class="ew-pill">
+                  {{ sc }}
+                  <button
+                    type="button"
+                    class="ew-pill-x"
+                    :disabled="busy"
+                    :aria-label="`移除经历留痕 ${sc}`"
+                    @click="removeScar(selected, idx)"
+                  >
+                    ×
+                  </button>
+                </span>
+              </div>
+            </dd>
+          </template>
           <template v-if="selected.background">
             <dt>公开来历</dt>
             <dd>{{ selected.background }}</dd>
@@ -644,7 +687,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           </div>
         </figure>
 
-        <p v-if="selected.state.last_voice_snippet" class="ew-voice">“{{ selected.state.last_voice_snippet }}”</p>
+        <p v-if="!immersive && selected.state.last_voice_snippet" class="ew-voice">“{{ selected.state.last_voice_snippet }}”</p>
 
         <section v-if="visibleThreads(selected.entity_id).length > 0">
           <h3 class="ew-block-title">未了推进项</h3>
@@ -678,9 +721,9 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           </div>
         </section>
 
-        <section v-if="!immersive && reflectionsFor(selected.entity_id).length > 0">
+        <section v-if="!immersive && reflectionsFor(selected).length > 0">
           <h3 class="ew-block-title">信念结晶</h3>
-          <div v-for="ref in reflectionsFor(selected.entity_id)" :key="ref.memory_id" class="ew-thread">
+          <div v-for="ref in reflectionsFor(selected)" :key="ref.memory_id" class="ew-thread">
             <p>{{ ref.summary }}</p>
           </div>
         </section>
@@ -747,7 +790,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             <option v-for="t in ROMANCE_TEMPERAMENT_OPTIONS" :key="t" :value="t">{{ t }}</option>
           </select>
           <select
-            v-if="isRomanceOn(selected)"
+            v-if="!immersive && isRomanceOn(selected)"
             class="ew-select"
             aria-label="依恋模式"
             :disabled="busy"
@@ -881,6 +924,10 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             <div class="ew-field">
               <label>核心性格</label>
               <input v-model="editDraft.personality" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label>经历留痕（分号分隔，最多 3 条）</label>
+              <input v-model="editDraft.scarsText" class="ew-input" placeholder="如：断指后改用左手执剑；不再轻信誓言" />
             </div>
             <div class="ew-field">
               <label>言行习惯</label>

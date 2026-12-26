@@ -7,8 +7,21 @@ import {
   partitionLoreEntries,
   runWorldBootstrap,
 } from '@/engine/bootstrap';
-import { WorldEngine } from '@/engine/pipeline';
+import {
+  WorldEngine,
+  buildRecallQueriesFromMessages,
+} from '@/engine/pipeline';
+import { buildStage2Turn0Messages } from '@/engine/prompts';
+import { runIsolatedBackstageScene } from '@/engine/theater';
 import type { LlmCaller } from '@/engine/llm-client';
+import { prewarmMemoryVectors } from '@/memory/hybrid-retriever';
+import {
+  advanceBackstageClock,
+  applyWorldDelta,
+  assessNarrativePacing,
+  pickConsequenceEchoes,
+  reconcileIncomingMemories,
+} from '@/rules/world-rules';
 import {
   matchesKeywordInText,
   projectWorldbookEntries,
@@ -19,6 +32,9 @@ import {
   GlobalSettingsSchema,
   createDefaultChatMeta,
   createEmptySnapshot,
+  hashText,
+  makeId,
+  type MemoryRecord,
   type Revision,
 } from '@/storage/schema';
 import { checkRemoteSyncUpdate, syncChatPush, type SyncTransport } from '@/storage/sync';
@@ -505,5 +521,893 @@ describe('玩家体验核心修复回归验证', () => {
     walk(uiRoot);
     const offenders = vueFiles.filter((f) => readFileSync(f, 'utf8').includes('romance_enabled'));
     expect(offenders).toEqual([]);
+  });
+
+  it('幕后双轨时间累加器：10分钟/楼攒满30分钟才演，忽视按2小时步进且大跳封顶', () => {
+    // 0 分钟完全静止
+    const s0 = advanceBackstageClock({
+      prevClock: undefined,
+      timeSpanHours: 0,
+      prevStoryDay: 1,
+      storyDay: 1,
+      hasUrgentEvent: false,
+    });
+    expect(s0.shouldRunStage2).toBe(false);
+    expect(s0.pendingHours).toBe(0);
+    expect(s0.rhythmSteps).toBe(0);
+
+    // 连续 3 楼每楼 10 分钟（0.17h）：第 1/2 楼跳过并暂存，第 3 楼攒满 0.51h 触发 Stage 2 且 rhythm_hours 持续保留
+    const f1 = advanceBackstageClock({
+      prevClock: s0.clockIfSkipped,
+      timeSpanHours: 0.17,
+      prevStoryDay: 1,
+      storyDay: 1,
+      hasUrgentEvent: false,
+    });
+    expect(f1.shouldRunStage2).toBe(false);
+    expect(f1.clockIfSkipped).toEqual({ pending_hours: 0.17, rhythm_hours: 0.17 });
+
+    const f2 = advanceBackstageClock({
+      prevClock: f1.clockIfSkipped,
+      timeSpanHours: 0.17,
+      prevStoryDay: 1,
+      storyDay: 1,
+      hasUrgentEvent: false,
+    });
+    expect(f2.shouldRunStage2).toBe(false);
+    expect(f2.clockIfSkipped).toEqual({ pending_hours: 0.34, rhythm_hours: 0.34 });
+
+    const f3 = advanceBackstageClock({
+      prevClock: f2.clockIfSkipped,
+      timeSpanHours: 0.17,
+      prevStoryDay: 1,
+      storyDay: 1,
+      hasUrgentEvent: false,
+    });
+    expect(f3.shouldRunStage2).toBe(true);
+    expect(f3.stage2SpanHours).toBe(0.51);
+    // 才过了 0.51 小时，绝不记忽视步，且 rhythm_hours 保留不随 Stage 2 清零
+    expect(f3.rhythmSteps).toBe(0);
+    expect(f3.clockAfterStage2).toEqual({ pending_hours: 0, rhythm_hours: 0.51 });
+
+    // 再经过 1.6 小时（累计 rhythm=2.11h），记 1 步并留余数 0.11h
+    const f4 = advanceBackstageClock({
+      prevClock: f3.clockAfterStage2,
+      timeSpanHours: 1.6,
+      prevStoryDay: 1,
+      storyDay: 1,
+      hasUrgentEvent: false,
+    });
+    expect(f4.shouldRunStage2).toBe(true);
+    expect(f4.rhythmSteps).toBe(1);
+    expect(f4.clockAfterStage2).toEqual({ pending_hours: 0, rhythm_hours: 0.11 });
+
+    // 跨 3 天大跳 72 小时：跨日单跳封顶 2 步，并清空余数防下一楼连环扣分
+    const jump = advanceBackstageClock({
+      prevClock: { pending_hours: 0.2, rhythm_hours: 0.2 },
+      timeSpanHours: 72,
+      prevStoryDay: 1,
+      storyDay: 4,
+      hasUrgentEvent: false,
+    });
+    expect(jump.shouldRunStage2).toBe(true);
+    expect(jump.stage2SpanHours).toBe(72.2);
+    expect(jump.rhythmSteps).toBe(2);
+    expect(jump.clockAfterStage2).toEqual({ pending_hours: 0, rhythm_hours: 0 });
+  });
+
+  it('召回查询按完整楼层分层构建：绝不截断超长正文，短提问自动多带前情指代', () => {
+    const longBodyA = '雨夜码头旧事：' + '甲'.repeat(2500) + '结尾标记A。';
+    const longBodyB = '茶馆对谈：' + '乙'.repeat(2500) + '结尾标记B。';
+    const bundleNormal = buildRecallQueriesFromMessages([
+      { isUser: true, text: '先去码头看看吧，顺便找那把红伞。' },
+      { isUser: false, text: longBodyA },
+      { isUser: true, text: '我回到茶馆，问林薇关于那把红伞的来历。' },
+      { isUser: false, text: longBodyB },
+    ]);
+    // 绝不截断超过 4000 字的完整消息
+    expect(bundleNormal.scanText.length).toBeGreaterThan(5000);
+    expect(bundleNormal.scanText).toContain('结尾标记A。');
+    expect(bundleNormal.scanText).toContain('结尾标记B。');
+    expect(bundleNormal.fullContextQuery).toContain('【此前近期对话（仅作指代与语境）】');
+    expect(bundleNormal.fullContextQuery).toContain('【本轮最新消息（核心聚焦）】');
+    expect(bundleNormal.fullContextQuery).toContain('结尾标记A。');
+    // L1/L2 聚焦最后 2 条完整消息（不夹带更早的 longBodyA）
+    expect(bundleNormal.focusedQuery).toContain('结尾标记B。');
+    expect(bundleNormal.focusedQuery).not.toContain('结尾标记A。');
+
+    // 最新一条为极短消息（<25字）时，focusedQuery 自动带上前 1 条凑成最后 3 条补指代
+    const bundleShort = buildRecallQueriesFromMessages([
+      { isUser: true, text: '前前楼话题' },
+      { isUser: false, text: '上一轮的关键线索：老王藏在后山破庙。' },
+      { isUser: false, text: '她轻轻点头，没有多言。' },
+      { isUser: true, text: '好，那我现在就去找他。' },
+    ]);
+    expect(bundleShort.focusedQuery).toContain('老王藏在后山破庙');
+    expect(bundleShort.focusedQuery).toContain('好，那我现在就去找他。');
+    expect(bundleShort.focusedQuery).not.toContain('前前楼话题');
+  });
+
+  it('铭刻记忆直通主 AI 且 L3 超时不清空目录与 L1，同楼 chronicle/episodic 自动防双写', async () => {
+    const repo = new MemoryWorldRepository();
+    const rev = makeSeedRev('c_pin');
+    await repo.saveChat({ ...createDefaultChatMeta('c_pin', '铭刻测试'), head_rev_id: rev.rev_id });
+    await repo.saveRevision(rev, true);
+
+    const mkMem = (partial: Partial<MemoryRecord>): MemoryRecord => ({
+      memory_id: makeId('mem'),
+      chat_id: 'c_pin',
+      kind: 'chronicle',
+      owner_ids: ['npc_lin'],
+      entity_ids: ['npc_lin'],
+      focal_entity_ids: ['npc_lin'],
+      concepts: ['约定'],
+      open_hooks: [],
+      summary: '普通纪要',
+      propagation_path: [],
+      source_type: 'witnessed',
+      source_detail: '第 1 楼正面剧情纪要',
+      visibility: 'public',
+      salience: 'normal',
+      pinned: false,
+      locked: false,
+      reveal_order: 1,
+      created_rev_id: rev.rev_id,
+      invalidated_rev_id: null,
+      content_hash: hashText(partial.summary ?? '普通纪要'),
+      story_time: '第1天',
+      story_day: 1,
+      created_at: Date.now(),
+      ...partial,
+    });
+
+    const pinnedMem = mkMem({
+      memory_id: 'mem_pin_1',
+      kind: 'pinned',
+      summary: '林薇与主角立下生死同盟，绝不背叛彼此',
+      key_dialogue: '无论发生什么，我都站你这边。',
+      pinned: true,
+      salience: 'milestone',
+    });
+    const oldChronicle = mkMem({
+      memory_id: 'mem_chr_1',
+      kind: 'chronicle',
+      summary: '在码头捡到一只刻着青鸾纹的青铜钥匙',
+      created_rev_id: rev.rev_id,
+      reveal_order: 0,
+    });
+    await repo.upsertMemories([pinnedMem, oldChronicle]);
+
+    // 模拟 L3 接口报错降级，验证依然完整返回 pinnedMemories + chronicleIndex + L1 召回
+    const failingFetch = vi.fn(async () => new Response('rate limit', { status: 500 }));
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => ({ content: '{}', tool_calls: [], usage: { prompt: 1, completion: 1, cached: 0 } }),
+      memoryConfig: {
+        decisions: {
+          baseUrl: 'https://example.test/v1beta',
+          keysRaw: 'k1',
+          model: 'gemini-decisions',
+          minScore: 1.8,
+        },
+      },
+      fetchFn: failingFetch as unknown as typeof fetch,
+    });
+
+    const ctx = await engine.prepareMainAiContext('c_pin', '今天天气真好，顺便找找青铜钥匙', {
+      l3Query: '【本轮最新消息（核心聚焦）】\n今天天气真好，顺便找找青铜钥匙',
+    });
+    expect(ctx.pinnedMemories.map((m) => m.memory_id)).toEqual(['mem_pin_1']);
+    expect(ctx.chronicleIndex.map((m) => m.memory_id)).toContain('mem_chr_1');
+    expect(ctx.mode).toBe('fallback_local');
+
+    const wb = projectWorldbookEntries(rev, {
+      pinnedMemories: ctx.pinnedMemories,
+      chronicleIndex: ctx.chronicleIndex,
+      recalledMemories: [pinnedMem, oldChronicle],
+    });
+    const pinnedEntry = wb.find((e) => e.id === 'pinned_memories');
+    expect(pinnedEntry?.constant).toBe(true);
+    expect(pinnedEntry?.content).toContain('林薇与主角立下生死同盟');
+    expect(pinnedEntry?.content).toContain('无论发生什么，我都站你这边。');
+    // recalled_memories 不重复塞入已常驻的铭刻记忆
+    const recalledEntry = wb.find((e) => e.id === 'recalled_memories');
+    expect(recalledEntry?.content).not.toContain('林薇与主角立下生死同盟');
+
+    // 同楼 chronicle 与同义 witnessed episodic 自动去重防双写
+    const chr = mkMem({
+      memory_id: 'm_c',
+      kind: 'chronicle',
+      summary: '林薇在医馆后院把古镜交给了主角',
+      created_rev_id: 'rev_same',
+    });
+    const dupEp = mkMem({
+      memory_id: 'm_e',
+      kind: 'episodic',
+      source_type: 'witnessed',
+      summary: '林薇在医馆后院将古镜交给主角',
+      created_rev_id: 'rev_same',
+    });
+    const rec = reconcileIncomingMemories([], [{ record: chr }, { record: dupEp }], 'rev_same');
+    expect(rec.toUpsert.map((m) => m.memory_id)).toEqual(['m_c']);
+  });
+
+  it('幕后纪要默认保密防沉浸剧透，Stage 1 先发刷新事件，手动补录记忆自动匹配实体并支持向量预热', async () => {
+    const repo = new MemoryWorldRepository();
+    const seed = makeSeedRev('c_s1s2');
+    // 增加一位未在场 NPC 供 Stage 2 推演
+    seed.snapshot.entities.push({
+      entity_id: 'npc_shen',
+      kind: 'npc',
+      name: '沈砚',
+      aliases: [],
+      identity_anchor: '漕帮少东家',
+      locked_fields: [],
+      status: 'active',
+      last_mentioned_floor: 1,
+      last_mentioned_day: 1,
+      state: {
+        location_region_id: 'reg_1',
+        location_detail: '码头货栈',
+        doing: '清点货单',
+        mood_state: '警惕',
+        next_intent: '核查夜船账目',
+        core_changed_at_time: '第1天 19:00',
+        core_stagnant_rounds: 0,
+        changed_fields: [],
+      },
+    });
+    await repo.saveChat({ ...createDefaultChatMeta('c_s1s2', '全链路验证'), head_rev_id: seed.rev_id });
+    await repo.saveRevision(seed, true);
+
+    let callIdx = 0;
+    const llm: LlmCaller = async () => {
+      callIdx++;
+      if (callIdx === 1) {
+        return {
+          content: JSON.stringify({
+            story_time: '第1天 21:00',
+            time_span_hours: 2,
+            player_location: '青石镇 / 医馆',
+            presence_map: [{ name: '林薇', mode: 'on_scene', interaction_kind: 'private' }],
+            on_scene_updates: [{ name: '林薇', doing: '整理药柜' }],
+            chronicle_entry: {
+              summary: '主角在医馆与林薇核对药方',
+              detail: '两人核对了几味罕见草药的去向。',
+              salience: 'normal',
+            },
+          }),
+          tool_calls: [],
+          usage: { prompt: 100, completion: 50, cached: 0 },
+        };
+      }
+      return {
+        content: '',
+        tool_calls: [
+          {
+            id: 'tc_1',
+            type: 'function',
+            function: {
+              name: 'commit_world_delta',
+              arguments: JSON.stringify({
+                narrative_note: '沈砚 → 暗中扣下夜船账册 → 发现一笔异常私盐去向',
+                focal_highlights: ['沈砚扣下夜船账册'],
+                entity_updates: [{ entity_id: 'npc_shen', name: '沈砚', doing: '暗查私盐账目' }],
+              }),
+            },
+          },
+        ],
+        usage: { prompt: 100, completion: 50, cached: 0 },
+      };
+    };
+
+    const embedFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({ data: [{ index: 0, embedding: [0.5, 0.5, 0.5, 0.5] }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const engine = new WorldEngine({
+      repo,
+      llm,
+      memoryConfig: {
+        embedding: { baseUrl: 'https://embed.test/v1', apiKey: 'k', model: 'emb-1' },
+      },
+      fetchFn: embedFetch as unknown as typeof fetch,
+    });
+
+    const stage1Events: number[] = [];
+    engine.events.on('stage1:committed', (p) => stage1Events.push(p.floor));
+
+    const round = await engine.runRound({
+      chatId: 'c_s1s2',
+      floor: 2,
+      swipeId: 0,
+      latestReply: '我在医馆陪林薇核对药方，外头下着细雨，一转眼两个时辰过去。',
+    });
+    expect(stage1Events).toEqual([2]);
+    // round_note 必须为 secret，防止沉浸见闻模式在首页被剧透
+    expect(round.scene?.kind).toBe('round_note');
+    expect(round.scene?.visibility).toBe('secret');
+
+    // 手动补录记忆：未传 owner_ids 时自动匹配实体名「林薇」
+    const manual = await engine.addManualMemory('c_s1s2', {
+      summary: '林薇悄悄把医馆后门钥匙留给了主角',
+      pinned: true,
+    });
+    expect(manual?.owner_ids).toContain('npc_1');
+    expect(manual?.entity_ids).toContain('npc_1');
+
+    // 显式调用后台预热：再次预热同一批记忆时命中缓存（0 新增）
+    const prewarmed1 = await prewarmMemoryVectors({
+      chatId: 'c_s1s2',
+      repo,
+      memories: [manual!],
+      config: { embedding: { baseUrl: 'https://embed.test/v1', apiKey: 'k', model: 'emb-1' } },
+      fetchFn: embedFetch as unknown as typeof fetch,
+    });
+    expect(prewarmed1).toBeGreaterThanOrEqual(0);
+    const prewarmed2 = await prewarmMemoryVectors({
+      chatId: 'c_s1s2',
+      repo,
+      memories: [manual!],
+      config: { embedding: { baseUrl: 'https://embed.test/v1', apiKey: 'k', model: 'emb-1' } },
+      fetchFn: embedFetch as unknown as typeof fetch,
+    });
+    expect(prewarmed2).toBe(0);
+  });
+
+  it('手动小剧场支持可选沉淀主观记忆，且超 8 条历史记忆时按缘由相关性检索早期关键往事', async () => {
+    const repo = new MemoryWorldRepository();
+    const seed = makeSeedRev('c_th');
+    seed.snapshot.entities.push({
+      entity_id: 'npc_shen',
+      kind: 'npc',
+      name: '沈砚',
+      aliases: [],
+      identity_anchor: '漕帮少东家',
+      locked_fields: [],
+      status: 'active',
+      last_mentioned_floor: 1,
+      last_mentioned_day: 1,
+      state: {
+        location_region_id: 'reg_1',
+        location_detail: '码头',
+        doing: '巡视',
+        mood_state: '沉静',
+        next_intent: '查账',
+        core_changed_at_time: '第1天',
+        core_stagnant_rounds: 0,
+        changed_fields: [],
+      },
+    });
+    await repo.saveChat({ ...createDefaultChatMeta('c_th', '小剧场测试'), head_rev_id: seed.rev_id });
+    await repo.saveRevision(seed, true);
+
+    // 塞入 10 条林薇记忆：第 1 条是早期核心恩怨「青铜古镜」，后 9 条是无关日常
+    const mems: MemoryRecord[] = [
+      {
+        memory_id: 'm_early_mirror',
+        chat_id: 'c_th',
+        kind: 'episodic',
+        owner_ids: ['npc_1'],
+        entity_ids: ['npc_1', 'npc_shen'],
+        focal_entity_ids: ['npc_1'],
+        concepts: ['青铜古镜', '旧账'],
+        open_hooks: [],
+        summary: '三年前沈砚曾在码头借走林薇祖传的青铜古镜一直未还',
+        propagation_path: [],
+        source_type: 'witnessed',
+        source_detail: '早期往事',
+        visibility: 'public',
+        salience: 'high',
+        pinned: false,
+        locked: false,
+        reveal_order: 1,
+        created_rev_id: seed.rev_id,
+        invalidated_rev_id: null,
+        content_hash: hashText('early_mirror'),
+        story_time: '第1天',
+        story_day: 1,
+        created_at: 1,
+      },
+      ...Array.from({ length: 9 }, (_, i) => ({
+        memory_id: `m_daily_${i}`,
+        chat_id: 'c_th',
+        kind: 'episodic' as const,
+        owner_ids: ['npc_1'],
+        entity_ids: ['npc_1'],
+        focal_entity_ids: ['npc_1'],
+        concepts: ['日常'],
+        open_hooks: [],
+        summary: `第${i + 2}天在医馆晒草药并记账`,
+        propagation_path: [],
+        source_type: 'witnessed' as const,
+        source_detail: '日常',
+        visibility: 'public' as const,
+        salience: 'normal' as const,
+        pinned: false,
+        locked: false,
+        reveal_order: i + 2,
+        created_rev_id: seed.rev_id,
+        invalidated_rev_id: null,
+        content_hash: hashText(`daily_${i}`),
+        story_time: `第${i + 2}天`,
+        story_day: i + 2,
+        created_at: i + 2,
+      })),
+    ];
+    await repo.upsertMemories(mems);
+
+    const seenPrompts: string[] = [];
+    const theaterLlm: LlmCaller = async (req) => {
+      seenPrompts.push(req.messages.map((m) => m.content ?? '').join('\n'));
+      return {
+        content: JSON.stringify({
+          text: '你当年借走的古镜，今日该有个交代了。',
+          private_reflection: '他眼神闪躲，定是把古镜典当了。',
+        }),
+        tool_calls: [],
+        usage: { prompt: 60, completion: 30, cached: 0 },
+      };
+    };
+
+    const res = await runIsolatedBackstageScene(theaterLlm, {
+      chatId: 'c_th',
+      revId: seed.rev_id,
+      storyTime: '第12天',
+      storyDay: 12,
+      storyOrder: 12,
+      location: '医馆后院',
+      premise: '对质青铜古镜的旧账',
+      kind: 'on_demand_theater',
+      participants: seed.snapshot.entities.filter(
+        (e) => e.entity_id === 'npc_1' || e.entity_id === 'npc_shen',
+      ),
+      allMemories: mems,
+      rounds: 1,
+    });
+    expect(res.memories).toHaveLength(2);
+    // 林薇的上下文即使超过 8 条，依然靠相关性捞回了第 1 条「青铜古镜」
+    expect(seenPrompts[0]).toContain('青铜古镜');
+
+    const engine = new WorldEngine({ repo, llm: theaterLlm });
+    const beforeCount = (await repo.listMemories('c_th')).length;
+    await engine.expandSceneOnDemand({
+      chatId: 'c_th',
+      participantIds: ['npc_1', 'npc_shen'],
+      location: '医馆后院',
+      premise: '对质青铜古镜',
+      commitMemories: false,
+    });
+    expect((await repo.listMemories('c_th')).length).toBe(beforeCount);
+
+    await engine.expandSceneOnDemand({
+      chatId: 'c_th',
+      participantIds: ['npc_1', 'npc_shen'],
+      location: '医馆后院',
+      premise: '对质青铜古镜',
+      commitMemories: true,
+    });
+    expect((await repo.listMemories('c_th')).length).toBe(beforeCount + 2);
+  });
+
+  it('活世界五项机制闭环：因果回声轮转、戏剧张弛节奏、事后物证余痕、群体风评与成长留痕门控', async () => {
+    const rev = makeSeedRev('c_living');
+    rev.story_day = 10;
+    rev.story_order = 12;
+    rev.snapshot.entities.push({
+      entity_id: 'fac_dock',
+      kind: 'faction',
+      name: '漕帮',
+      aliases: [],
+      identity_anchor: '水路商帮',
+      locked_fields: [],
+      status: 'active',
+      last_mentioned_floor: 2,
+      last_mentioned_day: 2,
+      state: {
+        location_region_id: 'reg_1',
+        location_detail: '码头',
+        doing: '整顿水路货船',
+        mood_state: '警惕',
+        next_intent: '',
+        core_changed_at_time: '第10天',
+        core_stagnant_rounds: 0,
+        changed_fields: [],
+      },
+    });
+    // 群体风评：地区与组织对主角的公开风评
+    rev.snapshot.relations.push(
+      {
+        from_id: 'reg_1',
+        to_id: 'PLAYER',
+        relation_type: '义气',
+        summary: '曾在洪水夜帮渡口救人',
+        tags: [],
+        modifiers: [],
+        history_points: [],
+      },
+      {
+        from_id: 'fac_dock',
+        to_id: 'PLAYER',
+        relation_type: '忌惮',
+        summary: '坏过一次私盐买卖，不好惹',
+        tags: [],
+        modifiers: [],
+        history_points: [],
+      },
+    );
+    // 事后物证：近 3 天内刚完结的保密暗线保留残迹；4 天前完结的已消散
+    rev.snapshot.threads.push(
+      {
+        thread_id: 'T_recent_done',
+        kind: 'world_plot',
+        owner_id: 'fac_dock',
+        counterparty_ids: [],
+        location_region_id: 'reg_1',
+        title: '夜运私货',
+        content: '昨晚秘密转移了箱子',
+        frozen: false,
+        visibility: 'secret',
+        status: 'completed',
+        due_day: null,
+        external_sign: '码头的旧货栈门锁被撬坏，地上撒着细碎盐粒',
+        ended_day: 8,
+        last_progress_time: '第8天',
+        stagnant_rounds: 0,
+      },
+      {
+        thread_id: 'T_old_done',
+        kind: 'world_plot',
+        owner_id: 'fac_dock',
+        counterparty_ids: [],
+        location_region_id: 'reg_1',
+        title: '旧日密会',
+        content: '早已结束',
+        frozen: false,
+        visibility: 'secret',
+        status: 'completed',
+        due_day: null,
+        external_sign: '应当消散的旧痕迹',
+        ended_day: 4,
+        last_progress_time: '第4天',
+        stagnant_rounds: 0,
+      },
+    );
+    // 成长留痕投影到绿灯
+    rev.snapshot.entities[1].scars = ['雨夜救人后落下左手旧疾'];
+
+    const wb = projectWorldbookEntries(rev);
+    const overview = wb.find((e) => e.id === 'overview');
+    expect(overview?.content).toContain('此地对你的风评：义气·曾在洪水夜帮渡口救人');
+    expect(overview?.content).toContain('对你的风评:忌惮·坏过一次私盐买卖，不好惹');
+    expect(overview?.content).toContain('近期残迹：码头的旧货栈门锁被撬坏，地上撒着细碎盐粒');
+    expect(overview?.content).not.toContain('应当消散的旧痕迹');
+
+    const linDetail = wb.find((e) => e.id === 'detail:npc_1');
+    expect(linDetail?.content).toContain('经历留痕：雨夜救人后落下左手旧疾');
+
+    // 因果回声轮转与戏剧张弛节奏
+    const mkOldMem = (id: string, order: number, summary: string, extra?: Partial<MemoryRecord>): MemoryRecord => ({
+      memory_id: id,
+      chat_id: 'c_living',
+      kind: 'episodic',
+      owner_ids: ['npc_1'],
+      entity_ids: ['npc_1'],
+      focal_entity_ids: ['npc_1'],
+      concepts: [],
+      open_hooks: [],
+      summary,
+      propagation_path: [],
+      source_type: 'witnessed',
+      source_detail: '旧事',
+      visibility: 'public',
+      salience: 'high',
+      pinned: false,
+      locked: false,
+      reveal_order: order,
+      created_rev_id: rev.rev_id,
+      invalidated_rev_id: null,
+      content_hash: hashText(summary),
+      story_time: `第${order}天`,
+      story_day: order,
+      created_at: order,
+      ...extra,
+    });
+    const memPool = [
+      mkOldMem('m_hook1', 2, '旧账一：未解的青铜印信来源', { open_hooks: ['青铜印信下落'] }),
+      mkOldMem('m_miss1', 3, '[错过] 爽约未去渡口接应药船', { concepts: ['错过'] }),
+      mkOldMem('m_mile1', 4, '曾在古庙立下互保之约', { salience: 'milestone' }),
+      mkOldMem('m_recent', 11, '刚刚喝茶聊天', { salience: 'high' }),
+    ];
+    const echoesA = pickConsequenceEchoes(memPool, { storyOrder: 12, maxItems: 2 });
+    const echoesB = pickConsequenceEchoes(memPool, { storyOrder: 13, maxItems: 2 });
+    expect(echoesA.map((m) => m.memory_id)).not.toContain('m_recent');
+    expect(echoesA).toHaveLength(2);
+    expect(echoesA[0].memory_id).not.toBe(echoesB[0].memory_id);
+
+    // 长期平静 -> brewing；密集高烈度 -> respite
+    rev.snapshot.last_major_change_day = 4;
+    const pacingCalm = assessNarrativePacing(rev.snapshot, memPool, { storyDay: 10, storyOrder: 12 });
+    expect(pacingCalm.phase).toBe('brewing');
+
+    rev.snapshot.metrics.push({
+      metric_id: 'met_1',
+      name: '巡防压力',
+      kind: 'pressure',
+      value: 60,
+      trend: 'falling',
+      region_id: 'reg_1',
+      faction_id: null,
+      visibility: 'public',
+      rationale: '',
+      last_burst_day: 9,
+    });
+    const heavyMems = [
+      ...memPool,
+      mkOldMem('m_heavy', 11, '某人正式破局离开', { concepts: ['主动离开'] }),
+    ];
+    const pacingHot = assessNarrativePacing(rev.snapshot, heavyMems, { storyDay: 10, storyOrder: 12 });
+    expect(pacingHot.phase).toBe('respite');
+
+    // Stage 2 Turn 0 正确收到组织风评边、因果回声与节奏定调
+    const s2Msgs = buildStage2Turn0Messages({
+      chat: createDefaultChatMeta('c_living', '测试'),
+      snapshot: rev.snapshot,
+      storyTime: '第10天',
+      storyDay: 10,
+      storyOrder: 12,
+      timeSpanHours: 2,
+      focusNpcIds: ['npc_1'],
+      hotMemories: [],
+      consequenceEchoes: echoesA,
+      pacingSignal: pacingHot,
+    });
+    const turn0Text = s2Msgs[1].content ?? '';
+    expect(turn0Text).toContain('漕帮 → 主角[忌惮]');
+    expect(turn0Text).toContain('【过往因果回声');
+    expect(turn0Text).toContain('余波善后');
+
+    // 成长留痕 Stage 2 代码硬门控 + 上限 3 条去重
+    const blocked = applyWorldDelta(
+      rev.snapshot,
+      {
+        narrative_note: '日常',
+        focal_highlights: [],
+        voice_snippets: [],
+        entity_updates: [{ name: '林薇', add_scar: '普通买菜后变得疑神疑鬼' }],
+        thread_ops: [],
+        metric_ops: [],
+        rumor_ops: [],
+        disclosure_ops: [],
+        memory_appends: [],
+        reflections: [],
+        social_relation_ops: [],
+        autonomous_relation_ops: [],
+        knowledge_propagations: [],
+        clue_ops: [],
+      },
+      {
+        chatId: 'c_living',
+        revId: 'r_gate',
+        floor: 3,
+        storyTime: '第10天',
+        storyDay: 10,
+        storyOrder: 13,
+        stanceEnabled: true,
+        scarEligibleEntityIds: new Set<string>(),
+      },
+    );
+    expect(blocked.notes.some((n) => n.includes('成长留痕门控拦截'))).toBe(true);
+    expect(blocked.snapshot.entities[1].scars).toEqual(['雨夜救人后落下左手旧疾']);
+
+    const allowed = applyWorldDelta(
+      rev.snapshot,
+      {
+        narrative_note: '拐点',
+        focal_highlights: [],
+        voice_snippets: [],
+        entity_updates: [{ name: '林薇', add_scar: '遭背叛后不再轻信他人誓言' }],
+        thread_ops: [],
+        metric_ops: [],
+        rumor_ops: [],
+        disclosure_ops: [],
+        memory_appends: [],
+        reflections: [],
+        social_relation_ops: [],
+        autonomous_relation_ops: [],
+        knowledge_propagations: [],
+        clue_ops: [],
+      },
+      {
+        chatId: 'c_living',
+        revId: 'r_ok',
+        floor: 3,
+        storyTime: '第10天',
+        storyDay: 10,
+        storyOrder: 13,
+        stanceEnabled: true,
+        scarEligibleEntityIds: new Set(['npc_1']),
+      },
+    );
+    expect(allowed.snapshot.entities[1].scars).toContain('遭背叛后不再轻信他人誓言');
+
+    // 手动更新世界观基线与传讯速度不破坏 head_rev_id
+    const repo = new MemoryWorldRepository();
+    await repo.saveChat({ ...createDefaultChatMeta('c_living', '测试'), head_rev_id: rev.rev_id });
+    await repo.saveRevision(rev, true);
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => ({ content: '{}', tool_calls: [], usage: { prompt: 1, completion: 1, cached: 0 } }),
+    });
+    const updatedChat = await engine.updateChatWorldBaseline('c_living', {
+      world_baseline: '低魔古代河港世界，以驿马书信往来。',
+      comm_speed: 'ancient',
+    });
+    expect(updatedChat?.world_baseline).toBe('低魔古代河港世界，以驿马书信往来。');
+    expect(updatedChat?.comm_speed).toBe('ancient');
+    expect(updatedChat?.head_rev_id).toBe(rev.rev_id);
+  });
+
+  it('隐秘 Bug 回归：空舞台时钟归零不污染新人、同楼新伏笔不误杀、手改知情人物清旧残留、小剧场认合并谱系', async () => {
+    // 1. 空舞台（无幕后角色且无暗线）经过 10 小时后，时钟必须归零不污染后续新退幕后角色
+    const repo = new MemoryWorldRepository();
+    const soloSnap = createEmptySnapshot();
+    soloSnap.entities.push({
+      entity_id: 'npc_only',
+      kind: 'npc',
+      name: '林薇',
+      aliases: [],
+      identity_anchor: '医馆大夫',
+      locked_fields: [],
+      status: 'active',
+      last_mentioned_floor: 1,
+      last_mentioned_day: 1,
+      state: {
+        location_region_id: null,
+        location_detail: '医馆',
+        doing: '喝茶',
+        mood_state: '平静',
+        next_intent: '',
+        core_changed_at_time: '第1天 08:00',
+        core_stagnant_rounds: 0,
+        changed_fields: [],
+      },
+    });
+    const rev1: Revision = {
+      rev_id: 'rev_solo_1',
+      chat_id: 'c_solo',
+      floor: 1,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '第1天 08:00',
+      story_day: 1,
+      story_order: 1,
+      floor_content_hash: 'h1',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'skipped',
+      created_at: 1,
+      snapshot: soloSnap,
+    };
+    await repo.saveChat({ ...createDefaultChatMeta('c_solo', '空舞台测试'), head_rev_id: rev1.rev_id });
+    await repo.saveRevision(rev1, true);
+
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => ({
+        content: JSON.stringify({
+          story_time: '第1天 18:00',
+          time_span_hours: 10,
+          player_location: '医馆',
+          presence_map: [{ name: '林薇', mode: 'on_scene', interaction_kind: 'private' }],
+          on_scene_updates: [{ name: '林薇', doing: '收拾诊桌' }],
+        }),
+        tool_calls: [],
+        usage: { prompt: 50, completion: 30, cached: 0 },
+      }),
+    });
+    const rSolo = await engine.runRound({
+      chatId: 'c_solo',
+      floor: 2,
+      swipeId: 0,
+      latestReply: '两人从早聊到傍晚，整整十个小时过去。',
+    });
+    expect(rSolo.revision.stage2_status).toBe('skipped');
+    expect(rSolo.revision.snapshot.backstage_clock).toEqual({ pending_hours: 0, rhythm_hours: 0 });
+
+    // 2. 同楼 chronicle 有长 full_text 时，不误杀携带独立新伏笔的局部 witnessed episodic 记忆
+    const chrLong: MemoryRecord = {
+      memory_id: 'm_chr_long',
+      chat_id: 'c_solo',
+      kind: 'chronicle',
+      owner_ids: ['npc_only'],
+      entity_ids: ['npc_only'],
+      focal_entity_ids: ['npc_only'],
+      concepts: ['医馆'],
+      open_hooks: [],
+      summary: '主角在医馆喝茶闲聊并帮忙整理药柜',
+      full_text: '午后两人在医馆喝茶闲聊，林薇顺手接过茶杯时注意到主角袖口沾着一点暗红血迹，但并未点破。',
+      propagation_path: [],
+      source_type: 'witnessed',
+      source_detail: '第 2 楼正面剧情纪要',
+      visibility: 'public',
+      salience: 'normal',
+      pinned: false,
+      locked: false,
+      reveal_order: 2,
+      created_rev_id: 'rev_x',
+      invalidated_rev_id: null,
+      content_hash: hashText('chr_long'),
+      story_time: '第1天 18:00',
+      story_day: 1,
+      created_at: 2,
+    };
+    const epDetail: MemoryRecord = {
+      ...chrLong,
+      memory_id: 'm_ep_detail',
+      kind: 'episodic',
+      summary: '林薇注意到主角袖口沾着暗红血迹',
+      full_text: undefined,
+      open_hooks: ['袖口血迹来历'],
+      content_hash: hashText('ep_detail'),
+    };
+    const rec = reconcileIncomingMemories([], [{ record: chrLong }, { record: epDetail }], 'rev_x');
+    expect(rec.toUpsert.map((m) => m.memory_id)).toEqual(['m_chr_long', 'm_ep_detail']);
+
+    // 3. updateMemory 显式修改 owner_ids 时，彻底清除被移除人物的 entity_ids 残留
+    await repo.upsertMemories([chrLong]);
+    await engine.updateMemory('c_solo', 'm_chr_long', {
+      summary: '在码头独处听风',
+      full_text: '',
+      owner_ids: [],
+    });
+    const afterUpd = (await repo.listMemories('c_solo')).find((m) => m.memory_id === 'm_chr_long');
+    expect(afterUpd?.owner_ids).toEqual([]);
+    expect(afterUpd?.entity_ids).not.toContain('npc_only');
+
+    // 4. 隔离小剧场读取角色记忆时识别 merged_from_ids 合并谱系
+    const mergedActor = {
+      ...soloSnap.entities[0],
+      merged_from_ids: ['npc_old_prov'],
+    };
+    const partnerActor = {
+      ...soloSnap.entities[0],
+      entity_id: 'npc_partner',
+      name: '沈砚',
+    };
+    const oldMergedMem: MemoryRecord = {
+      ...chrLong,
+      memory_id: 'm_old_prov',
+      owner_ids: ['npc_old_prov'],
+      entity_ids: ['npc_old_prov'],
+      summary: '昔日蒙面时曾在码头留下暗号玉佩',
+    };
+    const promptsSeen: string[] = [];
+    await runIsolatedBackstageScene(
+      async (req) => {
+        promptsSeen.push(req.messages.map((m) => m.content ?? '').join('\n'));
+        return {
+          content: JSON.stringify({ text: '那块玉佩我一直留着。', private_reflection: '还好没忘。' }),
+          tool_calls: [],
+          usage: { prompt: 30, completion: 20, cached: 0 },
+        };
+      },
+      {
+        chatId: 'c_solo',
+        revId: 'rev_solo_1',
+        storyTime: '第1天 18:00',
+        storyDay: 1,
+        storyOrder: 2,
+        location: '码头',
+        premise: '核对暗号玉佩',
+        kind: 'on_demand_theater',
+        participants: [mergedActor, partnerActor],
+        allMemories: [oldMergedMem],
+        rounds: 1,
+      },
+    );
+    expect(promptsSeen[0]).toContain('暗号玉佩');
   });
 });

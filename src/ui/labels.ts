@@ -285,6 +285,16 @@ const STATE_FIELD_LABEL: Record<string, string> = {
   external_relations: '外部关系',
   situation: '局势',
   controller: '主事方',
+  scars: '经历留痕',
+  aliases: '别名',
+  appearance: '外貌',
+  personality: '性格',
+  background: '来历',
+  speech_habit: '言行',
+  core_boundary: '底线',
+  age: '年纪',
+  birth_date: '生日',
+  gender: '性别',
 };
 
 /** 本轮变动字段名 → 人话；未登记的按原样显示 */

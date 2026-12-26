@@ -55,7 +55,7 @@ const emit = defineEmits<{
   (e: 'remove-item', itemId: string): void;
   (e: 'upsert-skill', skill: Partial<ProtagonistSkill> & { name: string }): void;
   (e: 'remove-skill', skillId: string): void;
-  (e: 'expand-scene', payload: { participantIds: string[]; location: string; premise: string }): void;
+  (e: 'expand-scene', payload: { participantIds: string[]; location: string; premise: string; commitMemories?: boolean }): void;
   (e: 'go-settings'): void;
 }>();
 
@@ -63,6 +63,7 @@ const expandOpen = ref(false);
 const selectedCast = ref<string[]>([]);
 const sceneLoc = ref('');
 const scenePremise = ref('');
+const sceneCommitMemories = ref(true);
 const loreSearch = ref('');
 const showDisabledLore = ref(false);
 const showGlobalLore = ref(false);
@@ -154,7 +155,9 @@ function openItemEdit(it?: KeyItemRecord): void {
 
 function saveItemEdit(): void {
   if (!itemDraft.value.name.trim()) return;
-  emit('upsert-item', { ...itemDraft.value });
+  const rawQty = Number(itemDraft.value.quantity);
+  const quantity = Number.isFinite(rawQty) && rawQty >= 1 ? Math.round(rawQty) : 1;
+  emit('upsert-item', { ...itemDraft.value, quantity });
   editingItemId.value = null;
 }
 
@@ -326,7 +329,24 @@ const hasProtagonistSection = computed(
     protagonistSkills.value.length > 0,
 );
 const activeNpcs = computed(() =>
-  (props.revision?.snapshot.entities ?? []).filter((e) => e.kind === 'npc' && e.status === 'active'),
+  (props.revision?.snapshot.entities ?? []).filter(
+    (e) =>
+      e.kind === 'npc' &&
+      e.status === 'active' &&
+      (!props.immersive || e.visibility !== 'secret'),
+  ),
+);
+
+watch(
+  () => props.revision?.chat_id,
+  () => {
+    editingProto.value = false;
+    editingCont.value = false;
+    editingItemId.value = null;
+    editingSkillId.value = null;
+    catchupOpen.value = false;
+    expandOpen.value = false;
+  },
 );
 
 watch(
@@ -345,9 +365,14 @@ const proactiveList = computed(() =>
 );
 
 const changedNpcs = computed(() =>
-  (props.revision?.snapshot.entities ?? []).filter(
-    (e) => e.kind === 'npc' && e.state.changed_fields.length > 0,
-  ),
+  (props.revision?.snapshot.entities ?? []).filter((e) => {
+    if (e.kind !== 'npc' || e.state.changed_fields.length === 0) return false;
+    if (props.immersive) {
+      if (e.visibility === 'secret') return false;
+      return e.state.changed_fields.some((f) => f !== 'secret_scheme');
+    }
+    return true;
+  }),
 );
 
 const visibleScenes = computed(() =>
@@ -380,6 +405,7 @@ function submitExpand(): void {
     participantIds: [...selectedCast.value],
     location: sceneLoc.value.trim() || '静处',
     premise: scenePremise.value.trim() || '私下聊起近况',
+    commitMemories: sceneCommitMemories.value,
   });
   expandOpen.value = false;
   selectedCast.value = [];
@@ -690,6 +716,11 @@ function submitExpand(): void {
         </div>
       </div>
       <div class="ew-row">
+        <label class="ew-check-inline">
+          <input v-model="sceneCommitMemories" type="checkbox" />
+          <span>将本幕主观印象沉淀给参演角色</span>
+        </label>
+        <span class="ew-spacer"></span>
         <button
           type="button"
           class="ew-btn ew-btn-primary"
@@ -740,7 +771,7 @@ function submitExpand(): void {
       </ul>
     </section>
 
-    <section v-if="revision && (hasProtagonistSection || editingProto || editingItemId || editingSkillId)" class="ew-card">
+    <section v-if="revision" class="ew-card">
       <div class="ew-head-row">
         <h2 class="ew-h">主角近况与随身</h2>
         <div class="ew-row">
@@ -1026,9 +1057,11 @@ function submitExpand(): void {
       <h2 class="ew-h">{{ theaterEnabled ? '幕后纪要与小剧场' : '幕后纪要' }}</h2>
       <p v-if="visibleScenes.length === 0" class="ew-empty">
         {{
-          theaterEnabled
-            ? '暂无幕后纪要。完成一轮推演或点「展开这一幕」后，这里会记录镜头之外发生了什么。'
-            : '暂无幕后纪要。完成一轮推演后，这里会简明记录镜头之外发生了什么。'
+          immersive && scenes.length > 0
+            ? '沉浸见闻下已隐藏幕后完整台账（防剧透），镜头外的变化将通过「彼方来信」与「世界」自然渗入；切至顶栏「上帝视角」可查阅全部幕后纪要。'
+            : theaterEnabled
+              ? '暂无幕后纪要。完成一轮推演或点「展开这一幕」后，这里会记录镜头之外发生了什么。'
+              : '暂无幕后纪要。完成一轮推演后，这里会简明记录镜头之外发生了什么。'
         }}
       </p>
       <div v-else class="ew-stack">

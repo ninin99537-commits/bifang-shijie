@@ -957,7 +957,7 @@ export function mergeBootstrapOutputs(
         visibility: th.visibility,
         status: 'active',
         ...(th.catalyst ? { catalyst: th.catalyst } : {}),
-        due_day: null,
+        due_day: th.due_label ? parseStoryDay(th.due_label, null) : null,
         ...(th.due_label ? { due_label: th.due_label } : {}),
         ...(th.external_sign ? { external_sign: th.external_sign } : {}),
         ...(steps !== undefined ? { clock_steps: steps, clock_progress: progress } : {}),

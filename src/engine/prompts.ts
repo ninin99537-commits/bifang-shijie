@@ -14,6 +14,7 @@ import type {
   BeliefInflectionCandidate,
   CoLocationCollision,
   MetricCrisisAlert,
+  NarrativePacingSignal,
 } from '@/rules/world-rules';
 import type { LlmMessage, LlmToolDef } from './llm-client';
 
@@ -181,8 +182,8 @@ export function buildStage1Messages(input: {
     '   - protagonist_update：仅记主角随剧情变化的动态衣着(outfit)、身体/异常状态(status，恢复填"正常"，临时状态可填 status_until_label)、随身资源/金钱(resources)、当前头衔身份(identity)；不重复抄静态外貌背景；',
     '   - item_ops：仅收关键道具/信物/钥匙/证据/重要装备，绝不收常见日用品；物品被彻底消耗/损毁/丢弃时先写入本轮纪要再 op="remove"；',
     '   - clue_ops：集中追踪未解谜团/伏笔/角色间信息差（明确写清 knowers 知情者 与 misinformed 未知/误解者，严禁填泛称）；线索已解决、证伪或永久失效时，先把结果写进纪要再 op="resolve" 移出；',
-    '7. memory_events 中 source_type 为 witnessed/told 时必须写明 source_detail；若某条事实明确推翻/更新旧事，填 supersedes_hint 指出被取代的旧事关键词；',
-    '8. 角色间的非对称关系（NPC↔NPC、NPC↔组织、或对主角的具名心结/恩情印记）写进 social_relation_ops；若本轮发生了某人把已知消息转述给另一人（无论如实或传歪），写进 knowledge_propagations；',
+    '7. memory_events 与 chronicle_entry 严禁双写重复：本楼公开正面发生了什么已由 chronicle_entry 承接，memory_events 仅用于记录「特定角色独占/片面认知、带 supersedes_hint 推翻旧事的事实更正、或传闻/推断」；source_type 为 witnessed/told 时必须写明 source_detail；',
+    '8. 角色间的非对称关系（NPC↔NPC、NPC↔组织、或对主角的具名心结/恩情印记）写进 social_relation_ops；仅当主角的公开重大事迹在某组织或地区形成公认风评时，才写入 from_name=组织或地区名、to_name=主角 的风评边（普通日常禁填）；若本轮发生了某人把已知消息转述给另一人（无论如实或传歪），写进 knowledge_propagations；',
     `9. ${stanceOn || romanceOn ? '立场与恋爱只报方向/类型/强度/依据，严禁输出数字；' : ''}on_scene_updates 中的 current_goal / inner_burden / resources / anomaly_trace 属于长期核心档案，仅当本轮正文明确揭示了新的长期变化时才填写，未提及一律省略，严禁写“未在正文显露/无”或用单场琐事、穿着物品覆盖原有长期档案；未实质变动的字段直接省略，严禁为“显得有变化”换词润色。`,
     pluginPrompts,
   ]
@@ -222,7 +223,7 @@ export function buildStage1Messages(input: {
       `  "presence_map": [{"name":"","mode":"on_scene|mentioned|remote","interaction_kind":"${romanceOn ? 'private|business|romantic_signal|conflict(仅on_scene/remote填：纯公事/点单/汇报填business，普通私聊填private，明确追求/私约/暧昧试探/危机相救填romantic_signal，正面冲突填conflict)' : 'private|business|conflict(仅on_scene/remote填：纯公事填business，普通私聊填private，正面冲突填conflict)'}"}],`,
       '  "new_entities": [{"name":"","aliases":["常用简称/名字部分/外号/称号(外文全名拆出常用名，禁填泛词或多人共用姓，选填)"],"kind":"npc|faction|region","gender":"female|male|other(仅npc填)","age":"年龄或大致年纪如18岁/三十出头(仅npc，正文提及才填)","birth_date":"YYYY-MM-DD或MM-DD(仅正文明确提生日才填；代码会自动按年龄推导)","appearance":"固定外貌/地区风貌/组织标识风格(正文提及才填)","personality":"核心性格与处事风格(仅npc，正文提及才填)","background":"公开身世来历或地区组织渊源1~2句(正文提及才填)","attachment_style":"secure|anxious|avoidant|disorganized(仅重要npc选填)","core_boundary":"1句绝对底线(选填)","parent_name":"子地区/子组织所属上级名(选填)","region_name":"常驻地区名(选填)","identity_anchor":"","speech_habit":"","current_goal":"","inner_burden":"","resources":"","location_detail":"","situation":"地区局势潜规则(仅region选填)","controller":"地区主事方(仅region选填)","adjacent_names":["邻近地区名(仅region选填)"],"leader_name":"组织负责人(仅faction选填)","faction_goal":"组织诉求(仅faction选填)","doctrine":"组织底线(仅faction选填)","leverage":"组织筹码(仅faction选填)","territory":"组织范围(仅faction选填)","external_relations":"外部关系(region/faction选填)","visibility":"public|secret(region/faction选填)","name_provisional":false}],',
       '  "entity_renames": [{"from_name":"旧暂代名","to_name":"正式真名"}],',
-      '  "on_scene_updates": [{"name":"","aliases":["正文新出现的常用简称或外号(选填，禁填泛词)"],"doing":"","mood_state":"","next_intent":"","location_detail":"","attire_items":"","injury_stamina":"仅明显伤势或体力异常变化时填，否则省略","afterglow_note":"","current_goal":"仅长期目标新变时填，否则省略","inner_burden":"仅新心结暴露时填，否则省略","anomaly_trace":"仅明显异常时填，否则省略","resources":"仅重大筹码变化时填，否则省略","gender":"仅首次明确性别时补填","age":"仅正文新透露年龄时补填","birth_date":"仅正文新透露真实生日时补填","appearance":"仅正文新补充固定外貌/风貌时填","personality":"仅正文新显露核心性格时填","background":"仅正文新透露过往来历/渊源时填","speech_habit":"仅首次明确口癖时补填","core_boundary":"仅首次明确绝对底线时补填","attachment_style":"仅首次明确依恋类型时补填","situation":"地区局势新变时填","controller":"地区主事方新变时填","adjacent_names":["新明确的邻近地区(选填)"],"leader_name":"组织负责人新揭晓时填","faction_goal":"组织诉求新变时填","doctrine":"组织底线新揭晓时填","leverage":"组织筹码新变时填","territory":"组织范围新变时填","external_relations":"外部关系新变时填"}],',
+      '  "on_scene_updates": [{"name":"","aliases":["正文新出现的常用简称或外号(选填，禁填泛词)"],"doing":"","mood_state":"","next_intent":"","location_detail":"","attire_items":"","injury_stamina":"仅明显伤势或体力异常变化时填，否则省略","afterglow_note":"","add_scar":"仅角色经历不可逆重大创伤/丧失/顿悟留下长期习惯或性格印记时填≤25字短句，普通日常严禁填","current_goal":"仅长期目标新变时填，否则省略","inner_burden":"仅新心结暴露时填，否则省略","anomaly_trace":"仅明显异常时填，否则省略","resources":"仅重大筹码变化时填，否则省略","gender":"仅首次明确性别时补填","age":"仅正文新透露年龄时补填","birth_date":"仅正文新透露真实生日时补填","appearance":"仅正文新补充固定外貌/风貌时填","personality":"仅正文新显露核心性格时填","background":"仅正文新透露过往来历/渊源时填","speech_habit":"仅首次明确口癖时补填","core_boundary":"仅首次明确绝对底线时补填","attachment_style":"仅首次明确依恋类型时补填","situation":"地区局势新变时填","controller":"地区主事方新变时填","adjacent_names":["新明确的邻近地区(选填)"],"leader_name":"组织负责人新揭晓时填","faction_goal":"组织诉求新变时填","doctrine":"组织底线新揭晓时填","leverage":"组织筹码新变时填","territory":"组织范围新变时填","external_relations":"外部关系新变时填"}],',
       '  "chronicle_entry": {"location":"","summary":"一句话纪要概要（供时间线目录）","detail":"完整客观事件经过","key_dialogue":"最值得记住的一两句原话台词（选填）","focal_names":[],"entity_names":[],"concepts":[],"open_hooks":[],"salience":"milestone|high|normal|low"},',
       '  "new_promises": [{"owner_name":"","title":"","content":"","source_quote":"","due_label":"明天/周五/第5天（选填）"}],',
       '  "resolved_promise_ids": [{"thread_id":"T1","status":"completed|cancelled","result":""}],',
@@ -281,12 +282,18 @@ export function buildStage2Turn0Messages(input: {
   focusNpcIds: string[];
   peripheralNpcIds?: string[];
   peripheralFactionIds?: string[];
+  /** 允许幕后可见的 NPC ID 集合（用于隔离在场与待登场角色的关系与个人暗线） */
+  offscreenNpcIds?: readonly string[];
+  /** 是否支持原生 tools（false 如复用酒馆 generateRaw 时在末尾附紧凑 JSON 契约） */
+  toolsSupported?: boolean;
   hotMemories: MemoryRecord[];
+  consequenceEchoes?: MemoryRecord[];
   worldLore?: string;
   collisions?: CoLocationCollision[];
   beliefInflections?: BeliefInflectionCandidate[];
   metricCrises?: MetricCrisisAlert[];
   autonomousRelationSignals?: AutonomousRelationSignal[];
+  pacingSignal?: NarrativePacingSignal;
 }): LlmMessage[] {
   const focusSet = new Set(input.focusNpcIds);
   const peripheralSet = new Set(input.peripheralNpcIds ?? []);
@@ -309,14 +316,35 @@ export function buildStage2Turn0Messages(input: {
     : [];
   const regions = input.snapshot.entities.filter((e) => e.kind === 'region' && e.status === 'active');
 
+  const entityById = new Map(input.snapshot.entities.map((e) => [e.entity_id, e]));
   const nameById = new Map(input.snapshot.entities.map((e) => [e.entity_id, e.name]));
   const nameOf = (id: string) => (id === 'PLAYER' ? '主角' : (nameById.get(id) ?? id));
+  const offscreenSet = input.offscreenNpcIds ? new Set(input.offscreenNpcIds) : null;
+  const isStage2VisibleEntity = (id: string, allowFactionReputation = false): boolean => {
+    if (id === 'PLAYER') return true;
+    const ent = entityById.get(id);
+    if (!ent || ent.status !== 'active') return false;
+    if (ent.kind === 'faction' && !factionOn && !allowFactionReputation) return false;
+    if (ent.kind === 'npc' && offscreenSet && !offscreenSet.has(ent.entity_id)) return false;
+    return true;
+  };
 
   const metricsText = input.snapshot.metrics
     .map((m) => `- ${m.name}[${m.kind}] ${m.value}/100 (${m.trend}) ${m.rationale}`)
     .join('\n');
   const threadsText = input.snapshot.threads
-    .filter((t) => t.status === 'active' || t.status === 'incubating' || t.status === 'converging')
+    .filter((t) => {
+      if (t.status !== 'active' && t.status !== 'incubating' && t.status !== 'converging') return false;
+      if (!t.owner_id) return true;
+      const owner = entityById.get(t.owner_id);
+      if (!owner) return false;
+      if (owner.status !== 'active') return false;
+      if (owner.kind === 'faction' && !factionOn) return false;
+      if (owner.kind === 'npc' && t.kind === 'personal_plot' && offscreenSet && !offscreenSet.has(owner.entity_id)) {
+        return false;
+      }
+      return true;
+    })
     .map(
       (t) =>
         `- ${t.thread_id}[${t.kind}/${t.visibility}/${t.status}]` +
@@ -367,8 +395,21 @@ export function buildStage2Turn0Messages(input: {
         (e.leader_name ? `｜负责人:${e.leader_name}` : ''),
     )
     .join('\n');
+  const entityKindById = new Map(input.snapshot.entities.map((e) => [e.entity_id, e.kind]));
   const socialRelText = input.snapshot.relations
-    .filter((r) => r.from_id !== 'PLAYER' && (r.to_id !== 'PLAYER' || (r.modifiers?.some((m) => m.unresolved) ?? false)))
+    .filter((r) => {
+      if (r.from_id === 'PLAYER') return false;
+      const isPublicGroupRep =
+        r.to_id === 'PLAYER' &&
+        (entityKindById.get(r.from_id) === 'faction' || entityKindById.get(r.from_id) === 'region') &&
+        Boolean(r.relation_type || r.summary);
+      if (!isStage2VisibleEntity(r.from_id, isPublicGroupRep) || !isStage2VisibleEntity(r.to_id)) {
+        return false;
+      }
+      if (r.to_id !== 'PLAYER') return true;
+      // 放行组织/地区对主角的公认风评边，以及带未解心结印记的 NPC→PLAYER 边
+      return isPublicGroupRep || (r.modifiers?.some((m) => m.unresolved) ?? false);
+    })
     .slice(0, 16)
     .map((r) => {
       const mods = (r.modifiers ?? [])
@@ -388,10 +429,11 @@ export function buildStage2Turn0Messages(input: {
     .join('\n');
   const memText = input.hotMemories
     .slice(0, 12)
-    .map(
-      (m) =>
-        `- [${m.kind}/${m.source_type}] ${m.summary}${m.is_fallible ? '（可能带偏见/走样）' : ''}`,
-    )
+    .map((m) => {
+      const owners =
+        m.owner_ids.length > 0 ? m.owner_ids.map(nameOf).join('、') : '公开';
+      return `- [${m.kind}/${m.source_type}｜知情者:${owners}] ${m.summary}${m.is_fallible ? '（可能带偏见/走样）' : ''}`;
+    })
     .join('\n');
   const rumorText = input.snapshot.rumors
     .filter((r) => r.status === 'latent' || r.status === 'ripe')
@@ -422,9 +464,9 @@ export function buildStage2Turn0Messages(input: {
     '2. 三层 LOD 分层推演：Tier 1 焦点人物可细致推演其行动与意图；Tier 2 外围人物与组织仅在时间充分流逝时通过 thread_ops.clock_delta 推进 1 格进度时钟（或微调状态），切勿每轮让全图角色同时抢戏；',
     '3. 时间尺度铁律：严格匹配【当前权威时刻】与【本轮流逝时长】推演——若仅过去几分钟至半小时，绝不编造跨越半天的事件链；若当前时刻已进入后续时段（如从清晨推进到正午、或上一场活动已经结束），先前时段人物必须同步进入当前时段的合理状态，不得停留在已结束的旧场次；无实质变化时保持克制，不要硬凑戏；',
     '4. 冲突与阻力裁决：个人高/中风险暗线推进前调用 roll_resistance 掷阻力签；若两个已建档人物/组织之间发生直接对抗、争夺或撞破秘密，必须调用 resolve_conflict 进行多方冲突裁决，并严格按裁决结果落实双方实质得失、关系印记与传闻/异常痕迹；',
-    '5. 关系与知情联动：角色间态度变化、心结产生/化解写进 social_relation_ops；幕后消息沿关系边转述或传歪写进 knowledge_propagations；',
+    '5. 关系与知情联动：角色间态度变化、心结产生/化解写进 social_relation_ops；仅当主角的公开大事件在某组织/地区形成公认风评时，才更新 from_name=组织或地区、to_name=主角 的风评边；幕后消息沿关系边转述或传歪写进 knowledge_propagations；',
     '6. 幕后纪要定位：commit_world_delta.narrative_note 只写冷峻客观的【幕后变动台账】（3~5 条要点，格式：主体 → 动作/决策 → 客观结果或痕迹），严禁写成散文、心理描写或小说式正文；',
-    '7. 零剧透渗透：保密暗线若在主角所在地区有旁人可见的反常表象，可填 external_sign（只写表象，绝不泄底牌）；人物因暗线在外露出的违和感填 anomaly_trace；被旁人撞见的风声进 rumor_ops；',
+    '7. 零剧透渗透与现场残迹：保密暗线推进、完结(complete)或冲突裁决在当地留下旁人可见的反常表象或物理残迹时，请填 external_sign（只写表象/物证，绝不泄底牌；完结后仍会在当地保留数日供主角撞见）；人物因暗线露出的违和感填 anomaly_trace；被旁人撞见的风声进 rumor_ops；',
     '8. 严禁复活已故角色，严禁篡改冻结的 promise.content，严禁写主角现场行为；某项状态未实质变化时原样照抄或省略，严禁换词润色；幕后非公开跨地传信须基于已有关系边，无既有关系的异地人物不得凭空瞬移情报；metric_ops 仅维护全图/地区/阵营级宏观刻度，严禁为单个普通人物新建个人私事刻度（个人困境用 personal_plot 时钟）。',
   ]
     .filter(Boolean)
@@ -454,8 +496,8 @@ export function buildStage2Turn0Messages(input: {
       ? `【幕后行动强制结账】${forceCheckoutNpcs.map((e) => e.name).join('、')} 的目标或暗线已久滞/到期：请在本轮果断给出阶段性结果（做成 / 搞砸受挫 / 被迫改道三选一），禁止继续无限期观望。`
       : '';
 
-  // 节奏事实（移植老烟火 v2.9.3：客观报距上次重大变动天数，不是配额）
-  let paceBlock = '';
+  // 节奏事实与张弛导演信号（客观报距上次重大变动天数 + 近况烈度定调，绝非强制配额）
+  const paceParts: string[] = [];
   if (input.storyDay !== null) {
     const lastMajor = input.snapshot.last_major_change_day;
     const gapText =
@@ -464,8 +506,15 @@ export function buildStage2Turn0Messages(input: {
           ? '当日'
           : `约 ${Math.max(0, input.storyDay - lastMajor)} 世界日`
         : '尚无记录';
-    paceBlock = `【节奏事实】截至本轮，距上次重大世界变动：${gapText}。（仅为客观事实参考，并非配额，零新增始终合法）`;
+    paceParts.push(`截至本轮，距上次重大世界变动：${gapText}。`);
   }
+  if (input.pacingSignal?.directive) {
+    paceParts.push(input.pacingSignal.directive);
+  }
+  const paceBlock =
+    paceParts.length > 0
+      ? `【节奏事实】${paceParts.join(' ')}（仅供参考，并非配额，零新增始终合法）`
+      : '';
 
   // 只读已结束线索窗口裁剪（近 30 世界日内防重开，更早从略防长聊上下文膨胀）
   const endedThreads = input.snapshot.threads.filter(
@@ -524,7 +573,19 @@ export function buildStage2Turn0Messages(input: {
                 : ''),
           )
           .join('\n') +
-        '\n（上述人物已积累足够心理转折，本轮可授权其发生不可逆的目标/暗线转向，正式改写 current_goal 或 secret_scheme 并记入反思结晶）'
+        '\n（上述人物已积累足够心理转折，本轮可授权其发生不可逆的目标/暗线转向，正式改写 current_goal 或 secret_scheme、记入反思结晶，并可在 entity_updates.add_scar 沉淀 1 条经历留痕）'
+      : '';
+
+  const echoBlock =
+    (input.consequenceEchoes?.length ?? 0) > 0
+      ? `【过往因果回声（旧伏笔与未了后果，可自然呼应，非强制）】\n` +
+        input.consequenceEchoes!
+          .map(
+            (m) =>
+              `- (${m.story_time || `序${m.reveal_order}`}) ${m.summary}` +
+              (m.open_hooks?.length ? `｜未结伏笔:${m.open_hooks.join('、')}` : ''),
+          )
+          .join('\n')
       : '';
 
   const relationSignalBlock =
@@ -583,7 +644,11 @@ export function buildStage2Turn0Messages(input: {
     clueText ? `【当前未解线索与信息差（幕后角色须严守知情/未知边界，变动可用 clue_ops）】\n${clueText}` : '',
     rumorText ? `【活跃传闻】\n${rumorText}` : '',
     memText ? `【预筛热记忆】\n${memText}` : '',
-    `请开始推演：结合各人物的目标/心事/暗线账本${factionOn ? '与组织的诉求/动向' : ''}推进实质变化；暗线行动在外留下可观察伏笔时可写入 anomaly_trace、external_sign 或 rumor_ops（绝不向公开字段泄底牌）。如已掌握全部信息，可直接调用 commit_world_delta；若本轮确实无实质幕后变动，提交空变更集即可。`,
+    echoBlock,
+    input.toolsSupported === false
+      ? '【当前接口不支持原生工具调用：请直接输出单个合法 JSON 对象（不要包裹 Markdown 解释），结构为】\n' +
+        '{"narrative_note":"3~5条客观幕后台账","focal_highlights":["1~3条头条"],"voice_snippets":[{"entity_name":"","text":""}],"entity_updates":[{"name":"","doing":"","mood_state":"","next_intent":"","current_goal":"","inner_burden":"","secret_scheme":"","anomaly_trace":"","resources":"","location_detail":"","afterglow_note":"","proactive_reach":{"medium":"","message":""}}],"thread_ops":[{"op":"add|update|complete|cancel","thread_id":"","kind":"personal_plot|world_plot|schedule","owner_id":"","title":"","content":"","visibility":"public|secret","clock_steps":6,"clock_delta":1,"external_sign":"","result":""}],"metric_ops":[],"rumor_ops":[],"disclosure_ops":[],"memory_appends":[],"reflections":[],"social_relation_ops":[],"autonomous_relation_ops":[],"knowledge_propagations":[],"clue_ops":[]}\n若无实质变动，仅填 narrative_note 与空数组即可。'
+      : `请开始推演：结合各人物的目标/心事/暗线账本${factionOn ? '与组织的诉求/动向' : ''}推进实质变化；暗线行动在外留下可观察伏笔时可写入 anomaly_trace、external_sign 或 rumor_ops（绝不向公开字段泄底牌）。如已掌握全部信息，可直接调用 commit_world_delta；若本轮确实无实质幕后变动，提交空变更集即可。`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -748,11 +813,20 @@ export function buildStage2Tools(options?: {
                 location_detail: { type: 'string' },
                 location_region_id: { type: 'string' },
                 afterglow_note: { type: 'string' },
-                doctrine: { type: 'string' },
-                leverage: { type: 'string' },
-                faction_goal: { type: 'string', description: '组织核心诉求/目标' },
-                territory: { type: 'string', description: '组织覆盖范围' },
-                leader_name: { type: 'string', description: '组织负责人' },
+                add_scar: {
+                  type: 'string',
+                  description:
+                    '仅在角色触发信念拐点、破局或重大冲突反噬时沉淀 1 条长期经历留痕（≤25字，如习惯/心防变化）；普通轮次禁填（会被代码门控拦截）',
+                },
+                ...(options?.factionTurnEnabled
+                  ? {
+                      doctrine: { type: 'string' },
+                      leverage: { type: 'string' },
+                      faction_goal: { type: 'string', description: '组织核心诉求/目标' },
+                      territory: { type: 'string', description: '组织覆盖范围' },
+                      leader_name: { type: 'string', description: '组织负责人' },
+                    }
+                  : {}),
                 external_relations: { type: 'string', description: '地区或组织的对外关系' },
                 situation: { type: 'string', description: '地区当前局势/社会氛围' },
                 controller: { type: 'string', description: '地区主事方' },
@@ -811,7 +885,7 @@ export function buildStage2Tools(options?: {
                 value: { type: 'number' },
                 trend: { type: 'string', enum: ['rising', 'stable', 'falling'] },
                 region_id: { type: 'string' },
-                faction_id: { type: 'string' },
+                ...(options?.factionTurnEnabled ? { faction_id: { type: 'string' } } : {}),
                 visibility: { type: 'string', enum: ['public', 'secret'] },
                 rationale: { type: 'string' },
               },

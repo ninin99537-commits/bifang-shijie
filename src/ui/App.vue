@@ -15,6 +15,7 @@ import {
   type BootstrapLoreCatalog,
   type ChatMeta,
   type ClueRecord,
+  type CommSpeed,
   type EntityRecord,
   type GlobalSettings,
   type InjectionPosition,
@@ -182,6 +183,14 @@ function clampOrbPos(x: number, y: number): OrbPosition {
   };
 }
 
+function onWindowResize(): void {
+  if (!orbPos.value) return;
+  const clamped = clampOrbPos(orbPos.value.x, orbPos.value.y);
+  if (clamped.x !== orbPos.value.x || clamped.y !== orbPos.value.y) {
+    orbPos.value = clamped;
+  }
+}
+
 function onOrbPointerDown(ev: PointerEvent): void {
   if (ev.button !== 0 || !orbEl.value) return;
   const rect = orbEl.value.getBoundingClientRect();
@@ -242,6 +251,7 @@ let autoTimer: ReturnType<typeof setTimeout> | null = null;
 let bootRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let disposeEvents: (() => void) | null = null;
 let disposeRecallEvent: (() => void) | null = null;
+let disposeStage1Event: (() => void) | null = null;
 let disposeMenuEntry: (() => void) | null = null;
 const syncTransport = createStFilesTransport();
 
@@ -284,6 +294,16 @@ const worldbookPreview = computed(() =>
         physiologyEnabled: Boolean(chat.value?.switches.physiology),
         skillsEnabled: Boolean(chat.value?.switches.skills),
         commSpeed: chat.value?.comm_speed,
+        pinnedMemories: memories.value
+          .filter(
+            (m) =>
+              m.pinned &&
+              m.kind !== 'reflection' &&
+              m.visibility !== 'secret' &&
+              !m.invalidated_rev_id &&
+              !(m.invalidated_rev_ids?.length),
+          )
+          .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at),
         chronicleIndex: memories.value
           .filter(
             (m) =>
@@ -452,7 +472,7 @@ async function refresh(): Promise<void> {
   } catch (err) {
     if (seq !== refreshSeq) return;
     // 读不出来时要说出来，而不是让界面一直停在空状态
-    progressText.value = `读取世界数据失败：${err instanceof Error ? err.message : String(err)}`;
+    setProgress(`读取世界数据失败：${err instanceof Error ? err.message : String(err)}`, true);
   } finally {
     if (seq === refreshSeq) ready.value = true;
   }
@@ -460,7 +480,7 @@ async function refresh(): Promise<void> {
 
 async function runUpdate(manual = true): Promise<void> {
   if (!pluginEnabled.value) {
-    if (manual) progressText.value = '彼方世界已全局关闭，请先开启顶栏总开关';
+    if (manual) setProgress('彼方世界已全局关闭，请先开启顶栏总开关', true);
     return;
   }
   if (busy.value || bootstrapAiBusy.value) {
@@ -723,7 +743,7 @@ async function onOpenBootstrapPicker(): Promise<void> {
   if (busy.value || bootstrapAiBusy.value) return;
   const catalog = await readWorldLoreCatalog();
   if (!catalog) {
-    progressText.value = '未检测到当前聊天上下文';
+    setProgress('未检测到当前聊天上下文', true);
     return;
   }
   const saved = globalSettings.value.bootstrap_lore_selection[catalog.char_key];
@@ -752,7 +772,7 @@ function onUpdateBootstrapSelection(keys: string[]): void {
 
 async function onAiFilterBootstrap(targetKeys: string[]): Promise<void> {
   if (!pluginEnabled.value) {
-    progressText.value = '彼方世界已全局关闭，请先开启顶栏总开关';
+    setProgress('彼方世界已全局关闭，请先开启顶栏总开关', true);
     return;
   }
   if (busy.value || bootstrapAiBusy.value || !bootstrapCatalog.value) return;
@@ -767,7 +787,7 @@ async function onAiFilterBootstrap(targetKeys: string[]): Promise<void> {
 
   const ticket = epoch;
   bootstrapAiBusy.value = true;
-  progressText.value = `正在调用 AI 筛选 ${candidates.length} 条世界书设定…`;
+  setProgress(`正在调用 AI 筛选 ${candidates.length} 条世界书设定…`);
   abortCtrl = new AbortController();
   syncEngineLlmCallers(globalSettings.value);
   try {
@@ -780,10 +800,12 @@ async function onAiFilterBootstrap(targetKeys: string[]): Promise<void> {
       ...bootstrapExcludedReasons.value,
       ...res.excludedReasonsByKey,
     };
-    progressText.value = `AI 智能筛选完成：保留 ${res.keptCount} / ${res.totalCount} 条（仅在插件内生效，未改动酒馆世界书，请确认后建档）`;
+    setProgress(
+      `AI 智能筛选完成：保留 ${res.keptCount} / ${res.totalCount} 条（仅在插件内生效，未改动酒馆世界书，请确认后建档）`,
+    );
   } catch (err) {
     if (ticket !== epoch) return;
-    progressText.value = `AI 筛选失败（原勾选未改动）：${err instanceof Error ? err.message : String(err)}`;
+    setProgress(`AI 筛选失败（原勾选未改动）：${err instanceof Error ? err.message : String(err)}`, true);
   } finally {
     if (ticket === epoch) {
       bootstrapAiBusy.value = false;
@@ -986,16 +1008,17 @@ async function onExpandScene(payload: {
   participantIds: string[];
   location: string;
   premise: string;
+  commitMemories?: boolean;
 }): Promise<void> {
   if (!pluginEnabled.value) {
-    progressText.value = '彼方世界已全局关闭，请先开启顶栏总开关';
+    setProgress('彼方世界已全局关闭，请先开启顶栏总开关', true);
     return;
   }
   if (!chat.value || busy.value || bootstrapAiBusy.value) return;
   const ticket = epoch;
   const startedChatId = chat.value.chat_id;
   busy.value = true;
-  progressText.value = '正在实演隔离幕间小剧场…';
+  setProgress('正在实演隔离幕间小剧场…');
   abortCtrl = new AbortController();
   syncEngineLlmCallers(globalSettings.value);
   try {
@@ -1004,14 +1027,17 @@ async function onExpandScene(payload: {
       participantIds: payload.participantIds,
       location: payload.location,
       premise: payload.premise,
+      commitMemories: payload.commitMemories,
       signal: abortCtrl.signal,
     });
     if (ticket !== epoch || currentChatId() !== startedChatId) return;
-    progressText.value = '幕间小剧场已生成';
+    setProgress(
+      payload.commitMemories ? '幕间小剧场已生成并沉淀参演角色记忆' : '幕间小剧场已生成',
+    );
     await refresh();
   } catch (err) {
     if (ticket !== epoch) return;
-    progressText.value = `小剧场失败：${err instanceof Error ? err.message : String(err)}`;
+    setProgress(`小剧场失败：${err instanceof Error ? err.message : String(err)}`, true);
   } finally {
     if (ticket === epoch) {
       busy.value = false;
@@ -1032,7 +1058,7 @@ function onSaveLlm(cfg: LlmConfig): void {
       ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
     },
   });
-  progressText.value = '主接口配置已保存';
+  setProgress('主接口配置已保存');
 }
 
 function onSaveBackstageLlm(cfg: LlmConfig | null): void {
@@ -1040,7 +1066,7 @@ function onSaveBackstageLlm(cfg: LlmConfig | null): void {
     const next = { ...globalSettings.value };
     delete next.backstage_llm;
     persistSettings(next);
-    progressText.value = '已关闭独立幕后模型（与主接口共用）';
+    setProgress('已关闭独立幕后模型（与主接口共用）');
     return;
   }
   persistSettings({
@@ -1054,12 +1080,12 @@ function onSaveBackstageLlm(cfg: LlmConfig | null): void {
       ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
     },
   });
-  progressText.value = '幕后推演独立模型已保存';
+  setProgress('幕后推演独立模型已保存');
 }
 
 function onSaveMemoryCfg(cfg: MemoryRuntimeConfig): void {
   persistSettings({ ...globalSettings.value, memory: cfg });
-  progressText.value = '记忆增强配置已保存';
+  setProgress('记忆增强配置已保存');
 }
 
 async function onSaveWorldbookTarget(target: WorldbookTarget): Promise<void> {
@@ -1137,21 +1163,21 @@ function onSavePreset(name: string, cfg: LlmConfig): void {
       },
     },
   });
-  progressText.value = `已保存预设「${name}」`;
+  setProgress(`已保存预设「${name}」`);
 }
 
 function onLoadPreset(name: string): void {
   const preset = globalSettings.value.presets[name];
   if (!preset) return;
   persistSettings({ ...globalSettings.value, llm: { ...preset } });
-  progressText.value = `已加载预设「${name}」`;
+  setProgress(`已加载预设「${name}」`);
 }
 
 function onDeletePreset(name: string): void {
   const nextPresets = { ...globalSettings.value.presets };
   delete nextPresets[name];
   persistSettings({ ...globalSettings.value, presets: nextPresets });
-  progressText.value = `已删除预设「${name}」`;
+  setProgress(`已删除预设「${name}」`);
 }
 
 async function onFetchModels(cfg: LlmConfig): Promise<void> {
@@ -1160,9 +1186,9 @@ async function onFetchModels(cfg: LlmConfig): Promise<void> {
   try {
     const list = await fetchModelList({ baseUrl: cfg.baseUrl, apiKey: cfg.apiKey });
     modelCandidates.value = list;
-    progressText.value = list.length ? `获取到 ${list.length} 个模型` : '接口未返回模型列表';
+    setProgress(list.length ? `获取到 ${list.length} 个模型` : '接口未返回模型列表');
   } catch (err) {
-    progressText.value = `拉取模型失败：${err instanceof Error ? err.message : String(err)}`;
+    setProgress(`拉取模型失败：${err instanceof Error ? err.message : String(err)}`, true);
   } finally {
     fetchingModels.value = false;
   }
@@ -1174,9 +1200,9 @@ async function onFetchBackstageModels(cfg: LlmConfig): Promise<void> {
   try {
     const list = await fetchModelList({ baseUrl: cfg.baseUrl, apiKey: cfg.apiKey });
     backstageModelCandidates.value = list;
-    progressText.value = list.length ? `获取到 ${list.length} 个幕后候选模型` : '接口未返回模型列表';
+    setProgress(list.length ? `获取到 ${list.length} 个幕后候选模型` : '接口未返回模型列表');
   } catch (err) {
-    progressText.value = `拉取幕后模型失败：${err instanceof Error ? err.message : String(err)}`;
+    setProgress(`拉取幕后模型失败：${err instanceof Error ? err.message : String(err)}`, true);
   } finally {
     fetchingBackstageModels.value = false;
   }
@@ -1209,6 +1235,21 @@ async function onSaveSwitches(switches: ChatMeta['switches']): Promise<void> {
     if (saved && chat.value?.chat_id === chatId) {
       chat.value = saved;
     }
+  });
+}
+
+async function onSaveWorldBaseline(patch: {
+  world_baseline?: string;
+  comm_speed?: CommSpeed;
+}): Promise<void> {
+  if (!chat.value) return;
+  const chatId = chat.value.chat_id;
+  await runUiAction('保存世界观基线', async () => {
+    const saved = await props.engine.updateChatWorldBaseline(chatId, patch);
+    if (saved && chat.value?.chat_id === chatId) {
+      chat.value = saved;
+    }
+    setProgress('已更新幕后世界观基线与传讯速度');
   });
 }
 
@@ -1311,9 +1352,9 @@ async function onCopyReport(): Promise<void> {
     .join('\n');
   try {
     await navigator.clipboard.writeText(report);
-    progressText.value = '已复制排障报告到剪贴板';
+    setProgress('已复制排障报告到剪贴板');
   } catch {
-    progressText.value = '剪贴板不可用，请手动复制日志';
+    setProgress('剪贴板不可用，请手动复制日志', true);
   }
 }
 
@@ -1490,7 +1531,12 @@ async function onRemoveRelationModifier(
 
 async function onUpdateMemory(
   memoryId: string,
-  patch: Partial<Pick<MemoryRecord, 'summary' | 'full_text' | 'key_dialogue' | 'location' | 'story_time' | 'kind'>>,
+  patch: Partial<
+    Pick<
+      MemoryRecord,
+      'summary' | 'full_text' | 'key_dialogue' | 'location' | 'story_time' | 'kind' | 'owner_ids'
+    >
+  >,
 ): Promise<void> {
   if (!chat.value || busy.value) return;
   const chatId = chat.value.chat_id;
@@ -1519,6 +1565,7 @@ async function onAddMemory(draft: {
   story_time?: string;
   kind?: MemoryKind;
   pinned?: boolean;
+  owner_ids?: string[];
 }): Promise<void> {
   if (!chat.value || busy.value) return;
   const chatId = chat.value.chat_id;
@@ -1683,8 +1730,32 @@ watch(activeTab, async () => {
   if (mainEl.value) mainEl.value.scrollTop = 0;
 });
 
+/** 统一重置单聊级界面态（切聊或返回酒馆首页时共用，防止冲突横幅/状态栏跨聊污染） */
+function resetChatScopedUiState(clearData = false): void {
+  invalidateInFlight();
+  lastSkip.value = null;
+  lastRecall.value = null;
+  remoteUpdateAvailable.value = false;
+  syncConflict.value = false;
+  syncStatusText.value = '';
+  setProgress('');
+  bootstrapCatalog.value = null;
+  bootstrapExcludedReasons.value = {};
+  if (clearData) {
+    chat.value = null;
+    revision.value = null;
+    revisions.value = [];
+    memories.value = [];
+    scenes.value = [];
+    traces.value = [];
+    unprocessedAiFloors.value = [];
+  }
+}
+
 onMounted(() => {
+  onWindowResize();
   window.addEventListener('keydown', onKeydown);
+  window.addEventListener('resize', onWindowResize);
   disposeRecallEvent = props.engine.events.on('recall:updated', (payload) => {
     if (payload.chatId !== currentChatId()) return;
     if ('cleared' in payload) {
@@ -1692,6 +1763,10 @@ onMounted(() => {
       return;
     }
     lastRecall.value = payload;
+  });
+  disposeStage1Event = props.engine.events.on('stage1:committed', (payload) => {
+    if (payload.chatId !== currentChatId()) return;
+    void refresh();
   });
   disposeMenuEntry = mountHostMenuEntry(() => {
     open.value = !open.value;
@@ -1784,21 +1859,9 @@ onMounted(() => {
       if (ctx) await props.engine.syncWorldbookForChat(ctx.chatId, { runRecall: true });
     },
     onChatChanged: async (chatId) => {
-      invalidateInFlight();
-      lastSkip.value = null;
-      lastRecall.value = null;
-      remoteUpdateAvailable.value = false;
-      bootstrapCatalog.value = null;
-      bootstrapExcludedReasons.value = {};
+      resetChatScopedUiState(!chatId);
       if (!chatId) {
         // 离开聊天回到酒馆首页：清空界面与内存提示词残留
-        chat.value = null;
-        revision.value = null;
-        revisions.value = [];
-        memories.value = [];
-        scenes.value = [];
-        traces.value = [];
-        unprocessedAiFloors.value = [];
         await applyWorldInjection([], 'off', '').catch(() => {});
         return;
       }
@@ -1847,26 +1910,12 @@ let chatWatchTimer: ReturnType<typeof setInterval> | null = null;
 function syncWithHostChat(): void {
   const id = currentChatId();
   if (!id && chat.value) {
-    invalidateInFlight();
-    lastSkip.value = null;
-    lastRecall.value = null;
-    bootstrapCatalog.value = null;
-    bootstrapExcludedReasons.value = {};
-    chat.value = null;
-    revision.value = null;
-    revisions.value = [];
-    memories.value = [];
-    scenes.value = [];
-    traces.value = [];
+    resetChatScopedUiState(true);
     void applyWorldInjection([], 'off', '').catch(() => {});
     return;
   }
   if (id && chat.value?.chat_id !== id) {
-    invalidateInFlight();
-    lastSkip.value = null;
-    lastRecall.value = null;
-    bootstrapCatalog.value = null;
-    bootstrapExcludedReasons.value = {};
+    resetChatScopedUiState(false);
     void refresh().then(() => {
       if (currentChatId() !== id) return;
       if (!pluginEnabled.value) {
@@ -1875,6 +1924,7 @@ function syncWithHostChat(): void {
           deleteEmptyChatBook: true,
         }).catch(() => {});
       }
+      void probeRemoteSync(id);
       return props.engine.syncWorldbookForChat(id);
     });
   }
@@ -1892,6 +1942,7 @@ watch(open, (isOpen) => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown);
+  window.removeEventListener('resize', onWindowResize);
   if (chatWatchTimer) clearInterval(chatWatchTimer);
   chatWatchTimer = null;
   if (bootRetryTimer) clearTimeout(bootRetryTimer);
@@ -1903,6 +1954,8 @@ onUnmounted(() => {
   disposeEvents = null;
   disposeRecallEvent?.();
   disposeRecallEvent = null;
+  disposeStage1Event?.();
+  disposeStage1Event = null;
   disposeMenuEntry?.();
   disposeMenuEntry = null;
 });
@@ -2143,7 +2196,9 @@ onUnmounted(() => {
           :revision="revision"
           :immersive="immersive"
           :comm-speed="chat?.comm_speed"
+          :world-baseline="chat?.world_baseline ?? ''"
           :busy="busy"
+          @save-world-baseline="onSaveWorldBaseline"
           @update-entity="onUpdateEntity"
           @delete-entity="onDeleteEntity"
           @update-metric="onUpdateMetric"
@@ -2154,6 +2209,7 @@ onUnmounted(() => {
           @remove-clue="(id) => onRemoveSnapshotRecord('clue', id)"
           @update-thread="onUpdateThread"
           @delete-thread="onDeleteThread"
+          @delete-relation="onDeleteRelation"
         />
         <GraphMemoryPage
           v-else-if="activeTab === 'graph'"

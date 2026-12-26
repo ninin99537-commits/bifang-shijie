@@ -35,10 +35,10 @@
 - `ChatSwitches`：`auto_update`、`lag_one_floor`、`faction_turn`、`backstage_theater`、`physiology`、`skills`（默认 `false`）、`stance`、`romance_auto`、`romance_target_gender`（`opposite | female | male | any`）、`max_turns`（2~12，默认 8）、`min_reply_chars`、`update_every_n`、`strip_tags`、`autonomy`（`calm | living | wild`）。
 
 ### 3.2 `WorldSnapshot`（内嵌于 `Revision.snapshot`）
-- `entities: EntityRecord[]`：统一承载 `npc` / `faction` / `region`。含 `aliases`、`merged_from_ids`（改名合并谱系）、`identity_anchor`、`appearance`、`personality`、`background`、`age`、`birth_date`、`speech_habit`、`parent_id`（父子地区/组织树）、`visibility`、`status`（含 `unintroduced` 待登场 / `deceased` 已故）、`sim_tier`（三层 LOD）、组织与地区专有字段（`doctrine` / `leverage` / `faction_goal` / `leader_name` / `controller` / `situation` / `adjacent_region_ids`）、恋爱三态与依恋底线（`gender` / `romance_mode` / `attachment_style` / `core_boundary`）、可选 `physiology` 与动态 `state`（含 `current_goal` / `inner_burden` / `secret_scheme` / `anomaly_trace` / `resources` / `proactive_reach` / `changed_fields`）。
+- `entities: EntityRecord[]`：统一承载 `npc` / `faction` / `region`。含 `aliases`、`merged_from_ids`（改名合并谱系）、`identity_anchor`、`appearance`、`personality`、`background`、`age`、`birth_date`、`speech_habit`、`parent_id`（父子地区/组织树）、`visibility`、`status`（含 `unintroduced` 待登场 / `deceased` 已故）、`sim_tier`（三层 LOD）、组织与地区专有字段（`doctrine` / `leverage` / `faction_goal` / `leader_name` / `controller` / `situation` / `adjacent_region_ids`）、恋爱三态与依恋底线（`gender` / `romance_mode` / `attachment_style` / `core_boundary` / `scars` 长期经历留痕）、可选 `physiology`（含 `conception_unanchored` 与 `lactation_days` 精确累加）与动态 `state`（含 `current_goal` / `inner_burden` / `secret_scheme` / `anomaly_trace` / `resources` / `proactive_reach` / `changed_fields`）。
 - `metrics: WorldMetric[]`：`pressure` / `growth` 宏观局势刻度（含 `last_burst_day` 危机爆发冷却）。
-- `threads: ThreadRecord[]`：`promise`（写下即 `frozen`）/ `personal_plot` / `world_plot` / `schedule`，支持 `clock_steps` / `clock_progress` 进度时钟、`due_day`、`missed_outcome`、`external_sign`（保密暗线外在征兆）、`ended_day`。
-- `relations: RelationEdge[]`：全实体有向关系边，含 `relation_type`、`stance_*`、`trust_value`、`respect_fear_value`、`affection_*`、`desire_*`、`formal_title`、`former_title`、`tags`、具名心结/恩情 `modifiers`、忽视度与自主情绪态（`neglect_rounds` / `emotion_state` / `crisis_strikes` / `trust_locked` / `unlocked_milestones`）及 `history_points`。
+- `threads: ThreadRecord[]`：`promise`（写下即 `frozen`）/ `personal_plot` / `world_plot` / `schedule`，支持 `clock_steps` / `clock_progress` 进度时钟、`due_day`、`missed_outcome`、`external_sign`（保密暗线外在征兆）、`ended_day` / `ended_floor`。
+- `relations: RelationEdge[]`：全实体有向关系边，含 `relation_type`、`visibility`（幕后新建秘密边隔离防剧透）、`stance_*`、`trust_value`、`respect_fear_value`、`affection_*`、`desire_*`、`formal_title`、`former_title`、`tags`、具名心结/恩情 `modifiers`、忽视度与自主情绪态（`neglect_rounds` / `emotion_state` / `crisis_strikes` / `trust_locked` / `unlocked_milestones`）、独立衰减锚点（`last_stance_decay_day` / `last_desire_decay_day`）及 `history_points`。
 - `rumors: RumorRecord[]`：`latent → ripe → adopted | dead`，含 `origin_region_id`、`created_day`、`spread_scope`（`local | regional | global`）、`external_sign`。
 - `disclosure_edges: DisclosureEdge[]`：延迟揭晓边（`reveal_order` 门禁，未到达前绝不泄马甲别名或串查记忆）。
 - `continuation_points: string[]`：当前场景未回应话茬/待接动作（每轮重算，最多 4 条）。
@@ -46,7 +46,7 @@
 - `items: KeyItemRecord[]`：重要物品活账本（支持 `remove` 与终态词自动清理、绿灯详情按需生成）。
 - `clues: ClueRecord[]`：未解线索与信息差活账本（`kind: clue | info_gap | foreshadow`、`visibility: public | secret`、`knowers` / `misinformed` / `confirmed_facts`，结案即移出）。
 - `skills: ProtagonistSkill[]`：主角技能列表（受 `switches.skills` 门控）。
-- `weather` / `weather_day`（跨日未重提自动失效）、`last_round_highlights`、`last_faction_turn_day`、`last_major_change_day`。
+- `weather` / `weather_day`（跨日未重提自动失效）、`backstage_clock`（幕后碎片时间与节奏累加时钟，随不可变快照自动回滚）、`last_round_highlights`、`last_faction_turn_day`、`last_major_change_day`。
 
 ### 3.3 `MemoryRecord`（双时态演化）
 - 核心字段：`kind`（`chronicle | episodic | rumor | reflection | pinned`）、`owner_ids`、`entity_ids`、`focal_entity_ids`、`concepts`、`open_hooks`、`location`、`summary`、`full_text`、`key_dialogue`、`propagation_path`（知情传播跳）、`source_type`、`source_detail`、`visibility`、`is_fallible`、`truth_ref_id`、`salience`、`pinned`、`locked`。
@@ -94,4 +94,4 @@ rev_a (floor 10, swipe 0)
 
 - **会话与版本树**：`getChat` / `saveChat` / `getRevision` / `findRevisionByFloorSwipe` / `listRevisions` / `saveRevision`
 - **记忆与向量**：`listMemories` / `upsertMemories` / `getVectorsByModel` / `upsertVectors`
-- **冷表与维护**：`saveScene` / `listScenes` / `saveRunTrace` / `listRunTraces` / `clearRunTraces` / `gcOrphans` / `resetChatData` / `exportChatBundle` / `importChatBundle`
+- **冷表与维护**：`saveScene` / `listScenes` / `saveRunTrace` / `listRunTraces` / `clearRunTraces` / `gcOrphans` / `resetChatData` / `exportChatBundle` / `importChatBundle` / `commitSyncPull`（单事务原子提交跨端拉取与删除对账）

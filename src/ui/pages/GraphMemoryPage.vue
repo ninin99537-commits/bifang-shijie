@@ -22,7 +22,12 @@ const emit = defineEmits<{
   (
     e: 'update-memory',
     memoryId: string,
-    patch: Partial<Pick<MemoryRecord, 'summary' | 'full_text' | 'key_dialogue' | 'location' | 'story_time' | 'kind'>>,
+    patch: Partial<
+      Pick<
+        MemoryRecord,
+        'summary' | 'full_text' | 'key_dialogue' | 'location' | 'story_time' | 'kind' | 'owner_ids'
+      >
+    >,
   ): void;
   (e: 'delete-memory', memoryId: string): void;
   (
@@ -35,6 +40,7 @@ const emit = defineEmits<{
       story_time?: string;
       kind?: MemoryKind;
       pinned?: boolean;
+      owner_ids?: string[];
     },
   ): void;
   (e: 'update-relation', fromId: string, toId: string, patch: { relation_type?: string; summary?: string }): void;
@@ -44,6 +50,7 @@ const emit = defineEmits<{
 }>();
 
 const editingMemId = ref<string | null>(null);
+const showInvalidated = ref(false);
 const memDraft = ref<{
   summary: string;
   full_text: string;
@@ -52,6 +59,7 @@ const memDraft = ref<{
   story_time: string;
   kind: MemoryKind;
   pinned: boolean;
+  owner_ids: string[];
 }>({
   summary: '',
   full_text: '',
@@ -60,6 +68,7 @@ const memDraft = ref<{
   story_time: '',
   kind: 'chronicle',
   pinned: false,
+  owner_ids: [],
 });
 
 function openMemEdit(m?: MemoryRecord): void {
@@ -72,7 +81,16 @@ function openMemEdit(m?: MemoryRecord): void {
     story_time: m?.story_time ?? props.revision?.story_time ?? '',
     kind: m?.kind ?? 'chronicle',
     pinned: m?.pinned ?? false,
+    owner_ids: [...(m?.owner_ids ?? [])],
   };
+}
+
+function toggleDraftOwner(entityId: string): void {
+  if (memDraft.value.owner_ids.includes(entityId)) {
+    memDraft.value.owner_ids = memDraft.value.owner_ids.filter((id) => id !== entityId);
+  } else {
+    memDraft.value.owner_ids = [...memDraft.value.owner_ids, entityId];
+  }
 }
 
 function saveMemEdit(): void {
@@ -86,6 +104,7 @@ function saveMemEdit(): void {
       story_time: memDraft.value.story_time.trim() || undefined,
       kind: memDraft.value.kind,
       pinned: memDraft.value.pinned,
+      owner_ids: memDraft.value.owner_ids.length > 0 ? [...memDraft.value.owner_ids] : undefined,
     });
   } else if (editingMemId.value) {
     emit('update-memory', editingMemId.value, {
@@ -95,6 +114,7 @@ function saveMemEdit(): void {
       location: memDraft.value.location.trim(),
       story_time: memDraft.value.story_time.trim(),
       kind: memDraft.value.kind,
+      owner_ids: [...memDraft.value.owner_ids],
     });
   }
   editingMemId.value = null;
@@ -140,11 +160,20 @@ const selectedMemoryId = ref<string | null>(null);
 const knowCardEl = ref<HTMLElement | null>(null);
 const panelEl = ref<HTMLElement | null>(null);
 
-// 沉浸见闻下看不到「信念结晶」：切视角时把筛选退回「全部」，避免留下一条永远空白的筛选
+// 沉浸见闻下看不到「信念结晶」和已失效旧账：切视角时归位筛选
+watch(
+  () => props.revision?.chat_id,
+  () => {
+    editingMemId.value = null;
+    editingRelKey.value = null;
+  },
+);
+
 watch(
   () => props.immersive,
   (on) => {
     if (on && kindFilter.value === 'reflection') kindFilter.value = 'all';
+    if (on) showInvalidated.value = false;
   },
 );
 
@@ -164,17 +193,17 @@ watch(selectedMemoryId, async () => {
 
 const npcs = computed(() =>
   (props.revision?.snapshot.entities ?? []).filter(
-    (e): e is EntityRecord => e.kind === 'npc' && e.status !== 'archived',
+    (e): e is EntityRecord =>
+      e.kind === 'npc' && e.status !== 'archived' && (!props.immersive || e.visibility !== 'secret'),
   ),
 );
-/** 关系网节点同时包含人物与活跃组织（沉浸见闻下屏蔽保密组织），形成真正的全实体社交/阵营网络 */
+/** 关系网节点同时包含人物与活跃组织（沉浸见闻下屏蔽保密人物与保密组织），形成真正的全实体社交/阵营网络 */
 const graphEntities = computed(() =>
   (props.revision?.snapshot.entities ?? []).filter(
     (e): e is EntityRecord =>
-      (e.kind === 'npc' && e.status !== 'archived') ||
-      (e.kind === 'faction' &&
-        e.status === 'active' &&
-        (!props.immersive || e.visibility !== 'secret')),
+      ((e.kind === 'npc' && e.status !== 'archived') ||
+        (e.kind === 'faction' && e.status === 'active')) &&
+      (!props.immersive || e.visibility !== 'secret'),
   ),
 );
 const entityById = computed(
@@ -190,9 +219,19 @@ function relToPlayer(npc: EntityRecord): RelationEdge | undefined {
   return relations.value.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
 }
 
-/** 沉浸见闻下屏蔽信念结晶、保密记忆与已推翻失效旧账 */
-function playerCanSee(m: MemoryRecord): boolean {
-  if (m.invalidated_rev_id || (m.invalidated_rev_ids?.length ?? 0) > 0) return false;
+function isInvalidatedMem(m: MemoryRecord): boolean {
+  return Boolean(m.invalidated_rev_id || (m.invalidated_rev_ids?.length ?? 0) > 0);
+}
+
+const invalidatedCount = computed(() =>
+  props.memories.filter((m) => isInvalidatedMem(m)).length,
+);
+
+/** 沉浸见闻下屏蔽信念结晶、保密记忆与已推翻失效旧账；上帝视角可按需开关查看已失效旧账 */
+function playerCanSee(m: MemoryRecord, allowInvalidated = false): boolean {
+  if (isInvalidatedMem(m)) {
+    return !props.immersive && allowInvalidated;
+  }
   if (!props.immersive) return true;
   return m.kind !== 'reflection' && m.visibility !== 'secret';
 }
@@ -201,11 +240,13 @@ const visibleMemories = computed(() => {
   const q = debouncedQuery.value.trim().toLowerCase();
   return props.memories
     .filter((m) => {
-      if (!playerCanSee(m)) return false;
+      if (!playerCanSee(m, showInvalidated.value)) return false;
       if (kindFilter.value !== 'all' && m.kind !== kindFilter.value) return false;
       if (!q) return true;
       return (
         m.summary.toLowerCase().includes(q) ||
+        (m.full_text?.toLowerCase().includes(q) ?? false) ||
+        (m.key_dialogue?.toLowerCase().includes(q) ?? false) ||
         m.source_detail.toLowerCase().includes(q) ||
         m.concepts.some((c) => c.toLowerCase().includes(q))
       );
@@ -237,10 +278,15 @@ const KNOW_LABEL: Record<Know, string> = {
 };
 const KNOW_ORDER: Know[] = ['owner', 'fallible', 'mentioned', 'none'];
 
+function entityIdSet(e: EntityRecord): Set<string> {
+  return new Set([e.entity_id, ...(e.merged_from_ids ?? [])]);
+}
+
 function knowOf(npc: EntityRecord, mem: MemoryRecord | null): Know {
   if (!mem) return 'none';
-  if (mem.owner_ids.includes(npc.entity_id)) return mem.is_fallible ? 'fallible' : 'owner';
-  if (mem.entity_ids.includes(npc.entity_id)) return 'mentioned';
+  const ids = entityIdSet(npc);
+  if (mem.owner_ids.some((id) => ids.has(id))) return mem.is_fallible ? 'fallible' : 'owner';
+  if (mem.entity_ids.some((id) => ids.has(id))) return 'mentioned';
   return 'none';
 }
 
@@ -474,6 +520,7 @@ watch(graphEntities, (list) => {
 function focusOn(id: string): void {
   centerId.value = id;
   showAllRows.value = false;
+  editingRelKey.value = null;
 }
 
 // centerId 声明在下面，watch 必须放在它之后，否则 setup 阶段就踩进暂时性死区
@@ -499,6 +546,7 @@ const focusedPeers = computed(() => {
         (r.from_id === me.entity_id && r.to_id !== 'PLAYER') ||
         (r.to_id === me.entity_id && r.from_id !== 'PLAYER');
       if (!match) return false;
+      if (props.immersive && r.visibility === 'secret') return false;
       const otherId = r.from_id === me.entity_id ? r.to_id : r.from_id;
       return Boolean(nodeOf(otherId));
     })
@@ -530,8 +578,10 @@ const focusedPlayerModifiers = computed(() =>
 const visiblePropagationPath = computed(() => {
   const hops = activeMemory.value?.propagation_path ?? [];
   if (!props.immersive) return hops;
+  // 沉浸见闻下仅展示涉及主角本人的已知传讯跳，屏蔽纯 NPC 间幕后传话链路
   return hops.filter(
     (h) =>
+      (h.from_id === 'PLAYER' || h.to_id === 'PLAYER') &&
       (h.from_id === 'PLAYER' || Boolean(nodeOf(h.from_id))) &&
       (h.to_id === 'PLAYER' || Boolean(nodeOf(h.to_id))),
   );
@@ -540,8 +590,9 @@ const visiblePropagationPath = computed(() => {
 const focusedOwned = computed(() => {
   const me = focused.value;
   if (!me) return [];
+  const ids = entityIdSet(me);
   return props.memories
-    .filter((m) => playerCanSee(m) && m.owner_ids.includes(me.entity_id))
+    .filter((m) => playerCanSee(m) && m.owner_ids.some((id) => ids.has(id)))
     .slice()
     .reverse();
 });
@@ -549,10 +600,13 @@ const focusedOwned = computed(() => {
 const focusedMentioned = computed(() => {
   const me = focused.value;
   if (!me) return [];
+  const ids = entityIdSet(me);
   return props.memories
     .filter(
       (m) =>
-        playerCanSee(m) && !m.owner_ids.includes(me.entity_id) && m.entity_ids.includes(me.entity_id),
+        playerCanSee(m) &&
+        !m.owner_ids.some((id) => ids.has(id)) &&
+        m.entity_ids.some((id) => ids.has(id)),
     )
     .slice()
     .reverse();
@@ -919,7 +973,7 @@ function sourceText(m: MemoryRecord): string {
           </span>
           <span class="ew-pill">{{ MEMORY_SOURCE_LABEL[activeMemory.source_type] }}</span>
           <span v-if="activeMemory.location" class="ew-pill">{{ activeMemory.location }}</span>
-          <span v-if="activeMemory.is_fallible" class="ew-pill is-warn">可能带偏见</span>
+          <span v-if="!immersive && activeMemory.is_fallible" class="ew-pill is-warn">可能带偏见</span>
           <span class="ew-muted">{{ activeMemory.story_time }}</span>
           <span v-if="sourceText(activeMemory)" class="ew-muted">{{ sourceText(activeMemory) }}</span>
         </div>
@@ -927,10 +981,10 @@ function sourceText(m: MemoryRecord): string {
           <b>知情传播链</b>
           <p v-for="(hop, idx) in visiblePropagationPath" :key="idx">
             {{ nameOf(hop.from_id) }} —[{{ hop.medium }}]→ {{ nameOf(hop.to_id)
-            }}{{ hop.distorted ? '（已走样）' : '' }}{{ hop.story_time ? ` · ${hop.story_time}` : '' }}
+            }}{{ !immersive && hop.distorted ? '（已走样）' : '' }}{{ hop.story_time ? ` · ${hop.story_time}` : '' }}
           </p>
         </div>
-        <div class="ew-lanes">
+        <div v-if="!immersive" class="ew-lanes">
           <div v-for="lane in lanes" :key="lane.key" class="ew-lane" :class="`is-${lane.key}`">
             <div class="ew-lane-head">
               <span class="ew-lane-dot" aria-hidden="true" />
@@ -1017,7 +1071,7 @@ function sourceText(m: MemoryRecord): string {
               name="memory-query"
               autocomplete="off"
               aria-label="搜索记忆"
-              placeholder="搜索记忆、来源或概念"
+              placeholder="搜索概要、详情、原话或概念"
             />
             <button
               type="button"
@@ -1032,6 +1086,10 @@ function sourceText(m: MemoryRecord): string {
               </svg>
             </button>
           </div>
+          <label v-if="!immersive && invalidatedCount > 0" class="ew-check-inline">
+            <input v-model="showInvalidated" type="checkbox" />
+            <span>含已失效旧账（{{ invalidatedCount }}）</span>
+          </label>
           <select v-model="kindFilter" class="ew-select" aria-label="按类型筛选">
             <option value="all">全部类型</option>
             <option
@@ -1079,6 +1137,21 @@ function sourceText(m: MemoryRecord): string {
           <label>重要原话（选填）</label>
           <input v-model="memDraft.key_dialogue" class="ew-input" />
         </div>
+        <div v-if="npcs.length > 0" class="ew-field">
+          <label>知情人物（选填，不选则按文本自动识别）</label>
+          <div class="ew-row">
+            <button
+              v-for="npc in npcs"
+              :key="npc.entity_id"
+              type="button"
+              class="ew-btn ew-btn-sm ew-chip"
+              :aria-pressed="memDraft.owner_ids.includes(npc.entity_id)"
+              @click="toggleDraftOwner(npc.entity_id)"
+            >
+              {{ npc.name }}
+            </button>
+          </div>
+        </div>
         <div class="ew-row">
           <label class="ew-check-inline">
             <input v-model="memDraft.pinned" type="checkbox" />
@@ -1103,6 +1176,7 @@ function sourceText(m: MemoryRecord): string {
           <div class="ew-mem-head">
             <span class="ew-pill" :class="m.pinned ? 'is-accent' : ''">{{ MEMORY_KIND_LABEL[m.kind] }}</span>
             <span class="ew-pill">{{ MEMORY_SOURCE_LABEL[m.source_type] }}</span>
+            <span v-if="isInvalidatedMem(m)" class="ew-pill is-warn">已失效</span>
             <span v-if="m.is_fallible" class="ew-pill is-warn">可能带偏见</span>
             <span class="ew-muted">{{ m.story_time }}</span>
             <span class="ew-mem-actions">
@@ -1164,6 +1238,21 @@ function sourceText(m: MemoryRecord): string {
             <div class="ew-field">
               <label>重要原话</label>
               <input v-model="memDraft.key_dialogue" class="ew-input" />
+            </div>
+            <div v-if="npcs.length > 0" class="ew-field">
+              <label>知情人物</label>
+              <div class="ew-row">
+                <button
+                  v-for="npc in npcs"
+                  :key="npc.entity_id"
+                  type="button"
+                  class="ew-btn ew-btn-sm ew-chip"
+                  :aria-pressed="memDraft.owner_ids.includes(npc.entity_id)"
+                  @click="toggleDraftOwner(npc.entity_id)"
+                >
+                  {{ npc.name }}
+                </button>
+              </div>
             </div>
             <div class="ew-row">
               <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveMemEdit">

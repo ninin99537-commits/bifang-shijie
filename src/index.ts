@@ -3,10 +3,10 @@ import './ui/styles.css';
 import App from './ui/App.vue';
 import { IndexedDbWorldRepository } from './storage/indexeddb';
 import { collectAncestorRevIds } from './storage/repository';
-import { WorldEngine, mergedStripTags, stripReplyTags } from './engine/pipeline';
+import { WorldEngine, buildRecallQueriesFromMessages, mergedStripTags, stripReplyTags } from './engine/pipeline';
 import { createOpenAiCaller } from './engine/llm-client';
 import { createWorldReadAPI } from './director-bridge/api';
-import { filterVisibleMemories } from './memory/retrieval';
+import { filterVisibleMemories, searchMemoriesL1 } from './memory/retrieval';
 import { CHRONICLE_INDEX_LIMIT, projectWorldbookEntries } from './projection/worldbook';
 import {
   applyWorldInjection,
@@ -17,14 +17,18 @@ import {
   readCurrentChatContext,
 } from './host/st-host';
 
-const RECALL_TIMEOUT_MS = 4500;
-let mountedApp: VueApp | null = null;
+const RECALL_TIMEOUT_MS = 15_000;
+const RECALL_L2_TIMEOUT_MS = 4_000;
+const RECALL_L3_TIMEOUT_MS = 8_000;
+const GLOBAL_MOUNT_KEY = '__elsewhereWorldMountedApp';
 
 function bootstrap(): void {
-  if (mountedApp && document.getElementById('elsewhere-world-root')) return;
-  if (mountedApp) {
-    mountedApp.unmount();
-    mountedApp = null;
+  const g = globalThis as unknown as Record<string, unknown>;
+  const existingApp = g[GLOBAL_MOUNT_KEY] as VueApp | undefined;
+  if (existingApp && document.getElementById('elsewhere-world-root')) return;
+  if (existingApp) {
+    existingApp.unmount();
+    delete g[GLOBAL_MOUNT_KEY];
   }
 
   const initialSettings = loadGlobalSettings();
@@ -70,12 +74,12 @@ function bootstrap(): void {
         if (!ctx || ctx.chatId !== chatId) return;
         const chat = await repo.getChat(chatId);
         const stripTags = mergedStripTags(chat?.switches.strip_tags);
-        const rawRecent = ctx.messages
-          .slice(-4)
-          .map((m) => stripReplyTags(m.text, stripTags))
-          .filter(Boolean)
-          .join('\n');
-        const recentText = rawRecent.length > 4000 ? rawRecent.slice(-4000) : rawRecent;
+        // 严禁对自然语言做字数截断：连续取最近 4 条完整消息，按 L1/L2 与 L3/绿灯各自特性自然分层
+        const recentMsgs = ctx.messages.slice(-4).map((m) => ({
+          isUser: m.isUser,
+          text: stripReplyTags(m.text, stripTags),
+        }));
+        const queryBundle = buildRecallQueriesFromMessages(recentMsgs);
         const placement = {
           position: settings.injection_position,
           depth: settings.injection_depth,
@@ -83,14 +87,14 @@ function bootstrap(): void {
         };
         if (!rev) {
           if (seq === commitSeq && currentChatId() === chatId) {
-            await applyWorldInjection([], target, recentText, { placement });
+            await applyWorldInjection([], target, queryBundle.scanText, { placement });
             engine.events.emit('recall:updated', { chatId, cleared: true });
           }
           return;
         }
 
         // 严格按需召回：仅当用户点击发送前（onBeforeGenerate）或手动点「刷新本轮召回」时才执行混合召回（L1/L2/L3），
-        // 推演落盘与日常状态改写只同步基础世界态与纪要目录，零多余向量/精排请求。
+        // 推演落盘与日常状态改写只同步基础世界态、铭刻记忆与纪要目录，零多余向量/精排请求。
         const shouldRecall = Boolean(options?.runRecall);
         if (!shouldRecall) {
           const allRevs = await repo.listRevisions(chatId);
@@ -99,7 +103,12 @@ function bootstrap(): void {
             revIds: anc,
             maxRevealOrder: rev.story_order,
           });
-          const chronicleIndex = filterVisibleMemories(allMems, anc, rev.story_order, ['chronicle'])
+          const visibleAll = filterVisibleMemories(allMems, anc, rev.story_order);
+          const pinnedMemories = visibleAll
+            .filter((m) => m.pinned && m.kind !== 'reflection' && m.visibility !== 'secret')
+            .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
+          const chronicleIndex = visibleAll
+            .filter((m) => m.kind === 'chronicle')
             .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at)
             .slice(-CHRONICLE_INDEX_LIMIT);
           if (seq !== commitSeq || currentChatId() !== chatId || loadGlobalSettings().enabled === false) {
@@ -111,34 +120,92 @@ function bootstrap(): void {
               physiologyEnabled: chat?.switches.physiology ?? false,
               skillsEnabled: chat?.switches.skills ?? false,
               commSpeed: chat?.comm_speed,
+              pinnedMemories,
               chronicleIndex,
               recalledMemories: [],
             }),
             target,
-            recentText,
+            queryBundle.scanText,
             { placement },
           );
           return;
         }
 
-        // 生成前短超时护栏：L2/L3 慢接口超时自动降级 L1 本地召回，绝不长时间卡死主 AI 发送
+        // 生成前分层超时护栏：L2 4s / L3 8s / 总兜底 15s（尊重更长用户配置）；任何超时只降级网络层，永远完整保留铭刻+目录+本地L1
+        const totalTimeoutMs = Math.max(RECALL_TIMEOUT_MS, settings.memory.decisions?.timeoutMs ?? 0);
         const recallCtrl = new AbortController();
-        const recallTimer = setTimeout(() => recallCtrl.abort(new Error('召回超时')), RECALL_TIMEOUT_MS);
+        const recallTimer = setTimeout(() => recallCtrl.abort(new Error('召回超时')), totalTimeoutMs);
         let recall: Awaited<ReturnType<WorldEngine['prepareMainAiContext']>>;
         try {
-          recall = await engine.prepareMainAiContext(chatId, recentText, {
+          recall = await engine.prepareMainAiContext(chatId, queryBundle.focusedQuery, {
+            l3Query: queryBundle.fullContextQuery,
+            scanText: queryBundle.scanText,
+            l2TimeoutMs: RECALL_L2_TIMEOUT_MS,
+            l3TimeoutMs: RECALL_L3_TIMEOUT_MS,
             signal: recallCtrl.signal,
           });
         } catch (err) {
+          // 极端异常保底：绝不向主 AI 输出空目录，立刻本地毫秒级补齐铭刻 + 250条目录 + 近2条 + L1 本地召回
+          const allRevs = await repo.listRevisions(chatId).catch(() => []);
+          const anc = collectAncestorRevIds(allRevs, rev.rev_id);
+          const allMems = await repo
+            .listMemories(chatId, { revIds: anc, maxRevealOrder: rev.story_order })
+            .catch(() => []);
+          const visibleAll = filterVisibleMemories(allMems, anc, rev.story_order);
+          const pinnedMemories = visibleAll
+            .filter((m) => m.pinned && m.kind !== 'reflection' && m.visibility !== 'secret')
+            .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
+          const pinnedIds = new Set(pinnedMemories.map((m) => m.memory_id));
+          const visibleChronicles = visibleAll
+            .filter((m) => m.kind === 'chronicle')
+            .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
+          const chronicleIndex = visibleChronicles.slice(-CHRONICLE_INDEX_LIMIT);
+          const fixedDetail =
+            visibleChronicles.length > 1
+              ? visibleChronicles
+                  .slice(Math.max(0, visibleChronicles.length - 3), visibleChronicles.length - 1)
+                  .filter((m) => !pinnedIds.has(m.memory_id))
+              : [];
+          const fixedIds = new Set(fixedDetail.map((m) => m.memory_id));
+          const l1Pool = visibleAll.filter(
+            (m) =>
+              m.visibility !== 'secret' &&
+              !pinnedIds.has(m.memory_id) &&
+              m.kind !== 'reflection' &&
+              !(
+                m.created_rev_id === rev.rev_id &&
+                !m.pinned &&
+                (m.kind === 'chronicle' ||
+                  (m.kind === 'episodic' &&
+                    m.source_type === 'witnessed' &&
+                    m.source_detail.startsWith('第 ')))
+              ),
+          );
+          const l1Hits = queryBundle.focusedQuery
+            ? searchMemoriesL1(l1Pool, rev.snapshot.disclosure_edges, {
+                query: queryBundle.focusedQuery,
+                entities: rev.snapshot.entities,
+                kinds: ['chronicle', 'episodic', 'rumor', 'pinned'],
+                limit: 12,
+                max_order: rev.story_order,
+                ancestor_rev_ids: anc,
+              }).hits
+                .map((h) => h.memory)
+                .filter((m) => !fixedIds.has(m.memory_id))
+                .slice(0, Math.max(0, 12 - fixedDetail.length))
+            : [];
           recall = {
-            chronicleIndex: [],
-            recalledMemories: [],
+            pinnedMemories,
+            chronicleIndex,
+            recalledMemories: [...fixedDetail, ...l1Hits].sort(
+              (a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at,
+            ),
             semanticGreenlightHits: [],
             mode: 'fallback_local',
             degradeReasons: [
-              `召回超时或异常已降级: ${err instanceof Error ? err.message : String(err)}`,
+              `召回超时或异常已降级本地 L1: ${err instanceof Error ? err.message : String(err)}`,
             ],
-            fixedIds: [],
+            fixedIds: [...fixedIds],
           };
         } finally {
           clearTimeout(recallTimer);
@@ -157,11 +224,12 @@ function bootstrap(): void {
             physiologyEnabled: chat?.switches.physiology ?? false,
             skillsEnabled: chat?.switches.skills ?? false,
             commSpeed: chat?.comm_speed,
+            pinnedMemories: recall.pinnedMemories,
             chronicleIndex: recall.chronicleIndex,
             recalledMemories: recall.recalledMemories,
           }),
           target,
-          recentText,
+          queryBundle.scanText,
           { placement, forceActivateIds },
         );
         const degradeReasons = [...recall.degradeReasons];
@@ -190,10 +258,10 @@ function bootstrap(): void {
     },
   });
 
-  // 严格遵守 AGENTS.md 第 7 节：外部全局仅暴露只读查询 API 与事件总线，不暴露写权限 engine 或明文密钥配置
-  (globalThis as unknown as Record<string, unknown>).ElsewhereWorld = {
+  // 严格遵守 AGENTS.md 第 7 节：外部全局仅暴露只读查询 API 与只读事件订阅视图，不暴露写权限 engine / emit 或明文密钥配置
+  g.ElsewhereWorld = {
     api: createWorldReadAPI(repo),
-    events: engine.events,
+    events: engine.events.readonlyView(),
   };
 
   let host = document.getElementById('elsewhere-world-root');
@@ -202,8 +270,9 @@ function bootstrap(): void {
     host.id = 'elsewhere-world-root';
     document.body.appendChild(host);
   }
-  mountedApp = createApp(App, { engine });
-  mountedApp.mount(host);
+  const app = createApp(App, { engine });
+  app.mount(host);
+  g[GLOBAL_MOUNT_KEY] = app;
   console.info('[彼方世界] 扩展已加载');
 }
 

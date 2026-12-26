@@ -177,4 +177,4 @@ sequenceDiagram
 通过 `globalThis.ElsewhereWorld = { api, events }` 暴露只读边界（不向全局脚本暴露内部 `engine`）：
 
 - **`WorldReadAPI`**：`getCurrentRevision`、`getActiveEntities`、`getActiveThreads`、`getReachableRumors`、`getRelations`、`searchMemories`、`getRecentScenes`。
-- **`WorldEventBus` 事件**：`round:committed`、`recall:updated`、`world:bootstrapped`、`thread:missed`、`secret:revealed`。
+- **`WorldEventBus` 只读订阅事件（通过 `readonlyView()` 暴露，禁止外部伪造 `emit`）**：`stage1:committed`、`round:committed`、`recall:updated`、`world:bootstrapped`、`thread:missed`、`secret:revealed`。

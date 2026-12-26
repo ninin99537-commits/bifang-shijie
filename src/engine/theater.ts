@@ -7,6 +7,7 @@ import {
   type SceneTurn,
   type TokenUsage,
 } from '@/storage/schema';
+import { searchMemoriesL1 } from '@/memory/retrieval';
 import { extractJsonObject, type LlmCaller, type LlmMessage } from './llm-client';
 
 export interface BackstageSceneRequest {
@@ -85,9 +86,17 @@ export async function runIsolatedBackstageScene(
   llm: LlmCaller,
   req: BackstageSceneRequest,
 ): Promise<BackstageSceneResult> {
-  const cast = req.participants.filter((e) => e.kind === 'npc' && e.status !== 'deceased').slice(0, 3);
+  const cast = req.participants
+    .filter(
+      (e) =>
+        e.kind === 'npc' &&
+        e.status !== 'deceased' &&
+        e.status !== 'unintroduced' &&
+        e.status !== 'archived',
+    )
+    .slice(0, 3);
   if (cast.length < 2) {
-    throw new Error('隔离小剧场至少需要 2 名在世 NPC');
+    throw new Error('隔离小剧场至少需要 2 名在世且已登场的 NPC');
   }
   const rounds = Math.max(1, Math.min(3, req.rounds ?? 2));
   const transcript: SceneTurn[] = [];
@@ -96,18 +105,39 @@ export async function runIsolatedBackstageScene(
   for (let r = 0; r < rounds; r++) {
     for (const actor of cast) {
       const otherNames = cast.filter((x) => x.entity_id !== actor.entity_id).map((x) => x.name);
-      // 物理隔离：只取该角色自己拥有（或公开公共传闻）的当前分支可见记忆（调用方已按祖先链过滤失效项）
-      const ownMems = req.allMemories.filter(
-        (m) =>
-          m.owner_ids.includes(actor.entity_id) ||
-          (m.owner_ids.length === 0 && m.source_type === 'rumor' && m.visibility !== 'secret'),
-      );
+      // 物理隔离：只取该角色自己拥有（含历史合并谱系）或公开公共传闻的当前分支可见记忆，先按剧情序升序稳定排序
+      // 超过 8 条时保留最近 4 条 + 用本地 L1 按当前缘由/地点检索最相关历史 Top-4，防长聊失忆
+      const actorIds = new Set([actor.entity_id, ...(actor.merged_from_ids ?? [])]);
+      const ownMems = req.allMemories
+        .filter(
+          (m) =>
+            m.owner_ids.some((id) => actorIds.has(id)) ||
+            (m.owner_ids.length === 0 && m.source_type === 'rumor' && m.visibility !== 'secret'),
+        )
+        .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
+      let pickedMems = ownMems;
+      if (ownMems.length > 8) {
+        const recent4 = ownMems.slice(-4);
+        const olderPool = ownMems.slice(0, -4);
+        const ownRevIds = new Set(olderPool.map((m) => m.created_rev_id).filter(Boolean));
+        const relevant = searchMemoriesL1(olderPool, [], {
+          query: `${req.premise} ${req.location} ${otherNames.join(' ')}`,
+          limit: 4,
+          max_order: req.storyOrder,
+          ancestor_rev_ids: ownRevIds,
+        }).hits.map((h) => h.memory);
+        const seen = new Set(recent4.map((m) => m.memory_id));
+        pickedMems = [
+          ...relevant.filter((m) => !seen.has(m.memory_id)),
+          ...recent4,
+        ].sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
+      }
       const msgs = buildIsolatedParticipantMessages(
         actor,
         req.location,
         req.premise,
         otherNames,
-        ownMems,
+        pickedMems,
         transcript,
       );
       // 不硬编码 maxTokens，交由调用方配置的模型上限生效，避免推理模型因 420 截断
@@ -136,8 +166,12 @@ export async function runIsolatedBackstageScene(
           } catch {
             text = partialText;
           }
+        } else if (cleaned.startsWith('{') || cleaned.startsWith('```')) {
+          text = '（沉默片刻，未再多言）';
         } else {
-          text = cleaned.replace(/"private_reflection"\s*:[\s\S]*$/i, '').trim();
+          text = cleaned
+            .replace(/(?:"?(?:private_)?reflection"?\s*:|(?:内心独白|内心想法|私下想法|此刻心思)\s*[:：])[\s\S]*$/i, '')
+            .trim();
         }
       }
       if (!text) text = '（沉默片刻，未再多言）';

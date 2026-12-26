@@ -125,10 +125,15 @@ export interface RelationSettlementContext {
   playerName?: string;
   playerPersona?: string;
   stanceEnabled?: boolean;
+  factionTurnEnabled?: boolean;
   romanceAuto?: boolean;
   romanceTargetGender?: RomanceTargetGender;
   /** Stage 2 幕后结算置 true，避免幕后单方面变动误刷新 NPC 与玩家的互动日 */
   isOffscreen?: boolean;
+  /** Stage 2 允许变动的幕后 NPC 白名单（防幕后越权改动在场角色关系） */
+  allowedOffscreenIds?: ReadonlySet<string>;
+  /** 本轮按剧情时间折算的有效节奏步数（默认 1；短时间碎片推进时为 0，单次大跳封顶 1~2） */
+  rhythmSteps?: number;
   /** 可选：收集本轮关系重大节点（如正式破局/主动分手/定情告白）以自动写入永久里程碑记忆 */
   milestoneDrafts?: Array<{ entityId: string; entityName: string; summary: string; pin?: boolean }>;
   /** 可选：本轮刚由自主互动晋升恋爱线的角色底子，交由 applyRomanceEvents 统一落值（不吞 init_affection_stage） */
@@ -336,13 +341,16 @@ export function processAutonomousInteractions(
 function findLiveNpc(entities: EntityRecord[], ref: string): EntityRecord | undefined {
   const clean = ref.trim();
   if (!clean) return undefined;
+  const low = clean.toLowerCase();
   return entities.find(
     (e) =>
       e.kind === 'npc' &&
       e.status !== 'unintroduced' &&
       e.status !== 'deceased' &&
       e.status !== 'archived' &&
-      (e.entity_id === clean || e.name === clean || e.aliases.includes(clean)),
+      (e.entity_id === clean ||
+        e.name.toLowerCase() === low ||
+        e.aliases.some((a) => a.toLowerCase() === low)),
   );
 }
 
@@ -473,7 +481,7 @@ export function applyStanceEvents(
     }
   }
 
-  // 3. 长期未互动时间衰减（地板为「路人」）
+  // 3. 长期未互动时间衰减（地板为「路人」，独立记录 last_stance_decay_day 绝不篡改真实 last_interaction_day）
   if (ctx.storyDay !== null) {
     for (const entity of entities) {
       if (entity.kind !== 'npc' || entity.status !== 'active' || isRomanceActive(entity)) continue;
@@ -481,15 +489,19 @@ export function applyStanceEvents(
       if (!edge || edge.stance_value === undefined || edge.last_interaction_day == null) continue;
       const gap = ctx.storyDay - edge.last_interaction_day;
       if (gap > STANCE_DECAY_START_DAYS && edge.stance_value > STANCE_DECAY_FLOOR) {
-        const decay = Math.min(edge.stance_value - STANCE_DECAY_FLOOR, gap - STANCE_DECAY_START_DAYS);
-        edge.stance_value = clamp100(edge.stance_value - decay);
-        edge.stance_stage = stageWithHysteresis(
-          edge.stance_value,
-          edge.stance_stage,
-          STANCE_STAGES,
-          true,
-        );
-        edge.last_interaction_day = ctx.storyDay - STANCE_DECAY_START_DAYS;
+        const prevDecayAnchor = edge.last_stance_decay_day ?? edge.last_interaction_day + STANCE_DECAY_START_DAYS;
+        const deltaDays = Math.max(0, ctx.storyDay - prevDecayAnchor);
+        if (deltaDays > 0) {
+          const decay = Math.min(edge.stance_value - STANCE_DECAY_FLOOR, deltaDays);
+          edge.stance_value = clamp100(edge.stance_value - decay);
+          edge.stance_stage = stageWithHysteresis(
+            edge.stance_value,
+            edge.stance_stage,
+            STANCE_STAGES,
+            true,
+          );
+          edge.last_stance_decay_day = ctx.storyDay;
+        }
       }
     }
   }
@@ -700,6 +712,7 @@ export function applyRomanceEvents(
       }
     }
 
+    // 1.5 优先处理破局与分手/离婚名分，防止同轮数组中排在前面的正向好感/确认关系反过来洗白或产出矛盾里程碑
     for (const ev of list) {
       if (ev.axis === 'rupture') {
         if (!ev.evidence.trim()) {
@@ -728,6 +741,31 @@ export function applyRomanceEvents(
             pin: true,
           });
         }
+      } else if (ev.axis === 'title' && (ev.type === '分手' || ev.type === '离婚')) {
+        if (!ev.evidence.trim()) {
+          notes.push(`${entity.name}名分事件缺依据已拒`);
+          continue;
+        }
+        const nextTitle = TITLE_EVENT_MAP[ev.type];
+        const prevTitle =
+          edge.formal_title && edge.formal_title !== '无' ? edge.formal_title : edge.affection_stage;
+        if (prevTitle) edge.former_title = prevTitle;
+        edge.emotion_state = 'ruptured';
+        edge.emotion_turns_left = 0;
+        edge.crisis_strikes = 0;
+        edge.trust_value = Math.min(edge.trust_value ?? 15, 12);
+        affDrop += 12;
+        affTouched = true;
+        rupturedThisRound = true;
+        hadNegativeThisRound = true;
+        ctx.milestoneDrafts?.push({
+          entityId: entity.entity_id,
+          entityName: entity.name,
+          summary: `与主角正式${ev.type}${prevTitle ? `（原为${prevTitle}）` : ''}：${ev.evidence.trim()}`,
+          pin: true,
+        });
+        edge.formal_title = nextTitle;
+        reasons.push(`名分→${nextTitle}`);
       }
     }
 
@@ -735,7 +773,13 @@ export function applyRomanceEvents(
 
     // 2. 事件分桶（实时校验破局冻结态，防同轮或跨轮事件绕过/洗白）
     for (const ev of list) {
-      if (!ev.axis || ev.axis === 'init' || ev.axis === 'reconcile' || ev.axis === 'rupture') {
+      if (
+        !ev.axis ||
+        ev.axis === 'init' ||
+        ev.axis === 'reconcile' ||
+        ev.axis === 'rupture' ||
+        (ev.axis === 'title' && (ev.type === '分手' || ev.type === '离婚'))
+      ) {
         continue;
       }
       // 仅在非破局且非负向轴上沉淀具名卡点（拦截占位词）
@@ -1055,12 +1099,13 @@ function resolveParticipantId(
 ): string | null {
   const clean = ref.trim();
   if (!clean) return null;
+  const low = clean.toLowerCase();
   if (
     clean === 'PLAYER' ||
     clean === '主角' ||
     clean === '玩家' ||
     clean === '你' ||
-    (playerName?.trim() && clean.toLowerCase() === playerName.trim().toLowerCase())
+    (playerName?.trim() && low === playerName.trim().toLowerCase())
   ) {
     return 'PLAYER';
   }
@@ -1069,7 +1114,9 @@ function resolveParticipantId(
       e.status !== 'unintroduced' &&
       e.status !== 'archived' &&
       e.status !== 'deceased' &&
-      (e.entity_id === clean || e.name === clean || e.aliases.includes(clean)),
+      (e.entity_id === clean ||
+        e.name.toLowerCase() === low ||
+        e.aliases.some((a) => a.toLowerCase() === low)),
   );
   return hit ? hit.entity_id : null;
 }
@@ -1101,6 +1148,16 @@ export function applySocialRelationOps(
     }
   }
 
+  const entityById = new Map(entities.map((e) => [e.entity_id, e]));
+  const isBlockedInOffscreen = (id: string): boolean => {
+    if (!ctx.isOffscreen || id === 'PLAYER') return false;
+    const ent = entityById.get(id);
+    if (!ent) return true;
+    if (ent.kind === 'faction' && ctx.factionTurnEnabled === false) return true;
+    if (ctx.allowedOffscreenIds && ent.kind === 'npc' && !ctx.allowedOffscreenIds.has(id)) return true;
+    return false;
+  };
+
   for (const op of ops) {
     const fromId = resolveParticipantId(entities, op.from_name, ctx.playerName);
     const toId = resolveParticipantId(entities, op.to_name, ctx.playerName);
@@ -1108,13 +1165,28 @@ export function applySocialRelationOps(
       notes.push(`关系拦截:${op.from_name}→${op.to_name}`);
       continue;
     }
-
-    const edge = getOrCreateRelation(relations, fromId, toId);
-    if (op.relation_type?.trim() && !SOCIAL_PLACEHOLDER_RE.test(op.relation_type.trim())) {
-      edge.relation_type = op.relation_type.trim();
+    if (isBlockedInOffscreen(fromId) || isBlockedInOffscreen(toId)) {
+      notes.push(`幕后隔离拦截关系:${op.from_name}→${op.to_name}`);
+      continue;
     }
-    if (op.summary?.trim() && !SOCIAL_PLACEHOLDER_RE.test(op.summary.trim())) {
-      edge.summary = op.summary.trim();
+
+    const existedBefore = relations.some((r) => r.from_id === fromId && r.to_id === toId);
+    const edge = getOrCreateRelation(relations, fromId, toId);
+    if (!existedBefore && ctx.isOffscreen) {
+      // 幕后新建的秘密勾结/联盟边强制标 secret，严禁泄露进主 AI 世界书
+      edge.visibility = 'secret';
+    }
+    // 幕后仅允许写入新建/原本即 secret 的关系边定位与摘要；已公开关系边禁止被幕后覆写表面文案防剧透
+    const canWriteSurfaceText = !ctx.isOffscreen || edge.visibility === 'secret';
+    if (canWriteSurfaceText) {
+      if (op.relation_type?.trim() && !SOCIAL_PLACEHOLDER_RE.test(op.relation_type.trim())) {
+        edge.relation_type = op.relation_type.trim();
+        if (!ctx.isOffscreen) edge.visibility = 'public';
+      }
+      if (op.summary?.trim() && !SOCIAL_PLACEHOLDER_RE.test(op.summary.trim())) {
+        edge.summary = op.summary.trim();
+        if (!ctx.isOffscreen) edge.visibility = 'public';
+      }
     }
     if (typeof op.trust_delta === 'number' && Number.isFinite(op.trust_delta) && op.trust_delta !== 0) {
       const cur = edge.trust_value ?? 50;
@@ -1175,16 +1247,25 @@ export function applySocialRelationOps(
     }
 
     if (op.bidirectional) {
+      const revExisted = relations.some((r) => r.from_id === toId && r.to_id === fromId);
       const rev = getOrCreateRelation(relations, toId, fromId);
-      if (
-        op.relation_type?.trim() &&
-        !SOCIAL_PLACEHOLDER_RE.test(op.relation_type.trim()) &&
-        !rev.relation_type
-      ) {
-        rev.relation_type = op.relation_type.trim();
+      if (!revExisted && ctx.isOffscreen) {
+        rev.visibility = 'secret';
       }
-      if (op.summary?.trim() && !SOCIAL_PLACEHOLDER_RE.test(op.summary.trim()) && !rev.summary) {
-        rev.summary = op.summary.trim();
+      const canWriteRevSurface = !ctx.isOffscreen || rev.visibility === 'secret';
+      if (canWriteRevSurface) {
+        if (
+          op.relation_type?.trim() &&
+          !SOCIAL_PLACEHOLDER_RE.test(op.relation_type.trim()) &&
+          !rev.relation_type
+        ) {
+          rev.relation_type = op.relation_type.trim();
+          if (!ctx.isOffscreen) rev.visibility = 'public';
+        }
+        if (op.summary?.trim() && !SOCIAL_PLACEHOLDER_RE.test(op.summary.trim()) && !rev.summary) {
+          rev.summary = op.summary.trim();
+          if (!ctx.isOffscreen) rev.visibility = 'public';
+        }
       }
       if (!(ctx.isOffscreen && fromId === 'PLAYER')) {
         rev.last_interaction_day = ctx.storyDay ?? rev.last_interaction_day;
@@ -1213,6 +1294,7 @@ export interface AutonomousRelationSignal {
 export function detectAutonomousRelationSignals(
   snapshot: WorldSnapshot,
   offscreenNpcIds: readonly string[],
+  stanceEnabled = true,
 ): AutonomousRelationSignal[] {
   const offSet = new Set(offscreenNpcIds);
   const out: AutonomousRelationSignal[] = [];
@@ -1221,7 +1303,7 @@ export function detectAutonomousRelationSignals(
     const edge = snapshot.relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
     if (!edge) continue;
     const romanceOn = isRomanceActive(npc);
-    const highStance = (edge.stance_value ?? 0) >= 68;
+    const highStance = stanceEnabled && (edge.stance_value ?? 0) >= 68;
     if (!romanceOn && !highStance) continue;
 
     const neglect = edge.neglect_rounds ?? 0;
@@ -1282,26 +1364,20 @@ export function applyAutonomousStage2RelationOps(
 ): string[] {
   const notes: string[] = [];
 
-  // 1. 幕后活跃的情感线 / 交好以上 NPC 累计忽视轮数；非恋爱高立场 NPC 的有限周期情绪也自然递减防卡死
-  for (const npc of entities) {
-    if (npc.kind !== 'npc' || npc.status !== 'active' || !offscreenNpcIds.has(npc.entity_id)) {
-      continue;
-    }
-    const edge = relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
-    if (!edge || edge.emotion_state === 'ruptured') continue;
-    const romanceOn = isRomanceActive(npc);
-    if (romanceOn || (npc.romance_mode !== 'blocked' && (edge.stance_value ?? 0) >= 68)) {
-      edge.neglect_rounds = (edge.neglect_rounds ?? 0) + 1;
-    }
-    if (
-      !romanceOn &&
-      (edge.emotion_state === 'cold_war' ||
-        edge.emotion_state === 'solitude' ||
-        edge.emotion_state === 'jealous')
-    ) {
-      const left = Math.max(0, (edge.emotion_turns_left ?? 1) - 1);
-      edge.emotion_turns_left = left;
-      if (left === 0) edge.emotion_state = 'normal';
+  // 1. 幕后活跃的情感线 / 交好以上 NPC 按有效时间步累计忽视轮数（非恋爱情绪递减已由 Stage 1 统一执行，避免同轮双扣）
+  const stanceOn = ctx.stanceEnabled !== false;
+  const rhythmSteps = Math.max(0, Math.round(ctx.rhythmSteps ?? 1));
+  if (rhythmSteps > 0) {
+    for (const npc of entities) {
+      if (npc.kind !== 'npc' || npc.status !== 'active' || !offscreenNpcIds.has(npc.entity_id)) {
+        continue;
+      }
+      const edge = relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
+      if (!edge || edge.emotion_state === 'ruptured') continue;
+      const romanceOn = isRomanceActive(npc);
+      if (romanceOn || (stanceOn && npc.romance_mode !== 'blocked' && (edge.stance_value ?? 0) >= 68)) {
+        edge.neglect_rounds = (edge.neglect_rounds ?? 0) + rhythmSteps;
+      }
     }
   }
 
@@ -1312,7 +1388,8 @@ export function applyAutonomousStage2RelationOps(
     if (!npc || !offscreenNpcIds.has(npc.entity_id)) continue;
     const edge = relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
     const romanceOn = isRomanceActive(npc);
-    const eligible = romanceOn || (npc.romance_mode !== 'blocked' && (edge?.stance_value ?? 0) >= 68);
+    const eligible =
+      romanceOn || (stanceOn && npc.romance_mode !== 'blocked' && (edge?.stance_value ?? 0) >= 68);
     if (!edge || !eligible) continue;
 
     if (op.attachment_style && !npc.attachment_style) npc.attachment_style = op.attachment_style;

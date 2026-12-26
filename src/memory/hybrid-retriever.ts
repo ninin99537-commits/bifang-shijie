@@ -49,6 +49,26 @@ export function decodeF32Base64(b64: string): Float32Array {
   return new Float32Array(alignedBuf);
 }
 
+const DECODED_VEC_CACHE_MAX = 2000;
+const decodedVecCache = new Map<string, Float32Array>();
+
+function getDecodedVector(rec: MemoryVector): Float32Array {
+  const key = `${rec.memory_id}::${rec.model}::${rec.content_hash}`;
+  const cached = decodedVecCache.get(key);
+  if (cached) {
+    decodedVecCache.delete(key);
+    decodedVecCache.set(key, cached);
+    return cached;
+  }
+  const vec = decodeF32Base64(rec.vec_f32b64);
+  decodedVecCache.set(key, vec);
+  if (decodedVecCache.size > DECODED_VEC_CACHE_MAX) {
+    const oldest = decodedVecCache.keys().next().value;
+    if (oldest !== undefined) decodedVecCache.delete(oldest);
+  }
+  return vec;
+}
+
 export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
   const len = Math.min(a.length, b.length);
   if (len === 0) return 0;
@@ -499,6 +519,11 @@ async function rerankWithDecisions(
           b.memory.reveal_order - a.memory.reveal_order,
       );
       finePool = promoted.slice(0, DIRECT_FINE_LIMIT);
+      // 保留粗筛过线但排在 Top-40 之后的条目（仅在 minScore=0 排序时参与，防被 <0.5 淘汰项反超）
+      for (const overflow of promoted.slice(DIRECT_FINE_LIMIT)) {
+        const cs = coarseScores.get(overflow.memory.memory_id) ?? COARSE_PASS_THRESHOLD;
+        scored.set(overflow.memory.memory_id, { score: cs, confidence: -1 });
+      }
     }
 
     // 阶段二：针对全量（<=40）或粗筛过线 Top-40，并发使用完整原文独立细评（绝不携带粗筛标签/分数）
@@ -573,11 +598,12 @@ async function rerankWithDecisions(
   for (const h of candidates) {
     const s = scored.get(h.memory.memory_id);
     if (!s) continue;
-    if (minScore > 0 && (s.score <= 0 || s.score < minScore)) continue;
+    // confidence === -1 标记“粗筛过线但未进全文细评的溢出项”：当 minScore > 0 时严禁绕过细评直接放行
+    if (minScore > 0 && (s.confidence < 0 || s.score <= 0 || s.score < minScore)) continue;
     results.push({
       ...h,
-      score: s.score * 10 + s.confidence + h.score,
-      reasons: [...h.reasons, `L3:${s.score}`],
+      score: s.score * 10 + Math.max(0, s.confidence) + h.score,
+      reasons: [...h.reasons, s.confidence < 0 ? `L3粗筛:${s.score}` : `L3:${s.score}`],
     });
   }
   return results.sort((a, b) => b.score - a.score);
@@ -634,13 +660,19 @@ export async function selectSemanticGreenlightEntries(opts: {
     Math.max(DECISION_BASE_CONCURRENCY, keys.length),
   );
 
+  const MAX_GREENLIGHT_CANDIDATES = 45;
+  const boundedCandidates =
+    opts.candidates.length > MAX_GREENLIGHT_CANDIDATES
+      ? opts.candidates.slice(0, MAX_GREENLIGHT_CANDIDATES)
+      : opts.candidates;
+
   const fingerprint = hashText(
     JSON.stringify({
       ns: 'gl',
       e: endpoint,
       m: cfg.model.trim(),
       q: query,
-      c: opts.candidates.map((c) => `${c.id}:${hashText(c.content)}`),
+      c: boundedCandidates.map((c) => `${c.id}:${hashText(c.content)}`),
     }),
   );
 
@@ -651,7 +683,7 @@ export async function selectSemanticGreenlightEntries(opts: {
       decisionScoreCache.set(fingerprint, scored);
     } else {
       scored = new Map<string, { score: number; confidence: number }>();
-      const chunks = chunkArray(opts.candidates, FINE_BATCH_SIZE);
+      const chunks = chunkArray(boundedCandidates, FINE_BATCH_SIZE);
       const chunkResults = await runWithConcurrency(
         chunks,
         batchConcurrency,
@@ -789,6 +821,12 @@ export interface HybridSearchOptions {
   disclosureEdges: DisclosureEdge[];
   request: MemorySearchRequest;
   config?: MemoryRuntimeConfig;
+  /** 可选：专供 L3 Decisions 使用的完整分段上下文（不传时沿用 request.query） */
+  l3Query?: string;
+  /** 可选 L2 Embedding 单次请求超时覆盖（不覆盖用户显式配置的 embedding.timeoutMs） */
+  l2TimeoutMs?: number;
+  /** 可选 L3 Decisions 单次请求超时覆盖（不覆盖用户显式配置的 decisions.timeoutMs） */
+  l3TimeoutMs?: number;
   /** 可选 L3 最低入选分（主 AI 记忆回流时可设为 1.8，零命中合法不硬塞；默认 0 仅排序） */
   minDecisionScore?: number;
   /** 为 true 时跳过 L3 精排（用于 >250 纪要目录挑选 200 条早年索引，防被 DIRECT_FINE_LIMIT=40 腰斩） */
@@ -798,6 +836,62 @@ export interface HybridSearchOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * 推演落盘后后台异步预热 Embedding 向量：
+ * 只计算尚未入库或 content_hash 变化的真实记忆，避免玩家点发送时才临时批量建索引导致超时。
+ */
+export async function prewarmMemoryVectors(opts: {
+  chatId: string;
+  repo: WorldRepository;
+  memories: readonly MemoryRecord[];
+  config?: MemoryRuntimeConfig;
+  fetchFn?: typeof fetch;
+  signal?: AbortSignal;
+}): Promise<number> {
+  const embCfg = opts.config?.embedding;
+  if (!embCfg?.baseUrl?.trim() || !embCfg.model.trim()) return 0;
+  const realMems = opts.memories.filter(
+    (m) => !isVirtualMemoryId(m.memory_id) && m.kind !== 'reflection' && m.visibility !== 'secret',
+  );
+  if (realMems.length === 0) return 0;
+  const fetchFn = opts.fetchFn ?? fetch;
+  const modelKey = embCfg.model.trim();
+  const existing = await opts.repo.getVectorsByModel(opts.chatId, modelKey);
+  const vecByMemId = new Map(existing.map((v) => [v.memory_id, v]));
+  const dirty = realMems.filter((m) => {
+    const prev = vecByMemId.get(m.memory_id);
+    return !prev || prev.content_hash !== m.content_hash;
+  });
+  if (dirty.length === 0) return 0;
+
+  const EMBED_BATCH_SIZE = 32;
+  let embedded = 0;
+  for (let offset = 0; offset < dirty.length; offset += EMBED_BATCH_SIZE) {
+    if (opts.signal?.aborted) break;
+    const chunk = dirty.slice(offset, offset + EMBED_BATCH_SIZE);
+    const encoded = await fetchEmbeddings(
+      embCfg,
+      chunk.map((m) => buildMemoryEmbedText(m)),
+      fetchFn,
+      opts.signal,
+    );
+    const toPersist: MemoryVector[] = chunk.map((m, idx) => ({
+      memory_id: m.memory_id,
+      model: modelKey,
+      chat_id: opts.chatId,
+      dimension: encoded[idx].length,
+      content_hash: m.content_hash,
+      vec_f32b64: encodeF32Base64(encoded[idx]),
+      updated_at: Date.now(),
+    }));
+    if (toPersist.length > 0) {
+      await opts.repo.upsertVectors(toPersist);
+      embedded += toPersist.length;
+    }
+  }
+  return embedded;
+}
+
 export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<MemorySearchResult> {
   const fetchFn = opts.fetchFn ?? fetch;
   const keyPool = opts.keyPool ?? defaultKeyPool;
@@ -805,12 +899,13 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
   const degradeReasons: string[] = [];
 
   const decCfg = opts.config?.decisions;
+  const effectiveL3Query = (opts.l3Query ?? opts.request.query).trim();
   const decReady = Boolean(
     !opts.skipL3 &&
       decCfg?.baseUrl?.trim() &&
       decCfg.model.trim() &&
       parseDecisionKeys(decCfg.keysRaw).length > 0 &&
-      opts.request.query.trim(),
+      effectiveL3Query,
   );
   const preFetchLimit = Math.min(300, Math.max(limit * 2, decReady ? 80 : 24));
 
@@ -834,6 +929,7 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
           resolveQueryEntityIds(opts.request.entity_ids, '', opts.request.entities),
           opts.disclosureEdges,
           opts.request.max_order,
+          opts.request.entities,
         )
       : null;
   const visibleMems = scopedEntityIds
@@ -844,7 +940,11 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
 
   // L2 Embedding（增量指纹 + 32 条分批持久化 + 维度一致性校验）
   const EMBED_BATCH_SIZE = 32;
-  const embCfg = opts.config?.embedding;
+  const rawEmbCfg = opts.config?.embedding;
+  const embCfg =
+    rawEmbCfg && opts.l2TimeoutMs && rawEmbCfg.timeoutMs === undefined
+      ? { ...rawEmbCfg, timeoutMs: opts.l2TimeoutMs }
+      : rawEmbCfg;
   let l2Ok = false;
   let l2Hits: MemorySearchHit[] = [];
   if (
@@ -900,7 +1000,7 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
         .map((m) => {
           const rec = vecByMemId.get(m.memory_id);
           if (!rec || rec.dimension !== qVec.length) return null;
-          const sim = cosineSimilarity(qVec, decodeF32Base64(rec.vec_f32b64));
+          const sim = cosineSimilarity(qVec, getDecodedVector(rec));
           if (sim < L2_MIN_SIMILARITY) return null;
           return { memory: m, score: sim, reasons: [`vec:${sim.toFixed(2)}`] } as MemorySearchHit;
         })
@@ -921,7 +1021,7 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
   // - 41 ~ 240 条：全量进并发概要粗筛 -> 过线 Top-40 进全文细评；
   // - > 240 条：保留全部 L1/L2 命中 + 补齐铭刻/里程碑与近期记忆至 240 条上限；
   // 严禁原地修改 baseCandidates，确保 L3 降级时绝不把 0 分未命中补全塞给主 AI。
-  const l3Input = [...baseCandidates];
+  const l3Input = baseCandidates.slice(0, FULL_COARSE_LIMIT);
   if (decReady && visibleMems.length > 0) {
     const seen = new Set(l3Input.map((h) => h.memory.memory_id));
     if (visibleMems.length <= FULL_COARSE_LIMIT) {
@@ -955,9 +1055,13 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
   if (decReady && l3Input.length > 0 && decCfg) {
     try {
       const effectiveMin = opts.minDecisionScore ?? decCfg.minScore ?? 0;
+      const effectiveDecCfg =
+        opts.l3TimeoutMs && decCfg.timeoutMs === undefined
+          ? { ...decCfg, timeoutMs: opts.l3TimeoutMs }
+          : decCfg;
       finalCandidates = await rerankWithDecisions(
-        decCfg,
-        opts.request.query,
+        effectiveDecCfg,
+        effectiveL3Query,
         l3Input,
         fetchFn,
         keyPool,

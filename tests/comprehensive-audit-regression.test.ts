@@ -7,30 +7,53 @@ import {
   WorldDeltaSchema,
   createDefaultChatMeta,
   createEmptySnapshot,
+  evaluateRumorPropagation,
   hashText,
+  resolveRegionChain,
   utcDateToEpochDay,
   type EntityRecord,
   type MemoryRecord,
   type RelationEdge,
   type Revision,
 } from '@/storage/schema';
-import { MemoryWorldRepository, resolveRollbackOnEdit } from '@/storage/repository';
-import { syncChatPull, syncChatPush, type SyncTransport } from '@/storage/sync';
+import { WorldEventBus } from '@/storage/events';
+import {
+  MemoryWorldRepository,
+  normalizeRevision,
+  resolveRollbackOnEdit,
+} from '@/storage/repository';
+import {
+  checkRemoteSyncUpdate,
+  syncChatPull,
+  syncChatPush,
+  type SyncTransport,
+} from '@/storage/sync';
 import {
   applyKnowledgePropagations,
   applyStage1Output,
   applyWorldDelta,
   parseStoryDay,
+  reconcileIncomingMemories,
 } from '@/rules/world-rules';
-import { applyRomanceEvents } from '@/rules/relation-rules';
+import { applyRomanceEvents, applySocialRelationOps } from '@/rules/relation-rules';
 import { applyPhysiologyEvents } from '@/rules/physiology-rules';
-import { searchMemoriesL1 } from '@/memory/retrieval';
+import { expandEntitiesWithDisclosures, searchMemoriesL1 } from '@/memory/retrieval';
 import { searchMemoriesHybrid } from '@/memory/hybrid-retriever';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 import { createWorldReadAPI } from '@/director-bridge/api';
-import { createOpenAiCaller, extractJsonObject } from '@/engine/llm-client';
+import {
+  createOpenAiCaller,
+  extractJsonObject,
+  extractTokenUsage,
+  formatMessagesForModel,
+  type LlmCaller,
+} from '@/engine/llm-client';
 import { WorldEngine } from '@/engine/pipeline';
-import { applyWorldInjection, loadGlobalSettings } from '@/host/st-host';
+import {
+  applyWorldInjection,
+  loadGlobalSettings,
+  subscribeHostEvents,
+} from '@/host/st-host';
 
 function mkNpc(id: string, name: string, extra?: Partial<EntityRecord>): EntityRecord {
   return {
@@ -725,5 +748,533 @@ describe('全维度深度审计回归测试集', () => {
       Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: origLS });
       (globalThis as Record<string, unknown>).TavernHelper = origTH;
     }
+  });
+
+  it('P0/P1 多维审计回归：宿主异步等待、backstage_clock 保留、跨聊导入拦截、同步恢复与只读事件视图', async () => {
+    // 1. subscribeHostEvents 必须 return Promise 链，确保 SillyTavern 能 await onBeforeGenerate
+    const listeners = new Map<string, (...args: unknown[]) => unknown>();
+    const origST = (globalThis as Record<string, unknown>).SillyTavern;
+    (globalThis as Record<string, unknown>).SillyTavern = {
+      getContext: () => ({
+        eventSource: {
+          on: (ev: string, fn: (...args: unknown[]) => unknown) => listeners.set(ev, fn),
+          removeListener: (ev: string) => listeners.delete(ev),
+        },
+        event_types: { GENERATION_AFTER_COMMANDS: 'GEN_AFTER' },
+      }),
+    };
+    let finished = false;
+    try {
+      const dispose = subscribeHostEvents({
+        onBeforeGenerate: async () => {
+          await new Promise((r) => setTimeout(r, 15));
+          finished = true;
+        },
+      });
+      const handler = listeners.get('GEN_AFTER');
+      expect(handler).toBeTypeOf('function');
+      const ret = handler?.();
+      expect(ret).toBeInstanceOf(Promise);
+      await ret;
+      expect(finished).toBe(true);
+      dispose();
+    } finally {
+      (globalThis as Record<string, unknown>).SillyTavern = origST;
+    }
+
+    // 2. normalizeRevision 必须保留 backstage_clock，绝不跨轮归零
+    const revWithClock: Revision = {
+      rev_id: 'rev_clk',
+      chat_id: 'c_clk',
+      floor: 2,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '第1天 10:00',
+      story_day: 1,
+      story_order: 2,
+      floor_content_hash: 'h',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'skipped',
+      created_at: 10,
+      snapshot: {
+        ...createEmptySnapshot(),
+        backstage_clock: { pending_hours: 0.4, rhythm_hours: 1.5 },
+      },
+    };
+    expect(normalizeRevision(revWithClock).snapshot.backstage_clock).toEqual({
+      pending_hours: 0.4,
+      rhythm_hours: 1.5,
+    });
+
+    // 3. importChatBundle 拒绝跨聊篡改与跨聊主键冲突
+    const repo = new MemoryWorldRepository();
+    await repo.saveChat(createDefaultChatMeta('chat_A'));
+    await repo.saveRevision({ ...revWithClock, rev_id: 'rev_shared', chat_id: 'chat_A' }, true);
+    await expect(
+      repo.importChatBundle({
+        version: 1,
+        exported_at: Date.now(),
+        chat: createDefaultChatMeta('chat_B'),
+        revisions: [{ ...revWithClock, rev_id: 'rev_shared', chat_id: 'chat_B' }],
+        memories: [],
+        scenes: [],
+      }),
+    ).rejects.toThrow(/属于其他聊天/);
+    await expect(
+      repo.importChatBundle({
+        version: 1,
+        exported_at: Date.now(),
+        chat: createDefaultChatMeta('chat_B'),
+        revisions: [{ ...revWithClock, rev_id: 'rev_poison', chat_id: 'chat_A' }],
+        memories: [],
+        scenes: [],
+      }),
+    ).rejects.toThrow();
+
+    // 4. resetChatData 清空 sync_cursor + force pull 可恢复 + 删除记忆同步对账 + checkRemoteSyncUpdate 检测同 head 变更
+    const files = new Map<string, unknown>();
+    const transport: SyncTransport = {
+      async readJson<T>(p: string) {
+        const v = files.get(p);
+        return v === undefined ? null : (structuredClone(v) as T);
+      },
+      async writeJson(p: string, d: unknown) {
+        files.set(p, structuredClone(d));
+      },
+    };
+    const repoA = new MemoryWorldRepository();
+    const repoB = new MemoryWorldRepository();
+    await repoA.saveChat(createDefaultChatMeta('c_sync2'));
+    await repoA.saveRevision({ ...revWithClock, rev_id: 'r1', chat_id: 'c_sync2' }, true);
+    const mem1: MemoryRecord = {
+      memory_id: 'm_del_test',
+      chat_id: 'c_sync2',
+      kind: 'episodic',
+      owner_ids: [],
+      entity_ids: [],
+      focal_entity_ids: [],
+      concepts: [],
+      open_hooks: [],
+      propagation_path: [],
+      summary: '待删除记忆',
+      source_type: 'witnessed',
+      source_detail: '现场',
+      visibility: 'public',
+      salience: 'normal',
+      pinned: false,
+      locked: false,
+      reveal_order: 2,
+      created_rev_id: 'r1',
+      invalidated_rev_id: null,
+      content_hash: hashText('待删除记忆'),
+      story_time: '第1天',
+      story_day: 1,
+      created_at: 100,
+    };
+    await repoA.upsertMemories([mem1]);
+    await syncChatPush(repoA, transport, 'c_sync2');
+    await syncChatPull(repoB, transport, 'c_sync2');
+    expect((await repoB.listMemories('c_sync2')).map((m) => m.memory_id)).toEqual(['m_del_test']);
+
+    // 设备 A 删除记忆并在同 head 下再推 -> 设备 B checkRemoteSyncUpdate 必须报 hasUpdate=true 且拉取后同步删除
+    await repoA.deleteMemory('c_sync2', 'm_del_test');
+    await syncChatPush(repoA, transport, 'c_sync2');
+    const probe = await checkRemoteSyncUpdate(repoB, transport, 'c_sync2');
+    expect(probe.hasUpdate).toBe(true);
+    await syncChatPull(repoB, transport, 'c_sync2');
+    expect(await repoB.listMemories('c_sync2')).toHaveLength(0);
+
+    // 清空本地后 sync_cursor 归零，可重新从云端拉回
+    await repoB.resetChatData('c_sync2', 2);
+    expect((await repoB.getChat('c_sync2'))?.sync_cursor.remote_manifest_etag).toBeUndefined();
+    const restored = await syncChatPull(repoB, transport, 'c_sync2');
+    expect(restored.status).toBe('synced');
+    expect((await repoB.getChat('c_sync2'))?.head_rev_id).toBe('r1');
+
+    // 5. WorldEventBus.readonlyView 不暴露 emit
+    const bus = new WorldEventBus();
+    const ro = bus.readonlyView() as unknown as Record<string, unknown>;
+    expect(typeof ro.on).toBe('function');
+    expect(ro.emit).toBeUndefined();
+  });
+
+  it('P0/P1 防剧透与核心规则回归：幕后关系保密、知情传播、chronicle 防失效、生理数学与实体/揭晓边边界', async () => {
+    const steward = mkNpc('npc_steward', '管家');
+    const mastermind = mkNpc('npc_boss', '黑手老祖', { visibility: 'secret' });
+    const guild: EntityRecord = {
+      ...mkNpc('fac_guild', '商会'),
+      kind: 'faction',
+      leader_name: '黑手老祖',
+    };
+    const snap = createEmptySnapshot();
+    snap.entities.push(steward, mastermind, guild);
+    snap.relations.push({
+      from_id: steward.entity_id,
+      to_id: guild.entity_id,
+      relation_type: '生意往来',
+      summary: '采购日常物资',
+      tags: [],
+      modifiers: [],
+      history_points: [],
+    });
+
+    // 1. 幕后修改既有公开关系不覆写表面 relation_type/summary，且新建幕后关系标 secret；世界书同时隐藏秘密关系与秘密负责人
+    applySocialRelationOps(
+      snap.relations,
+      snap.entities,
+      [
+        {
+          from_name: '管家',
+          to_name: '商会',
+          relation_type: '暗中勾结',
+          summary: '出卖府邸机密',
+          bidirectional: false,
+          add_modifier: { label: '密谋分赃', polarity: 'complex', intensity: '大' },
+        },
+      ],
+      {
+        revId: 'r1',
+        floor: 2,
+        storyTime: '第2天',
+        storyDay: 2,
+        isOffscreen: true,
+        allowedOffscreenIds: new Set(['npc_steward']),
+        factionTurnEnabled: true,
+      },
+    );
+    expect(snap.relations[0].relation_type).toBe('生意往来');
+    const wbEntries = projectWorldbookEntries(
+      {
+        rev_id: 'r1',
+        chat_id: 'c_sec',
+        floor: 2,
+        swipe_id: 0,
+        parent_rev_id: null,
+        story_time: '第2天',
+        story_day: 2,
+        story_order: 2,
+        floor_content_hash: 'h',
+        player_region_id: null,
+        stage1_ok: true,
+        stage2_status: 'ok',
+        created_at: 10,
+        snapshot: snap,
+      },
+      { stanceEnabled: true },
+    );
+    const wbAll = wbEntries.map((e) => `${e.keys.join(',')} ${e.content}`).join('\n');
+    expect(wbAll).not.toContain('暗中勾结');
+    expect(wbAll).not.toContain('密谋分赃');
+    expect(wbAll).not.toContain('黑手老祖');
+
+    // 2. applyKnowledgePropagations：PLAYER 不得泄露他人 secret reflection，Stage 2 不得直接传信给 PLAYER
+    const secretRef: MemoryRecord = {
+      memory_id: 'm_ref_sec',
+      chat_id: 'c_sec',
+      kind: 'reflection',
+      owner_ids: ['npc_steward'],
+      entity_ids: ['npc_steward'],
+      focal_entity_ids: ['npc_steward'],
+      concepts: ['密室'],
+      open_hooks: [],
+      propagation_path: [],
+      summary: '今晚三更去密室毁账本',
+      source_type: 'inferred',
+      source_detail: '反思',
+      visibility: 'secret',
+      salience: 'high',
+      pinned: false,
+      locked: false,
+      reveal_order: 2,
+      created_rev_id: 'r1',
+      invalidated_rev_id: null,
+      content_hash: hashText('密室毁账本'),
+      story_time: '第2天',
+      story_day: 2,
+      created_at: 10,
+    };
+    const p1 = applyKnowledgePropagations(
+      [secretRef],
+      [],
+      snap.entities,
+      [{ memory_hint: '密室毁账本', from_name: '主角', to_name: '商会', medium: '当面' }],
+      { chatId: 'c_sec', revId: 'r2', storyTime: '第2天', storyDay: 2, storyOrder: 3 },
+    );
+    expect(p1.mutatedOrAdded).toHaveLength(0);
+    const p2 = applyKnowledgePropagations(
+      [secretRef],
+      [],
+      snap.entities,
+      [{ memory_hint: '密室毁账本', from_name: '管家', to_name: '主角', medium: '密信' }],
+      {
+        chatId: 'c_sec',
+        revId: 'r2',
+        storyTime: '第2天',
+        storyDay: 2,
+        storyOrder: 3,
+        enforceRemoteRelationGate: true,
+      },
+    );
+    expect(p2.mutatedOrAdded).toHaveLength(0);
+
+    // 3. reconcileIncomingMemories 禁止 secret 记忆或 supersedes_hint 失效正面 chronicle
+    const pubChronicle: MemoryRecord = {
+      ...secretRef,
+      memory_id: 'm_chr_1',
+      kind: 'chronicle',
+      visibility: 'public',
+      summary: '管家在学院门前辞行离开学院',
+    };
+    const rec = reconcileIncomingMemories(
+      [pubChronicle],
+      [
+        {
+          record: {
+            ...secretRef,
+            memory_id: 'm_sec_new',
+            kind: 'episodic',
+            visibility: 'secret',
+            summary: '管家暗中折返学院地窖',
+          },
+          supersedesHint: '离开学院',
+        },
+      ],
+      'r2',
+    );
+    expect(rec.toUpsert.find((m) => m.memory_id === 'm_chr_1')).toBeUndefined();
+
+    // 4. 生理数学：无日历受孕首入公历不暴跳 42 周 + 单日哺乳不卡死在 0 + 男性不自动建档
+    const female = mkNpc('npc_f', '苏晴', { gender: 'female' });
+    const male = mkNpc('npc_m', '赵刚', { gender: 'male' });
+    applyPhysiologyEvents(
+      [female, male],
+      [
+        { entity_name: '苏晴', kind: 'init', cycle_day: 14, protection: '无', count: 1, evidence: '初始化' },
+        { entity_name: '苏晴', kind: 'intercourse', protection: '无', count: 1, evidence: '亲密' },
+        { entity_name: '赵刚', kind: 'intercourse', protection: '无', count: 1, evidence: '测试男性不初始化' },
+      ],
+      null,
+      () => 0.01,
+    );
+    expect(male.physiology).toBeUndefined();
+    expect(female.physiology?.conception_unanchored).toBe(true);
+    const day2025 = utcDateToEpochDay(2025, 9, 1);
+    applyPhysiologyEvents([female], [], day2025);
+    applyPhysiologyEvents([female], [], day2025 + 1);
+    expect(female.physiology?.pregnancy_week).toBe(0);
+    expect(female.physiology?.awareness).toBe('未知');
+
+    // 分娩后连续 60 次单日推进，哺乳月数正常走到 2.0 月（不再卡死在 0）
+    applyPhysiologyEvents(
+      [female],
+      [{ entity_name: '苏晴', kind: 'birth', count: 1, evidence: '分娩' }],
+      day2025 + 2,
+    );
+    for (let d = 1; d <= 60; d++) {
+      applyPhysiologyEvents([female], [], day2025 + 2 + d);
+    }
+    expect(female.physiology?.lactation_month).toBe(2);
+
+    // 5. 同名 region 不再吞掉同名 faction + expandEntitiesWithDisclosures 不经「隶属真相」串成员
+    const s1 = applyStage1Output(
+      createEmptySnapshot(),
+      Stage1OutputSchema.parse({
+        story_time: '第1天',
+        player_location: '青云宗 / 大殿',
+        new_entities: [{ name: '青云宗', kind: 'faction', identity_anchor: '名门正派' }],
+      }),
+      {
+        chatId: 'c_kind',
+        revId: 'r1',
+        floor: 1,
+        storyTime: '第1天',
+        storyDay: 1,
+        storyOrder: 1,
+        stanceEnabled: true,
+        physiologyEnabled: false,
+      },
+    );
+    expect(s1.snapshot.entities.some((e) => e.kind === 'region' && e.name === '青云宗')).toBe(true);
+    expect(s1.snapshot.entities.some((e) => e.kind === 'faction' && e.name === '青云宗')).toBe(true);
+
+    const expanded = expandEntitiesWithDisclosures(
+      ['npc_a'],
+      [
+        { edge_id: 'e1', subject_id: 'npc_a', relation: '隶属真相', object_id: 'fac_x', reveal_order: 1, locked: false },
+        { edge_id: 'e2', subject_id: 'npc_b', relation: '隶属真相', object_id: 'fac_x', reveal_order: 1, locked: false },
+      ],
+      5,
+    );
+    expect(expanded.has('npc_b')).toBe(false);
+
+    // 6. Stage 2 complete 保留 external_sign + 既有延迟边解锁触发 revealedEdges + 无日历 faction_turn_ran 落锚点
+    const snap2 = createEmptySnapshot();
+    snap2.entities.push(mkNpc('npc_a', '林薇'), mkNpc('npc_b', '影客'));
+    snap2.threads.push({
+      thread_id: 'T1',
+      kind: 'world_plot',
+      owner_id: null,
+      counterparty_ids: [],
+      location_region_id: null,
+      title: '暗中窃符',
+      content: '夜间潜入',
+      frozen: false,
+      visibility: 'secret',
+      status: 'active',
+      due_day: null,
+      last_progress_time: '',
+      stagnant_rounds: 0,
+    });
+    snap2.disclosure_edges.push({
+      edge_id: 'd_delay',
+      subject_id: 'npc_a',
+      relation: '实为',
+      object_id: 'npc_b',
+      reveal_order: 999999,
+      locked: false,
+    });
+    const dRes = applyWorldDelta(
+      snap2,
+      WorldDeltaSchema.parse({
+        narrative_note: '1. 完成窃符',
+        thread_ops: [{ op: 'complete', thread_id: 'T1', result: '已得手', external_sign: '窗棂留焦痕' }],
+        disclosure_ops: [{ subject_id: 'npc_a', relation: '实为', object_id: 'npc_b', reveal_order: 3 }],
+        faction_turn_ran: true,
+      }),
+      {
+        chatId: 'c_d',
+        revId: 'r3',
+        floor: 3,
+        storyTime: '午后',
+        storyDay: null,
+        storyOrder: 3,
+        stanceEnabled: true,
+        factionTurnEnabled: true,
+        physiologyEnabled: false,
+      },
+    );
+    expect(dRes.snapshot.threads[0].external_sign).toBe('窗棂留焦痕');
+    expect(dRes.snapshot.threads[0].ended_floor).toBe(3);
+    expect(dRes.revealedEdges).toHaveLength(1);
+    expect(dRes.snapshot.last_faction_turn_day).toBe(0);
+
+    // 7. 传闻同城兄弟子区按 adjacent 计算而非 far
+    const capital: EntityRecord = { ...mkNpc('reg_cap', '京城'), kind: 'region' };
+    const east: EntityRecord = { ...mkNpc('reg_east', '东市'), kind: 'region', parent_id: 'reg_cap' };
+    const west: EntityRecord = { ...mkNpc('reg_west', '西市'), kind: 'region', parent_id: 'reg_cap' };
+    const byId = new Map([capital, east, west].map((e) => [e.entity_id, e]));
+    const prop = evaluateRumorPropagation(
+      {
+        rumor_id: 'rum_sub',
+        status: 'ripe',
+        core_fact: '米价涨了',
+        mutated_text: '东市米价涨了',
+        channels: [],
+        earliest_reveal_day: 1,
+        ttl_days: 7,
+        visibility: 'public',
+        origin_region_id: 'reg_east',
+        created_day: 1,
+        spread_scope: 'regional',
+      },
+      resolveRegionChain('reg_west', byId),
+      byId,
+      1,
+      'modern',
+    );
+    expect(prop.relation).toBe('adjacent');
+    expect(prop.reachable).toBe(true);
+  });
+
+  it('P1 LLM 兼容回归：x-session-id CORS 自动回退、Claude role=tool 纯串、Anthropic usage 与无工具宿主 Stage 2', async () => {
+    // 1. Claude role='tool' 保持纯字符串
+    const formatted = formatMessagesForModel('claude-sonnet-4-5', [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'u1' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'q', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '{"ok":true}' },
+    ]);
+    expect(typeof formatted[3].content).toBe('string');
+
+    // 2. Anthropic 原生 usage 中 prompt 包含 cached，避免命中率 > 100%
+    const usage = extractTokenUsage({
+      input_tokens: 100,
+      cache_read_input_tokens: 400,
+      cache_creation_input_tokens: 50,
+      output_tokens: 20,
+    });
+    expect(usage.prompt).toBe(550);
+    expect(usage.cached).toBe(400);
+
+    // 3. CORS TypeError 时自动去除 x-session-id 重试 + 对象形态 tool_calls.arguments 归一
+    let fetchCalls = 0;
+    const caller = createOpenAiCaller(
+      { baseUrl: 'https://strict-cors.example/v1', apiKey: 'k', model: 'gpt-4o', temperature: 0.3, maxTokens: 1024 },
+      async (_url, init) => {
+        fetchCalls++;
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        if (hdrs['x-session-id']) {
+          throw new TypeError('Failed to fetch');
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: '',
+                  tool_calls: [{ function: { name: 'commit_world_delta', arguments: { narrative_note: 'ok' } } }],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 5 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    );
+    const resp = await caller({ messages: [{ role: 'user', content: 'hi' }], cacheKey: 'ew:1' });
+    expect(fetchCalls).toBe(2);
+    expect(resp.tool_calls[0].id).toMatch(/^call_0_/);
+    expect(JSON.parse(resp.tool_calls[0].function.arguments)).toEqual({ narrative_note: 'ok' });
+
+    // 4. supportsTools=false（如复用酒馆主接口）时 Stage 2 自动走 JSON 契约成功提交不降级
+    let step = 0;
+    let s2SawJsonContract = false;
+    const hostStyleLlm: LlmCaller = async (req) => {
+      step++;
+      if (step === 1) {
+        return {
+          content: JSON.stringify({
+            story_time: '第1天 10:00',
+            time_span_hours: 1,
+            new_entities: [{ name: '林薇', kind: 'npc', identity_anchor: '女医' }],
+            presence_map: [],
+          }),
+          tool_calls: [],
+          usage: { prompt: 10, completion: 10, cached: 0 },
+        };
+      }
+      s2SawJsonContract =
+        !req.tools && req.messages.some((m) => String(m.content ?? '').includes('不支持原生工具调用'));
+      return {
+        content: JSON.stringify({
+          narrative_note: '1. 林薇整理药柜',
+          focal_highlights: ['林薇在医馆整理药柜'],
+        }),
+        tool_calls: [],
+        usage: { prompt: 20, completion: 10, cached: 0 },
+      };
+    };
+    hostStyleLlm.supportsTools = false;
+    const engine = new WorldEngine({ repo: new MemoryWorldRepository(), llm: hostStyleLlm });
+    const round = await engine.runRound({
+      chatId: 'c_notools',
+      floor: 1,
+      swipeId: 0,
+      latestReply: '上午街市热闹。',
+    });
+    expect(s2SawJsonContract).toBe(true);
+    expect(round.revision.stage2_status).toBe('ok');
   });
 });

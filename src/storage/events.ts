@@ -1,4 +1,4 @@
-import type { MemoryRecord } from './schema';
+import type { MemoryMode, MemoryRecord } from './schema';
 
 export interface SemanticGreenlightRecallHit {
   id: string;
@@ -10,7 +10,7 @@ export interface MainAiRecallSnapshot {
   chatId: string;
   revId: string | null;
   at: number;
-  mode: 'full' | 'degraded_no_l3' | 'degraded_no_l2' | 'fallback_local';
+  mode: MemoryMode;
   degradeReasons: string[];
   chronicleIndexCount: number;
   fixedIds: string[];
@@ -19,6 +19,11 @@ export interface MainAiRecallSnapshot {
 }
 
 export interface WorldEventMap {
+  'stage1:committed': {
+    chatId: string;
+    revId: string;
+    floor: number;
+  };
   'round:committed': {
     chatId: string;
     revId: string;
@@ -42,7 +47,14 @@ export interface WorldEventMap {
   };
 }
 
-export class WorldEventBus {
+export interface WorldEventSubscriber {
+  on<K extends keyof WorldEventMap>(
+    event: K,
+    handler: (payload: WorldEventMap[K]) => void,
+  ): () => void;
+}
+
+export class WorldEventBus implements WorldEventSubscriber {
   private listeners = new Map<string, Set<(payload: unknown) => void>>();
 
   on<K extends keyof WorldEventMap>(
@@ -55,12 +67,24 @@ export class WorldEventBus {
     return () => set.delete(handler as (payload: unknown) => void);
   }
 
+  /** 对外只读事件订阅视图（防止全局脚本伪造内部 emit） */
+  readonlyView(): WorldEventSubscriber {
+    return {
+      on: (event, handler) => this.on(event, handler),
+    };
+  }
+
   emit<K extends keyof WorldEventMap>(event: K, payload: WorldEventMap[K]): void {
     const set = this.listeners.get(event);
     if (!set) return;
     for (const fn of [...set]) {
       try {
-        fn(payload);
+        const ret = fn(payload) as unknown;
+        if (ret && typeof (ret as Promise<unknown>).catch === 'function') {
+          (ret as Promise<unknown>).catch((err) => {
+            console.warn(`[ElsewhereWorld] async event listener error (${String(event)}):`, err);
+          });
+        }
       } catch (err) {
         console.warn(`[ElsewhereWorld] event listener error (${String(event)}):`, err);
       }

@@ -48,7 +48,10 @@ export interface LlmResponse {
   raw?: unknown;
 }
 
-export type LlmCaller = (req: LlmRequest) => Promise<LlmResponse>;
+export type LlmCaller = ((req: LlmRequest) => Promise<LlmResponse>) & {
+  /** 是否支持原生 OpenAI function tools；宿主 generateRaw 适配器置为 false 以启用纯文本 JSON 契约 */
+  supportsTools?: boolean;
+};
 
 export function normalizeEndpoint(baseUrl: string): string {
   const clean = baseUrl.trim().replace(/\/+$/, '');
@@ -127,6 +130,9 @@ export async function fetchModelList(
     return [...new Set(ids)].sort((a, b) => a.localeCompare(b));
   } catch (err) {
     if (timedOut) throw new Error('拉取模型超时');
+    if (err instanceof Error) {
+      throw new Error(sanitizeErrorText(err.message, config.apiKey, 240));
+    }
     throw err;
   } finally {
     clearTimeout(timer);
@@ -136,7 +142,7 @@ export async function fetchModelList(
 /** 归一化提取多厂商前缀缓存命中 token（OpenAI / DeepSeek / Anthropic / Gemini / 代理兼容） */
 export function extractTokenUsage(rawUsage: unknown): TokenUsage {
   const u = (rawUsage ?? {}) as Record<string, unknown>;
-  const prompt = Number(u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount ?? 0) || 0;
+  const rawInput = Number(u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount ?? 0) || 0;
   const completion =
     Number(u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount ?? 0) || 0;
   const promptDetails = (u.prompt_tokens_details ?? {}) as Record<string, unknown>;
@@ -153,6 +159,10 @@ export function extractTokenUsage(rawUsage: unknown): TokenUsage {
         u.cached_tokens ??
         0,
     ) || 0;
+  const cacheCreation = Number(u.cache_creation_input_tokens ?? 0) || 0;
+  // Anthropic 原生 usage 中 input_tokens 不含 cache_read/cache_creation，需补回以防命中率 > 100%
+  const isAnthropicNative = u.prompt_tokens === undefined && u.input_tokens !== undefined;
+  const prompt = isAnthropicNative ? rawInput + cached + cacheCreation : rawInput;
   return {
     prompt: Math.max(0, Math.round(prompt)),
     completion: Math.max(0, Math.round(completion)),
@@ -160,17 +170,18 @@ export function extractTokenUsage(rawUsage: unknown): TokenUsage {
   };
 }
 
-/** 为 Claude 静态前缀及多跳 tool/user 尾精确附加 ephemeral 缓存断点，其它模型保持纯字符串并剥离内部元数据 */
+/** 为 Claude 静态前缀及多跳 user 尾精确附加 ephemeral 缓存断点（不改写 role:'tool' 为数组，防 OpenAI 兼容网关 HTTP 400） */
 export function formatMessagesForModel(
   model: string,
   messages: LlmMessage[],
+  forcePlainString = false,
 ): Array<Record<string, unknown>> {
-  const needsBreakpoints = /claude/i.test(model) && messages.length >= 2;
+  const needsBreakpoints = !forcePlainString && /claude/i.test(model) && messages.length >= 2;
   let lastTailIdx = -1;
   if (needsBreakpoints && messages.length > 2) {
     for (let i = messages.length - 1; i >= 2; i--) {
       if (
-        (messages[i].role === 'user' || messages[i].role === 'tool') &&
+        messages[i].role === 'user' &&
         typeof messages[i].content === 'string' &&
         messages[i].content!.length > 0
       ) {
@@ -317,12 +328,55 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** 记住拒绝自定义 x-session-id 预检头的严格 CORS 源，首跳自动回退无自定义头重试 */
+const corsNoSessionHeaderOrigins = new Set<string>();
+/** 记住不接受 Claude content 数组块断点的网关源，首跳 HTTP 400 自动回退纯字符串 */
+const plainMessageOrigins = new Set<string>();
+
+function originKeyOf(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return url;
+  }
+}
+
+function normalizeToolCalls(rawList: unknown): LlmToolCall[] {
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .map((item, idx): LlmToolCall | null => {
+      if (!item || typeof item !== 'object') return null;
+      const tc = item as {
+        id?: unknown;
+        function?: { name?: unknown; arguments?: unknown };
+      };
+      const fnName = typeof tc.function?.name === 'string' ? tc.function.name.trim() : '';
+      if (!fnName) return null;
+      const rawArgs = tc.function?.arguments;
+      const argsStr =
+        typeof rawArgs === 'string'
+          ? rawArgs
+          : rawArgs !== undefined && rawArgs !== null
+            ? JSON.stringify(rawArgs)
+            : '{}';
+      const id =
+        typeof tc.id === 'string' && tc.id.trim() ? tc.id.trim() : `call_${idx}_${fnName}`;
+      return {
+        id,
+        type: 'function',
+        function: { name: fnName, arguments: argsStr },
+      };
+    })
+    .filter((x): x is LlmToolCall => Boolean(x));
+}
+
 export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fetch): LlmCaller {
-  return async (req: LlmRequest): Promise<LlmResponse> => {
+  const caller: LlmCaller = async (req: LlmRequest): Promise<LlmResponse> => {
     const url = normalizeEndpoint(config.baseUrl);
     if (!url || !config.model.trim()) {
       throw new Error('接口地址或模型名为空');
     }
+    const originKey = originKeyOf(url);
     const maxAttempts = 2;
     let lastError: unknown;
 
@@ -340,10 +394,15 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         req.signal.addEventListener('abort', onOuterAbort, { once: true });
       }
 
+      const sendSessionHeader =
+        Boolean(req.cacheKey?.trim()) && !corsNoSessionHeaderOrigins.has(originKey);
+      const usePlainStrings = plainMessageOrigins.has(originKey);
+      const usedBreakpoints = !usePlainStrings && /claude/i.test(config.model) && req.messages.length >= 2;
+
       try {
         const body: Record<string, unknown> = {
           model: config.model.trim(),
-          messages: formatMessagesForModel(config.model, req.messages),
+          messages: formatMessagesForModel(config.model, req.messages, usePlainStrings),
           temperature: req.temperature ?? config.temperature ?? 0.3,
           max_tokens: req.maxTokens ?? config.maxTokens ?? 4096,
         };
@@ -357,13 +416,18 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
           headers: {
             'Content-Type': 'application/json',
             ...(config.apiKey.trim() ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
-            ...(req.cacheKey?.trim() ? { 'x-session-id': req.cacheKey.trim() } : {}),
+            ...(sendSessionHeader ? { 'x-session-id': req.cacheKey!.trim() } : {}),
           },
           body: JSON.stringify(body),
           signal: ctrl.signal,
         });
         if (!res.ok) {
           const text = await res.text().catch(() => '');
+          // 若网关拒绝 Claude 数组 content 缓存断点返回 HTTP 400，记下该源并立即降级纯字符串重试一次
+          if (res.status === 400 && usedBreakpoints && attempt < maxAttempts && !req.signal?.aborted) {
+            plainMessageOrigins.add(originKey);
+            continue;
+          }
           const err = new Error(`HTTP ${res.status}: ${sanitizeErrorText(text, config.apiKey, 240)}`);
           if (attempt < maxAttempts && RETRYABLE_HTTP.has(res.status) && !req.signal?.aborted) {
             lastError = err;
@@ -379,7 +443,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
             message?: {
               content?: unknown;
               reasoning_content?: string | null;
-              tool_calls?: LlmToolCall[];
+              tool_calls?: unknown;
             };
           }>;
           usage?: unknown;
@@ -399,10 +463,10 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         }
         const choice = data.choices[0];
         const msg = choice?.message;
-        const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+        const toolCalls = normalizeToolCalls(msg?.tool_calls);
         const hasBrokenToolArgs = toolCalls.some((tc) => {
           try {
-            JSON.parse(tc.function?.arguments || '{}');
+            JSON.parse(tc.function.arguments || '{}');
             return false;
           } catch {
             return true;
@@ -430,11 +494,18 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         if (req.signal?.aborted) {
           throw new DOMException('已中断', 'AbortError');
         }
-        const isTransientNet = err instanceof TypeError && attempt < maxAttempts;
-        if (isTransientNet) {
+        if (err instanceof TypeError && attempt < maxAttempts) {
+          // 若带了自定义 x-session-id 触发严格 CORS 预检失败，立刻拉黑该源自定义头并重试
+          if (sendSessionHeader) {
+            corsNoSessionHeaderOrigins.add(originKey);
+          } else {
+            await sleepAbortable(600 * attempt, req.signal);
+          }
           lastError = err;
-          await sleepAbortable(600 * attempt, req.signal);
           continue;
+        }
+        if (err instanceof Error) {
+          throw new Error(sanitizeErrorText(err.message, config.apiKey, 240));
         }
         throw err;
       } finally {
@@ -442,6 +513,10 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         req.signal?.removeEventListener('abort', onOuterAbort);
       }
     }
-    throw lastError instanceof Error ? lastError : new Error('LLM 请求失败');
+    throw lastError instanceof Error
+      ? new Error(sanitizeErrorText(lastError.message, config.apiKey, 240))
+      : new Error('LLM 请求失败');
   };
+  caller.supportsTools = true;
+  return caller;
 }

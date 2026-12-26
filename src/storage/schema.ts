@@ -122,7 +122,11 @@ export const PhysiologyMetaSchema = z.object({
   cycle_day: z.number().int().min(1).max(40).optional(),
   phase: z.string().optional(),
   conception_day: z.number().nullable().optional(),
+  /** 无公历纪年时受孕的标记：首次出现公历日时以此锚定 conception_day，防止 0 → 42 周一夜暴跳 */
+  conception_unanchored: z.boolean().optional(),
   pregnancy_week: z.number().min(0).max(45).optional(),
+  /** 精确哺乳天数累加器，避免单日推进 delta/30 四舍五入为 0 导致哺乳期永久停滞 */
+  lactation_days: z.number().min(0).max(1100).optional(),
   lactation_month: z.number().min(0).max(36).optional(),
   awareness: z.enum(['未知', '疑似', '已确认']).default('未知'),
   protection: z.string().optional(),
@@ -140,15 +144,14 @@ export const EntityRecordSchema = z.object({
   aliases: z.array(z.string()).default([]),
   /** 合并进当前实体的历史暂代名实体 ID 谱系（保持历史记忆不可变且回滚安全，检索/投影按此归一） */
   merged_from_ids: z.array(z.string()).optional(),
-  avatar_ref: z
-    .preprocess((v) => {
-      if (typeof v !== 'string') return undefined;
-      const trimmed = v.trim();
-      return /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)
-        ? trimmed
-        : undefined;
-    }, z.string().optional())
-    .optional(),
+  avatar_ref: z.preprocess((v) => {
+    if (typeof v !== 'string') return undefined;
+    const trimmed = v.trim();
+    if (trimmed.length > 512_000) return undefined;
+    return /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)
+      ? trimmed
+      : undefined;
+  }, z.string().optional()),
   identity_anchor: z.string().default(''),
   /** 固定外貌/风貌特征（NPC=发色瞳色体型显著特征；地区=建筑气候标志地标；组织=徽记制服风格） */
   appearance: z.string().optional(),
@@ -189,6 +192,8 @@ export const EntityRecordSchema = z.object({
   attachment_style: AttachmentStyleSchema.optional(),
   /** 角色不可触碰的绝对底线（1 句短语，蓄意踩中将触发关系裂痕/摊牌） */
   core_boundary: z.string().optional(),
+  /** 重大变故/信念拐点在角色身上留下的长期经历留痕（上限 3 条，不动原 personality 防 OOC） */
+  scars: z.array(z.string()).optional(),
   // 女性生理监测模块（默认关）
   physiology: PhysiologyMetaSchema.optional(),
   last_mentioned_floor: z.number().int().default(0),
@@ -236,6 +241,8 @@ export const ThreadRecordSchema = z.object({
   external_sign: z.string().optional(),
   /** 了结/失效的剧情日（供长聊 30 天只读窗口裁剪） */
   ended_day: z.number().nullable().optional(),
+  /** 了结/失效时的楼层号（供无公历世界裁剪近期残迹） */
+  ended_floor: z.number().int().nullable().optional(),
   last_progress_time: z.string().default(''),
   stagnant_rounds: z.number().int().min(0).default(0),
 });
@@ -267,6 +274,8 @@ export const RelationEdgeSchema = z.object({
   /** 有向关系定位（如 闺蜜 / 死对头 / 隶属 / 首领 / 同班 / 暗恋 / 敌对势力） */
   relation_type: z.string().optional(),
   summary: z.string().default(''),
+  /** 关系边的可见性（幕后新建或秘密勾结边为 secret，严禁注入主 AI 防剧透） */
+  visibility: VisibilitySchema.optional(),
   stance_value: z.number().min(0).max(100).optional(),
   stance_stage: z.string().optional(),
   stance_daily_gain: z.number().optional(),
@@ -305,13 +314,13 @@ export const RelationEdgeSchema = z.object({
   last_affection_type: z.string().optional(),
   repeat_affection_streak: z.number().int().min(0).optional(),
   last_interaction_day: z.number().nullable().optional(),
+  last_stance_decay_day: z.number().nullable().optional(),
   last_desire_decay_day: z.number().nullable().optional(),
   history_points: z.array(RelationPointSchema).default([]),
 });
 
 export const RumorRecordSchema = z.object({
   rumor_id: z.string(),
-  source_event_id: z.string().optional(),
   status: RumorStatusSchema.default('latent'),
   core_fact: z.string(),
   mutated_text: z.string(),
@@ -387,6 +396,12 @@ export const ProtagonistSkillSchema = z.object({
   effect: z.string().optional(),
 });
 
+/** 幕后时间累加时钟（随不可变快照落盘，删楼/重 roll 自动回滚） */
+export const BackstageClockSchema = z.object({
+  pending_hours: z.number().min(0).default(0),
+  rhythm_hours: z.number().min(0).default(0),
+});
+
 export const WorldSnapshotSchema = z.object({
   entities: z.array(EntityRecordSchema).default([]),
   metrics: z.array(WorldMetricSchema).default([]),
@@ -411,6 +426,8 @@ export const WorldSnapshotSchema = z.object({
   /** 当前天气/天时（带 weather_day 锚点，跨日未重提自动失效防连下七天暴雨） */
   weather: z.string().optional(),
   weather_day: z.number().nullable().optional(),
+  /** 幕后碎片时间与长期节奏累加时钟 */
+  backstage_clock: BackstageClockSchema.optional(),
 });
 
 export const RevisionSchema = z.object({
@@ -511,8 +528,16 @@ export const SceneRecordSchema = z.object({
   visibility: VisibilitySchema.default('public'),
   narrative_markdown: z.string(),
   turns: z.array(SceneTurnSchema).optional(),
-  created_at: z.number(),
+  created_at: z.number().finite().min(0),
 });
+
+export const MemoryModeSchema = z.enum([
+  'full',
+  'degraded_no_l3',
+  'degraded_no_l2',
+  'fallback_local',
+]);
+export type MemoryMode = z.infer<typeof MemoryModeSchema>;
 
 // ── 6. run_traces（冷表） ────────────────────────────────────
 export const TokenUsageSchema = z.object({
@@ -549,9 +574,7 @@ export const RunTraceSchema = z.object({
   duration_ms: z.number(),
   stage1_usage: TokenUsageSchema,
   stage2_turns: z.array(RunTraceTurnSchema).default([]),
-  memory_mode: z
-    .enum(['full', 'degraded_no_l3', 'degraded_no_l2', 'fallback_local'])
-    .default('fallback_local'),
+  memory_mode: MemoryModeSchema.default('fallback_local'),
   degrade_reasons: z.array(z.string()).default([]),
   notes: z.array(z.string()).default([]),
   stage1_preview: z.object({ request: z.string(), response: z.string() }).optional(),
@@ -655,14 +678,46 @@ export const GlobalSettingsSchema = z.object({
   bootstrap_lore_selection: z.record(z.string(), z.array(z.string())).default({}),
 });
 
-export const ChatBackupSchema = z.object({
-  version: z.literal(1),
-  exported_at: z.number(),
-  chat: ChatMetaSchema,
-  revisions: z.array(RevisionSchema),
-  memories: z.array(MemoryRecordSchema),
-  scenes: z.array(SceneRecordSchema),
-});
+export const ChatBackupSchema = z
+  .object({
+    version: z.literal(1),
+    exported_at: z.number(),
+    chat: ChatMetaSchema,
+    revisions: z.array(RevisionSchema),
+    memories: z.array(MemoryRecordSchema),
+    scenes: z.array(SceneRecordSchema),
+  })
+  .superRefine((data, ctx) => {
+    const cid = data.chat.chat_id;
+    for (let i = 0; i < data.revisions.length; i++) {
+      const r = data.revisions[i];
+      if (r.chat_id !== cid) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['revisions', i, 'chat_id'],
+          message: `revision chat_id (${r.chat_id}) does not match bundle chat_id (${cid})`,
+        });
+      }
+    }
+    for (let i = 0; i < data.memories.length; i++) {
+      if (data.memories[i].chat_id !== cid) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['memories', i, 'chat_id'],
+          message: `memory chat_id (${data.memories[i].chat_id}) does not match bundle chat_id (${cid})`,
+        });
+      }
+    }
+    for (let i = 0; i < data.scenes.length; i++) {
+      if (data.scenes[i].chat_id !== cid) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['scenes', i, 'chat_id'],
+          message: `scene chat_id (${data.scenes[i].chat_id}) does not match bundle chat_id (${cid})`,
+        });
+      }
+    }
+  });
 
 export const SyncManifestSchema = z.object({
   chat_id: z.string(),
@@ -793,12 +848,13 @@ export function isValidGregorianYmd(year: number, month: number, day: number): b
   return day <= maxDay;
 }
 
-/** 构造安全 UTC 纪元日（修复 JS Date.UTC 对 0~99 年强制加 1900 的百年偏移坑） */
+/** 构造安全 UTC 纪元日（修复 JS Date.UTC 对 0~99 年强制加 1900 的百年偏移坑，超界返回 NaN 供上游过滤） */
 export function utcDateToEpochDay(year: number, month: number, day: number): number {
   const d = new Date(0);
   d.setUTCFullYear(year, month - 1, day);
   d.setUTCHours(0, 0, 0, 0);
-  return Math.floor(d.getTime() / 86_400_000);
+  const ms = d.getTime();
+  return Number.isFinite(ms) ? Math.floor(ms / 86_400_000) : Number.NaN;
 }
 
 function parseLooseDay(v: unknown): number | null {
@@ -807,7 +863,10 @@ function parseLooseDay(v: unknown): number | null {
   if (typeof v === 'string') {
     const s = v.trim();
     if (!s) return null;
-    if (/^-?\d+$/.test(s)) return Number(s);
+    if (/^-?\d+$/.test(s)) {
+      const n = Number(s);
+      return Number.isSafeInteger(n) ? n : null;
+    }
     // 优先匹配绝对年月日（3~6 位年），避免 "2018-09-05 开学第3天" 被误解析成相对日 3
     const dateMatch = s.match(/(\d{3,6})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})/);
     if (dateMatch) {
@@ -815,11 +874,15 @@ function parseLooseDay(v: unknown): number | null {
       const m = Number(dateMatch[2]);
       const d = Number(dateMatch[3]);
       if (isValidGregorianYmd(y, m, d)) {
-        return utcDateToEpochDay(y, m, d);
+        const epoch = utcDateToEpochDay(y, m, d);
+        return Number.isFinite(epoch) ? epoch : null;
       }
     }
     const dayMatch = s.match(/(?:第\s*(\d+)\s*[天日]|day\s*(\d+))/i);
-    if (dayMatch) return Number(dayMatch[1] ?? dayMatch[2]);
+    if (dayMatch) {
+      const n = Number(dayMatch[1] ?? dayMatch[2]);
+      return Number.isSafeInteger(n) ? n : null;
+    }
   }
   return null;
 }
@@ -1361,6 +1424,7 @@ export const Stage1OutputSchema = z.object({
       background: llmOptStr(),
       speech_habit: llmOptStr(),
       core_boundary: llmOptStr(),
+      add_scar: llmOptStr(),
       attachment_style: llmOptEnum(
         ['secure', 'anxious', 'avoidant', 'disorganized'] as const,
         ATTACHMENT_ALIASES,
@@ -1500,6 +1564,7 @@ export const WorldDeltaSchema = z.object({
         )
         .optional(),
       afterglow_note: llmOptStr(),
+      add_scar: llmOptStr(),
       doctrine: llmOptStr(),
       leverage: llmOptStr(),
       faction_goal: llmOptStr(),
@@ -1948,7 +2013,11 @@ export function deriveBirthDateFromAge(
         mdOnly.month < story.month || (mdOnly.month === story.month && mdOnly.day <= story.day);
       const birthYear = story.year - ageNum - (passed ? 0 : 1);
       if (birthYear >= 100) {
-        return `${String(birthYear).padStart(4, '0')}-${pad2(mdOnly.month)}-${pad2(mdOnly.day)}`;
+        const safeDay =
+          mdOnly.month === 2 && mdOnly.day === 29 && !isValidGregorianYmd(birthYear, 2, 29)
+            ? 28
+            : mdOnly.day;
+        return `${String(birthYear).padStart(4, '0')}-${pad2(mdOnly.month)}-${pad2(safeDay)}`;
       }
     }
     return `${pad2(mdOnly.month)}-${pad2(mdOnly.day)}`;
@@ -2116,6 +2185,8 @@ export function evaluateRumorPropagation(
   const playerIds = new Set(playerRegionChain.map((r) => r.entity_id));
   const originId = rumor.origin_region_id ?? rumor.channels.find((c) => entityById.has(c)) ?? null;
   const originRegion = originId ? entityById.get(originId) : undefined;
+  const originChain = originId ? resolveRegionChain(originId, entityById) : [];
+  const originChainIds = new Set(originChain.map((r) => r.entity_id));
 
   let relation: 'local' | 'adjacent' | 'far' = 'local';
   if (playerRegionChain.length === 0) {
@@ -2124,8 +2195,12 @@ export function evaluateRumorPropagation(
     }
     relation = 'far';
   } else {
-    // 若 originId 已明确且不在玩家地区链中，严禁靠 channels 里的通用词（如“酒馆”“市集”）子串反判为本地
-    const originMatchesPlayer = originId !== null && playerIds.has(originId);
+    // 若 originId 已明确且不在玩家地区链中，严禁靠 channels 里的通用词（如“酒馆”“市集”）子串反判为本地；
+    // 但若发源地在玩家所在父级地区的下属子区，仍属本地
+    const playerPrimaryId = playerRegionChain[0]?.entity_id;
+    const originMatchesPlayer =
+      originId !== null &&
+      (playerIds.has(originId) || (playerPrimaryId !== undefined && originChainIds.has(playerPrimaryId)));
     const channelRegionMatchesPlayer = rumor.channels.some((c) => playerIds.has(c));
     const channelNameMatchesPlayer =
       originId === null &&
@@ -2145,13 +2220,19 @@ export function evaluateRumorPropagation(
     if (isLocal) {
       relation = 'local';
     } else if (originRegion) {
-      const isAdj = playerRegionChain.some(
-        (reg) =>
-          reg.adjacent_region_ids?.includes(originRegion.entity_id) ||
-          originRegion.adjacent_region_ids?.includes(reg.entity_id) ||
-          Boolean(reg.external_relations?.includes(originRegion.name)) ||
-          Boolean(originRegion.external_relations?.includes(reg.name)),
-      );
+      // 同属一个父大区的兄弟子区（如东市/西市同属京城）视作相邻，且支持任意祖先级邻接边
+      const sharesAncestor = originChain.some((r) => playerIds.has(r.entity_id));
+      const isAdj =
+        sharesAncestor ||
+        playerRegionChain.some((reg) =>
+          originChain.some(
+            (oreg) =>
+              reg.adjacent_region_ids?.includes(oreg.entity_id) ||
+              oreg.adjacent_region_ids?.includes(reg.entity_id) ||
+              Boolean(reg.external_relations?.includes(oreg.name)) ||
+              Boolean(oreg.external_relations?.includes(reg.name)),
+          ),
+        );
       relation = isAdj ? 'adjacent' : 'far';
     } else {
       relation = 'adjacent';

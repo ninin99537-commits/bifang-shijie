@@ -1,7 +1,9 @@
 import { collectAncestorRevIds, type WorldRepository } from '@/storage/repository';
-import { WorldEventBus, type WorldEventMap } from '@/storage/events';
+import { WorldEventBus, type WorldEventMap, type WorldEventSubscriber } from '@/storage/events';
 import { searchMemoriesL1, type MemorySearchResult } from '@/memory/retrieval';
 import {
+  buildEntityCanonicalMap,
+  canonicalizeEntityId,
   collectReachablePublicRumors as collectReachableRumorsSSOT,
   type EntityKind,
   type EntityRecord,
@@ -13,7 +15,7 @@ import {
   type ThreadRecord,
 } from '@/storage/schema';
 
-export { WorldEventBus, type WorldEventMap };
+export { WorldEventBus, type WorldEventMap, type WorldEventSubscriber };
 
 export interface WorldReadAPI {
   getCurrentRevision(chatId: string): Promise<Revision | null>;
@@ -72,14 +74,19 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
     async getRelations(chatId, entityId) {
       const head = await getHead(chatId);
       if (!head) return [];
+      if (!entityId) return head.snapshot.relations;
+      const canonMap = buildEntityCanonicalMap(head.snapshot.entities);
+      const target = canonicalizeEntityId(entityId, canonMap);
       return head.snapshot.relations.filter(
-        (r) => !entityId || r.from_id === entityId || r.to_id === entityId,
+        (r) =>
+          canonicalizeEntityId(r.from_id, canonMap) === target ||
+          canonicalizeEntityId(r.to_id, canonMap) === target,
       );
     },
 
     async searchMemories(chatId, req) {
-      const head = await getHead(chatId);
-      if (!head) {
+      const chat = await repo.getChat(chatId);
+      if (!chat?.head_rev_id) {
         return {
           hits: [],
           mode: 'fallback_local',
@@ -88,6 +95,15 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
         };
       }
       const revs = await repo.listRevisions(chatId);
+      const head = revs.find((r) => r.rev_id === chat.head_rev_id) ?? null;
+      if (!head) {
+        return {
+          hits: [],
+          mode: 'fallback_local',
+          degrade_reasons: [],
+          radar: '尚无修订版',
+        };
+      }
       const ancestorIds = collectAncestorRevIds(revs, head.rev_id);
       const mems = await repo.listMemories(chatId, {
         revIds: ancestorIds,
@@ -105,10 +121,11 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
     },
 
     async getRecentScenes(chatId, limit = 10) {
-      const head = await getHead(chatId);
-      if (!head) return [];
+      const chat = await repo.getChat(chatId);
+      if (!chat?.head_rev_id) return [];
       const revs = await repo.listRevisions(chatId);
-      const ancestorIds = collectAncestorRevIds(revs, head.rev_id);
+      if (!revs.some((r) => r.rev_id === chat.head_rev_id)) return [];
+      const ancestorIds = collectAncestorRevIds(revs, chat.head_rev_id);
       return repo.listScenes(chatId, undefined, limit, ancestorIds);
     },
   };

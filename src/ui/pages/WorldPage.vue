@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import type {
   ClueRecord,
   CommSpeed,
@@ -24,10 +24,12 @@ const props = defineProps<{
   revision: Revision | null;
   immersive: boolean;
   commSpeed?: CommSpeed;
+  worldBaseline?: string;
   busy?: boolean;
 }>();
 
 const emit = defineEmits<{
+  (e: 'save-world-baseline', patch: { world_baseline?: string; comm_speed?: CommSpeed }): void;
   (
     e: 'update-entity',
     entityId: string,
@@ -46,7 +48,57 @@ const emit = defineEmits<{
   (e: 'remove-clue', clueId: string): void;
   (e: 'update-thread', threadId: string, patch: Partial<ThreadRecord>): void;
   (e: 'delete-thread', threadId: string): void;
+  (e: 'delete-relation', fromId: string, toId: string): void;
 }>();
+
+const baselineOpen = ref(false);
+const baselineEditing = ref(false);
+const baselineDraft = ref({ world_baseline: '', comm_speed: 'modern' as CommSpeed });
+
+const COMM_SPEED_LABEL: Record<CommSpeed, string> = {
+  ancient: '古代（驿马/口耳，远方数日）',
+  early_modern: '近代（电报/报馆，次日可达）',
+  modern: '现代（手机/网络，近乎即时）',
+};
+
+function openBaselineEdit(): void {
+  baselineOpen.value = true;
+  baselineEditing.value = true;
+  baselineDraft.value = {
+    world_baseline: props.worldBaseline ?? '',
+    comm_speed: props.commSpeed ?? 'modern',
+  };
+}
+
+function saveBaselineEdit(): void {
+  emit('save-world-baseline', {
+    world_baseline: baselineDraft.value.world_baseline.trim(),
+    comm_speed: baselineDraft.value.comm_speed,
+  });
+  baselineEditing.value = false;
+}
+
+// 切聊时自动退出全部行内编辑态，防止把旧聊天的世界观基线或草稿串写到新聊天
+watch(
+  () => props.revision?.chat_id,
+  () => {
+    baselineEditing.value = false;
+    baselineOpen.value = false;
+    editingEntityId.value = null;
+    editingMetricId.value = null;
+    editingRumorId.value = null;
+    editingClueId.value = null;
+    editingThreadId.value = null;
+  },
+);
+
+function reputationOf(entityId: string): string {
+  const edge = (props.revision?.snapshot.relations ?? []).find(
+    (r) => r.from_id === entityId && r.to_id === 'PLAYER',
+  );
+  if (!edge) return '';
+  return [edge.relation_type?.trim(), edge.summary?.trim()].filter(Boolean).join('·');
+}
 
 const editingEntityId = ref<string | null>(null);
 const entityDraft = ref({
@@ -124,13 +176,35 @@ function openMetricEdit(m: WorldMetric): void {
 }
 
 function saveMetricEdit(m: WorldMetric): void {
+  const rawVal = metricDraft.value.value;
+  const parsedVal =
+    typeof rawVal === 'number' && Number.isFinite(rawVal)
+      ? rawVal
+      : String(rawVal).trim() !== '' && Number.isFinite(Number(rawVal))
+        ? Number(rawVal)
+        : m.value;
   emit('update-metric', m.metric_id, {
     name: metricDraft.value.name.trim() || m.name,
-    value: metricDraft.value.value,
+    value: Math.max(0, Math.min(100, Math.round(parsedVal))),
     trend: metricDraft.value.trend,
     rationale: metricDraft.value.rationale.trim(),
   });
   editingMetricId.value = null;
+}
+
+function regionDescendants(rootId: string): Set<string> {
+  const blocked = new Set<string>([rootId]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const r of regions.value) {
+      if (r.parent_id && blocked.has(r.parent_id) && !blocked.has(r.entity_id)) {
+        blocked.add(r.entity_id);
+        changed = true;
+      }
+    }
+  }
+  return blocked;
 }
 
 const editingRumorId = ref<string | null>(null);
@@ -614,6 +688,7 @@ function clockDots(progress: number | undefined, steps: number): string {
                     row.entity.appearance ||
                     row.entity.background ||
                     row.entity.situation ||
+                    reputationOf(row.entity.entity_id) ||
                     row.entity.external_relations ||
                     adjacentLabels(row.entity)
                   "
@@ -630,6 +705,23 @@ function clockDots(progress: number | undefined, steps: number): string {
                   <template v-if="row.entity.situation">
                     <dt>局势</dt>
                     <dd>{{ row.entity.situation }}</dd>
+                  </template>
+                  <template v-if="reputationOf(row.entity.entity_id)">
+                    <dt>对你的风评</dt>
+                    <dd>
+                      <span class="ew-pill is-accent">
+                        {{ reputationOf(row.entity.entity_id) }}
+                        <button
+                          type="button"
+                          class="ew-pill-x"
+                          :disabled="busy"
+                          :aria-label="`清除 ${row.entity.name} 对你的风评`"
+                          @click="emit('delete-relation', row.entity.entity_id, 'PLAYER')"
+                        >
+                          ×
+                        </button>
+                      </span>
+                    </dd>
                   </template>
                   <template v-if="row.entity.external_relations">
                     <dt>外部关系</dt>
@@ -655,7 +747,7 @@ function clockDots(progress: number | undefined, steps: number): string {
                       <select v-model="entityDraft.parent_id" class="ew-select">
                         <option value="">顶层地区</option>
                         <option
-                          v-for="cand in regions.filter((r) => r.entity_id !== row.entity.entity_id)"
+                          v-for="cand in regions.filter((r) => !regionDescendants(row.entity.entity_id).has(r.entity_id))"
                           :key="cand.entity_id"
                           :value="cand.entity_id"
                         >
@@ -766,6 +858,7 @@ function clockDots(progress: number | undefined, steps: number): string {
                     row.entity.faction_goal ||
                     row.entity.state.doing ||
                     row.entity.territory ||
+                    reputationOf(row.entity.entity_id) ||
                     row.entity.external_relations ||
                     (!immersive && (row.entity.doctrine || row.entity.leverage))
                   "
@@ -790,6 +883,23 @@ function clockDots(progress: number | undefined, steps: number): string {
                   <template v-if="row.entity.territory">
                     <dt>范围</dt>
                     <dd>{{ row.entity.territory }}</dd>
+                  </template>
+                  <template v-if="reputationOf(row.entity.entity_id)">
+                    <dt>对你的风评</dt>
+                    <dd>
+                      <span class="ew-pill is-accent">
+                        {{ reputationOf(row.entity.entity_id) }}
+                        <button
+                          type="button"
+                          class="ew-pill-x"
+                          :disabled="busy"
+                          :aria-label="`清除 ${row.entity.name} 对你的风评`"
+                          @click="emit('delete-relation', row.entity.entity_id, 'PLAYER')"
+                        >
+                          ×
+                        </button>
+                      </span>
+                    </dd>
                   </template>
                   <template v-if="row.entity.external_relations">
                     <dt>对外关系</dt>
@@ -931,7 +1041,7 @@ function clockDots(progress: number | undefined, steps: number): string {
         </div>
       </section>
 
-      <section v-if="clues.length > 0 || editingClueId" class="ew-card">
+      <section v-if="revision" class="ew-card">
         <div class="ew-head-row">
           <h2 class="ew-h">未解线索与信息差<span class="ew-count">{{ clues.length }}</span></h2>
           <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="openClueEdit()">
@@ -970,6 +1080,10 @@ function clockDots(progress: number | undefined, steps: number): string {
               <label>待推进</label>
               <input v-model="clueDraft.next_step" class="ew-input" />
             </div>
+          </div>
+          <div class="ew-field">
+            <label>已确认事实（分号分隔）</label>
+            <input v-model="clueDraft.confirmedText" class="ew-input" />
           </div>
           <div class="ew-row">
             <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveClueEdit">
@@ -1107,6 +1221,70 @@ function clockDots(progress: number | undefined, steps: number): string {
             </template>
           </div>
         </div>
+      </section>
+
+      <section class="ew-card">
+        <div class="ew-head-row">
+          <h2 class="ew-h">
+            幕后世界观基线
+            <span v-if="commSpeed" class="ew-pill">{{ COMM_SPEED_LABEL[commSpeed].split('（')[0] }}传讯</span>
+          </h2>
+          <div class="ew-row">
+            <button
+              type="button"
+              class="ew-btn ew-btn-sm ew-btn-ghost"
+              :aria-expanded="baselineOpen"
+              @click="baselineOpen = !baselineOpen"
+            >
+              {{ baselineOpen ? '收起' : '展开查看' }}
+            </button>
+            <button
+              v-if="baselineOpen && !baselineEditing"
+              type="button"
+              class="ew-btn ew-btn-sm ew-btn-ghost"
+              :disabled="busy"
+              @click="openBaselineEdit"
+            >
+              编辑
+            </button>
+          </div>
+        </div>
+        <template v-if="baselineOpen">
+          <p class="ew-note">
+            仅喂给后台推演模型（Stage 1 / Stage 2）以锚定时代常识与社会法则，不重复注入酒馆主 AI；平时保持稳定可稳吃前缀缓存，遇冷启动偏差或时代巨变时可手动修正。
+          </p>
+          <div v-if="baselineEditing" class="ew-form-block ew-edit-box">
+            <div class="ew-field">
+              <label for="ew-comm-speed">世界传讯速度（影响远方公开传闻时滞）</label>
+              <select id="ew-comm-speed" v-model="baselineDraft.comm_speed" class="ew-select">
+                <option value="ancient">{{ COMM_SPEED_LABEL.ancient }}</option>
+                <option value="early_modern">{{ COMM_SPEED_LABEL.early_modern }}</option>
+                <option value="modern">{{ COMM_SPEED_LABEL.modern }}</option>
+              </select>
+            </div>
+            <div class="ew-field">
+              <label for="ew-world-baseline">常驻世界观底稿</label>
+              <textarea
+                id="ew-world-baseline"
+                v-model="baselineDraft.world_baseline"
+                class="ew-textarea"
+                rows="5"
+                placeholder="例如：时代背景、科技/魔法水平、社会基本法则与常识…"
+              />
+            </div>
+            <div class="ew-row">
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveBaselineEdit">
+                保存基线
+              </button>
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="baselineEditing = false">
+                取消
+              </button>
+            </div>
+          </div>
+          <p v-else class="ew-prose">
+            {{ worldBaseline?.trim() || '暂无世界观基线（点击「编辑」可手动补充，或先执行冷启动初始化）。' }}
+          </p>
+        </template>
       </section>
     </template>
   </div>

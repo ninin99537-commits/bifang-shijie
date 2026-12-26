@@ -208,13 +208,37 @@ function getTh(): TavernHelperGlobal | undefined {
 }
 
 export function loadGlobalSettings(): GlobalSettings {
+  let rawV2: string | null = null;
   try {
-    const rawV2 = localStorage.getItem(SETTINGS_V2_KEY);
-    if (rawV2) {
-      return GlobalSettingsSchema.parse(JSON.parse(rawV2));
-    }
+    rawV2 = localStorage.getItem(SETTINGS_V2_KEY);
   } catch {
-    // fallback to legacy keys
+    return GlobalSettingsSchema.parse({});
+  }
+  if (rawV2 !== null) {
+    try {
+      return GlobalSettingsSchema.parse(JSON.parse(rawV2));
+    } catch (err) {
+      // 严禁在单字段校验失败时用空默认覆盖 SETTINGS_V2_KEY（否则会永久清空用户已保存的 API Key 与预设）
+      console.warn('[彼方世界] 读取本地配置部分字段异常，已尝试无损抢救且不覆写原存储:', err);
+      try {
+        const obj = JSON.parse(rawV2) as Record<string, unknown>;
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          const salvaged: Record<string, unknown> = {};
+          const defaults = GlobalSettingsSchema.parse({});
+          for (const key of Object.keys(defaults)) {
+            if (Object.hasOwn(obj, key)) {
+              const probe = GlobalSettingsSchema.safeParse({ [key]: obj[key] });
+              if (probe.success) salvaged[key] = obj[key];
+            }
+          }
+          const parsed = GlobalSettingsSchema.safeParse(salvaged);
+          if (parsed.success) return parsed.data;
+        }
+      } catch {
+        // ignore JSON syntax error, fall back to in-memory defaults without overwriting
+      }
+      return GlobalSettingsSchema.parse({});
+    }
   }
   let llm: Partial<LlmConfig> = {};
   let memory: MemoryRuntimeConfig = {};
@@ -313,9 +337,9 @@ export function canUseHostLlm(): boolean {
   return typeof getSt()?.getContext?.()?.generateRaw === 'function';
 }
 
-/** 复用 SillyTavern 当前主接口（免填 API Key，结构兼容 engine LlmCaller） */
+/** 复用 SillyTavern 当前主接口（免填 API Key，结构兼容 engine LlmCaller；标记 supportsTools=false 并响应 AbortSignal） */
 export function createHostLlmCaller() {
-  return async (req: {
+  const caller = async (req: {
     messages: Array<{ role: string; content: string | null }>;
     maxTokens?: number;
     signal?: AbortSignal;
@@ -337,12 +361,26 @@ export function createHostLlmCaller() {
       .filter((m) => m.role !== 'system' && m.content)
       .map((m) => (m.role === 'assistant' ? `[Assistant]\n${m.content}` : m.content))
       .join('\n\n');
-    const raw = await gen({
-      prompt,
-      systemPrompt: systemPrompt || undefined,
-      responseLength: req.maxTokens,
-      quietToLoud: false,
-    });
+    const genPromise = Promise.resolve(
+      gen({
+        prompt,
+        systemPrompt: systemPrompt || undefined,
+        responseLength: req.maxTokens,
+        quietToLoud: false,
+      }),
+    );
+    let onAbort: (() => void) | null = null;
+    const raw = await (req.signal
+      ? Promise.race([
+          genPromise,
+          new Promise<never>((_, reject) => {
+            onAbort = () => reject(new DOMException('已中断', 'AbortError'));
+            req.signal!.addEventListener('abort', onAbort, { once: true });
+          }),
+        ]).finally(() => {
+          if (onAbort) req.signal?.removeEventListener('abort', onAbort);
+        })
+      : genPromise);
     if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
     return {
       content: String(raw ?? ''),
@@ -350,6 +388,8 @@ export function createHostLlmCaller() {
       usage: { prompt: 0, completion: 0, cached: 0 },
     };
   };
+  (caller as typeof caller & { supportsTools?: boolean }).supportsTools = false;
+  return caller as typeof caller & { supportsTools?: boolean };
 }
 
 /** 在 SillyTavern 扩展菜单 (#extensionsMenu) 挂载入口项，支持隐藏悬浮球后仍可一键呼出 */
@@ -1096,6 +1136,9 @@ export async function applyWorldInjection(
           : '',
         placement,
       );
+    } else {
+      // 世界书写入未生效时同步清空旧内存注入，避免停留在上一次 memory 模式的陈旧内容
+      syncMemoryPrompt('');
     }
     const th = getTh();
     const activeBook =
@@ -1121,20 +1164,22 @@ export function subscribeHostEvents(handlers: HostEvents): () => void {
     const types = ctx?.event_types;
     if (!bus || !types) return null;
 
-    const bindings: Array<[string, (...args: unknown[]) => void]> = [];
-    const bind = (event: string | undefined, fn: (...args: unknown[]) => void) => {
+    const bindings: Array<[string, (...args: unknown[]) => unknown]> = [];
+    const bind = (event: string | undefined, fn: (...args: unknown[]) => unknown) => {
       if (!event) return;
       const wrapped = (...args: unknown[]) => {
         try {
           const ret = fn(...args) as unknown;
           if (ret && typeof (ret as Promise<unknown>).catch === 'function') {
-            (ret as Promise<unknown>).catch((err) => {
+            // 必须返回 Promise 链，确保 SillyTavern 在 GENERATION_AFTER_COMMANDS 上等待本轮混合召回完成
+            return (ret as Promise<unknown>).catch((err) => {
               console.warn(`[彼方世界] 宿主事件处理异常(${event}):`, err);
             });
           }
         } catch (err) {
           console.warn(`[彼方世界] 宿主事件处理异常(${event}):`, err);
         }
+        return undefined;
       };
       bus.on(event, wrapped);
       bindings.push([event, wrapped]);

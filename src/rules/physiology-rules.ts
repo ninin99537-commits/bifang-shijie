@@ -50,13 +50,16 @@ function findActiveNpcForPhysiology(
 ): EntityRecord | undefined {
   const clean = ref.trim();
   if (!clean) return undefined;
+  const low = clean.toLowerCase();
   return entities.find(
     (e) =>
       e.kind === 'npc' &&
       e.status !== 'unintroduced' &&
       e.status !== 'deceased' &&
       e.status !== 'archived' &&
-      (e.entity_id === clean || e.name === clean || e.aliases.includes(clean)),
+      (e.entity_id === clean ||
+        e.name.toLowerCase() === low ||
+        e.aliases.some((a) => a.toLowerCase() === low)),
   );
 }
 
@@ -90,11 +93,15 @@ export function applyPhysiologyEvents(
     const list = grouped.get(entity.entity_id) ?? [];
     if (!entity.physiology && list.length === 0) continue;
 
+    // 1. 先处理 init / applicable（男性角色默认不自动初始化女性生理追踪，除非显式 init applicable=true）
+    const initEv = list.find((e) => e.kind === 'init');
+    if (!entity.physiology && entity.gender === 'male' && initEv?.applicable !== true) {
+      continue;
+    }
+
     const meta = cloneOrInitMeta(entity, rng);
     const warnings: string[] = [];
 
-    // 1. 先处理 init / applicable
-    const initEv = list.find((e) => e.kind === 'init');
     const cycleLen = meta.cycle_length_days ?? 28;
     meta.cycle_length_days = cycleLen;
     let cycleDayCalibrated = false;
@@ -118,6 +125,13 @@ export function applyPhysiologyEvents(
 
     // 2. 按剧情日推进周期或孕周（若本轮刚通过 init 明确校正 cycle_day，跳过本轮常规周期 delta 推偏）
     if (storyDay !== null) {
+      // 无日历受孕首次进入公历日时，用当前剧情日安全锚定 conception_day，防止 0 → 42 周一夜暴跳
+      if (meta.conception_day != null && meta.conception_unanchored) {
+        meta.conception_day = storyDay;
+        meta.conception_unanchored = false;
+        meta.pregnancy_week = meta.pregnancy_week ?? 0;
+        meta.phase = `孕${meta.pregnancy_week}周`;
+      }
       const prevDay = meta.last_checked_day;
       if (prevDay != null && storyDay > prevDay) {
         const delta = storyDay - prevDay;
@@ -132,12 +146,16 @@ export function applyPhysiologyEvents(
             notes.push(`${entity.name}经期推迟显露早孕体征（知晓→疑似）`);
           }
         } else if (meta.lactation_month !== undefined) {
-          meta.lactation_month = Math.min(
-            36,
-            Math.round((meta.lactation_month + delta / 30) * 10) / 10,
+          // 以精确天数为单一累进源，避免单日推进 delta/30 四舍五入为 0 导致永久卡死
+          const nextDays = Math.min(
+            1080,
+            (meta.lactation_days ?? Math.round(meta.lactation_month * 30)) + delta,
           );
+          meta.lactation_days = nextDays;
+          meta.lactation_month = Math.min(36, Math.round((nextDays / 30) * 10) / 10);
           if (meta.lactation_month >= 18) {
             meta.lactation_month = undefined;
+            meta.lactation_days = undefined;
             meta.cycle_day = 1;
             meta.phase = computePhase(1, cycleLen);
             notes.push(`${entity.name}自然断奶，生理周期恢复`);
@@ -185,7 +203,9 @@ export function applyPhysiologyEvents(
       } else if (ev.kind === 'birth') {
         if (meta.conception_day == null) continue;
         meta.conception_day = null;
+        meta.conception_unanchored = false;
         meta.pregnancy_week = undefined;
+        meta.lactation_days = 0;
         meta.lactation_month = 0;
         // 分娩后重置周期锚点至第 1 天，避免残留受孕时的排卵日
         meta.cycle_day = 1;
@@ -195,6 +215,7 @@ export function applyPhysiologyEvents(
       } else if (ev.kind === 'wean') {
         if (meta.lactation_month === undefined) continue;
         meta.lactation_month = undefined;
+        meta.lactation_days = undefined;
         meta.cycle_day = 1;
         meta.phase = computePhase(1, cycleLen);
         notes.push(`${entity.name}断奶→生理周期恢复`);
@@ -216,16 +237,20 @@ export function applyPhysiologyEvents(
         if (roll < prob) {
           if (storyDay !== null) {
             meta.conception_day = storyDay;
+            meta.conception_unanchored = false;
             meta.pregnancy_week = 0;
             meta.lactation_month = undefined;
+            meta.lactation_days = undefined;
             meta.cycle_day = 1;
             meta.awareness = '未知';
             meta.phase = '孕0周';
             notes.push(`${entity.name}触发受孕（本人未知，p=${prob.toFixed(3)}）`);
           } else {
             meta.conception_day = 0;
+            meta.conception_unanchored = true;
             meta.pregnancy_week = 0;
             meta.lactation_month = undefined;
+            meta.lactation_days = undefined;
             meta.cycle_day = 1;
             meta.awareness = '未知';
             meta.phase = '孕0周';

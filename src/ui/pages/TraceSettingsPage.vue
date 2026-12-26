@@ -81,7 +81,7 @@ const emit = defineEmits<{
   (e: 'clear-chat'): void;
   (e: 'clear-traces'): void;
   (e: 'copy-report'): void;
-  (e: 'sync-pull'): void;
+  (e: 'sync-pull', force?: boolean): void;
   (e: 'sync-push', force?: boolean): void;
   (e: 'test-llm', cfg: LlmConfig): void;
 }>();
@@ -586,8 +586,12 @@ function stage2Class(t: RunTrace): string {
               id="ew-llm-candidates"
               class="ew-select ew-mid"
               :value="form.model"
-              @change="form.model = ($event.target as HTMLSelectElement).value"
+              @change="
+                ($event.target as HTMLSelectElement).value &&
+                  (form.model = ($event.target as HTMLSelectElement).value)
+              "
             >
+              <option value="">选择候选模型…</option>
               <option v-for="m in modelCandidates" :key="m" :value="m">{{ m }}</option>
             </select>
           </div>
@@ -750,8 +754,12 @@ function stage2Class(t: RunTrace): string {
                 id="ew-bs-candidates"
                 class="ew-select ew-mid"
                 :value="backstageForm.model"
-                @change="backstageForm.model = ($event.target as HTMLSelectElement).value"
+                @change="
+                  ($event.target as HTMLSelectElement).value &&
+                    (backstageForm.model = ($event.target as HTMLSelectElement).value)
+                "
               >
+                <option value="">选择候选模型…</option>
                 <option v-for="m in backstageModelCandidates" :key="m" :value="m">{{ m }}</option>
               </select>
             </div>
@@ -963,20 +971,20 @@ function stage2Class(t: RunTrace): string {
             <div v-if="remoteUpdateAvailable" class="ew-notice">
               检测到远端有比本机更新的世界进度，建议先拉取再继续聊天，避免两端分叉。
               <div class="ew-row">
-                <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="emit('sync-pull')">
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="emit('sync-pull', false)">
                   立即拉取远端进度
                 </button>
               </div>
             </div>
             <div class="ew-row">
-              <button type="button" class="ew-btn" :disabled="busy" @click="emit('sync-pull')">从远端拉取</button>
+              <button type="button" class="ew-btn" :disabled="busy" @click="emit('sync-pull', false)">从远端拉取</button>
               <button type="button" class="ew-btn" :disabled="busy" @click="emit('sync-push', false)">推送到远端</button>
               <span class="ew-muted">{{ syncStatusText || '尚未同步' }}</span>
             </div>
             <div v-if="syncConflict" class="ew-notice">
               两端各自离线改过，远端已经不是本地这条线上的快照。为防静默覆盖，已停止推送。
               <div class="ew-row">
-                <button type="button" class="ew-btn ew-btn-sm" @click="emit('sync-pull')">以远端为准</button>
+                <button type="button" class="ew-btn ew-btn-sm" @click="emit('sync-pull', true)">以远端为准</button>
                 <button
                   v-if="!confirmForce"
                   type="button"
@@ -1461,25 +1469,6 @@ function stage2Class(t: RunTrace): string {
           <p>每轮推演的耗时、缓存命中与降级原因。</p>
         </div>
         <div class="ew-set-body">
-          <label class="ew-switch-row">
-            <span class="ew-switch-text">
-              <b>复用酒馆当前主接口（免填密钥）</b>
-              <span>
-                {{
-                  hostLlmAvailable
-                    ? '已检测到酒馆 generateRaw：开启后 Stage 1 与冷启动将直接复用酒馆当前连接；Stage 2 幕后主脑需要原生工具调用，建议在下方配置 OpenAI 兼容接口。'
-                    : '当前环境未检测到酒馆 generateRaw 接口，请填写下方自定义 OpenAI 兼容接口。'
-                }}
-              </span>
-            </span>
-            <input
-              type="checkbox"
-              class="ew-switch"
-              :disabled="!hostLlmAvailable && !globalSettings.use_host_llm"
-              :checked="Boolean(globalSettings.use_host_llm)"
-              @change="emit('toggle-host-llm', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
           <div class="ew-row">
             <button
               type="button"

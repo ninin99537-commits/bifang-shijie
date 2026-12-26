@@ -60,7 +60,9 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
     id: 'faction-turn',
     isEnabled: (chat, snapshot, storyDay) => {
       if (!chat.switches.faction_turn) return false;
-      const hasFactions = snapshot.entities.some((e) => e.kind === 'faction' && e.status === 'active');
+      const hasFactions = snapshot.entities.some(
+        (e) => e.kind === 'faction' && e.status === 'active' && e.sim_tier !== 'background',
+      );
       if (!hasFactions) return false;
       const highPressure = snapshot.metrics.some((m) => m.kind === 'pressure' && m.value >= 75);
       if (storyDay === null) {
@@ -75,7 +77,7 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
     },
     stage2Prompt: (snapshot) => {
       const lines = snapshot.entities
-        .filter((e) => e.kind === 'faction' && e.status === 'active')
+        .filter((e) => e.kind === 'faction' && e.status === 'active' && e.sim_tier !== 'background')
         .map(
           (f) =>
             `- ${f.name}（id=${f.entity_id}）｜底线：${f.doctrine || '未设定'}｜筹码：${f.leverage || '未设定'}`,
