@@ -1011,4 +1011,54 @@ describe('Batch 3-6 核心回归测试', () => {
     ).rejects.toThrow('请求超时');
     expect(timeoutLlm).toHaveBeenCalledTimes(1);
   });
+
+  it('createOpenAiCaller 默认走流式传输（防中转站/Cloudflare 100s 断连），正确拼接思考过程、正文与工具参数', async () => {
+    const encoder = new TextEncoder();
+    const sseText = [
+      'data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"先分析"}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"reasoning_content":"再建档"}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"content":"{\\"ok\\":"}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"content":"true}","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"query_memory","arguments":"{\\"q\\":"}}]}}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"旧账\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n',
+      'data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":45}}\n\n',
+      'data: [DONE]\n\n',
+    ].join('');
+    const rawBytes = encoder.encode(sseText);
+    // 故意按 17 字节乱切块，验证跨块 UTF-8 与行拼接不损坏
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < rawBytes.length; i += 17) {
+          controller.enqueue(rawBytes.slice(i, i + 17));
+        }
+        controller.close();
+      },
+    });
+
+    let sentStreamFlag: unknown;
+    const sseFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      sentStreamFlag = (JSON.parse(String(init?.body ?? '{}')) as { stream?: unknown }).stream;
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      });
+    });
+
+    const caller = createOpenAiCaller(
+      {
+        baseUrl: 'https://example.invalid/v1',
+        apiKey: 'k',
+        model: 'gemini-3.8-flash',
+      },
+      sseFetch as unknown as typeof fetch,
+    );
+    const resp = await caller({ messages: [{ role: 'user', content: '测试' }] });
+    expect(sentStreamFlag).toBe(true);
+    expect(resp.reasoning_content).toBe('先分析再建档');
+    expect(resp.content).toBe('{"ok":true}');
+    expect(resp.tool_calls).toHaveLength(1);
+    expect(resp.tool_calls[0].function.name).toBe('query_memory');
+    expect(resp.tool_calls[0].function.arguments).toBe('{"q":"旧账"}');
+    expect(resp.usage.prompt).toBe(120);
+    expect(resp.usage.completion).toBe(45);
+  });
 });

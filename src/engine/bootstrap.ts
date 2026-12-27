@@ -1202,7 +1202,7 @@ export async function runWorldBootstrap(
       } catch (err) {
         if (options?.signal?.aborted) throw err;
         lastBatchErr = err;
-        if (err instanceof Error && err.message.includes('请求超时')) break;
+        if (err instanceof Error && (err.message.includes('请求超时') || err.message.includes('已停止自动重发'))) break;
       }
     }
 

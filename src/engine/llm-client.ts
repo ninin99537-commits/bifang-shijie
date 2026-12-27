@@ -414,6 +414,144 @@ function normalizeToolCalls(rawList: unknown): LlmToolCall[] {
     .filter((x): x is LlmToolCall => Boolean(x));
 }
 
+interface OpenAiPayload {
+  error?: { message?: unknown; type?: unknown } | string;
+  choices?: Array<{
+    finish_reason?: string | null;
+    message?: {
+      content?: unknown;
+      reasoning_content?: string | null;
+      reasoning?: string | null;
+      tool_calls?: unknown;
+    };
+  }>;
+  usage?: unknown;
+}
+
+function parseSseAccumulator(): { feedLine: (line: string) => void; toPayload: () => OpenAiPayload } {
+  let content = '';
+  let reasoning = '';
+  let finishReason: string | null = null;
+  let usage: unknown;
+  let sawChoice = false;
+  let sseError: OpenAiPayload['error'];
+  const toolMap = new Map<number, { id: string; name: string; arguments: string }>();
+
+  const feedLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') return;
+    let chunk: Record<string, unknown>;
+    try {
+      chunk = JSON.parse(payload) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (chunk.error) {
+      sseError = chunk.error as OpenAiPayload['error'];
+      return;
+    }
+    if (chunk.usage) usage = chunk.usage;
+    const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
+    if (choices.length === 0) return;
+    sawChoice = true;
+    const c0 = choices[0] as Record<string, unknown>;
+    if (typeof c0.finish_reason === 'string' && c0.finish_reason) finishReason = c0.finish_reason;
+    const delta = (c0.delta ?? c0.message) as Record<string, unknown> | undefined;
+    if (!delta || typeof delta !== 'object') return;
+    const piece = extractMessageContent(delta.content);
+    if (piece) content += piece;
+    const rPiece =
+      typeof delta.reasoning_content === 'string'
+        ? delta.reasoning_content
+        : typeof delta.reasoning === 'string'
+          ? delta.reasoning
+          : '';
+    if (rPiece) reasoning += rPiece;
+    if (Array.isArray(delta.tool_calls)) {
+      for (const rawTc of delta.tool_calls) {
+        if (!rawTc || typeof rawTc !== 'object') continue;
+        const tc = rawTc as { index?: unknown; id?: unknown; function?: { name?: unknown; arguments?: unknown } };
+        const hasId = typeof tc.id === 'string' && tc.id.length > 0;
+        const idx =
+          typeof tc.index === 'number' && Number.isInteger(tc.index)
+            ? tc.index
+            : !hasId && toolMap.size > 0
+              ? toolMap.size - 1
+              : toolMap.size;
+        const slot = toolMap.get(idx) ?? { id: '', name: '', arguments: '' };
+        if (hasId) slot.id = tc.id as string;
+        if (typeof tc.function?.name === 'string' && tc.function.name) {
+          if (!slot.name || slot.name !== tc.function.name) slot.name += tc.function.name;
+        }
+        if (typeof tc.function?.arguments === 'string') slot.arguments += tc.function.arguments;
+        toolMap.set(idx, slot);
+      }
+    }
+  };
+
+  const toPayload = (): OpenAiPayload => {
+    if (sseError) return { error: sseError };
+    if (!sawChoice && !content && !reasoning && toolMap.size === 0) return { choices: [] };
+    const toolCalls = [...toolMap.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([idx, s]) => ({
+        id: s.id || `call_${idx}`,
+        type: 'function' as const,
+        function: { name: s.name, arguments: s.arguments },
+      }));
+    return {
+      choices: [
+        {
+          finish_reason: finishReason,
+          message: {
+            content,
+            ...(reasoning ? { reasoning_content: reasoning } : {}),
+            ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+          },
+        },
+      ],
+      usage,
+    };
+  };
+
+  return { feedLine, toPayload };
+}
+
+async function readOpenAiResponsePayload(res: Response): Promise<OpenAiPayload> {
+  const ct = (res.headers?.get?.('content-type') ?? '').toLowerCase();
+  if (ct.includes('text/event-stream') && res.body) {
+    const acc = parseSseAccumulator();
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buf = '';
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() ?? '';
+        for (const line of lines) acc.feedLine(line);
+      }
+      buf += decoder.decode();
+      if (buf) acc.feedLine(buf);
+    } finally {
+      reader.releaseLock();
+    }
+    return acc.toPayload();
+  }
+  if (typeof res.text !== 'function') return (await res.json()) as OpenAiPayload;
+  const text = await res.text();
+  if (ct.includes('text/event-stream') || text.trimStart().startsWith('data:')) {
+    const acc = parseSseAccumulator();
+    for (const line of text.split(/\r?\n/)) acc.feedLine(line);
+    return acc.toPayload();
+  }
+  return JSON.parse(text) as OpenAiPayload;
+}
+
 export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fetch): LlmCaller {
   const caller: LlmCaller = async (req: LlmRequest): Promise<LlmResponse> => {
     const url = normalizeEndpoint(config.baseUrl);
@@ -429,6 +567,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
 
     for (let step = 0; step < 5; step++) {
       if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
+      const attemptStartedAt = Date.now();
       const ctrl = new AbortController();
       const timeoutMs = config.timeoutMs ?? 300_000;
       let timedOut = false;
@@ -452,6 +591,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
           messages: formatMessagesForModel(config.model, req.messages, usePlainStrings),
           temperature: req.temperature ?? config.temperature ?? 0.3,
           max_tokens: req.maxTokens ?? config.maxTokens ?? 4096,
+          stream: true,
         };
         if (req.tools?.length) {
           body.tools = [...req.tools].sort((a, b) => a.function.name.localeCompare(b.function.name));
@@ -484,18 +624,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
           }
           throw err;
         }
-        const data = (await res.json()) as {
-          error?: { message?: unknown; type?: unknown } | string;
-          choices?: Array<{
-            finish_reason?: string | null;
-            message?: {
-              content?: unknown;
-              reasoning_content?: string | null;
-              tool_calls?: unknown;
-            };
-          }>;
-          usage?: unknown;
-        };
+        const data = await readOpenAiResponsePayload(res);
         if (data?.error) {
           const rawMsg =
             typeof data.error === 'string'
@@ -547,6 +676,12 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
           throw new DOMException('已中断', 'AbortError');
         }
         if (err instanceof TypeError) {
+          const elapsedMs = Date.now() - attemptStartedAt;
+          if (elapsedMs >= 15_000) {
+            throw new Error(
+              `连接在第 ${Math.round(elapsedMs / 1000)}s 被中转站或网络中断，已停止自动重发以免重复扣费`,
+            );
+          }
           if (sendSessionHeader && !corsFallbackUsed) {
             corsFallbackUsed = true;
             corsNoSessionHeaderOrigins.add(originKey);
