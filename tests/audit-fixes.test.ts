@@ -48,7 +48,6 @@ function makeNpc(id: string, name: string, extra?: Partial<EntityRecord>): Entit
       doing: '上课',
       mood_state: '平静',
       next_intent: '回家',
-      core_changed_at_time: '2018-09-03 08:00',
       core_stagnant_rounds: 0,
       changed_fields: [],
     },
@@ -129,7 +128,6 @@ describe('三视角深度审计修复回归集', () => {
         doing: '密谋',
         mood_state: '',
         next_intent: '',
-        core_changed_at_time: '',
         core_stagnant_rounds: 0,
         changed_fields: [],
       },
@@ -144,7 +142,6 @@ describe('三视角深度审计修复回归集', () => {
         awareness: '疑似',
         phase: '孕6周',
         last_checked_day: 17777,
-        warnings: [],
       },
     });
     snap.entities.push(secretFac, alice);
@@ -216,7 +213,7 @@ describe('三视角深度审计修复回归集', () => {
       locked: false,
       reveal_order: i + 1,
       created_rev_id: 'r1',
-      invalidated_rev_id: null,
+      invalidated_rev_ids: [],
       content_hash: hashText(`chr_${i}`),
       story_time: `Day ${i + 1}`,
       story_day: 17777 + i,
@@ -278,6 +275,7 @@ describe('三视角深度审计修复回归集', () => {
 
     // 相对 due_day=3 在 ISO day 17777 下被换算为 17780 而非瞬间过期
     const snap = createEmptySnapshot();
+    snap.entities.push(makeNpc('npc_luna', '露娜'));
     const s1 = applyStage1Output(
       snap,
       Stage1OutputSchema.parse({
@@ -308,7 +306,6 @@ describe('三视角深度审计修复回归集', () => {
         doing: '盯梢',
         mood_state: '警惕',
         next_intent: '',
-        core_changed_at_time: '',
         core_stagnant_rounds: 0,
         changed_fields: ['doing'],
       },
@@ -337,7 +334,6 @@ describe('三视角深度审计修复回归集', () => {
       status: 'active',
       due_day: 17782,
       last_progress_time: '',
-      stagnant_rounds: 0,
     });
     snap.metrics.push({
       metric_id: 'met_1',
@@ -401,7 +397,6 @@ describe('三视角深度审计修复回归集', () => {
         cycle_day: 14,
         awareness: '未知',
         last_checked_day: 100,
-        warnings: [],
       },
     });
     // 第一次同房未受孕 (rng=0.99)，同日第二楼再次调用应因 last_intercourse_day === 100 跳过
@@ -501,7 +496,7 @@ describe('三视角深度审计修复回归集', () => {
       locked: false,
       reveal_order: 1,
       created_rev_id: 'r1',
-      invalidated_rev_id: null,
+      invalidated_rev_ids: [],
       content_hash: hashText('爱丽丝准备参加返校节'),
       story_time: 'Day 1',
       story_day: 1,
@@ -519,14 +514,14 @@ describe('三视角深度审计修复回归集', () => {
       [{ record: newMem, supersedesHint: '准备参加返校节' }],
       'r2',
     );
-    expect(rec.toUpsert.find((m) => m.memory_id === 'm_old')?.invalidated_rev_id).toBe('r2');
+    expect(rec.toUpsert.find((m) => m.memory_id === 'm_old')?.invalidated_rev_ids).toContain('r2');
     expect(rec.toUpsert.some((m) => m.memory_id === 'm_new')).toBe(true);
   });
 
   it('7. Stage 2 中断时直接抛出 AbortError 而非静默降级提交', async () => {
     const repo = new MemoryWorldRepository();
     const ctrl = new AbortController();
-    let committed = 0;
+    const committedRevs: Array<Revision | null> = [];
     const engine = new WorldEngine({
       repo,
       llm: async (req) => {
@@ -548,8 +543,8 @@ describe('三视角深度审计修复回归集', () => {
           usage: { prompt: 10, completion: 10, cached: 0 },
         };
       },
-      onWorldCommitted: () => {
-        committed++;
+      onWorldCommitted: (rev) => {
+        committedRevs.push(rev);
       },
     });
     await expect(
@@ -561,7 +556,8 @@ describe('三视角深度审计修复回归集', () => {
         signal: ctrl.signal,
       }),
     ).rejects.toThrow();
-    expect(committed).toBe(0);
+    // 中断后绝不提交半成品，只允许回退重同步回本轮前指针(null)
+    expect(committedRevs.every((r) => r === null)).toBe(true);
   });
 
   it('8. 冷启动按 kind 隔离防串型合并、不把未登场 NPC 塞进开场地点', () => {
@@ -644,7 +640,7 @@ describe('三视角深度审计修复回归集', () => {
         locked: false,
         reveal_order: 1,
         created_rev_id: 'r1',
-        invalidated_rev_id: null,
+        invalidated_rev_ids: [],
         content_hash: hashText('第1楼重要历史'),
         story_time: 'Day 1',
         story_day: 1,
@@ -740,7 +736,7 @@ describe('三视角深度审计修复回归集', () => {
       locked: false,
       reveal_order: 1,
       created_rev_id: 'rev_legacy',
-      invalidated_rev_id: null,
+      invalidated_rev_ids: [],
       content_hash: hashText('密室钥匙'),
       story_time: 'Day 1',
       story_day: 1,
@@ -812,7 +808,6 @@ describe('三视角深度审计修复回归集', () => {
         doing: '',
         mood_state: '',
         next_intent: '',
-        core_changed_at_time: '',
         core_stagnant_rounds: 0,
         changed_fields: [],
       },

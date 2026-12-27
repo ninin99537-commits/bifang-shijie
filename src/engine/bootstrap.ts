@@ -552,7 +552,6 @@ export function mergeBootstrapOutputs(
         misinformed: (cl.misinformed ?? []).map((x) => x.trim()).filter((x) => x && !isPlaceholderText(x)),
         confirmed_facts: (cl.confirmed_facts ?? []).map((x) => x.trim()).filter((x) => x && !isPlaceholderText(x)),
         ...(cl.next_step && !isPlaceholderText(cl.next_step) ? { next_step: cl.next_step.trim() } : {}),
-        updated_floor: 0,
       });
     }
 
@@ -637,7 +636,6 @@ export function mergeBootstrapOutputs(
           doing: '',
           mood_state: '',
           next_intent: '',
-          core_changed_at_time: storyTime,
           core_stagnant_rounds: 0,
           changed_fields: [],
         },
@@ -720,7 +718,6 @@ export function mergeBootstrapOutputs(
           doing: doing ?? '',
           mood_state: moodState ?? '',
           next_intent: '',
-          core_changed_at_time: storyTime,
           core_stagnant_rounds: 0,
           changed_fields: [],
         },
@@ -821,7 +818,6 @@ export function mergeBootstrapOutputs(
           ...(secretScheme ? { secret_scheme: secretScheme } : {}),
           ...(resources ? { resources } : {}),
           ...(attireItems ? { attire_items: attireItems } : {}),
-          core_changed_at_time: storyTime,
           core_stagnant_rounds: 0,
           changed_fields: [],
         },
@@ -962,7 +958,6 @@ export function mergeBootstrapOutputs(
         ...(th.external_sign ? { external_sign: th.external_sign } : {}),
         ...(steps !== undefined ? { clock_steps: steps, clock_progress: progress } : {}),
         last_progress_time: storyTime,
-        stagnant_rounds: 0,
       });
     }
   }
@@ -993,7 +988,6 @@ export function mergeBootstrapOutputs(
           clock_steps: 6,
           clock_progress: Math.max(1, Math.min(5, Math.round((val / 100) * 5))),
           last_progress_time: storyTime,
-          stagnant_rounds: 0,
         });
       }
       continue;
@@ -1069,7 +1063,6 @@ export function mergeBootstrapOutputs(
           doing: '',
           mood_state: '',
           next_intent: '',
-          core_changed_at_time: storyTime,
           core_stagnant_rounds: 0,
           changed_fields: [],
         },
@@ -1199,7 +1192,16 @@ export async function runWorldBootstrap(
         totalUsage.prompt += resp.usage.prompt;
         totalUsage.completion += resp.usage.completion;
         totalUsage.cached += resp.usage.cached;
-        parsed = BootstrapBatchOutputSchema.parse(extractJsonObject(resp.content));
+        const extracted = extractJsonObject(resp.content);
+        const unwrapped =
+          extracted.data && typeof extracted.data === 'object' && !Array.isArray(extracted.data)
+            ? (extracted.data as Record<string, unknown>)
+            : extracted;
+        const knownKeys = Object.keys(BootstrapBatchOutputSchema.shape);
+        if (!Object.keys(unwrapped).some((k) => knownKeys.includes(k))) {
+          throw new Error('冷启动返回 JSON 缺少有效建档字段（疑似空对象或错误响应）');
+        }
+        parsed = BootstrapBatchOutputSchema.parse(unwrapped);
         break;
       } catch (err) {
         if (options?.signal?.aborted) throw err;

@@ -2,6 +2,12 @@
 
 > 本项目不追求堆砌抽象与防御性补丁，只追求**根因干净、结构极简、接口少而深、每行代码都有存在理由**。任何新会话进入本项目，编码与评审前必须先核对本文件。
 
+## 0. AI 接手开工硬指令（每次新会话必守）
+
+- **动工前先答两问**：任何功能改动或修 Bug 前，先确认①是否直修根因（而非在外层叠特殊分支）、②若将来关闭或删除该功能，是否零残留零死字段。
+- **交差前必跑三门禁**：`pnpm typecheck`（含全部 `.vue` 严格检查）+ `pnpm test`（含 `tests/architecture-deps.test.ts` 五层依赖守门与 `tests/engineering-guardrails.test.ts` 防膨胀/防死字段/防契约漂移看门狗）+ `pnpm build`（改动 `src/` 后同步更新 `dist/`），全绿方可交付。
+- **向用户汇报用大白话**：用户非程序员，对外说明禁止堆砌代码术语与专业缩写。
+
 ---
 
 ## 1. 修根不打补丁
@@ -20,7 +26,7 @@
 
 - 单聊热世界状态整包（`WorldSnapshot`）随 `Revision` **不可变落盘**。
 - 删楼、重 roll、切回旧 Swipe、编辑回退的本质都是**移动 `chats.head_rev_id` 指针**。
-- 记忆演化使用 `invalidated_rev_id` 双时态失效锚点而非物理删除，回滚楼层时旧事实自动复活；长期孤儿数据统一交给异步 GC。
+- 记忆演化使用 `invalidated_rev_ids` 双时态失效锚点而非物理删除，回滚楼层时旧事实自动复活；长期孤儿数据统一交给异步 GC。
 
 ## 4. 深模块、少文件
 
@@ -36,7 +42,7 @@
 
 ## 6. 开关即插槽，关闭 = 零存在感
 
-- 所有可选模块（隔离双人小剧场 `backstage_theater`、势力博弈 `faction_turn`、生理监测 `physiology`、主角技能表 `skills`、自主恋爱线 `romance_auto`、L2 向量、L3 决策）统一经**模块插槽 / 策略表**接入。
+- 所有可选模块（势力博弈 `faction_turn`、生理监测 `physiology`、主角技能表 `skills`、自主恋爱线 `romance_auto`、L2 向量、L3 决策）统一经**模块插槽 / 策略表**接入。
 - 关闭状态意味着：**工具不下发、提示词段不拼装、世界书列不出现、主循环里不散落零碎的 `if (xxxEnabled)` 补丁**。
 
 ---
@@ -49,7 +55,7 @@
 |---|---|---|---|
 | **Layer 0** | `src/storage/` | 契约 SSOT（`schema.ts`）、事件总线（`events.ts`）、仓储接口与实现（`repository.ts`/`indexeddb.ts`/`sync.ts`） | 仅限 `storage/` 内部 |
 | **Layer 1** | `src/rules/`<br>`src/memory/`<br>`src/projection/` | 纯领域逻辑（零 DOM、零宿主）：世界结算规则 / 混合召回与去重演化 / 世界书与主 AI 记忆投影 | `storage/`；`projection/` 仅可读取 `memory/` 的检索类型，三者之间严禁循环依赖 |
-| **Layer 2** | `src/engine/` | 推演编排：LLM 客户端、提示词、世界冷启动（`bootstrap.ts`）、小剧场（`theater.ts`）、`WorldEngine`（`pipeline.ts`） | `storage/`、`rules/`、`memory/`、`projection/`（严禁碰 `host/`、`ui/`、`director-bridge/`） |
+| **Layer 2** | `src/engine/` | 推演编排：LLM 客户端、提示词、世界冷启动（`bootstrap.ts`）、手动编辑（`manual-ops.ts`）、`WorldEngine`（`pipeline.ts`） | `storage/`、`rules/`、`memory/`、`projection/`（严禁碰 `host/`、`ui/`、`director-bridge/`） |
 | **Layer 3** | `src/host/`<br>`src/director-bridge/` | 外部适配器边界：`host/` 是唯一允许碰 `SillyTavern`/`TavernHelper`/`localStorage`/DOM 注入的模块；`director-bridge/` 专供未来「剧情导演」只读查询与事件订阅 | `host/` → `storage/`、`projection/`<br>`director-bridge/` → `storage/`、`memory/`<br>两者互不依赖，且均严禁依赖 `engine/` 或 `ui/` |
 | **Layer 4** | `src/ui/`<br>`src/index.ts` | Vue 工作台与唯一组合根：`ui/pages/*` 为纯展示子页（仅收 props / 发 emit，严禁直接 import `host/`、`engine/`、`memory/`、`storage/indexeddb`、`storage/sync`）；`index.ts` 负责总装配 | `index.ts` 与 `App.vue` 协调各层 |
 
@@ -65,7 +71,7 @@
    - Stage 2 严禁私造实体表之外的幽灵角色；`threads` / `memories` / `disclosure_edges` 引用的实体必须真实存在（代码级校验），绝不把主角本人建档为 NPC。
 3. **冷启动预载与活跃分离**：从角色卡与原世界书预载但尚未在正文出场的人物默认标记 `status: 'unintroduced'`（待登场），不混入「活跃众人近况」、也不在 Stage 2 幕后乱演；仅在蓝灯末尾以极简「未照面/久未露面人物」作存在备忘并生成按需绿灯初档，待正文提及或出现时自动激活。
 4. **幕后节制与纪要定位**：Stage 2 必须感知本轮 `time_span_hours`，仅有地区节点或无实质幕后对象/时间推进时直接跳过不硬演；`narrative_note`（幕后纪要）定位为冷峻客观的**幕后状态变动台账**，严禁写成散文/小说式正文。
-5. **双轨记忆闭环（零二次压缩）**：正面剧情记录为 `kind: 'chronicle'` 剧情纪要（含重要原话台词 `key_dialogue`），与 Stage 2 幕后台账彻底分家；主 AI 生成前按「≤250 条全量 / >250 条混合精选 250 条单行目录索引」+「Top-K 原貌与原话详情」双轨回流注入（受分支祖先链、`reveal_order` 与 `invalidated_rev_id` 门禁保护）。
+5. **双轨记忆闭环（零二次压缩）**：正面剧情记录为 `kind: 'chronicle'` 剧情纪要（含重要原话台词 `key_dialogue`），与 Stage 2 幕后台账彻底分家；主 AI 生成前按「≤250 条全量 / >250 条混合精选 250 条单行目录索引」+「Top-K 原貌与原话详情」双轨回流注入（受分支祖先链、`reveal_order` 与 `invalidated_rev_ids` 门禁保护）。
 6. **真·非对称关系网、知情传播与三层 LOD**：支持全实体有向边（NPC↔NPC / NPC↔组织 / NPC↔玩家）与具名心结印记；信息沿关系边传播（如实转述或派生 `is_fallible` 走样记忆）；Stage 2 按三层 LOD（Tier 1 焦点≤6 人细演 / Tier 2 外围与组织走进度时钟 / Tier 3 静默背景）调度。
 
 ---

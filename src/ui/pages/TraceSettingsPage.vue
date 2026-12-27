@@ -8,7 +8,7 @@ import type {
   InjectionRole,
   LlmConfig,
   MemoryRuntimeConfig,
-  Revision,
+  RevisionHeader,
   RomanceTargetGender,
   RunTrace,
   WorldbookTarget,
@@ -32,7 +32,7 @@ import {
 
 const props = defineProps<{
   chat: ChatMeta | null;
-  revisions: Revision[];
+  revisions: RevisionHeader[];
   traces: RunTrace[];
   globalSettings: GlobalSettings;
   pluginEnabled: boolean;
@@ -50,13 +50,11 @@ const props = defineProps<{
   syncStatusText: string;
   syncConflict: { local_head: string | null; remote_head: string | null } | null;
   remoteUpdateAvailable: boolean;
-  hostLlmAvailable: boolean;
   busy: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'toggle-enabled', enabled: boolean): void;
-  (e: 'toggle-host-llm', enabled: boolean): void;
   (e: 'save-injection-placement', cfg: { position: InjectionPosition; depth: number; role: InjectionRole }): void;
   (e: 'save-bootstrap-batch-chars', chars: number): void;
   (e: 'toggle-hide-orb', hide: boolean): void;
@@ -139,6 +137,23 @@ const importInput = ref<HTMLInputElement | null>(null);
 const importSettingsInput = ref<HTMLInputElement | null>(null);
 const exportWithKeys = ref(false);
 const previewTabByRun = reactive<Record<string, 's1req' | 's1res' | 's2req' | 's2delta' | ''>>({});
+const REV_PAGE_SIZE = 30;
+const revPageLimit = ref(REV_PAGE_SIZE);
+const pagedRevisions = computed(() => props.revisions.slice(0, revPageLimit.value));
+const remainingRevCount = computed(() =>
+  Math.max(0, props.revisions.length - pagedRevisions.value.length),
+);
+
+watch(
+  () => props.chat?.chat_id,
+  () => {
+    for (const k of Object.keys(previewTabByRun)) delete previewTabByRun[k];
+    revPageLimit.value = REV_PAGE_SIZE;
+    confirmClear.value = false;
+    confirmGc.value = false;
+    confirmForce.value = false;
+  },
+);
 
 const cumulativeStats = computed(() => {
   let runs = props.traces.length;
@@ -320,6 +335,21 @@ function applyPresetToBackstage(name: string): void {
   saveBackstage();
 }
 
+function toggleSemanticGreenlight(on: boolean): void {
+  memForm.decSemanticGreenlight = on;
+  // 若已保存过精排接口，则仅切换该开关本身，不顺带提交表单里尚未保存的其它草稿字段
+  const savedDec = props.memoryConfig.decisions;
+  if (savedDec?.baseUrl?.trim() && savedDec?.model?.trim()) {
+    const nextDec = { ...savedDec };
+    if (on) nextDec.semanticGreenlight = true;
+    else delete nextDec.semanticGreenlight;
+    emit('save-memory-cfg', {
+      ...props.memoryConfig,
+      decisions: nextDec,
+    });
+  }
+}
+
 function saveMem(): void {
   const prevEmb = props.memoryConfig.embedding;
   const prevDec = props.memoryConfig.decisions;
@@ -459,25 +489,6 @@ function stage2Class(t: RunTrace): string {
           <p>Stage 1 现场书记员与世界冷启动用模型。若未启用下方独立幕后模型，Stage 2 也会共用此接口。</p>
         </div>
         <div class="ew-set-body">
-          <label class="ew-switch-row">
-            <span class="ew-switch-text">
-              <b>复用酒馆当前主接口（免填密钥）</b>
-              <span>
-                {{
-                  hostLlmAvailable
-                    ? '已检测到酒馆 generateRaw：开启后 Stage 1 与冷启动将直接复用酒馆当前连接；Stage 2 幕后主脑需要原生工具调用，建议在下方配置 OpenAI 兼容接口。'
-                    : '当前环境未检测到酒馆 generateRaw 接口，请填写下方自定义 OpenAI 兼容接口。'
-                }}
-              </span>
-            </span>
-            <input
-              type="checkbox"
-              class="ew-switch"
-              :disabled="!hostLlmAvailable && !globalSettings.use_host_llm"
-              :checked="Boolean(globalSettings.use_host_llm)"
-              @change="emit('toggle-host-llm', ($event.target as HTMLInputElement).checked)"
-            />
-          </label>
           <div class="ew-row">
             <input
               v-model="presetName"
@@ -948,10 +959,7 @@ function stage2Class(t: RunTrace): string {
               type="checkbox"
               class="ew-switch"
               :checked="memForm.decSemanticGreenlight"
-              @change="
-                memForm.decSemanticGreenlight = ($event.target as HTMLInputElement).checked;
-                if (memForm.decBaseUrl.trim() && memForm.decModel.trim()) saveMem();
-              "
+              @change="toggleSemanticGreenlight(($event.target as HTMLInputElement).checked)"
             />
           </label>
           <div class="ew-row">
@@ -1305,18 +1313,6 @@ function stage2Class(t: RunTrace): string {
             </label>
             <label class="ew-switch-row">
               <span class="ew-switch-text">
-                <b>隔离小剧场</b>
-                <span>每轮最多自动实演一场镜头之外的对手戏。</span>
-              </span>
-              <input
-                type="checkbox"
-                class="ew-switch"
-                :checked="chat.switches.backstage_theater"
-                @change="updateSwitch('backstage_theater', ($event.target as HTMLInputElement).checked)"
-              />
-            </label>
-            <label class="ew-switch-row">
-              <span class="ew-switch-text">
                 <b>女性生理监测</b>
                 <span>记录生理周期；未确认的孕期不会透给主 AI。</span>
               </span>
@@ -1385,7 +1381,7 @@ function stage2Class(t: RunTrace): string {
             </div>
             <p v-if="revisions.length === 0" class="ew-empty">暂无快照。</p>
             <div v-else class="ew-revs">
-              <div v-for="rev in revisions" :key="rev.rev_id" class="ew-rev">
+              <div v-for="rev in pagedRevisions" :key="rev.rev_id" class="ew-rev">
                 <div class="ew-rev-meta">
                   <b>第 {{ rev.floor }} 楼</b>
                   <span v-if="rev.swipe_id > 0" class="ew-muted">重 roll {{ rev.swipe_id }}</span>
@@ -1405,6 +1401,14 @@ function stage2Class(t: RunTrace): string {
                   切到此快照
                 </button>
               </div>
+              <button
+                v-if="remainingRevCount > 0"
+                type="button"
+                class="ew-btn ew-btn-sm ew-btn-ghost"
+                @click="revPageLimit += REV_PAGE_SIZE"
+              >
+                加载更多快照（剩余 {{ remainingRevCount }} 个）
+              </button>
             </div>
           </div>
         </section>
@@ -1439,7 +1443,7 @@ function stage2Class(t: RunTrace): string {
               </template>
             </div>
             <div class="ew-danger">
-              <p>清空本聊会删除当前聊天的全部世界数据，并停止后续自动推演直到你重新开启。</p>
+              <p>清空本聊会删除当前聊天的全部世界数据与记忆，并忽略清空前的旧楼层，等待新的 AI 回复或你手动重新推演。</p>
               <button
                 v-if="!confirmClear"
                 type="button"

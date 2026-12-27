@@ -148,7 +148,6 @@ const STAGE2_DELTA = {
       risk_level: 'high',
     },
   ],
-  place_traces: [{ place_key: '医馆后院', description: '药炉边有几片未烧尽的账页灰烬。' }],
   reflections: [{ entity_id: 'npc_lin', trigger: '独自焚账', insight: '往后不能再轻信任何外人。' }],
 };
 
@@ -203,7 +202,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (url.includes('/api/files/upload')) {
     const { name, data } = JSON.parse(String(init?.body ?? '{}')) as { name: string; data: string };
-    remoteFiles.set(name.replace(/__/g, '/'), decodeURIComponent(escape(atob(data))));
+    remoteFiles.set(name, decodeURIComponent(escape(atob(data))));
     return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
   }
   // 预览台不联网：向量、精排之类的外部请求一律给空结果，让引擎走降级路径而不是等网络超时

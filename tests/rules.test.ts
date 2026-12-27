@@ -35,7 +35,6 @@ function makeNpc(id: string, name: string, overrides?: Partial<EntityRecord>): E
       doing: '抓药',
       mood_state: '平静',
       next_intent: '整理药柜',
-      core_changed_at_time: '第1天',
       core_stagnant_rounds: 0,
       changed_fields: [],
     },
@@ -60,13 +59,11 @@ describe('确定性规则引擎', () => {
       due_day: 3,
       missed_outcome: '粮仓起火，米价翻倍',
       last_progress_time: '第1天',
-      stagnant_rounds: 0,
     });
 
     const res = sweepExpiredThreads(snap.threads, 4, '第4天', 'rev_4', 'chat_1', 4);
     expect(res.missedIds).toEqual(['T1']);
     expect(res.threads[0].status).toBe('missed');
-    expect(res.threads[0].resolved_mode).toBe('auto_missed');
     expect(res.memories[0].summary).toContain('[错过] 城东粮仓暗火：粮仓起火，米价翻倍');
   });
 
@@ -107,7 +104,6 @@ describe('确定性规则引擎', () => {
       status: 'active',
       due_day: null,
       last_progress_time: '第1天',
-      stagnant_rounds: 0,
     });
     snap.metrics.push({
       metric_id: 'm1',
@@ -221,7 +217,6 @@ describe('确定性规则引擎', () => {
           owner_name: '林薇',
           title: '送药',
           content: '明天上午把金创药送到茶馆',
-          source_quote: null,
           due_day: '明天',
         },
         {
@@ -468,7 +463,6 @@ describe('确定性规则引擎', () => {
       status: 'active',
       due_day: null,
       last_progress_time: '2018-09-03 07:30',
-      stagnant_rounds: 0,
     });
     const s1Guard = applyStage1Output(
       snapWithPromise,

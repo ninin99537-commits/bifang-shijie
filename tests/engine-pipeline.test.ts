@@ -224,7 +224,7 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     });
 
     expect(seenToolChoices[1]).toBe('auto');
-    expect(seenToolChoices[2]).toBe('none');
+    expect(seenToolChoices[2]).toBe('auto');
     expect(res.revision.stage2_status).toBe('ok');
     expect(res.trace.stage2_turns[1].kind).toBe('final_forced');
   });
@@ -248,7 +248,8 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     const claudeMsgs = formatMessagesForModel('claude-sonnet-4-5', msgs);
     expect(Array.isArray(claudeMsgs[0].content)).toBe(true);
     expect(Array.isArray(claudeMsgs[1].content)).toBe(true);
-    expect(claudeMsgs[2].content).toBe('ok');
+    // 多跳无尾部 user 消息时，为最后一条非空 assistant 消息附加尾部缓存断点以保持增量缓存命中
+    expect(Array.isArray(claudeMsgs[2].content)).toBe(true);
 
     const deepseekMsgs = formatMessagesForModel('deepseek-chat', msgs);
     expect(deepseekMsgs[0].content).toBe('sys');
@@ -419,7 +420,6 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
         doing: '',
         mood_state: '',
         next_intent: '',
-        core_changed_at_time: '',
         core_stagnant_rounds: 0,
         changed_fields: [],
       },

@@ -89,12 +89,16 @@ export function filterVisibleMemories(
   });
 }
 
-/** 中英文轻量分词（英文按词、中文按 2-gram + 短整词） */
+/** 中英文轻量分词（英文/数字按词、中文按 2-gram 滑动窗口，双侧去停用词且无 3~4 字长度偏置） */
 export function tokenize(text: string): string[] {
   const s = String(text ?? '').toLowerCase();
   const tokens: string[] = [];
   const eng = s.match(/[a-z0-9_]+/g);
-  if (eng) tokens.push(...eng.filter((w) => w.length >= 2));
+  if (eng) {
+    for (const w of eng) {
+      if (w.length >= 2 || /^\d+$/.test(w)) tokens.push(w);
+    }
+  }
 
   const zhRuns = s.match(/[\u4e00-\u9fff]+/g);
   if (zhRuns) {
@@ -103,10 +107,9 @@ export function tokenize(text: string): string[] {
         if (!STOP_WORDS.has(run)) tokens.push(run);
         continue;
       }
-      if (run.length >= 3 && run.length <= 4 && !STOP_WORDS.has(run)) tokens.push(run);
       for (let i = 0; i < run.length - 1; i++) {
         const bg = run.slice(i, i + 2);
-        if (!STOP_WORDS.has(bg[0]) || !STOP_WORDS.has(bg[1])) tokens.push(bg);
+        if (!STOP_WORDS.has(bg[0]) && !STOP_WORDS.has(bg[1])) tokens.push(bg);
       }
     }
   }
@@ -148,12 +151,20 @@ export function expandEntitiesWithDisclosures(
     : visited;
 }
 
+const surfaceRegexCache = new Map<string, RegExp>();
+
 function matchesSurfaceInQuery(qLower: string, surface: string): boolean {
   const clean = surface.trim().toLowerCase();
   if (clean.length < 2) return false;
   if (/^[a-z0-9_]+$/.test(clean)) {
-    const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return new RegExp(`(?:^|[^a-z0-9_])${escaped}(?:$|[^a-z0-9_])`).test(qLower);
+    let re = surfaceRegexCache.get(clean);
+    if (!re) {
+      const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      re = new RegExp(`(?:^|[^a-z0-9_])${escaped}(?:$|[^a-z0-9_])`);
+      if (surfaceRegexCache.size >= 500) surfaceRegexCache.clear();
+      surfaceRegexCache.set(clean, re);
+    }
+    return re.test(qLower);
   }
   return qLower.includes(clean);
 }
@@ -278,12 +289,10 @@ function runHeteroGraphPpr(
     s2.add(e.subject_id);
     unlockedAdj.set(e.object_id, s2);
   }
-  const entMass = new Map<string, number>();
-  const conMass = new Map<string, number>();
+  // Hop 2：仅向其他邻接记忆扩散，禁止文档把自身散发的质量原路弹回自己（消灭自反虚假共振）
   for (let i = 0; i < n; i++) {
     const dm = docMass[i];
     if (dm <= 0) continue;
-    scores[i] += (1 - PPR_DAMPING) * dm;
     const m = visible[i];
     const baseEnts = new Set([...m.owner_ids, ...m.entity_ids]);
     for (const id of [...baseEnts]) {
@@ -296,21 +305,22 @@ function runHeteroGraphPpr(
     const deg = ents.length + cons.length;
     if (deg === 0) continue;
     const share = (PPR_DAMPING * dm) / deg;
-    for (const eid of ents) entMass.set(eid, (entMass.get(eid) ?? 0) + share);
-    for (const cid of cons) conMass.set(cid, (conMass.get(cid) ?? 0) + share);
-  }
-
-  for (const [eid, em] of entMass) {
-    const docs = entDocs.get(eid);
-    if (!docs?.length) continue;
-    const share = em / docs.length;
-    for (const di of docs) scores[di] += share;
-  }
-  for (const [cid, cm] of conMass) {
-    const docs = conDocs.get(cid);
-    if (!docs?.length) continue;
-    const share = cm / docs.length;
-    for (const di of docs) scores[di] += share;
+    for (const eid of ents) {
+      const docs = entDocs.get(eid);
+      if (!docs || docs.length <= 1) continue;
+      const perPeer = share / (docs.length - 1);
+      for (const di of docs) {
+        if (di !== i) scores[di] += perPeer;
+      }
+    }
+    for (const cid of cons) {
+      const docs = conDocs.get(cid);
+      if (!docs || docs.length <= 1) continue;
+      const perPeer = share / (docs.length - 1);
+      for (const di of docs) {
+        if (di !== i) scores[di] += perPeer;
+      }
+    }
   }
 
   return scores;
@@ -452,7 +462,8 @@ export function searchMemoriesL1(
       bm25Raw += idf * ((pseudoTf * (BM25F_K1 + 1)) / (pseudoTf + BM25F_K1));
       if (docFreq <= 2) rarityBoost += 0.35;
     }
-    rarityBoost = Math.min(1.4, rarityBoost);
+    // 按查询长度根号归一化稀有度加成，防止多轮长对话查询下无关记忆全员顶格打满
+    rarityBoost = Math.min(1.4, rarityBoost / Math.sqrt(Math.max(1, queryTokens.length / 4)));
     const bm25Score = bm25Raw > 0 ? bm25Raw / (bm25Raw + BM25_SAT_TAU) : 0;
 
     // (B) 实体信号（主/次焦点加权）
@@ -502,7 +513,6 @@ export function searchMemoriesL1(
     const resonance = activeChannels >= 2 ? RESONANCE_BOOST : 1.0;
     const hasQuerySignal =
       bm25Score > 0 || entityScore > 0 || conceptScore > 0 || graphScore > 0.08;
-    const prior = SALIENCE_PRIOR[m.salience] + (m.pinned && hasQuerySignal ? 0.18 : 0);
 
     const core =
       (entityScore * WEIGHTS.entity +
@@ -510,11 +520,14 @@ export function searchMemoriesL1(
         conceptScore * WEIGHTS.concept +
         graphScore * WEIGHTS.graph) *
       resonance;
+    // 先验加权受相关度 core 门控缩放，防止仅单字巧合的 milestone/pinned 压死高相关普通记忆
+    const priorScale = Math.min(1, core / 0.18);
+    const prior = (SALIENCE_PRIOR[m.salience] + (m.pinned && hasQuerySignal ? 0.14 : 0)) * priorScale;
 
     const total =
       sortBy === 'rarity'
         ? rarityBoost * 1.4 + bm25Score * 0.4 + entityScore * 0.4 + graphScore * 0.2
-        : core + prior + rarityBoost * 0.1;
+        : core + prior + rarityBoost * 0.08;
 
     if (queryTokens.length === 0 && expandedEntities.size === 0 && queryConcepts.size === 0) {
       const emptyPrior = SALIENCE_PRIOR[m.salience] + (m.pinned ? 0.25 : 0);
@@ -565,10 +578,16 @@ export function searchMemoriesL1(
     }
   }
 
-  // 7. 盲区雷达
+  // 7. 盲区雷达（绝不对非 ISO 中文时间硬做 .slice(0, 10) 拦腰截断）
   const bucketDist = new Map<string, number>();
   for (const s of scored) {
-    const label = s.memory.story_time ? s.memory.story_time.slice(0, 10) : `序${s.memory.reveal_order}`;
+    const rawTime = s.memory.story_time?.trim() ?? '';
+    const isoMatch = rawTime.match(/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}/);
+    const label = isoMatch
+      ? isoMatch[0]
+      : rawTime
+        ? (rawTime.split(/[\s,，]/)[0] || rawTime)
+        : `序${s.memory.reveal_order}`;
     bucketDist.set(label, (bucketDist.get(label) ?? 0) + 1);
   }
   const distText = [...bucketDist.entries()]

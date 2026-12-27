@@ -180,9 +180,13 @@ watch(
 /** 结果都出现在页面上方的卡片里：点选后把结果滚进视野，免得手机上点了没反应 */
 function reveal(el: HTMLElement | null): void {
   if (!el) return;
+  const reduced =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   el.scrollIntoView({
     block: 'nearest',
-    behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+    behavior: reduced ? 'auto' : 'smooth',
   });
 }
 
@@ -212,7 +216,11 @@ const entityById = computed(
 const graphEntityById = computed(
   () => new Map(graphEntities.value.map((e) => [e.entity_id, e])),
 );
-const relations = computed(() => props.revision?.snapshot.relations ?? []);
+const relations = computed(() =>
+  (props.revision?.snapshot.relations ?? []).filter(
+    (r) => !props.immersive || r.visibility !== 'secret',
+  ),
+);
 
 /** 与主角的那条关系：关系网的排序、连线与人物面板都用它 */
 function relToPlayer(npc: EntityRecord): RelationEdge | undefined {
@@ -220,7 +228,7 @@ function relToPlayer(npc: EntityRecord): RelationEdge | undefined {
 }
 
 function isInvalidatedMem(m: MemoryRecord): boolean {
-  return Boolean(m.invalidated_rev_id || (m.invalidated_rev_ids?.length ?? 0) > 0);
+  return (m.invalidated_rev_ids?.length ?? 0) > 0;
 }
 
 const invalidatedCount = computed(() =>
@@ -306,21 +314,27 @@ const NODE_BOX = 96; // 画布四周留的余量
 const MAX_NEIGHBORS_WIDE = 14; // 宽屏一圈最多放 14 个
 const MAX_NEIGHBORS_NARROW = 7; // 窄屏画布放不下 14 个，只画最亲近的 7 个
 const ROWS_PREVIEW = 12; // 面板里往来一览默认显示的条数
+const FOCUSED_MEM_PREVIEW = 10; // 人物面板里「他知道的事 / 被提到」默认显示条数
 
 /** 窄屏少画几个，画布才不用横向滚动；切窗口宽度时跟着变 */
-const narrowMq = window.matchMedia('(max-width: 900px)');
-const isNarrow = ref(narrowMq.matches);
+const narrowMq =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: 900px)')
+    : null;
+const isNarrow = ref(narrowMq?.matches ?? false);
 const onNarrow = (e: MediaQueryListEvent) => {
   isNarrow.value = e.matches;
 };
-narrowMq.addEventListener('change', onNarrow);
-onUnmounted(() => narrowMq.removeEventListener('change', onNarrow));
+narrowMq?.addEventListener('change', onNarrow);
+onUnmounted(() => narrowMq?.removeEventListener('change', onNarrow));
 
 const maxNeighbors = computed(() => (isNarrow.value ? MAX_NEIGHBORS_NARROW : MAX_NEIGHBORS_WIDE));
 
 /** 默认以你为中心；点你圈子里的人或组织，就换成它以它为中心 */
 const centerId = ref<string>('PLAYER');
 const showAllRows = ref(false);
+const showAllOwned = ref(false);
+const showAllMentioned = ref(false);
 
 interface NetNode {
   id: string;
@@ -402,10 +416,17 @@ const nodes = computed(() =>
   }),
 );
 
+const nodePosMap = computed(() => {
+  const map = new Map<string, { x: number; y: number }>();
+  map.set(centerId.value, { x: center.value, y: center.value });
+  for (const n of nodes.value) {
+    map.set(n.id, { x: n.x, y: n.y });
+  }
+  return map;
+});
+
 function posOf(id: string): { x: number; y: number } | null {
-  if (id === centerId.value) return { x: center.value, y: center.value };
-  const n = nodes.value.find((x) => x.id === id);
-  return n ? { x: n.x, y: n.y } : null;
+  return nodePosMap.value.get(id) ?? null;
 }
 
 interface NetEdge {
@@ -520,6 +541,8 @@ watch(graphEntities, (list) => {
 function focusOn(id: string): void {
   centerId.value = id;
   showAllRows.value = false;
+  showAllOwned.value = false;
+  showAllMentioned.value = false;
   editingRelKey.value = null;
 }
 
@@ -596,6 +619,9 @@ const focusedOwned = computed(() => {
     .slice()
     .reverse();
 });
+const visibleFocusedOwned = computed(() =>
+  showAllOwned.value ? focusedOwned.value : focusedOwned.value.slice(0, FOCUSED_MEM_PREVIEW),
+);
 
 const focusedMentioned = computed(() => {
   const me = focused.value;
@@ -611,6 +637,11 @@ const focusedMentioned = computed(() => {
     .slice()
     .reverse();
 });
+const visibleFocusedMentioned = computed(() =>
+  showAllMentioned.value
+    ? focusedMentioned.value
+    : focusedMentioned.value.slice(0, FOCUSED_MEM_PREVIEW),
+);
 
 const disclosures = computed(() => {
   const order = props.revision?.story_order ?? 0;
@@ -820,12 +851,12 @@ function sourceText(m: MemoryRecord): string {
                 <div v-if="editingRelKey === `${p.fromId}->${p.toId}`" class="ew-edit-box ew-form-block">
                   <div class="ew-fields">
                     <div class="ew-field">
-                      <label>关系定位</label>
-                      <input v-model="relDraft.relation_type" class="ew-input" placeholder="如：闺蜜/死对头" />
+                      <label for="ew-rel-type">关系定位</label>
+                      <input id="ew-rel-type" v-model="relDraft.relation_type" class="ew-input" placeholder="如：闺蜜/死对头" />
                     </div>
                     <div class="ew-field">
-                      <label>摘要</label>
-                      <input v-model="relDraft.summary" class="ew-input" />
+                      <label for="ew-rel-summary">摘要</label>
+                      <input id="ew-rel-summary" v-model="relDraft.summary" class="ew-input" />
                     </div>
                   </div>
                   <div class="ew-row">
@@ -895,7 +926,7 @@ function sourceText(m: MemoryRecord): string {
             <div v-if="focusedOwned.length > 0">
               <h4 class="ew-block-title">他知道的事<span class="ew-count">{{ focusedOwned.length }}</span></h4>
               <button
-                v-for="m in focusedOwned"
+                v-for="m in visibleFocusedOwned"
                 :key="m.memory_id"
                 type="button"
                 class="ew-net-mem"
@@ -905,6 +936,14 @@ function sourceText(m: MemoryRecord): string {
                 {{ m.summary }}
                 <span class="ew-mem-source">{{ MEMORY_KIND_LABEL[m.kind] }} · {{ m.story_time }}</span>
               </button>
+              <button
+                v-if="focusedOwned.length > FOCUSED_MEM_PREVIEW"
+                type="button"
+                class="ew-btn ew-btn-sm ew-btn-ghost"
+                @click="showAllOwned = !showAllOwned"
+              >
+                {{ showAllOwned ? '收起' : `展开全部 ${focusedOwned.length} 条` }}
+              </button>
             </div>
 
             <div v-if="focusedMentioned.length > 0">
@@ -912,7 +951,7 @@ function sourceText(m: MemoryRecord): string {
                 只是被提到<span class="ew-count">{{ focusedMentioned.length }}</span>
               </h4>
               <button
-                v-for="m in focusedMentioned"
+                v-for="m in visibleFocusedMentioned"
                 :key="m.memory_id"
                 type="button"
                 class="ew-net-mem"
@@ -921,6 +960,14 @@ function sourceText(m: MemoryRecord): string {
               >
                 {{ m.summary }}
                 <span class="ew-mem-source">{{ MEMORY_KIND_LABEL[m.kind] }} · {{ m.story_time }}</span>
+              </button>
+              <button
+                v-if="focusedMentioned.length > FOCUSED_MEM_PREVIEW"
+                type="button"
+                class="ew-btn ew-btn-sm ew-btn-ghost"
+                @click="showAllMentioned = !showAllMentioned"
+              >
+                {{ showAllMentioned ? '收起' : `展开全部 ${focusedMentioned.length} 条` }}
               </button>
             </div>
 
@@ -1108,8 +1155,8 @@ function sourceText(m: MemoryRecord): string {
         <h3 class="ew-block-title">手动补录记忆</h3>
         <div class="ew-fields">
           <div class="ew-field">
-            <label>类型</label>
-            <select v-model="memDraft.kind" class="ew-select">
+            <label for="ew-new-mem-kind">类型</label>
+            <select id="ew-new-mem-kind" v-model="memDraft.kind" class="ew-select">
               <option value="chronicle">剧情纪要</option>
               <option value="episodic">亲历</option>
               <option value="pinned">铭刻</option>
@@ -1117,28 +1164,28 @@ function sourceText(m: MemoryRecord): string {
             </select>
           </div>
           <div class="ew-field">
-            <label>时刻</label>
-            <input v-model="memDraft.story_time" class="ew-input" />
+            <label for="ew-new-mem-time">时刻</label>
+            <input id="ew-new-mem-time" v-model="memDraft.story_time" class="ew-input" />
           </div>
           <div class="ew-field">
-            <label>地点</label>
-            <input v-model="memDraft.location" class="ew-input" />
+            <label for="ew-new-mem-loc">地点</label>
+            <input id="ew-new-mem-loc" v-model="memDraft.location" class="ew-input" />
           </div>
         </div>
         <div class="ew-field">
-          <label>概要</label>
-          <input v-model="memDraft.summary" class="ew-input" placeholder="一句话概括发生了什么" />
+          <label for="ew-new-mem-summary">概要</label>
+          <input id="ew-new-mem-summary" v-model="memDraft.summary" class="ew-input" placeholder="一句话概括发生了什么" />
         </div>
         <div class="ew-field">
-          <label>完整经过（选填）</label>
-          <textarea v-model="memDraft.full_text" class="ew-textarea" rows="2" />
+          <label for="ew-new-mem-full">完整经过（选填）</label>
+          <textarea id="ew-new-mem-full" v-model="memDraft.full_text" class="ew-textarea" rows="2" />
         </div>
         <div class="ew-field">
-          <label>重要原话（选填）</label>
-          <input v-model="memDraft.key_dialogue" class="ew-input" />
+          <label for="ew-new-mem-quote">重要原话（选填）</label>
+          <input id="ew-new-mem-quote" v-model="memDraft.key_dialogue" class="ew-input" />
         </div>
         <div v-if="npcs.length > 0" class="ew-field">
-          <label>知情人物（选填，不选则按文本自动识别）</label>
+          <span>知情人物（选填，不选则按文本自动识别）</span>
           <div class="ew-row">
             <button
               v-for="npc in npcs"
@@ -1177,7 +1224,7 @@ function sourceText(m: MemoryRecord): string {
             <span class="ew-pill" :class="m.pinned ? 'is-accent' : ''">{{ MEMORY_KIND_LABEL[m.kind] }}</span>
             <span class="ew-pill">{{ MEMORY_SOURCE_LABEL[m.source_type] }}</span>
             <span v-if="isInvalidatedMem(m)" class="ew-pill is-warn">已失效</span>
-            <span v-if="m.is_fallible" class="ew-pill is-warn">可能带偏见</span>
+            <span v-if="!immersive && m.is_fallible" class="ew-pill is-warn">可能带偏见</span>
             <span class="ew-muted">{{ m.story_time }}</span>
             <span class="ew-mem-actions">
               <button
@@ -1219,28 +1266,28 @@ function sourceText(m: MemoryRecord): string {
           <div v-if="editingMemId === m.memory_id" class="ew-edit-box ew-form-block">
             <div class="ew-fields">
               <div class="ew-field">
-                <label>时刻</label>
-                <input v-model="memDraft.story_time" class="ew-input" />
+                <label for="ew-edit-mem-time">时刻</label>
+                <input id="ew-edit-mem-time" v-model="memDraft.story_time" class="ew-input" />
               </div>
               <div class="ew-field">
-                <label>地点</label>
-                <input v-model="memDraft.location" class="ew-input" />
+                <label for="ew-edit-mem-loc">地点</label>
+                <input id="ew-edit-mem-loc" v-model="memDraft.location" class="ew-input" />
               </div>
             </div>
             <div class="ew-field">
-              <label>概要</label>
-              <input v-model="memDraft.summary" class="ew-input" />
+              <label for="ew-edit-mem-summary">概要</label>
+              <input id="ew-edit-mem-summary" v-model="memDraft.summary" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>完整经过</label>
-              <textarea v-model="memDraft.full_text" class="ew-textarea" rows="2" />
+              <label for="ew-edit-mem-full">完整经过</label>
+              <textarea id="ew-edit-mem-full" v-model="memDraft.full_text" class="ew-textarea" rows="2" />
             </div>
             <div class="ew-field">
-              <label>重要原话</label>
-              <input v-model="memDraft.key_dialogue" class="ew-input" />
+              <label for="ew-edit-mem-quote">重要原话</label>
+              <input id="ew-edit-mem-quote" v-model="memDraft.key_dialogue" class="ew-input" />
             </div>
             <div v-if="npcs.length > 0" class="ew-field">
-              <label>知情人物</label>
+              <span>知情人物</span>
               <div class="ew-row">
                 <button
                   v-for="npc in npcs"

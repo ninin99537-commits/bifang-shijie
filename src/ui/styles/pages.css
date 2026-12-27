@@ -1175,6 +1175,13 @@
 }
 
 /* ── 响应式断层（平板与手机） ───────────────────────────────── */
+@media (max-width: 1120px) {
+  #elsewhere-world-root .ew-net-wrap {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 18px;
+  }
+}
+
 @media (max-width: 900px) {
   #elsewhere-world-root .ew-focus {
     padding: 16px;

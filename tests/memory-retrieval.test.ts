@@ -27,7 +27,7 @@ function m(
     locked: false,
     reveal_order: order,
     created_rev_id: revId,
-    invalidated_rev_id: null,
+    invalidated_rev_ids: [],
     content_hash: hashText(summary),
     story_time: `第${order}天`,
     story_day: order,

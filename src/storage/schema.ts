@@ -46,7 +46,6 @@ export const ChatSwitchesSchema = z.object({
   auto_update: z.boolean().default(true),
   lag_one_floor: z.boolean().default(false),
   faction_turn: z.boolean().default(false),
-  backstage_theater: z.boolean().default(false),
   physiology: z.boolean().default(false),
   /** 是否启用主角技能表（默认关闭：适合异能/西幻/修仙等题材，关闭时零提示词与世界书开销） */
   skills: z.boolean().default(false),
@@ -73,9 +72,12 @@ export const ChatMetaSchema = z.object({
   comm_speed: CommSpeedSchema.optional(),
   bootstrapped_at: z.number().nullable().default(null),
   switches: ChatSwitchesSchema.default(() => ChatSwitchesSchema.parse({})),
+  /** 聊天级人物头像存储（entity_id → data:image/*），每人物只存一份，避免随数百楼层快照重复拷贝 */
+  entity_avatars: z.record(z.string(), z.string()).default({}),
   sync_cursor: z
     .object({
       remote_manifest_etag: z.string().optional(),
+      synced_digest: z.string().optional(),
       last_synced_at: z.number().optional(),
     })
     .default({}),
@@ -111,7 +113,6 @@ export const EntityStateSchema = z.object({
   afterglow_note: z.string().optional(),
   proactive_reach: ProactiveReachSchema.nullable().optional(),
   last_voice_snippet: z.string().optional(),
-  core_changed_at_time: z.string().default(''),
   core_stagnant_rounds: z.number().int().min(0).default(0),
   changed_fields: z.array(z.string()).default([]),
 });
@@ -133,7 +134,6 @@ export const PhysiologyMetaSchema = z.object({
   last_checked_day: z.number().nullable().optional(),
   /** 最近一次进行受孕掷骰的剧情日（持久化保证同一剧情日跨多楼只判一次） */
   last_intercourse_day: z.number().nullable().optional(),
-  warnings: z.array(z.string()).default([]),
 });
 
 export const EntityRecordSchema = z.object({
@@ -171,8 +171,13 @@ export const EntityRecordSchema = z.object({
   deceased_reason: z.string().optional(),
   /** 统一结构隶属上级 ID：子地区→父地区；子组织/社团→父组织或所属机构/地区 */
   parent_id: z.string().nullable().optional(),
-  /** 公开性：保密组织/隐秘据点严禁注入主 AI 蓝灯/绿灯防剧透 */
+  /** 公开性：保密组织/隐秘据点/秘密人物严禁注入主 AI 蓝灯/绿灯防剧透 */
   visibility: VisibilitySchema.optional(),
+  /** 由保密转为公开时的楼层与剧情日（用于短期内向主 AI 提示「近期刚曝光」，避免角色装作早就知道） */
+  revealed_at_floor: z.number().int().optional(),
+  revealed_at_day: z.number().int().optional(),
+  /** 曝光/浮出水面的简短缘由（≤30字） */
+  reveal_note: z.string().optional(),
   // 组织专属（吸收烟火组织模型）
   doctrine: z.string().optional(),
   leverage: z.string().optional(),
@@ -224,7 +229,6 @@ export const ThreadRecordSchema = z.object({
   title: z.string(),
   content: z.string(),
   frozen: z.boolean().default(false),
-  source_quote: z.string().optional(),
   visibility: VisibilitySchema.default('public'),
   status: ThreadStatusSchema.default('active'),
   catalyst: z.string().optional(),
@@ -236,7 +240,6 @@ export const ThreadRecordSchema = z.object({
   clock_steps: z.number().int().min(2).max(12).optional(),
   clock_progress: z.number().int().min(0).max(12).optional(),
   result: z.string().optional(),
-  resolved_mode: z.enum(['on_scene', 'offscreen', 'auto_missed', 'manual']).optional(),
   /** 本地保密暗线/事态的外在反常表象（不泄底牌，供蓝灯【本地异象】零剧透注入） */
   external_sign: z.string().optional(),
   /** 了结/失效的剧情日（供长聊 30 天只读窗口裁剪） */
@@ -244,7 +247,6 @@ export const ThreadRecordSchema = z.object({
   /** 了结/失效时的楼层号（供无公历世界裁剪近期残迹） */
   ended_floor: z.number().int().nullable().optional(),
   last_progress_time: z.string().default(''),
-  stagnant_rounds: z.number().int().min(0).default(0),
 });
 
 export const RelationPointSchema = z.object({
@@ -280,9 +282,8 @@ export const RelationEdgeSchema = z.object({
   stance_stage: z.string().optional(),
   stance_daily_gain: z.number().optional(),
   stance_daily_key: z.string().optional(),
-  /** 正交社会维度：信任度与敬畏/忌惮（非对称，from 对 to 的主观感知） */
+  /** 正交社会维度：信任度（非对称，from 对 to 的主观感知） */
   trust_value: z.number().min(0).max(100).optional(),
-  respect_fear_value: z.number().min(0).max(100).optional(),
   affection_value: z.number().min(0).max(100).optional(),
   affection_stage: z.string().optional(),
   affection_daily_gain: z.number().optional(),
@@ -382,7 +383,6 @@ export const ClueRecordSchema = z.object({
   misinformed: z.array(z.string()).default([]),
   confirmed_facts: z.array(z.string()).default([]),
   next_step: z.string().optional(),
-  updated_floor: z.number().int().default(0),
 });
 
 /** 主角技能（单聊开关 skills 启用时记录与投影） */
@@ -477,19 +477,16 @@ export const MemoryRecordSchema = z.object({
   propagation_path: z.array(PropagationHopSchema).default([]),
   source_type: MemorySourceTypeSchema,
   source_detail: z.string().default(''),
-  /** 公开性：幕后私密记忆、小剧场内心独白、保密暗线结果标为 secret，严禁回流主 AI 与沉浸视角 */
+  /** 公开性：幕后私密记忆、保密暗线结果标为 secret，严禁回流主 AI 与沉浸视角 */
   visibility: VisibilitySchema.optional(),
   is_fallible: z.boolean().optional(),
-  truth_ref_id: z.string().optional(),
   salience: z.enum(['milestone', 'high', 'normal', 'low']).default('normal'),
   pinned: z.boolean().default(false),
   locked: z.boolean().default(false),
   reveal_order: z.number().int().min(0).default(0),
   created_rev_id: z.string(),
-  /** 双时态失效锚点：在当前分支祖先链包含此 rev_id（或 invalidated_rev_ids 任一项）时视为已被新事实取代（回滚自动复活） */
-  invalidated_rev_id: z.string().nullable().default(null),
-  /** 多分支并存失效锚点集合（向后兼容旧单值 invalidated_rev_id，避免平行分支互覆） */
-  invalidated_rev_ids: z.array(z.string()).optional(),
+  /** 双时态多分支失效锚点集合：当前分支祖先链包含任一 rev_id 时视为已被新事实取代（回滚自动复活） */
+  invalidated_rev_ids: z.array(z.string()).default([]),
   content_hash: z.string(),
   story_time: z.string().default(''),
   story_day: z.number().nullable().default(null),
@@ -507,19 +504,12 @@ export const MemoryVectorSchema = z.object({
   updated_at: z.number(),
 });
 
-// ── 5. scenes（冷表） ────────────────────────────────────────
-export const SceneTurnSchema = z.object({
-  speaker_id: z.string(),
-  speaker_name: z.string(),
-  text: z.string(),
-  private_reflection: z.string().optional(),
-});
-
+// ── 5. scenes（冷表：每轮幕后台账） ──────────────────────────
 export const SceneRecordSchema = z.object({
   scene_id: z.string(),
   chat_id: z.string(),
   rev_id: z.string(),
-  kind: z.enum(['round_note', 'backstage_theater', 'on_demand_theater']).default('round_note'),
+  kind: z.literal('round_note').catch('round_note'),
   title: z.string(),
   summary: z.string(),
   focal_highlights: z.array(z.string()).default([]),
@@ -527,7 +517,6 @@ export const SceneRecordSchema = z.object({
   location_region_id: z.string().nullable().default(null),
   visibility: VisibilitySchema.default('public'),
   narrative_markdown: z.string(),
-  turns: z.array(SceneTurnSchema).optional(),
   created_at: z.number().finite().min(0),
 });
 
@@ -555,7 +544,6 @@ export const RunTraceTurnSchema = z.object({
   calls: z.array(
     z.object({
       name: z.string(),
-      args_preview: z.string(),
       summary: z.string(),
       ms: z.number(),
     }),
@@ -656,10 +644,8 @@ export const BootstrapLoreCatalogSchema = z.object({
 export const GlobalSettingsSchema = z.object({
   /** 全局总开关：关闭后完全停用扩展（零模型/向量/精排调用、清空内存注入并清理已写入世界书条目，历史数据完整保留） */
   enabled: z.boolean().default(true),
-  /** 是否优先复用 SillyTavern 当前主 API（免填密钥；启用且宿主支持 generateRaw 时用于 Stage 1 与冷启动） */
-  use_host_llm: z.boolean().default(false),
   llm: LlmPresetSchema.default(() => LlmPresetSchema.parse({})),
-  /** 可选独立幕后推演模型（Stage 2 主脑与小剧场）；未配置时自动沿用主接口 llm */
+  /** 可选独立幕后推演模型（Stage 2 主脑）；未配置时自动沿用主接口 llm */
   backstage_llm: LlmPresetSchema.optional(),
   presets: z.record(z.string(), LlmPresetSchema).default({}),
   worldbook_target: WorldbookTargetSchema.default('memory'),
@@ -727,9 +713,16 @@ export const SyncManifestSchema = z.object({
   updated_at: z.number(),
   files: z.object({
     chat_meta: z.string().optional(),
-    head_snapshot: z.string(),
+    /** 旧版兼容或新版指向 revs/<head_rev_id>.json */
+    head_snapshot: z.string().optional(),
+    /** 旧版全量修订包路径（仅拉取旧版远端时读取） */
     revisions: z.string().optional(),
+    /** 新版真增量按修订版 ID 独立存储的分片路径列表（revs/<rev_id>.json） */
+    rev_files: z.array(z.string()).optional(),
+    /** 本次清单对应修订版内容指纹表（rev_id → hash），用于检测原地编辑后精准重传 */
+    rev_hashes: z.record(z.string(), z.string()).optional(),
     memories: z.string(),
+    memories_hash: z.string().optional(),
     scenes: z.array(z.string()).default([]),
   }),
 });
@@ -1192,7 +1185,6 @@ const PromiseInputSchema = z.preprocess(
     owner_name: llmStr(),
     title: llmStr(),
     content: llmStr(),
-    source_quote: llmStr(),
     due_day: llmDay().optional().default(null),
     due_label: llmOptStr(),
   }),
@@ -1204,7 +1196,6 @@ export const SocialRelationOpInputSchema = z.object({
   relation_type: llmOptStr(),
   summary: llmOptStr(),
   trust_delta: llmOptNum(-30, 30),
-  respect_delta: llmOptNum(-30, 30),
   bidirectional: llmOptBool(),
   add_modifier: z.preprocess(
     (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : undefined),
@@ -1438,6 +1429,8 @@ export const Stage1OutputSchema = z.object({
       territory: llmOptStr(),
       external_relations: llmOptStr(),
       adjacent_names: llmStrArr().optional(),
+      visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
+      reveal_note: llmOptStr(),
     }),
   ),
   /** 本轮正面剧情纪要（无实质进展可留空/省略） */
@@ -1574,6 +1567,7 @@ export const WorldDeltaSchema = z.object({
       situation: llmOptStr(),
       controller: llmOptStr(),
       visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
+      reveal_note: llmOptStr(),
       proactive_reach: z.preprocess(
         (v) => {
           if (v === undefined || v === '') return undefined;
@@ -1870,11 +1864,30 @@ export type ClueRecord = z.infer<typeof ClueRecordSchema>;
 export type ProtagonistSkill = z.infer<typeof ProtagonistSkillSchema>;
 export type WorldSnapshot = z.infer<typeof WorldSnapshotSchema>;
 export type Revision = z.infer<typeof RevisionSchema>;
+/** 轻量修订版目录头（不含大体积 snapshot，用于版本树寻址、祖先链与历史列表展示） */
+export type RevisionHeader = Omit<Revision, 'snapshot'>;
+
+export function extractRevisionHeader(rev: Revision): RevisionHeader {
+  return {
+    rev_id: rev.rev_id,
+    chat_id: rev.chat_id,
+    floor: rev.floor,
+    swipe_id: rev.swipe_id,
+    parent_rev_id: rev.parent_rev_id,
+    story_time: rev.story_time,
+    story_day: rev.story_day,
+    story_order: rev.story_order,
+    floor_content_hash: rev.floor_content_hash,
+    player_region_id: rev.player_region_id,
+    stage1_ok: rev.stage1_ok,
+    stage2_status: rev.stage2_status,
+    created_at: rev.created_at,
+  };
+}
 export type PropagationHop = z.infer<typeof PropagationHopSchema>;
 export type MemoryRecord = z.infer<typeof MemoryRecordSchema>;
 export type MemoryVector = z.infer<typeof MemoryVectorSchema>;
 export type SceneRecord = z.infer<typeof SceneRecordSchema>;
-export type SceneTurn = z.infer<typeof SceneTurnSchema>;
 export type TokenUsage = z.infer<typeof TokenUsageSchema>;
 export type RunTrace = z.infer<typeof RunTraceSchema>;
 export type WorldbookTarget = z.infer<typeof WorldbookTargetSchema>;
@@ -1883,11 +1896,12 @@ export type InjectionRole = z.infer<typeof InjectionRoleSchema>;
 export type BootstrapLoreSourceKind = z.infer<typeof BootstrapLoreSourceKindSchema>;
 export type BootstrapLoreCandidate = z.infer<typeof BootstrapLoreCandidateSchema>;
 export type BootstrapLoreCatalog = z.infer<typeof BootstrapLoreCatalogSchema>;
+export const LlmConfigSchema = LlmPresetSchema.extend({
+  temperature: z.number().min(0).max(2).optional(),
+  maxTokens: z.number().int().min(256).max(65536).optional(),
+});
 export type LlmPreset = z.infer<typeof LlmPresetSchema>;
-export type LlmConfig = Omit<LlmPreset, 'temperature' | 'maxTokens'> & {
-  temperature?: number;
-  maxTokens?: number;
-};
+export type LlmConfig = z.infer<typeof LlmConfigSchema>;
 export type EmbeddingConfig = z.infer<typeof EmbeddingConfigSchema>;
 export type DecisionsConfig = z.infer<typeof DecisionsConfigSchema>;
 export type MemoryRuntimeConfig = z.infer<typeof MemoryConfigSchema>;
@@ -1928,6 +1942,25 @@ export function cloneSnapshot(snapshot: WorldSnapshot): WorldSnapshot {
   return structuredClone(snapshot);
 }
 
+/** 判断原保密实体是否属于「近期刚刚曝光/浮出水面」（窗口：近 3 楼且近 2 剧情日内），用于提醒主 AI 演出初闻/震惊反应 */
+export function isEntityRecentlyRevealed(
+  e: Pick<EntityRecord, 'visibility' | 'revealed_at_floor' | 'revealed_at_day'>,
+  currentFloor: number,
+  currentDay: number | null,
+): boolean {
+  if (e.visibility === 'secret') return false;
+  if (e.revealed_at_floor == null) return false;
+  if (currentFloor < e.revealed_at_floor || currentFloor - e.revealed_at_floor > 3) return false;
+  if (
+    e.revealed_at_day != null &&
+    currentDay != null &&
+    (currentDay < e.revealed_at_day || currentDay - e.revealed_at_day > 2)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** 轻量确定性指纹（FNV-1a 32-bit 十六进制，零加密依赖，同步快速） */
 export function hashText(text: string): string {
   const s = String(text ?? '');
@@ -1939,9 +1972,14 @@ export function hashText(text: string): string {
   return (h >>> 0).toString(16).padStart(8, '0');
 }
 
+let idSeq = 0;
 export function makeId(prefix: string): string {
-  const rand = Math.random().toString(36).slice(2, 8);
-  return `${prefix}_${Date.now().toString(36)}_${rand}`;
+  idSeq = (idSeq + 1) & 0xffff;
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 10)
+      : `${Math.random().toString(36).slice(2, 8)}${Math.random().toString(36).slice(2, 6)}`;
+  return `${prefix}_${Date.now().toString(36)}_${idSeq.toString(36)}_${rand}`;
 }
 
 const MONTH_DAYS_NON_LEAP = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;

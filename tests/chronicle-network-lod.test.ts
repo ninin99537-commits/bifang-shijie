@@ -40,7 +40,6 @@ function mkNpc(
       doing: '',
       mood_state: '',
       next_intent: '',
-      core_changed_at_time: '',
       core_stagnant_rounds: 0,
       changed_fields: [],
     },
@@ -67,7 +66,7 @@ function mkChronicle(chatId: string, revId: string, order: number, summary: stri
     locked: false,
     reveal_order: order,
     created_rev_id: revId,
-    invalidated_rev_id: null,
+    invalidated_rev_ids: [],
     content_hash: hashText(summary),
     story_time: `第${order}天`,
     story_day: order,
@@ -277,7 +276,7 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
       locked: false,
       reveal_order: 1,
       created_rev_id: 'r1',
-      invalidated_rev_id: null,
+      invalidated_rev_ids: [],
       content_hash: hashText('林婉在储藏室发现了缺页的旧账本'),
       story_time: '第1天',
       story_day: 1,
@@ -312,13 +311,13 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
     // 不可变传播原则：绝不原地篡改 r1 原记忆 mem_src（保障删楼/重 roll 零污染），而是派生 r2 新记忆并支持同轮多跳
     expect(res.memories.find((m) => m.memory_id === 'mem_src')).toBeUndefined();
     const relayedToB = res.memories.find(
-      (m) => !m.is_fallible && m.truth_ref_id === 'mem_src' && m.owner_ids.includes('npc_b'),
+      (m) => !m.is_fallible && m.source_type === 'told' && m.owner_ids.includes('npc_b'),
     );
     expect(relayedToB).toBeDefined();
     expect(relayedToB?.created_rev_id).toBe('r2');
     expect(relayedToB?.propagation_path).toHaveLength(1);
 
-    const distorted = res.memories.find((m) => m.is_fallible && m.truth_ref_id === 'mem_src');
+    const distorted = res.memories.find((m) => m.is_fallible && m.source_type === 'told');
     expect(distorted?.owner_ids).toEqual(['npc_c']);
     expect(distorted?.propagation_path).toHaveLength(2);
     expect(distorted?.summary).toContain('烧毁了全部账本');

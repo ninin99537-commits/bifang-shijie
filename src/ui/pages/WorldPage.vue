@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import type {
-  ClueRecord,
-  CommSpeed,
-  EntityRecord,
-  Revision,
-  RumorRecord,
-  RumorStatus,
-  ThreadRecord,
-  WorldMetric,
+import {
+  isEntityRecentlyRevealed,
+  type ClueRecord,
+  type CommSpeed,
+  type EntityRecord,
+  type Revision,
+  type RumorRecord,
+  type RumorStatus,
+  type ThreadRecord,
+  type WorldMetric,
 } from '@/storage/schema';
-import { collectReachablePublicRumors } from '@/projection/worldbook';
+import { buildSecretNameFilter, collectReachablePublicRumors } from '@/projection/worldbook';
 import {
   CLUE_KIND_LABEL,
   METRIC_KIND_LABEL,
@@ -92,12 +93,20 @@ watch(
   },
 );
 
+const reputationByEntityId = computed(() => {
+  const map = new Map<string, string>();
+  for (const r of props.revision?.snapshot.relations ?? []) {
+    if (r.to_id !== 'PLAYER') continue;
+    if (props.immersive && r.visibility === 'secret') continue;
+    if (map.has(r.from_id)) continue;
+    const text = [r.relation_type?.trim(), r.summary?.trim()].filter(Boolean).join('·');
+    if (text) map.set(r.from_id, text);
+  }
+  return map;
+});
+
 function reputationOf(entityId: string): string {
-  const edge = (props.revision?.snapshot.relations ?? []).find(
-    (r) => r.from_id === entityId && r.to_id === 'PLAYER',
-  );
-  if (!edge) return '';
-  return [edge.relation_type?.trim(), edge.summary?.trim()].filter(Boolean).join('·');
+  return reputationByEntityId.value.get(entityId) ?? '';
 }
 
 const editingEntityId = ref<string | null>(null);
@@ -113,6 +122,7 @@ const entityDraft = ref({
   doctrine: '',
   leverage: '',
   parent_id: '',
+  visibility: 'public' as 'public' | 'secret',
 });
 
 function openEntityEdit(e: EntityRecord): void {
@@ -129,6 +139,7 @@ function openEntityEdit(e: EntityRecord): void {
     doctrine: e.doctrine || '',
     leverage: e.leverage || '',
     parent_id: e.parent_id || '',
+    visibility: e.visibility ?? 'public',
   };
 }
 
@@ -145,6 +156,7 @@ function saveEntityEdit(e: EntityRecord): void {
     aliases,
     identity_anchor: entityDraft.value.identity_anchor.trim(),
     parent_id: entityDraft.value.parent_id || null,
+    ...(!props.immersive ? { visibility: entityDraft.value.visibility } : {}),
   };
   if (e.kind === 'region') {
     patch.controller = entityDraft.value.controller.trim() || undefined;
@@ -484,11 +496,10 @@ const rumors = computed(() => {
   return collectReachablePublicRumors(props.revision, props.commSpeed).reachable.map((x) => x.rumor);
 });
 
+const isSafePublicText = computed(() => buildSecretNameFilter(allEntities.value));
 function visibleControllerOf(e: EntityRecord): string {
   if (!e.controller) return '';
-  if (props.immersive && e.ruler_faction_id && hiddenEntityIds.value.has(e.ruler_faction_id)) {
-    return '';
-  }
+  if (props.immersive && ((e.ruler_faction_id && hiddenEntityIds.value.has(e.ruler_faction_id)) || !isSafePublicText.value(e.controller))) return '';
   return e.controller;
 }
 
@@ -510,19 +521,37 @@ const worldThreads = computed(() =>
   ),
 );
 
-const clues = computed(() =>
-  (props.revision?.snapshot.clues ?? []).filter(
-    (c) => !props.immersive || c.visibility !== 'secret',
-  ),
-);
+const clues = computed(() => {
+  const list = (props.revision?.snapshot.clues ?? []).filter((c) => !props.immersive || c.visibility !== 'secret');
+  if (!props.immersive) return list;
+  const safe = isSafePublicText.value;
+  return list.map((c) => ({ ...c, knowers: c.knowers.filter(safe), misinformed: c.misinformed.filter(safe) }));
+});
+
+const editingRegionParentCandidates = computed(() => {
+  const curId = editingEntityId.value;
+  if (!curId) return [];
+  const blocked = regionDescendants(curId);
+  return regions.value.filter((r) => !blocked.has(r.entity_id));
+});
+
+const adjacentLabelsByRegionId = computed(() => {
+  const map = new Map<string, string>();
+  for (const r of regions.value) {
+    const ids = r.adjacent_region_ids ?? [];
+    if (!ids.length) continue;
+    const text = ids
+      .filter((id) => !hiddenEntityIds.value.has(id))
+      .map((id) => nameById.value.get(id) ?? id)
+      .filter(Boolean)
+      .join('、');
+    if (text) map.set(r.entity_id, text);
+  }
+  return map;
+});
 
 function adjacentLabels(r: EntityRecord): string {
-  const ids = r.adjacent_region_ids ?? [];
-  return ids
-    .filter((id) => !hiddenEntityIds.value.has(id))
-    .map((id) => nameById.value.get(id) ?? id)
-    .filter(Boolean)
-    .join('、');
+  return adjacentLabelsByRegionId.value.get(r.entity_id) ?? '';
 }
 
 function threadClass(status: string): string {
@@ -593,16 +622,16 @@ function clockDots(progress: number | undefined, steps: number): string {
                 <div v-if="editingMetricId === m.metric_id" class="ew-edit-box">
                   <div class="ew-fields">
                     <div class="ew-field">
-                      <label>名称</label>
-                      <input v-model="metricDraft.name" class="ew-input" />
+                      <label for="ew-metric-name">名称</label>
+                      <input id="ew-metric-name" v-model="metricDraft.name" class="ew-input" />
                     </div>
                     <div class="ew-field">
-                      <label>数值（0–100）</label>
-                      <input v-model.number="metricDraft.value" type="number" min="0" max="100" class="ew-input" />
+                      <label for="ew-metric-val">数值（0–100）</label>
+                      <input id="ew-metric-val" v-model.number="metricDraft.value" type="number" min="0" max="100" class="ew-input" />
                     </div>
                     <div class="ew-field">
-                      <label>趋势</label>
-                      <select v-model="metricDraft.trend" class="ew-select">
+                      <label for="ew-metric-trend">趋势</label>
+                      <select id="ew-metric-trend" v-model="metricDraft.trend" class="ew-select">
                         <option value="rising">上升</option>
                         <option value="stable">平稳</option>
                         <option value="falling">回落</option>
@@ -610,8 +639,8 @@ function clockDots(progress: number | undefined, steps: number): string {
                     </div>
                   </div>
                   <div class="ew-field">
-                    <label>说明</label>
-                    <input v-model="metricDraft.rationale" class="ew-input" />
+                    <label for="ew-metric-rat">说明</label>
+                    <input id="ew-metric-rat" v-model="metricDraft.rationale" class="ew-input" />
                   </div>
                   <div class="ew-row">
                     <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveMetricEdit(m)">
@@ -676,6 +705,12 @@ function clockDots(progress: number | undefined, steps: number): string {
                 <span class="ew-tree-name">{{ row.entity.name }}</span>
                 <span v-if="row.childCount > 0" class="ew-pill">含 {{ row.childCount }} 子区</span>
                 <span v-if="row.entity.visibility === 'secret'" class="ew-pill is-warn">隐秘</span>
+                <span
+                  v-else-if="revision && isEntityRecentlyRevealed(row.entity, revision.floor, revision.story_day)"
+                  class="ew-pill is-accent"
+                >
+                  近期刚曝光
+                </span>
               </button>
               <div v-if="openRegions.has(row.entity.entity_id)" class="ew-tree-body">
                 <div v-if="row.parentName || visibleControllerOf(row.entity)" class="ew-row">
@@ -735,19 +770,19 @@ function clockDots(progress: number | undefined, steps: number): string {
                 <div v-if="editingEntityId === row.entity.entity_id" class="ew-edit-box ew-form-block">
                   <div class="ew-fields">
                     <div class="ew-field">
-                      <label>地区名</label>
-                      <input v-model="entityDraft.name" class="ew-input" />
+                      <label for="ew-reg-name">地区名</label>
+                      <input id="ew-reg-name" v-model="entityDraft.name" class="ew-input" />
                     </div>
                     <div class="ew-field">
-                      <label>别名/绿灯词</label>
-                      <input v-model="entityDraft.aliasesText" class="ew-input" />
+                      <label for="ew-reg-aliases">别名/绿灯词</label>
+                      <input id="ew-reg-aliases" v-model="entityDraft.aliasesText" class="ew-input" />
                     </div>
                     <div class="ew-field">
-                      <label>上级地区</label>
-                      <select v-model="entityDraft.parent_id" class="ew-select">
+                      <label for="ew-reg-parent">上级地区</label>
+                      <select id="ew-reg-parent" v-model="entityDraft.parent_id" class="ew-select">
                         <option value="">顶层地区</option>
                         <option
-                          v-for="cand in regions.filter((r) => !regionDescendants(row.entity.entity_id).has(r.entity_id))"
+                          v-for="cand in editingRegionParentCandidates"
                           :key="cand.entity_id"
                           :value="cand.entity_id"
                         >
@@ -756,16 +791,23 @@ function clockDots(progress: number | undefined, steps: number): string {
                       </select>
                     </div>
                     <div class="ew-field">
-                      <label>主事方</label>
-                      <input v-model="entityDraft.controller" class="ew-input" />
+                      <label for="ew-reg-ctrl">主事方</label>
+                      <input id="ew-reg-ctrl" v-model="entityDraft.controller" class="ew-input" />
                     </div>
                     <div class="ew-field">
-                      <label>概况</label>
-                      <input v-model="entityDraft.identity_anchor" class="ew-input" />
+                      <label for="ew-reg-anchor">概况</label>
+                      <input id="ew-reg-anchor" v-model="entityDraft.identity_anchor" class="ew-input" />
                     </div>
                     <div class="ew-field">
-                      <label>局势</label>
-                      <input v-model="entityDraft.situation" class="ew-input" />
+                      <label for="ew-reg-sit">局势</label>
+                      <input id="ew-reg-sit" v-model="entityDraft.situation" class="ew-input" />
+                    </div>
+                    <div v-if="!immersive" class="ew-field">
+                      <label for="ew-reg-vis">公开性（仅上帝视角）</label>
+                      <select id="ew-reg-vis" v-model="entityDraft.visibility" class="ew-select">
+                        <option value="public">公开（主 AI 与沉浸见闻可见）</option>
+                        <option value="secret">隐秘（仅幕后与上帝视角可见）</option>
+                      </select>
                     </div>
                   </div>
                   <div class="ew-row">
@@ -839,6 +881,12 @@ function clockDots(progress: number | undefined, steps: number): string {
                 <span class="ew-tree-name">{{ row.entity.name }}</span>
                 <span v-if="row.childCount > 0" class="ew-pill">下辖 {{ row.childCount }}</span>
                 <span v-if="row.entity.visibility === 'secret'" class="ew-pill is-warn">保密</span>
+                <span
+                  v-else-if="revision && isEntityRecentlyRevealed(row.entity, revision.floor, revision.story_day)"
+                  class="ew-pill is-accent"
+                >
+                  近期刚曝光
+                </span>
               </button>
               <div v-if="openFactions.has(row.entity.entity_id)" class="ew-tree-body">
                 <div
@@ -917,36 +965,43 @@ function clockDots(progress: number | undefined, steps: number): string {
                 <div v-if="editingEntityId === row.entity.entity_id" class="ew-edit-box ew-form-block">
                   <div class="ew-fields">
                     <div class="ew-field">
-                      <label>组织名</label>
-                      <input v-model="entityDraft.name" class="ew-input" />
+                      <label for="ew-fac-name">组织名</label>
+                      <input id="ew-fac-name" v-model="entityDraft.name" class="ew-input" />
                     </div>
                     <div class="ew-field">
-                      <label>别名/绿灯词</label>
-                      <input v-model="entityDraft.aliasesText" class="ew-input" />
+                      <label for="ew-fac-aliases">别名/绿灯词</label>
+                      <input id="ew-fac-aliases" v-model="entityDraft.aliasesText" class="ew-input" />
                     </div>
                     <div class="ew-field">
-                      <label>负责人</label>
-                      <input v-model="entityDraft.leader_name" class="ew-input" />
+                      <label for="ew-fac-leader">负责人</label>
+                      <input id="ew-fac-leader" v-model="entityDraft.leader_name" class="ew-input" />
                     </div>
                     <div class="ew-field">
-                      <label>定位</label>
-                      <input v-model="entityDraft.identity_anchor" class="ew-input" />
+                      <label for="ew-fac-anchor">定位</label>
+                      <input id="ew-fac-anchor" v-model="entityDraft.identity_anchor" class="ew-input" />
                     </div>
                     <div class="ew-field">
-                      <label>诉求</label>
-                      <input v-model="entityDraft.faction_goal" class="ew-input" />
+                      <label for="ew-fac-goal">诉求</label>
+                      <input id="ew-fac-goal" v-model="entityDraft.faction_goal" class="ew-input" />
                     </div>
                     <div class="ew-field">
-                      <label>近期动向</label>
-                      <input v-model="entityDraft.doing" class="ew-input" />
+                      <label for="ew-fac-doing">近期动向</label>
+                      <input id="ew-fac-doing" v-model="entityDraft.doing" class="ew-input" />
                     </div>
                     <div v-if="!immersive" class="ew-field">
-                      <label>底线</label>
-                      <input v-model="entityDraft.doctrine" class="ew-input" />
+                      <label for="ew-fac-doc">底线</label>
+                      <input id="ew-fac-doc" v-model="entityDraft.doctrine" class="ew-input" />
                     </div>
                     <div v-if="!immersive" class="ew-field">
-                      <label>筹码</label>
-                      <input v-model="entityDraft.leverage" class="ew-input" />
+                      <label for="ew-fac-lev">筹码</label>
+                      <input id="ew-fac-lev" v-model="entityDraft.leverage" class="ew-input" />
+                    </div>
+                    <div v-if="!immersive" class="ew-field">
+                      <label for="ew-fac-vis">公开性（仅上帝视角）</label>
+                      <select id="ew-fac-vis" v-model="entityDraft.visibility" class="ew-select">
+                        <option value="public">公开（主 AI 与沉浸见闻可见）</option>
+                        <option value="secret">保密（仅幕后与上帝视角可见）</option>
+                      </select>
                     </div>
                   </div>
                   <div class="ew-row">
@@ -995,15 +1050,15 @@ function clockDots(progress: number | undefined, steps: number): string {
           <div v-for="rm in g.items" :key="rm.rumor_id" class="ew-entry">
             <div v-if="editingRumorId === rm.rumor_id" class="ew-edit-box ew-form-block">
               <div class="ew-field">
-                <label>流传文本</label>
-                <input v-model="rumorDraft.mutated_text" class="ew-input" />
+                <label for="ew-rumor-text">流传文本</label>
+                <input id="ew-rumor-text" v-model="rumorDraft.mutated_text" class="ew-input" />
               </div>
               <div v-if="!immersive" class="ew-field">
-                <label>真相内核</label>
-                <input v-model="rumorDraft.core_fact" class="ew-input" />
+                <label for="ew-rumor-fact">真相内核</label>
+                <input id="ew-rumor-fact" v-model="rumorDraft.core_fact" class="ew-input" />
               </div>
               <div class="ew-row">
-                <select v-model="rumorDraft.status" class="ew-select ew-narrow">
+                <select v-model="rumorDraft.status" class="ew-select ew-narrow" aria-label="传闻状态">
                   <option value="latent">未传开</option>
                   <option value="ripe">正在流传</option>
                   <option value="adopted">已采信</option>
@@ -1051,12 +1106,12 @@ function clockDots(progress: number | undefined, steps: number): string {
         <div v-if="editingClueId" class="ew-edit-box ew-form-block">
           <div class="ew-fields">
             <div class="ew-field">
-              <label>标题</label>
-              <input v-model="clueDraft.title" class="ew-input" />
+              <label for="ew-clue-title">标题</label>
+              <input id="ew-clue-title" v-model="clueDraft.title" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>类型</label>
-              <select v-model="clueDraft.kind" class="ew-select">
+              <label for="ew-clue-kind">类型</label>
+              <select id="ew-clue-kind" v-model="clueDraft.kind" class="ew-select">
                 <option value="clue">线索</option>
                 <option value="info_gap">信息差</option>
                 <option value="foreshadow">伏笔</option>
@@ -1064,26 +1119,26 @@ function clockDots(progress: number | undefined, steps: number): string {
             </div>
           </div>
           <div class="ew-field">
-            <label>核心问题</label>
-            <input v-model="clueDraft.question" class="ew-input" />
+            <label for="ew-clue-q">核心问题</label>
+            <input id="ew-clue-q" v-model="clueDraft.question" class="ew-input" />
           </div>
           <div class="ew-fields">
             <div class="ew-field">
-              <label>知情者（顿号分隔）</label>
-              <input v-model="clueDraft.knowersText" class="ew-input" />
+              <label for="ew-clue-know">知情者（顿号分隔）</label>
+              <input id="ew-clue-know" v-model="clueDraft.knowersText" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>未知/误解者（顿号分隔）</label>
-              <input v-model="clueDraft.misinformedText" class="ew-input" />
+              <label for="ew-clue-mis">未知/误解者（顿号分隔）</label>
+              <input id="ew-clue-mis" v-model="clueDraft.misinformedText" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>待推进</label>
-              <input v-model="clueDraft.next_step" class="ew-input" />
+              <label for="ew-clue-next">待推进</label>
+              <input id="ew-clue-next" v-model="clueDraft.next_step" class="ew-input" />
             </div>
           </div>
           <div class="ew-field">
-            <label>已确认事实（分号分隔）</label>
-            <input v-model="clueDraft.confirmedText" class="ew-input" />
+            <label for="ew-clue-conf">已确认事实（分号分隔）</label>
+            <input id="ew-clue-conf" v-model="clueDraft.confirmedText" class="ew-input" />
           </div>
           <div class="ew-row">
             <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveClueEdit">
@@ -1154,12 +1209,12 @@ function clockDots(progress: number | undefined, steps: number): string {
             <div v-if="editingThreadId === t.thread_id" class="ew-edit-box ew-form-block">
               <div class="ew-fields">
                 <div class="ew-field">
-                  <label>标题</label>
-                  <input v-model="threadDraft.title" class="ew-input" />
+                  <label for="ew-th-title">标题</label>
+                  <input id="ew-th-title" v-model="threadDraft.title" class="ew-input" />
                 </div>
                 <div class="ew-field">
-                  <label>状态</label>
-                  <select v-model="threadDraft.status" class="ew-select">
+                  <label for="ew-th-status">状态</label>
+                  <select id="ew-th-status" v-model="threadDraft.status" class="ew-select">
                     <option value="active">进行中</option>
                     <option value="incubating">酝酿中</option>
                     <option value="converging">将至</option>
@@ -1169,17 +1224,17 @@ function clockDots(progress: number | undefined, steps: number): string {
                   </select>
                 </div>
                 <div class="ew-field">
-                  <label>期限标签</label>
-                  <input v-model="threadDraft.due_label" class="ew-input" />
+                  <label for="ew-th-due">期限标签</label>
+                  <input id="ew-th-due" v-model="threadDraft.due_label" class="ew-input" />
                 </div>
               </div>
               <div class="ew-field">
-                <label>内容</label>
-                <input v-model="threadDraft.content" class="ew-input" />
+                <label for="ew-th-content">内容</label>
+                <input id="ew-th-content" v-model="threadDraft.content" class="ew-input" />
               </div>
               <div class="ew-field">
-                <label>结果（选填）</label>
-                <input v-model="threadDraft.result" class="ew-input" />
+                <label for="ew-th-result">结果（选填）</label>
+                <input id="ew-th-result" v-model="threadDraft.result" class="ew-input" />
               </div>
               <div class="ew-row">
                 <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveThreadEdit(t)">

@@ -90,7 +90,15 @@ function parseSourceFile(filePath: string, rawContent: string): {
     'sessionStorage',
     'document',
     'window',
+    'navigator',
+    'location',
+    'history',
+    'HTMLElement',
+    'CustomEvent',
+    'MutationObserver',
+    'indexedDB',
   ]);
+  const isIndexedDbAdapter = filePath.replace(/\\/g, '/').endsWith('src/storage/indexeddb.ts');
 
   const visit = (node: ts.Node) => {
     // 静态 import（含副作用 import 'x' 与 import type）
@@ -142,8 +150,25 @@ function parseSourceFile(filePath: string, rawContent: string): {
       }
     }
 
+    // 拦截 globalThis['window'] / globalThis['SillyTavern'] 等字符串下标绕过
+    if (
+      ts.isElementAccessExpression(node) &&
+      node.expression.getText(sf) === 'globalThis' &&
+      node.argumentExpression &&
+      ts.isStringLiteral(node.argumentExpression) &&
+      HOST_GLOBALS.has(node.argumentExpression.text) &&
+      !(isIndexedDbAdapter && node.argumentExpression.text === 'indexedDB')
+    ) {
+      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+      forbiddenHostGlobals.push(`globalThis['${node.argumentExpression.text}']@L${line}`);
+    }
+
     // 宿主/DOM 全局访问检测（忽略类型节点与属性名键，仅拦截真实读取/成员访问）
-    if (ts.isIdentifier(node) && HOST_GLOBALS.has(node.text)) {
+    if (
+      ts.isIdentifier(node) &&
+      HOST_GLOBALS.has(node.text) &&
+      !(isIndexedDbAdapter && node.text === 'indexedDB')
+    ) {
       const parent = node.parent;
       const isPropertyKey =
         (ts.isPropertyAssignment(parent) && parent.name === node) ||

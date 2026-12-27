@@ -46,7 +46,6 @@ import {
   extractJsonObject,
   extractTokenUsage,
   formatMessagesForModel,
-  type LlmCaller,
 } from '@/engine/llm-client';
 import { WorldEngine } from '@/engine/pipeline';
 import {
@@ -72,7 +71,6 @@ function mkNpc(id: string, name: string, extra?: Partial<EntityRecord>): EntityR
       doing: '',
       mood_state: '',
       next_intent: '',
-      core_changed_at_time: '',
       core_stagnant_rounds: 0,
       changed_fields: [],
     },
@@ -100,7 +98,7 @@ function mkMem(id: string, revId: string, summary: string, extra?: Partial<Memor
     locked: false,
     reveal_order: 1,
     created_rev_id: revId,
-    invalidated_rev_id: null,
+    invalidated_rev_ids: [],
     content_hash: hashText(summary),
     story_time: '第1天',
     story_day: 1,
@@ -203,7 +201,7 @@ describe('全维度深度审计回归测试集', () => {
 
     expect(res.mutatedOrAdded.some((m) => m.memory_id === 'm_sec')).toBe(false);
     expect(res.mutatedOrAdded.some((m) => m.memory_id === 'm_stale')).toBe(false);
-    const toldPlayer = res.mutatedOrAdded.find((m) => m.truth_ref_id === 'm_sec');
+    const toldPlayer = res.mutatedOrAdded.find((m) => m.source_type === 'told' && m.summary.includes('伪造印章'));
     expect(toldPlayer).toBeDefined();
     expect(toldPlayer?.visibility).toBe('public');
     expect(toldPlayer?.created_rev_id).toBe('r2');
@@ -227,7 +225,6 @@ describe('全维度深度审计回归测试集', () => {
         doing: '擦拭长刀',
         mood_state: '警惕',
         next_intent: '查探密函',
-        core_changed_at_time: '第3天',
         core_stagnant_rounds: 0,
         changed_fields: [],
       },
@@ -276,7 +273,6 @@ describe('全维度深度审计回归测试集', () => {
       knowers: ['黑衣刀客'],
       misinformed: [],
       confirmed_facts: [],
-      updated_floor: 5,
     });
 
     const out = Stage1OutputSchema.parse({
@@ -362,11 +358,11 @@ describe('全维度深度审计回归测试集', () => {
     await repoB.saveChat(createDefaultChatMeta('c_sync'));
     await syncChatPull(repoB, transport, 'c_sync');
 
-    // A 推送 r2_a（生成带新 etag 的不可变分片，不覆盖 r1 分片）
+    // A 推送 r2_a（按 rev_id 增量写入 revs/r2_a.json，保留 revs/r1.json 且不产生时间戳垃圾分片）
     await repoA.saveRevision(mkRev('r2_a', 2, 'r1'), true);
     await syncChatPush(repoA, transport, 'c_sync');
-    const headFiles = [...files.keys()].filter((k) => k.includes('head-snapshot_'));
-    expect(headFiles.length).toBeGreaterThanOrEqual(2);
+    const revFiles = [...files.keys()].filter((k) => /\/revs\/[^/]+\.json$/.test(k));
+    expect(revFiles.length).toBeGreaterThanOrEqual(2);
 
     // B 本地已推进到 r2_b，再拉取必须返回 conflict 且保留本地 r2_b
     await repoB.saveRevision(mkRev('r2_b', 2, 'r1'), true);
@@ -389,7 +385,6 @@ describe('全维度深度审计回归测试集', () => {
       knowers: ['沈渊'],
       misinformed: ['巡捕房', '主角'],
       confirmed_facts: [],
-      updated_floor: 1,
     });
     const day1925 = parseStoryDay('1925-03-10');
     expect(day1925).toBe(utcDateToEpochDay(1925, 3, 10));
@@ -453,7 +448,6 @@ describe('全维度深度审计回归测试集', () => {
         pregnancy_week: 40,
         awareness: '已确认',
         last_checked_day: 290,
-        warnings: [],
       },
     });
     const pending = mkNpc('n_un', '未登场', { status: 'unintroduced' });
@@ -541,7 +535,6 @@ describe('全维度深度审计回归测试集', () => {
       due_day: null,
       external_sign: '远方星象异变',
       last_progress_time: '第2天',
-      stagnant_rounds: 0,
     });
 
     const rev: Revision = {
@@ -866,7 +859,7 @@ describe('全维度深度审计回归测试集', () => {
       locked: false,
       reveal_order: 2,
       created_rev_id: 'r1',
-      invalidated_rev_id: null,
+      invalidated_rev_ids: [],
       content_hash: hashText('待删除记忆'),
       story_time: '第1天',
       story_day: 1,
@@ -988,7 +981,7 @@ describe('全维度深度审计回归测试集', () => {
       locked: false,
       reveal_order: 2,
       created_rev_id: 'r1',
-      invalidated_rev_id: null,
+      invalidated_rev_ids: [],
       content_hash: hashText('密室毁账本'),
       story_time: '第2天',
       story_day: 2,
@@ -1124,7 +1117,6 @@ describe('全维度深度审计回归测试集', () => {
       status: 'active',
       due_day: null,
       last_progress_time: '',
-      stagnant_rounds: 0,
     });
     snap2.disclosure_edges.push({
       edge_id: 'd_delay',
@@ -1237,44 +1229,5 @@ describe('全维度深度审计回归测试集', () => {
     expect(fetchCalls).toBe(2);
     expect(resp.tool_calls[0].id).toMatch(/^call_0_/);
     expect(JSON.parse(resp.tool_calls[0].function.arguments)).toEqual({ narrative_note: 'ok' });
-
-    // 4. supportsTools=false（如复用酒馆主接口）时 Stage 2 自动走 JSON 契约成功提交不降级
-    let step = 0;
-    let s2SawJsonContract = false;
-    const hostStyleLlm: LlmCaller = async (req) => {
-      step++;
-      if (step === 1) {
-        return {
-          content: JSON.stringify({
-            story_time: '第1天 10:00',
-            time_span_hours: 1,
-            new_entities: [{ name: '林薇', kind: 'npc', identity_anchor: '女医' }],
-            presence_map: [],
-          }),
-          tool_calls: [],
-          usage: { prompt: 10, completion: 10, cached: 0 },
-        };
-      }
-      s2SawJsonContract =
-        !req.tools && req.messages.some((m) => String(m.content ?? '').includes('不支持原生工具调用'));
-      return {
-        content: JSON.stringify({
-          narrative_note: '1. 林薇整理药柜',
-          focal_highlights: ['林薇在医馆整理药柜'],
-        }),
-        tool_calls: [],
-        usage: { prompt: 20, completion: 10, cached: 0 },
-      };
-    };
-    hostStyleLlm.supportsTools = false;
-    const engine = new WorldEngine({ repo: new MemoryWorldRepository(), llm: hostStyleLlm });
-    const round = await engine.runRound({
-      chatId: 'c_notools',
-      floor: 1,
-      swipeId: 0,
-      latestReply: '上午街市热闹。',
-    });
-    expect(s2SawJsonContract).toBe(true);
-    expect(round.revision.stage2_status).toBe('ok');
   });
 });

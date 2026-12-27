@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
-import { computeBirthdayReminder, computeDisplayAge } from '@/storage/schema';
+import { computeBirthdayReminder, computeDisplayAge, isEntityRecentlyRevealed } from '@/storage/schema';
 import type {
   AttachmentStyle,
   EntityGender,
@@ -84,6 +84,7 @@ const editDraft = ref({
   inner_burden: '',
   secret_scheme: '',
   resources: '',
+  visibility: 'public' as 'public' | 'secret',
 });
 
 function openEditForm(npc: EntityRecord): void {
@@ -105,6 +106,7 @@ function openEditForm(npc: EntityRecord): void {
     inner_burden: npc.state.inner_burden || '',
     secret_scheme: npc.state.secret_scheme || '',
     resources: npc.state.resources || '',
+    visibility: npc.visibility ?? 'public',
   };
   editOpen.value = true;
 }
@@ -141,6 +143,7 @@ function submitEditForm(npc: EntityRecord): void {
     background: editDraft.value.background.trim() || undefined,
     speech_habit: editDraft.value.speech_habit.trim() || undefined,
     core_boundary: editDraft.value.core_boundary.trim() || undefined,
+    ...(!props.immersive ? { visibility: editDraft.value.visibility } : {}),
     state: statePatch,
   });
   editOpen.value = false;
@@ -349,12 +352,67 @@ function reflectionsFor(entity: EntityRecord) {
     .filter(
       (m) =>
         m.kind === 'reflection' &&
-        !m.invalidated_rev_id &&
         !(m.invalidated_rev_ids?.length) &&
         m.owner_ids.some((id) => idSet.has(id)),
     )
     .slice(-2);
 }
+
+const mergeTargets = computed(() => {
+  const curId = selected.value?.entity_id;
+  return curId ? npcs.value.filter((x) => x.entity_id !== curId) : [];
+});
+
+const selectedRel = computed(() => (selected.value ? relFor(selected.value) : undefined));
+const selectedRomanceOn = computed(() =>
+  selected.value ? isRomanceOn(selected.value) : false,
+);
+const selectedRelationLabel = computed(() =>
+  selected.value
+    ? relationLabel(selectedRel.value, selectedRomanceOn.value, props.immersive)
+    : '',
+);
+const selectedCurveAxis = computed<'stance' | 'affection'>(() =>
+  selected.value ? curveAxis(selected.value) : 'stance',
+);
+const selectedCurvePoints = computed(() =>
+  selected.value ? curvePoints(selected.value) : [],
+);
+const selectedCurveHead = computed(() =>
+  selected.value ? curveHead(selected.value, selectedCurvePoints.value) : '',
+);
+const selectedAreaPath = computed(() => areaPathFor(selectedCurvePoints.value));
+const selectedPolyline = computed(() => polylineFor(selectedCurvePoints.value));
+const selectedFloorRange = computed(() =>
+  selectedCurvePoints.value.length > 0
+    ? floorRange(selectedCurvePoints.value)
+    : { min: 0, max: 0 },
+);
+const selectedAge = computed(() =>
+  selected.value
+    ? computeDisplayAge(selected.value.birth_date, props.revision?.story_time, selected.value.age)
+    : '',
+);
+const selectedBirthday = computed(() =>
+  selected.value
+    ? computeBirthdayReminder(selected.value.birth_date, props.revision?.story_time)
+    : '',
+);
+const selectedPhysio = computed(() =>
+  selected.value ? physioDisplay(selected.value) : '',
+);
+const selectedRegionName = computed(() =>
+  selected.value ? regionNameFor(selected.value.state.location_region_id) : '',
+);
+const selectedPeerRelations = computed(() =>
+  selected.value ? peerRelationsFor(selected.value.entity_id) : [],
+);
+const selectedThreads = computed(() =>
+  selected.value ? visibleThreads(selected.value.entity_id) : [],
+);
+const selectedReflections = computed(() =>
+  selected.value ? reflectionsFor(selected.value) : [],
+);
 
 function physioDisplay(npc: EntityRecord): string {
   const p = npc.physiology;
@@ -419,15 +477,14 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
     </p>
 
     <div v-else class="ew-people" :class="{ 'is-detail': detailOpen }">
-      <div class="ew-people-list" role="listbox" aria-label="人物列表">
+      <div class="ew-people-list" aria-label="人物列表">
         <button
           v-for="npc in npcs"
           :key="npc.entity_id"
           type="button"
-          role="option"
           class="ew-person"
           :class="{ 'is-active': npc.entity_id === selectedId }"
-          :aria-selected="npc.entity_id === selectedId"
+          :aria-current="npc.entity_id === selectedId ? 'true' : undefined"
           @click="select(npc)"
         >
           <img
@@ -488,31 +545,37 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
               <span class="ew-pill" :class="ENTITY_STATUS_CLASS[selected.status]">
                 {{ ENTITY_STATUS_LABEL[selected.status] }}
               </span>
+              <span v-if="!immersive && selected.visibility === 'secret'" class="ew-pill is-warn">
+                保密
+              </span>
+              <span
+                v-if="revision && isEntityRecentlyRevealed(selected, revision.floor, revision.story_day)"
+                class="ew-pill is-accent"
+              >
+                近期刚曝光
+              </span>
               <span v-if="!immersive && selected.sim_tier" class="ew-pill">
                 {{ SIM_TIER_LABEL[selected.sim_tier] }}
               </span>
-              <span
-                v-if="relationLabel(relFor(selected), isRomanceOn(selected), immersive)"
-                class="ew-pill is-accent"
-              >
-                {{ relationLabel(relFor(selected), isRomanceOn(selected), immersive) }}
+              <span v-if="selectedRelationLabel" class="ew-pill is-accent">
+                {{ selectedRelationLabel }}
               </span>
               <span
                 v-if="
-                  relFor(selected)?.emotion_state &&
-                  relFor(selected)?.emotion_state !== 'normal' &&
-                  relFor(selected)?.emotion_state !== 'ruptured'
+                  selectedRel?.emotion_state &&
+                  selectedRel.emotion_state !== 'normal' &&
+                  selectedRel.emotion_state !== 'ruptured'
                 "
                 class="ew-pill"
-                :class="relFor(selected)?.emotion_state === 'crisis' ? 'is-bad' : 'is-warn'"
+                :class="selectedRel.emotion_state === 'crisis' ? 'is-bad' : 'is-warn'"
               >
-                {{ RELATION_EMOTION_LABEL[relFor(selected)!.emotion_state!] }}
-                <template v-if="!immersive && relFor(selected)?.emotion_turns_left">
-                  ({{ relFor(selected)!.emotion_turns_left }}轮)
+                {{ RELATION_EMOTION_LABEL[selectedRel.emotion_state] }}
+                <template v-if="!immersive && selectedRel.emotion_turns_left">
+                  ({{ selectedRel.emotion_turns_left }}轮)
                 </template>
               </span>
               <span
-                v-if="!immersive && isRomanceOn(selected) && (relFor(selected)?.private_interaction_count ?? 0) > 0"
+                v-if="!immersive && selectedRomanceOn && (selectedRel?.private_interaction_count ?? 0) > 0"
                 class="ew-pill is-accent"
               >
                 恋爱线·已激活
@@ -523,16 +586,13 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
               <span v-if="selected.gender" class="ew-pill">
                 {{ GENDER_LABEL[selected.gender] }}
               </span>
-              <span v-if="computeDisplayAge(selected.birth_date, revision?.story_time, selected.age)" class="ew-pill">
-                {{ computeDisplayAge(selected.birth_date, revision?.story_time, selected.age) }}
+              <span v-if="selectedAge" class="ew-pill">
+                {{ selectedAge }}
               </span>
-              <span
-                v-if="computeBirthdayReminder(selected.birth_date, revision?.story_time)"
-                class="ew-pill is-accent"
-              >
-                {{ computeBirthdayReminder(selected.birth_date, revision?.story_time) }}
+              <span v-if="selectedBirthday" class="ew-pill is-accent">
+                {{ selectedBirthday }}
               </span>
-              <span v-if="physioDisplay(selected)" class="ew-pill">{{ physioDisplay(selected) }}</span>
+              <span v-if="selectedPhysio" class="ew-pill">{{ selectedPhysio }}</span>
             </div>
           </div>
         </div>
@@ -540,8 +600,8 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
         <dl class="ew-kv">
           <dt>位置</dt>
           <dd>
-            <span v-if="regionNameFor(selected.state.location_region_id)" class="ew-pill">
-              {{ regionNameFor(selected.state.location_region_id) }}
+            <span v-if="selectedRegionName" class="ew-pill">
+              {{ selectedRegionName }}
             </span>
             {{ selected.state.location_detail || '未知' }}
           </dd>
@@ -637,9 +697,9 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           </template>
         </dl>
 
-        <section v-if="peerRelationsFor(selected.entity_id).length > 0">
+        <section v-if="selectedPeerRelations.length > 0">
           <h3 class="ew-block-title">人际与隶属</h3>
-          <div v-for="pr in peerRelationsFor(selected.entity_id)" :key="pr.key" class="ew-thread">
+          <div v-for="pr in selectedPeerRelations" :key="pr.key" class="ew-thread">
             <div class="ew-row">
               <b>{{ pr.target }}</b>
               <span v-if="pr.type" class="ew-pill">{{ pr.type }}</span>
@@ -648,15 +708,15 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           </div>
         </section>
 
-        <figure v-if="curvePoints(selected).length >= 2" class="ew-chart">
+        <figure v-if="selectedCurvePoints.length >= 2" class="ew-chart">
           <figcaption class="ew-chart-head">
-            <span>{{ AXIS_LABEL[curveAxis(selected)] }}走势</span>
-            <b>{{ curveHead(selected, curvePoints(selected)) }}</b>
+            <span>{{ AXIS_LABEL[selectedCurveAxis] }}走势</span>
+            <b>{{ selectedCurveHead }}</b>
           </figcaption>
           <div class="ew-plot">
             <div v-if="!immersive" class="ew-plot-y" aria-hidden="true"><span>100</span><span>50</span><span>0</span></div>
             <svg class="ew-plot-svg" viewBox="0 0 220 100" preserveAspectRatio="none" role="img"
-              :aria-label="`${selected.name}的${AXIS_LABEL[curveAxis(selected)]}走势，共 ${curvePoints(selected).length} 个拐点`">
+              :aria-label="`${selected.name}的${AXIS_LABEL[selectedCurveAxis]}走势，共 ${selectedCurvePoints.length} 个拐点`">
               <defs>
                 <linearGradient id="ew-grad-stance" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="0%" stop-color="#e6ba6c" stop-opacity="0.28" />
@@ -672,26 +732,26 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
               <line x1="0" y1="100" x2="220" y2="100" />
               <path
                 class="ew-plot-area"
-                :class="{ 'is-romance': curveAxis(selected) === 'affection' }"
-                :d="areaPathFor(curvePoints(selected))"
+                :class="{ 'is-romance': selectedCurveAxis === 'affection' }"
+                :d="selectedAreaPath"
               />
               <polyline
-                :class="{ 'is-romance': curveAxis(selected) === 'affection' }"
-                :points="polylineFor(curvePoints(selected))"
+                :class="{ 'is-romance': selectedCurveAxis === 'affection' }"
+                :points="selectedPolyline"
               />
             </svg>
           </div>
           <div class="ew-plot-x" aria-hidden="true">
-            <span>第 {{ floorRange(curvePoints(selected)).min }} 楼</span>
-            <span>第 {{ floorRange(curvePoints(selected)).max }} 楼</span>
+            <span>第 {{ selectedFloorRange.min }} 楼</span>
+            <span>第 {{ selectedFloorRange.max }} 楼</span>
           </div>
         </figure>
 
         <p v-if="!immersive && selected.state.last_voice_snippet" class="ew-voice">“{{ selected.state.last_voice_snippet }}”</p>
 
-        <section v-if="visibleThreads(selected.entity_id).length > 0">
+        <section v-if="selectedThreads.length > 0">
           <h3 class="ew-block-title">未了推进项</h3>
-          <div v-for="t in visibleThreads(selected.entity_id)" :key="t.thread_id" class="ew-thread">
+          <div v-for="t in selectedThreads" :key="t.thread_id" class="ew-thread">
             <div class="ew-row">
               <b>{{ THREAD_KIND_LABEL[t.kind] }} · {{ t.title }}</b>
               <span class="ew-pill">{{ THREAD_STATUS_LABEL[t.status] }}</span>
@@ -721,9 +781,9 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           </div>
         </section>
 
-        <section v-if="!immersive && reflectionsFor(selected).length > 0">
+        <section v-if="!immersive && selectedReflections.length > 0">
           <h3 class="ew-block-title">信念结晶</h3>
-          <div v-for="ref in reflectionsFor(selected)" :key="ref.memory_id" class="ew-thread">
+          <div v-for="ref in selectedReflections" :key="ref.memory_id" class="ew-thread">
             <p>{{ ref.summary }}</p>
           </div>
         </section>
@@ -874,72 +934,79 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           <h3 class="ew-block-title">手动纠错 · {{ selected.name }}</h3>
           <div class="ew-fields">
             <div class="ew-field">
-              <label>正式名称</label>
-              <input v-model="editDraft.name" class="ew-input" />
+              <label for="ew-npc-name">正式名称</label>
+              <input id="ew-npc-name" v-model="editDraft.name" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>别名/绿灯词（顿号或逗号分隔）</label>
-              <input v-model="editDraft.aliasesText" class="ew-input" placeholder="如：小薇、林大夫" />
+              <label for="ew-npc-aliases">别名/绿灯词（顿号或逗号分隔）</label>
+              <input id="ew-npc-aliases" v-model="editDraft.aliasesText" class="ew-input" placeholder="如：小薇、林大夫" />
             </div>
             <div class="ew-field">
-              <label>身份锚点</label>
-              <input v-model="editDraft.identity_anchor" class="ew-input" />
+              <label for="ew-npc-anchor">身份锚点</label>
+              <input id="ew-npc-anchor" v-model="editDraft.identity_anchor" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>位置</label>
-              <input v-model="editDraft.location_detail" class="ew-input" />
+              <label for="ew-npc-loc">位置</label>
+              <input id="ew-npc-loc" v-model="editDraft.location_detail" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>在做</label>
-              <input v-model="editDraft.doing" class="ew-input" />
+              <label for="ew-npc-doing">在做</label>
+              <input id="ew-npc-doing" v-model="editDraft.doing" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>状态/情绪</label>
-              <input v-model="editDraft.mood_state" class="ew-input" />
+              <label for="ew-npc-mood">状态/情绪</label>
+              <input id="ew-npc-mood" v-model="editDraft.mood_state" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>打算</label>
-              <input v-model="editDraft.next_intent" class="ew-input" />
+              <label for="ew-npc-intent">打算</label>
+              <input id="ew-npc-intent" v-model="editDraft.next_intent" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>当前目标</label>
-              <input v-model="editDraft.current_goal" class="ew-input" />
+              <label for="ew-npc-goal">当前目标</label>
+              <input id="ew-npc-goal" v-model="editDraft.current_goal" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>心事</label>
-              <input v-model="editDraft.inner_burden" class="ew-input" />
+              <label for="ew-npc-burden">心事</label>
+              <input id="ew-npc-burden" v-model="editDraft.inner_burden" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>资源/筹码</label>
-              <input v-model="editDraft.resources" class="ew-input" />
+              <label for="ew-npc-res">资源/筹码</label>
+              <input id="ew-npc-res" v-model="editDraft.resources" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>核心底线</label>
-              <input v-model="editDraft.core_boundary" class="ew-input" />
+              <label for="ew-npc-boundary">核心底线</label>
+              <input id="ew-npc-boundary" v-model="editDraft.core_boundary" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>外貌特征</label>
-              <input v-model="editDraft.appearance" class="ew-input" />
+              <label for="ew-npc-appear">外貌特征</label>
+              <input id="ew-npc-appear" v-model="editDraft.appearance" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>核心性格</label>
-              <input v-model="editDraft.personality" class="ew-input" />
+              <label for="ew-npc-persona">核心性格</label>
+              <input id="ew-npc-persona" v-model="editDraft.personality" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>经历留痕（分号分隔，最多 3 条）</label>
-              <input v-model="editDraft.scarsText" class="ew-input" placeholder="如：断指后改用左手执剑；不再轻信誓言" />
+              <label for="ew-npc-scars">经历留痕（分号分隔，最多 3 条）</label>
+              <input id="ew-npc-scars" v-model="editDraft.scarsText" class="ew-input" placeholder="如：断指后改用左手执剑；不再轻信誓言" />
             </div>
             <div class="ew-field">
-              <label>言行习惯</label>
-              <input v-model="editDraft.speech_habit" class="ew-input" />
+              <label for="ew-npc-speech">言行习惯</label>
+              <input id="ew-npc-speech" v-model="editDraft.speech_habit" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label>公开来历</label>
-              <input v-model="editDraft.background" class="ew-input" />
+              <label for="ew-npc-bg">公开来历</label>
+              <input id="ew-npc-bg" v-model="editDraft.background" class="ew-input" />
             </div>
             <div v-if="!immersive" class="ew-field">
-              <label>暗线账本（仅上帝视角）</label>
-              <input v-model="editDraft.secret_scheme" class="ew-input" />
+              <label for="ew-npc-secret">暗线账本（仅上帝视角）</label>
+              <input id="ew-npc-secret" v-model="editDraft.secret_scheme" class="ew-input" />
+            </div>
+            <div v-if="!immersive" class="ew-field">
+              <label for="ew-npc-vis">公开性（仅上帝视角）</label>
+              <select id="ew-npc-vis" v-model="editDraft.visibility" class="ew-select">
+                <option value="public">公开（主 AI 与沉浸见闻可见）</option>
+                <option value="secret">保密（仅幕后与上帝视角可见）</option>
+              </select>
             </div>
           </div>
           <div class="ew-row">
@@ -965,7 +1032,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
             <select v-model="mergeTargetId" class="ew-select ew-mid" aria-label="选择合并目标人物">
               <option value="">选择保留的主档案…</option>
               <option
-                v-for="other in npcs.filter((x) => x.entity_id !== selected.entity_id)"
+                v-for="other in mergeTargets"
                 :key="other.entity_id"
                 :value="other.entity_id"
               >

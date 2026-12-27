@@ -32,6 +32,12 @@ export interface WorldEventMap {
     highlights: string[];
   };
   'recall:updated': MainAiRecallSnapshot | { chatId: string; cleared: true };
+  'recall:progress': {
+    chatId: string;
+    active: boolean;
+    stage?: string;
+    startedAt?: number;
+  };
   'world:bootstrapped': {
     chatId: string;
     revId: string;

@@ -1,0 +1,953 @@
+import { describe, expect, it, vi } from 'vitest';
+import { MemoryWorldRepository } from '@/storage/repository';
+import {
+  createDefaultChatMeta,
+  createEmptySnapshot,
+  makeId,
+  type EntityRecord,
+  type MemoryRecord,
+  type Revision,
+} from '@/storage/schema';
+import { WorldEngine } from '@/engine/pipeline';
+import type { LlmCaller } from '@/engine/llm-client';
+import { applyPhysiologyEvents } from '@/rules/physiology-rules';
+import { applyStage1Output, applyWorldDelta, clampStoryTime } from '@/rules/world-rules';
+import { applyManualEntityPatch } from '@/engine/manual-ops';
+import { projectWorldbookEntries } from '@/projection/worldbook';
+import { createWorldReadAPI } from '@/director-bridge/api';
+import { clearRetrieverCaches, DecisionKeyPool, searchMemoriesHybrid } from '@/memory/hybrid-retriever';
+import { planWorldbookDiff } from '@/host/st-host';
+
+function makeNpc(id: string, name: string, extra: Partial<EntityRecord> = {}): EntityRecord {
+  return {
+    entity_id: id,
+    kind: 'npc',
+    name,
+    aliases: [],
+    identity_anchor: `${name}的身份`,
+    status: 'active',
+    visibility: 'public',
+    locked_fields: [],
+    last_mentioned_floor: 1,
+    last_mentioned_day: 1,
+    state: {
+      location_region_id: 'reg_1',
+      location_detail: '茶棚',
+      doing: '煮茶',
+      mood_state: '平静',
+      next_intent: '整理账本',
+      core_stagnant_rounds: 0,
+      changed_fields: [],
+    },
+    ...extra,
+  };
+}
+
+function makeMem(id: string, summary: string, extra: Partial<MemoryRecord> = {}): MemoryRecord {
+  return {
+    memory_id: id,
+    chat_id: 'chat_1',
+    kind: 'chronicle',
+    owner_ids: ['npc_1'],
+    entity_ids: ['npc_1'],
+    focal_entity_ids: ['npc_1'],
+    concepts: ['旧账'],
+    open_hooks: [],
+    summary,
+    full_text: summary,
+    propagation_path: [],
+    source_type: 'witnessed',
+    source_detail: '第 1 楼现场',
+    visibility: 'public',
+    salience: 'normal',
+    pinned: false,
+    locked: false,
+    reveal_order: 1,
+    created_rev_id: 'rev_1',
+    invalidated_rev_ids: [],
+    content_hash: id,
+    story_time: '第1天 10:00',
+    story_day: 1,
+    created_at: 1000,
+    ...extra,
+  };
+}
+
+describe('Batch 3-6 核心回归测试', () => {
+  it('Stage 1 返回无已知字段的空壳 JSON 时拒绝静默吞掉，自动重试并成功落盘', async () => {
+    const repo = new MemoryWorldRepository();
+    let stage1Calls = 0;
+    const llm: LlmCaller = vi.fn(async (req) => {
+      if (!req.tools?.length) {
+        stage1Calls++;
+        if (stage1Calls === 1) {
+          return {
+            content: JSON.stringify({ unrelated_garbage: true }),
+            tool_calls: [],
+            usage: { prompt: 100, completion: 10, cached: 0 },
+          };
+        }
+        return {
+          content: JSON.stringify({
+            story_time: '第1天 14:00',
+            player_location: '青石镇',
+            presence_map: [],
+            new_entities: [
+              { kind: 'npc', name: '沈砚', identity_anchor: '账房', location_detail: '茶棚' },
+            ],
+            on_scene_updates: [],
+            chronicle: { summary: '初遇沈砚于青石镇茶棚' },
+          }),
+          tool_calls: [],
+          usage: { prompt: 100, completion: 50, cached: 0 },
+        };
+      }
+      return {
+        content: '',
+        tool_calls: [
+          {
+            id: 'c1',
+            type: 'function' as const,
+            function: {
+              name: 'commit_world_delta',
+              arguments: JSON.stringify({ narrative_note: '无实质变动' }),
+            },
+          },
+        ],
+        usage: { prompt: 100, completion: 20, cached: 0 },
+      };
+    });
+
+    const engine = new WorldEngine({ repo, llm });
+    const res = await engine.runRound({
+      chatId: 'chat_s1_retry',
+      floor: 1,
+      swipeId: 0,
+      latestReply: '青石镇茶棚里，沈砚抬头看了一眼。',
+      userInput: '我走进茶棚。',
+    });
+
+    expect(stage1Calls).toBe(2);
+    expect(res.revision.stage1_ok).toBe(true);
+    expect(res.revision.snapshot.entities.some((e) => e.name === '沈砚')).toBe(true);
+  });
+
+  it('Plan A：Stage 2 幕后热检与 query_memory 跳过 L3 精排，绝不调用 Gemini Decisions 接口', async () => {
+    const repo = new MemoryWorldRepository();
+    const chat = createDefaultChatMeta('chat_plan_a', 'Plan A');
+    const snap = createEmptySnapshot();
+    snap.entities.push(
+      {
+        entity_id: 'reg_1',
+        kind: 'region',
+        name: '青石镇',
+        aliases: [],
+        identity_anchor: '河港',
+        status: 'active',
+        visibility: 'public',
+        locked_fields: [],
+        last_mentioned_floor: 1,
+        last_mentioned_day: 1,
+        state: {
+          location_region_id: null,
+          location_detail: '青石镇',
+          doing: '',
+          mood_state: '',
+          next_intent: '',
+          core_stagnant_rounds: 0,
+          changed_fields: [],
+        },
+      },
+      makeNpc('npc_off', '林薇', {
+        state: {
+          location_region_id: 'reg_1',
+          location_detail: '医馆',
+          doing: '抄录药方',
+          mood_state: '谨慎',
+          next_intent: '藏好旧账',
+          core_stagnant_rounds: 0,
+          changed_fields: [],
+        },
+      }),
+    );
+    const rev0: Revision = {
+      rev_id: 'rev_0',
+      chat_id: 'chat_plan_a',
+      floor: 1,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '第1天 10:00',
+      story_day: 1,
+      story_order: 1,
+      floor_content_hash: 'h0',
+      player_region_id: 'reg_1',
+      stage1_ok: true,
+      stage2_status: 'ok',
+      created_at: 1000,
+      snapshot: snap,
+    };
+    chat.head_rev_id = rev0.rev_id;
+    await repo.saveChat(chat);
+    await repo.saveRevision(rev0, true);
+    await repo.upsertMemories([
+      makeMem('m1', '林薇在医馆后院藏起旧账', {
+        chat_id: 'chat_plan_a',
+        created_rev_id: 'rev_0',
+        owner_ids: ['npc_off'],
+        entity_ids: ['npc_off'],
+      }),
+    ]);
+
+    const fetchSpy = vi.fn(async () => {
+      throw new Error('Stage 2 不应调用任何 L3 Decisions 网络接口');
+    });
+
+    let stage2Turn = 0;
+    const llm: LlmCaller = vi.fn(async (req) => {
+      if (!req.tools?.length) {
+        return {
+          content: JSON.stringify({
+            story_time: '第1天 14:00',
+            time_span_hours: 4,
+            player_location: '青石镇',
+            presence_map: [],
+            on_scene_updates: [],
+          }),
+          tool_calls: [],
+          usage: { prompt: 100, completion: 30, cached: 0 },
+        };
+      }
+      stage2Turn++;
+      if (stage2Turn === 1) {
+        return {
+          content: '',
+          tool_calls: [
+            {
+              id: 'tc_q',
+              type: 'function' as const,
+              function: {
+                name: 'query_memory',
+                arguments: JSON.stringify({ query: '林薇 旧账' }),
+              },
+            },
+          ],
+          usage: { prompt: 200, completion: 20, cached: 0 },
+        };
+      }
+      return {
+        content: '',
+        tool_calls: [
+          {
+            id: 'tc_c',
+            type: 'function' as const,
+            function: {
+              name: 'commit_world_delta',
+              arguments: JSON.stringify({
+                narrative_note: '林薇在医馆清点旧账',
+                entity_updates: [{ name: '林薇', doing: '把旧账转移到夹层' }],
+              }),
+            },
+          },
+        ],
+        usage: { prompt: 220, completion: 40, cached: 180 },
+      };
+    });
+
+    const engine = new WorldEngine({
+      repo,
+      llm,
+      memoryConfig: {
+        decisions: {
+          baseUrl: 'https://generativelanguage.googleapis.com',
+          keysRaw: 'fake-key-1',
+          model: 'gemini-2.5-flash',
+          minScore: 1.8,
+        },
+      },
+      fetchFn: fetchSpy as unknown as typeof fetch,
+    });
+
+    const res = await engine.runRound({
+      chatId: 'chat_plan_a',
+      floor: 2,
+      swipeId: 0,
+      latestReply: '下午我在渡口散步四个小时。',
+      userInput: '去渡口转转。',
+    });
+
+    expect(res.revision.stage2_status).toBe('ok');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('L3 并发批处理局部失败时保留其余成功批次，不整轮作废', async () => {
+    clearRetrieverCaches();
+    const repo = new MemoryWorldRepository();
+    const mems: MemoryRecord[] = Array.from({ length: 24 }, (_, i) =>
+      makeMem(`m_${i}`, `青石镇旧账线索编号 ${i}，涉及渡口船运`, {
+        reveal_order: i + 1,
+        created_at: 1000 + i,
+      }),
+    );
+
+    let callIdx = 0;
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      callIdx++;
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+        input?: string;
+        questions?: Record<string, unknown>;
+      };
+      // 第 1 批（包含编号 0）及其重试均返回 500，第 2 批成功返回高分命中
+      if (String(parsed.input ?? '').includes('编号 0，')) {
+        return new Response('Internal Error', { status: 500 });
+      }
+      const answers: Record<string, { score: number; confidence: number }> = {};
+      const qKeys = Object.keys(parsed.questions ?? {});
+      if (qKeys[0]) answers[qKeys[0]] = { score: 3, confidence: 0.95 };
+      return new Response(JSON.stringify({ answers }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const res = await searchMemoriesHybrid({
+      chatId: 'chat_l3_partial',
+      repo,
+      allMemories: mems,
+      disclosureEdges: [],
+      request: {
+        query: '青石镇旧账渡口船运',
+        limit: 6,
+        max_order: 100,
+        ancestor_rev_ids: new Set(['rev_1']),
+      },
+      config: {
+        decisions: {
+          baseUrl: 'https://generativelanguage.googleapis.com',
+          keysRaw: 'key-a\nkey-b',
+          model: 'gemini-2.5-flash',
+          minScore: 1.8,
+        },
+      },
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(callIdx).toBeGreaterThanOrEqual(2);
+    expect(res.mode).toBe('degraded_no_l2');
+    expect(res.hits.length).toBeGreaterThan(0);
+    expect(res.degrade_reasons.some((r) => r.includes('已保留其余批次结果'))).toBe(true);
+  });
+
+  it('生理规则：同一天先有保护后无保护时，必须按最高风险的无保护事件判定受孕', () => {
+    const npc = makeNpc('npc_f', '林薇', {
+      gender: 'female',
+      physiology: {
+        applicable: true,
+        cycle_length_days: 28,
+        cycle_day: 14,
+        phase: '排卵期',
+        conception_day: null,
+        awareness: '未知',
+        last_checked_day: 10,
+      },
+    });
+    // 固定 rng = 0.1（小于排卵期无保护概率 0.30，大于避孕套保护概率 0.015）：
+    // 若错误跳过第二条无保护事件则不会受孕；按最高风险评估则必然受孕
+    const clone = structuredClone(npc);
+    applyPhysiologyEvents(
+      [clone],
+      [
+        { entity_name: '林薇', kind: 'intercourse', protection: '避孕套', count: 1, evidence: '第一回有措施' },
+        { entity_name: '林薇', kind: 'intercourse', protection: '无', count: 1, evidence: '第二回未做措施' },
+      ],
+      10,
+      () => 0.1,
+    );
+    expect(clone.physiology?.conception_day).toBe(10);
+  });
+
+  it('世界书投影：绿灯不重复蓝灯已写近况，且主事方/物品/线索严密隔离保密实体', () => {
+    const snap = createEmptySnapshot();
+    snap.entities.push(
+      {
+        entity_id: 'reg_1',
+        kind: 'region',
+        name: '青石镇',
+        aliases: [],
+        identity_anchor: '漕运小镇',
+        controller: '影阁',
+        ruler_faction_id: 'fac_secret',
+        situation: '戒严中',
+        status: 'active',
+        visibility: 'public',
+        locked_fields: [],
+        last_mentioned_floor: 2,
+        last_mentioned_day: 2,
+        state: {
+          location_region_id: null,
+          location_detail: '青石镇',
+          doing: '',
+          mood_state: '',
+          next_intent: '',
+          core_stagnant_rounds: 0,
+          changed_fields: [],
+        },
+      },
+      {
+        entity_id: 'fac_secret',
+        kind: 'faction',
+        name: '影阁',
+        aliases: [],
+        identity_anchor: '幕后暗桩组织',
+        status: 'active',
+        visibility: 'secret',
+        locked_fields: [],
+        last_mentioned_floor: 2,
+        last_mentioned_day: 2,
+        state: {
+          location_region_id: 'reg_1',
+          location_detail: '暗室',
+          doing: '密谋',
+          mood_state: '',
+          next_intent: '',
+          core_stagnant_rounds: 0,
+          changed_fields: [],
+        },
+      },
+      makeNpc('npc_pub', '沈砚', {
+        appearance: '青衫高挑',
+        state: {
+          location_region_id: 'reg_1',
+          location_detail: '渡口茶棚',
+          doing: '核对湿透货单',
+          mood_state: '警惕',
+          next_intent: '暗查黑账',
+          core_stagnant_rounds: 0,
+          changed_fields: [],
+        },
+      }),
+    );
+    snap.items.push({
+      item_id: makeId('itm'),
+      name: '青铜密匙',
+      aliases: ['匙'],
+      owner: '影阁',
+      location: '影阁密库',
+      brief: '刻有徽记的钥匙',
+      detail: '可以打开旧船坞暗门',
+    });
+    snap.clues.push({
+      clue_id: makeId('clu'),
+      title: '失踪卷宗',
+      kind: 'clue',
+      visibility: 'public',
+      question: '三年前卷宗去向',
+      related_names: ['沈砚'],
+      knowers: ['沈砚', '影阁'],
+      misinformed: ['影阁'],
+      confirmed_facts: [],
+    });
+
+    const rev: Revision = {
+      rev_id: 'rev_wb',
+      chat_id: 'chat_wb',
+      floor: 2,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '第2天 12:00',
+      story_day: 2,
+      story_order: 2,
+      floor_content_hash: 'hw',
+      player_region_id: 'reg_1',
+      stage1_ok: true,
+      stage2_status: 'ok',
+      created_at: 2000,
+      snapshot: snap,
+    };
+
+    const entries = projectWorldbookEntries(rev, { stanceEnabled: true });
+    const overview = entries.find((e) => e.id === 'overview')!;
+    const cluesEntry = entries.find((e) => e.id === 'clues')!;
+    const npcDetail = entries.find((e) => e.id === 'detail:npc_pub')!;
+    const itemDetail = entries.find((e) => e.id.startsWith('detail:item:'))!;
+
+    // 蓝灯与线索均不得泄露保密组织名「影阁」
+    expect(overview.content).not.toContain('影阁');
+    expect(cluesEntry.content).not.toContain('影阁');
+    // 活跃 NPC 绿灯不再重复蓝灯里的 位置 / 在做 / 打算
+    expect(npcDetail.content).not.toContain('位置：');
+    expect(npcDetail.content).not.toContain('在做：');
+    expect(npcDetail.content).not.toContain('打算：');
+    expect(npcDetail.content).toContain('外貌：青衫高挑');
+    // 物品绿灯过滤掉单字别名「匙」
+    expect(itemDetail.keys).toContain('青铜密匙');
+    expect(itemDetail.keys).not.toContain('匙');
+  });
+
+  it('director-bridge：scope="public" 完整隔离保密数据与未确认孕期，默认 god 模式保留全量', async () => {
+    const repo = new MemoryWorldRepository();
+    const chat = createDefaultChatMeta('chat_dir', 'Director');
+    const snap = createEmptySnapshot();
+    snap.entities.push(
+      makeNpc('npc_pub', '林薇', {
+        visibility: 'public',
+        physiology: {
+          applicable: true,
+          cycle_day: 25,
+          phase: '孕早（未确认）',
+          conception_day: 5,
+          awareness: '未知',
+        },
+        state: {
+          location_region_id: null,
+          location_detail: '医馆',
+          doing: '煎药',
+          mood_state: '平静',
+          next_intent: '休整',
+          secret_scheme: '暗中联系旧部',
+          core_stagnant_rounds: 0,
+          changed_fields: [],
+        },
+      }),
+      makeNpc('npc_sec', '黑衣人', { visibility: 'secret' }),
+    );
+    snap.relations.push(
+      {
+        from_id: 'npc_pub',
+        to_id: 'PLAYER',
+        visibility: 'public',
+        summary: '熟识',
+        tags: [],
+        modifiers: [],
+        history_points: [],
+      },
+      {
+        from_id: 'npc_pub',
+        to_id: 'npc_sec',
+        visibility: 'secret',
+        summary: '密谋合作',
+        tags: [],
+        modifiers: [],
+        history_points: [],
+      },
+    );
+    const rev: Revision = {
+      rev_id: 'rev_d1',
+      chat_id: 'chat_dir',
+      floor: 1,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '第1天 12:00',
+      story_day: 1,
+      story_order: 1,
+      floor_content_hash: 'hd',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'ok',
+      created_at: 1000,
+      snapshot: snap,
+    };
+    chat.head_rev_id = rev.rev_id;
+    await repo.saveChat(chat);
+    await repo.saveRevision(rev, true);
+    await repo.upsertMemories([
+      makeMem('m_pub', '公开事件：茶棚会面', { chat_id: 'chat_dir', created_rev_id: 'rev_d1' }),
+      makeMem('m_sec', '秘密事件：暗室密谈', {
+        chat_id: 'chat_dir',
+        created_rev_id: 'rev_d1',
+        visibility: 'secret',
+      }),
+      makeMem('m_ref', '内心反思：绝不轻信', {
+        chat_id: 'chat_dir',
+        created_rev_id: 'rev_d1',
+        kind: 'reflection',
+      }),
+    ]);
+
+    const api = createWorldReadAPI(repo);
+
+    const godEntities = await api.getActiveEntities('chat_dir');
+    const pubEntities = await api.getActiveEntities('chat_dir', undefined, { scope: 'public' });
+    expect(godEntities).toHaveLength(2);
+    expect(pubEntities).toHaveLength(1);
+    expect(pubEntities[0].state.secret_scheme).toBeUndefined();
+    expect(pubEntities[0].physiology?.conception_day).toBeNull();
+    expect(pubEntities[0].physiology?.phase).toBe('');
+
+    const godRels = await api.getRelations('chat_dir');
+    const pubRels = await api.getRelations('chat_dir', undefined, { scope: 'public' });
+    expect(godRels).toHaveLength(2);
+    expect(pubRels).toHaveLength(1);
+
+    const godMem = await api.searchMemories('chat_dir', { query: '事件 反思', limit: 10 });
+    const pubMem = await api.searchMemories('chat_dir', {
+      query: '事件 反思',
+      limit: 10,
+      scope: 'public',
+    });
+    expect(godMem.hits.length).toBeGreaterThan(pubMem.hits.length);
+    expect(pubMem.hits.every((h) => h.memory.visibility !== 'secret' && h.memory.kind !== 'reflection')).toBe(
+      true,
+    );
+  });
+
+  it('秘密浮出水面闭环：正文撞破自动转公开 + 世界书短期标注「近期刚曝光」+ 幕后人物/组织/暗线曝光自动生公开传闻', () => {
+    const base = createEmptySnapshot();
+    base.entities.push(
+      {
+        entity_id: 'reg_1',
+        kind: 'region',
+        name: '青石镇',
+        aliases: [],
+        identity_anchor: '河港小镇',
+        controller: '影阁',
+        ruler_faction_id: 'fac_sec',
+        status: 'active',
+        visibility: 'public',
+        locked_fields: [],
+        last_mentioned_floor: 1,
+        last_mentioned_day: 1,
+        state: {
+          location_region_id: null,
+          location_detail: '青石镇',
+          doing: '',
+          mood_state: '',
+          next_intent: '',
+          core_stagnant_rounds: 0,
+          changed_fields: [],
+        },
+      },
+      {
+        entity_id: 'fac_sec',
+        kind: 'faction',
+        name: '影阁',
+        aliases: [],
+        identity_anchor: '暗中操纵渡口的秘密组织',
+        status: 'active',
+        visibility: 'secret',
+        locked_fields: [],
+        last_mentioned_floor: 1,
+        last_mentioned_day: 1,
+        state: {
+          location_region_id: 'reg_1',
+          location_detail: '暗室',
+          doing: '布局',
+          mood_state: '',
+          next_intent: '',
+          core_stagnant_rounds: 0,
+          changed_fields: [],
+        },
+      },
+      makeNpc('npc_sec', '黑衣掌柜', {
+        visibility: 'secret',
+        state: {
+          location_region_id: 'reg_1',
+          location_detail: '茶楼后院',
+          doing: '密会',
+          mood_state: '冷峻',
+          next_intent: '择机现身',
+          core_stagnant_rounds: 0,
+          changed_fields: [],
+        },
+      }),
+    );
+    base.threads.push({
+      thread_id: 'T_sec',
+      kind: 'personal_plot',
+      owner_id: 'npc_sec',
+      counterparty_ids: [],
+      location_region_id: 'reg_1',
+      title: '暗中囤粮计划',
+      content: '黑衣掌柜偷偷在旧仓囤积粮草',
+      frozen: false,
+      visibility: 'secret',
+      status: 'active',
+      due_day: null,
+      risk_level: 'high',
+      last_progress_time: '第1天 10:00',
+    });
+
+    // 1) Stage 1 正文撞破保密组织「影阁」自动转公开；同轮新建的 secret 组织即使出现在 presence_map 也不被误翻公开
+    const s1 = applyStage1Output(
+      base,
+      {
+        story_time: '第2天 15:00',
+        player_location: '青石镇',
+        continuation_points: [],
+        item_ops: [],
+        clue_ops: [],
+        skill_ops: [],
+        presence_map: [
+          { name: '影阁', mode: 'mentioned' },
+          { name: '暗星会', mode: 'mentioned' },
+        ],
+        new_entities: [
+          {
+            kind: 'faction',
+            name: '暗星会',
+            identity_anchor: '新建的幕后隐秘结社',
+            visibility: 'secret',
+          },
+        ],
+        entity_renames: [],
+        on_scene_updates: [
+          { name: '影阁', visibility: 'public', reveal_note: '当众在渡口亮明旗号' },
+        ],
+        new_promises: [],
+        resolved_promise_ids: [],
+        stance_events: [],
+        romance_events: [],
+        physiology_events: [],
+        social_relation_ops: [],
+        knowledge_propagations: [],
+        memory_events: [],
+        world_ripples: [],
+        deceased_reports: [],
+      },
+      {
+        chatId: 'chat_rev',
+        revId: 'rev_2',
+        floor: 2,
+        storyTime: '第2天 15:00',
+        storyDay: 2,
+        storyOrder: 2,
+        stanceEnabled: true,
+      },
+    );
+    const facAfterS1 = s1.snapshot.entities.find((e) => e.entity_id === 'fac_sec')!;
+    const newSecretFac = s1.snapshot.entities.find((e) => e.name === '暗星会')!;
+    expect(facAfterS1.visibility).toBe('public');
+    expect(facAfterS1.revealed_at_floor).toBe(2);
+    expect(facAfterS1.reveal_note).toBe('当众在渡口亮明旗号');
+    expect(newSecretFac.visibility).toBe('secret');
+
+    // 2) Stage 2 幕后：秘密人物「黑衣掌柜」主动走上前台 + 个人暗线败露公开 -> 自动生成公开传闻
+    const s2 = applyWorldDelta(
+      s1.snapshot,
+      {
+        narrative_note: '黑衣掌柜当众现身宣告身份，囤粮阴谋同时走漏',
+        focal_highlights: ['黑衣掌柜现身'],
+        voice_snippets: [],
+        entity_updates: [
+          {
+            name: '黑衣掌柜',
+            visibility: 'public',
+            reveal_note: '在码头当众摘下面具现身',
+            doing: '接管渡口货栈',
+          },
+        ],
+        thread_ops: [
+          {
+            op: 'update',
+            thread_id: 'T_sec',
+            visibility: 'public',
+            external_sign: '旧仓失火后大批私藏粮袋被围观百姓看见',
+          },
+        ],
+        metric_ops: [],
+        rumor_ops: [],
+        disclosure_ops: [],
+        clue_ops: [],
+        memory_appends: [],
+        reflections: [],
+        social_relation_ops: [],
+        autonomous_relation_ops: [],
+        knowledge_propagations: [],
+      },
+      {
+        chatId: 'chat_rev',
+        revId: 'rev_2',
+        floor: 2,
+        storyTime: '第2天 16:00',
+        storyDay: 2,
+        storyOrder: 2,
+        stanceEnabled: true,
+      },
+    );
+    const npcAfterS2 = s2.snapshot.entities.find((e) => e.entity_id === 'npc_sec')!;
+    const thAfterS2 = s2.snapshot.threads.find((t) => t.thread_id === 'T_sec')!;
+    expect(npcAfterS2.visibility).toBe('public');
+    expect(npcAfterS2.revealed_at_floor).toBe(2);
+    expect(thAfterS2.visibility).toBe('public');
+    expect(s2.snapshot.rumors.some((r) => r.visibility === 'public' && r.mutated_text.includes('黑衣掌柜'))).toBe(
+      true,
+    );
+    expect(s2.snapshot.rumors.some((r) => r.visibility === 'public' && r.mutated_text.includes('暗中囤粮计划'))).toBe(
+      true,
+    );
+
+    // 3) 世界书投影：近 3 楼内标注「近期刚曝光」与主 AI 新鲜感提示，超过 3 楼后自动褪去
+    const revFresh: Revision = {
+      rev_id: 'rev_2',
+      chat_id: 'chat_rev',
+      floor: 3,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '第2天 18:00',
+      story_day: 2,
+      story_order: 3,
+      floor_content_hash: 'h3',
+      player_region_id: 'reg_1',
+      stage1_ok: true,
+      stage2_status: 'ok',
+      created_at: 3000,
+      snapshot: s2.snapshot,
+    };
+    const wbFresh = projectWorldbookEntries(revFresh, { stanceEnabled: true });
+    const ovFresh = wbFresh.find((e) => e.id === 'overview')!;
+    expect(ovFresh.content).toContain('近期刚曝光：当众在渡口亮明旗号');
+    expect(ovFresh.content).toContain('近期刚曝光：在码头当众摘下面具现身');
+    expect(ovFresh.content).toContain('主事：影阁');
+    expect(ovFresh.content).toContain('切勿当作早已熟知的常识');
+
+    const wbOld = projectWorldbookEntries(
+      { ...revFresh, floor: 8, story_day: 6 },
+      { stanceEnabled: true },
+    );
+    expect(wbOld.find((e) => e.id === 'overview')!.content).not.toContain('近期刚曝光');
+
+    // 4) 手动上帝视角切回保密会清空曝光时间戳，再切公开会重新记录
+    const hiddenAgain = applyManualEntityPatch(revFresh, 'fac_sec', { visibility: 'secret' });
+    const hiddenFac = hiddenAgain.snapshot.entities.find((e) => e.entity_id === 'fac_sec')!;
+    expect(hiddenFac.visibility).toBe('secret');
+    expect(hiddenFac.revealed_at_floor).toBeUndefined();
+    const shownAgain = applyManualEntityPatch(hiddenAgain, 'fac_sec', { visibility: 'public' });
+    const shownFac = shownAgain.snapshot.entities.find((e) => e.entity_id === 'fac_sec')!;
+    expect(shownFac.visibility).toBe('public');
+    expect(shownFac.revealed_at_floor).toBe(3);
+  });
+
+  it('老彼方/老烟火防坑补丁：同日防时间倒流、已结案暗线防同名重开、世界书孤儿去重、精排坏包切Key与跨插件共享冷却', async () => {
+    // 1) 同日时刻倒退拦截（跨日正常前进不误拦）
+    expect(clampStoryTime('第3天 09:00', '第3天 20:30').storyTime).toBe('第3天 20:30');
+    expect(clampStoryTime('第3天 21:15', '第3天 20:30').storyTime).toBe('第3天 21:15');
+    expect(clampStoryTime('第4天 08:00', '第3天 20:30').storyTime).toBe('第4天 08:00');
+
+    // 2) 全量历史暗线防同名复活/重复新建
+    const snap = createEmptySnapshot();
+    snap.threads.push({
+      thread_id: 'T1',
+      kind: 'world_plot',
+      owner_id: null,
+      counterparty_ids: [],
+      location_region_id: null,
+      title: '漕运封渡',
+      content: '旧风波已于四十天前平息',
+      frozen: false,
+      visibility: 'public',
+      status: 'completed',
+      due_day: null,
+      ended_day: 5,
+      risk_level: 'mid',
+      last_progress_time: '第5天',
+    });
+    const dRes = applyWorldDelta(
+      snap,
+      {
+        narrative_note: '尝试重开已结案风波',
+        focal_highlights: [],
+        voice_snippets: [],
+        entity_updates: [],
+        thread_ops: [
+          { op: 'add', kind: 'world_plot', title: '漕运封渡！', content: '再次封渡' },
+          { op: 'add', kind: 'world_plot', title: '新税风波', content: '全新事件' },
+        ],
+        metric_ops: [],
+        rumor_ops: [],
+        disclosure_ops: [],
+        clue_ops: [],
+        memory_appends: [],
+        reflections: [],
+        social_relation_ops: [],
+        autonomous_relation_ops: [],
+        knowledge_propagations: [],
+      },
+      {
+        chatId: 'c_dup',
+        revId: 'r_dup',
+        floor: 20,
+        storyTime: '第50天 10:00',
+        storyDay: 50,
+        storyOrder: 20,
+        stanceEnabled: true,
+      },
+    );
+    expect(dRes.snapshot.threads.filter((t) => t.title.includes('漕运封渡'))).toHaveLength(1);
+    expect(dRes.snapshot.threads.some((t) => t.title === '新税风波')).toBe(true);
+    expect(dRes.notes.some((n) => n.includes('重复/重开拦截'))).toBe(true);
+
+    // 3) 世界书丢 extra 标记的孤儿条目自动认回并去重，同时绝不误删玩家手写条目
+    const diff = planWorldbookDiff(
+      [
+        { uid: 1, name: '【彼方世界】世界与众人概览', content: '旧内容无extra' },
+        { uid: 2, name: '【彼方世界】世界与众人概览', content: '重复孤儿无extra' },
+        { uid: 3, name: '【彼方世界】我的私人笔记', content: '玩家手写笔记' },
+      ],
+      [
+        {
+          id: 'overview',
+          comment: '【彼方世界】世界与众人概览',
+          keys: [],
+          constant: true,
+          content: '最新概览',
+          role: 'overview',
+        },
+      ],
+    );
+    expect(diff.deleted).toBe(1);
+    expect(diff.updated).toBe(1);
+    expect(diff.created).toBe(0);
+    expect(diff.nextEntries.filter((e) => e.name === '【彼方世界】世界与众人概览')).toHaveLength(1);
+    expect(diff.nextEntries.some((e) => e.name === '【彼方世界】我的私人笔记')).toBe(true);
+
+    // 4) 跨插件共享冷却槽（零明文 Key）+ HTTP 200 坏 JSON 自动切下一个 Key
+    const g = globalThis as unknown as Record<string, unknown>;
+    delete g.__tavernDecisionSharedState_v1__;
+    const poolA = new DecisionKeyPool({ isolated: false });
+    const poolB = new DecisionKeyPool({ isolated: false });
+    poolA.cool('secret-key-alpha', 60_000, 1000, 'http_429');
+    expect(JSON.stringify(g.__tavernDecisionSharedState_v1__)).not.toContain('secret-key-alpha');
+    expect(poolB.acquire(['secret-key-alpha', 'secret-key-beta'], 2000)).toBe('secret-key-beta');
+    delete g.__tavernDecisionSharedState_v1__;
+
+    clearRetrieverCaches();
+    const repo = new MemoryWorldRepository();
+    const mems = [makeMem('m_ok', '青石镇旧账重要线索')];
+    let keyCalls = 0;
+    const failoverFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      keyCalls++;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (headers['x-goog-api-key'] === 'bad-html-key') {
+        return new Response('<html>502 gateway</html>', { status: 200 });
+      }
+      return new Response(JSON.stringify({ answers: { q0: { score: 3, confidence: 0.9 } } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    const res = await searchMemoriesHybrid({
+      chatId: 'chat_failover',
+      repo,
+      allMemories: mems,
+      disclosureEdges: [],
+      request: {
+        query: '青石镇旧账',
+        limit: 5,
+        max_order: 10,
+        ancestor_rev_ids: new Set(['rev_1']),
+      },
+      config: {
+        decisions: {
+          baseUrl: 'https://generativelanguage.googleapis.com',
+          keysRaw: 'bad-html-key\ngood-json-key',
+          model: 'gemini-2.5-flash',
+          minScore: 1.8,
+        },
+      },
+      fetchFn: failoverFetch as unknown as typeof fetch,
+    });
+    expect(keyCalls).toBeGreaterThanOrEqual(2);
+    expect(res.mode).toBe('degraded_no_l2');
+    expect(res.hits).toHaveLength(1);
+    delete g.__tavernDecisionSharedState_v1__;
+  });
+});

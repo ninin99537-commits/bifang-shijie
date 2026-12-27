@@ -1,0 +1,370 @@
+import {
+  makeId,
+  type ClueRecord,
+  type EntityRecord,
+  type KeyItemRecord,
+  type ProtagonistSkill,
+  type ProtagonistState,
+  type RelationEdge,
+  type Revision,
+  type RumorRecord,
+  type ThreadRecord,
+  type WorldMetric,
+} from '@/storage/schema';
+import { migrateMergedEntityRefs } from '@/rules/world-rules';
+
+export type ManualEntityPatch = Partial<
+  Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
+    state?: Partial<EntityRecord['state']>;
+  }
+>;
+
+export type ManualSnapshotUpsertRecord =
+  | (Partial<KeyItemRecord> & { name: string })
+  | (Partial<ProtagonistSkill> & { name: string })
+  | (Partial<ClueRecord> & { title: string; question: string });
+
+export function applyManualEntityPatch(
+  head: Revision,
+  entityId: string,
+  patch: ManualEntityPatch,
+): Revision {
+  const { state: statePatch, ...restPatch } = patch;
+  const nextEntities = head.snapshot.entities.map((e) => {
+    if (e.entity_id !== entityId) return e;
+    const merged: EntityRecord = {
+      ...e,
+      ...restPatch,
+      ...(restPatch.name !== undefined && restPatch.name.trim()
+        ? { name: restPatch.name.trim() }
+        : {}),
+      ...(restPatch.aliases !== undefined
+        ? {
+            aliases: [
+              ...new Set(
+                restPatch.aliases
+                  .map((a) => a.trim())
+                  .filter((a) => a && a !== (restPatch.name?.trim() || e.name)),
+              ),
+            ],
+          }
+        : {}),
+      state: statePatch ? { ...e.state, ...statePatch } : { ...e.state },
+    };
+    if (restPatch.status === 'deceased') {
+      merged.deceased_at = restPatch.deceased_at?.trim() || head.story_time || merged.deceased_at;
+      merged.state = { ...merged.state, proactive_reach: null };
+    } else if (restPatch.status === 'active' && e.status === 'deceased') {
+      delete merged.deceased_at;
+      delete merged.deceased_reason;
+    }
+    if (restPatch.visibility === 'public' && e.visibility === 'secret') {
+      merged.revealed_at_floor = head.floor;
+      if (head.story_day !== null) merged.revealed_at_day = head.story_day;
+      else delete merged.revealed_at_day;
+      merged.reveal_note = restPatch.reveal_note?.trim() || '手动公开';
+    } else if (restPatch.visibility === 'secret') {
+      delete merged.revealed_at_floor;
+      delete merged.revealed_at_day;
+      delete merged.reveal_note;
+    }
+    return merged;
+  });
+  const nextThreads =
+    restPatch.status === 'deceased'
+      ? head.snapshot.threads.map((t) =>
+          t.owner_id === entityId &&
+          t.kind !== 'promise' &&
+          (t.status === 'active' || t.status === 'incubating' || t.status === 'converging')
+            ? {
+                ...t,
+                status: 'cancelled' as const,
+                result: '因角色已故中止',
+                ended_day: head.story_day,
+                last_progress_time: head.story_time,
+              }
+            : t,
+        )
+      : head.snapshot.threads;
+  return {
+    ...head,
+    snapshot: { ...head.snapshot, entities: nextEntities, threads: nextThreads },
+  };
+}
+
+export function applyManualEntityMerge(
+  head: Revision,
+  sourceId: string,
+  targetId: string,
+): Revision | null {
+  const snap = structuredClone(head.snapshot);
+  const src = snap.entities.find((e) => e.entity_id === sourceId);
+  const dst = snap.entities.find((e) => e.entity_id === targetId);
+  if (!src || !dst || src.kind !== dst.kind) return null;
+
+  if (src.name !== dst.name && !dst.aliases.includes(src.name)) {
+    dst.aliases.push(src.name);
+  }
+  for (const a of src.aliases) {
+    const clean = a.trim();
+    if (clean && clean !== dst.name && !dst.aliases.includes(clean)) {
+      dst.aliases.push(clean);
+    }
+  }
+  const dstWasUnintroduced = dst.status === 'unintroduced';
+  if (
+    (dst.status === 'unintroduced' || dst.status === 'sleeping_auto') &&
+    src.status === 'active'
+  ) {
+    dst.status = 'active';
+  }
+  dst.name_provisional = false;
+  if (src.visibility !== 'secret' && dst.visibility === 'secret') {
+    dst.visibility = 'public';
+  }
+  migrateMergedEntityRefs(snap, src, dst, dstWasUnintroduced);
+  snap.entities = snap.entities.filter((e) => e.entity_id !== sourceId);
+  return {
+    ...head,
+    player_region_id: head.player_region_id === sourceId ? targetId : head.player_region_id,
+    snapshot: snap,
+  };
+}
+
+export function applyManualEntityDelete(head: Revision, entityId: string): Revision | null {
+  if (!head.snapshot.entities.some((e) => e.entity_id === entityId)) return null;
+  const nextEntities = head.snapshot.entities
+    .filter((e) => e.entity_id !== entityId)
+    .map((e) => ({
+      ...e,
+      parent_id: e.parent_id === entityId ? null : e.parent_id,
+      ruler_faction_id: e.ruler_faction_id === entityId ? null : e.ruler_faction_id,
+      adjacent_region_ids: e.adjacent_region_ids?.filter((id) => id !== entityId),
+      state: {
+        ...e.state,
+        location_region_id:
+          e.state.location_region_id === entityId ? null : e.state.location_region_id,
+      },
+    }));
+  return {
+    ...head,
+    player_region_id: head.player_region_id === entityId ? null : head.player_region_id,
+    snapshot: {
+      ...head.snapshot,
+      entities: nextEntities,
+      relations: head.snapshot.relations.filter(
+        (r) => r.from_id !== entityId && r.to_id !== entityId,
+      ),
+      threads: head.snapshot.threads.map((t) => ({
+        ...t,
+        owner_id: t.owner_id === entityId ? null : t.owner_id,
+        location_region_id: t.location_region_id === entityId ? null : t.location_region_id,
+        counterparty_ids: t.counterparty_ids.filter((id) => id !== entityId),
+      })),
+      disclosure_edges: head.snapshot.disclosure_edges.filter(
+        (d) => d.subject_id !== entityId && d.object_id !== entityId,
+      ),
+      metrics: head.snapshot.metrics.map((m) => ({
+        ...m,
+        region_id: m.region_id === entityId ? null : m.region_id,
+        faction_id: m.faction_id === entityId ? null : m.faction_id,
+      })),
+      rumors: head.snapshot.rumors.map((rm) => ({
+        ...rm,
+        origin_region_id: rm.origin_region_id === entityId ? null : rm.origin_region_id,
+        channels: rm.channels.filter((c) => c !== entityId),
+      })),
+    },
+  };
+}
+
+export function applyManualProtagonistPatch(
+  head: Revision,
+  patch: Partial<ProtagonistState>,
+): Revision {
+  const prev: ProtagonistState = head.snapshot.protagonist ?? {
+    identity: '',
+    outfit: '',
+    status: '',
+    resources: '',
+  };
+  const next: ProtagonistState = {
+    ...prev,
+    ...patch,
+    identity: (patch.identity ?? prev.identity).trim(),
+    outfit: (patch.outfit ?? prev.outfit).trim(),
+    status: (patch.status ?? prev.status).trim(),
+    resources: (patch.resources ?? prev.resources).trim(),
+  };
+  return {
+    ...head,
+    snapshot: { ...head.snapshot, protagonist: next },
+  };
+}
+
+export function applyManualSnapshotUpsert(
+  head: Revision,
+  kind: 'item' | 'skill' | 'clue',
+  record: ManualSnapshotUpsertRecord,
+): Revision | null {
+  const snap = { ...head.snapshot };
+  if (kind === 'item') {
+    const rec = record as Partial<KeyItemRecord> & { name: string };
+    const name = rec.name.trim();
+    if (!name) return null;
+    const itemId = rec.item_id || makeId('itm');
+    const nextItem: KeyItemRecord = {
+      item_id: itemId,
+      name,
+      aliases: (rec.aliases ?? []).map((a) => a.trim()).filter((a) => a && a !== name),
+      owner: (rec.owner ?? '主角').trim() || '主角',
+      location: (rec.location ?? '').trim(),
+      brief: (rec.brief ?? '').trim(),
+      ...(rec.detail?.trim() ? { detail: rec.detail.trim() } : {}),
+      ...(rec.status?.trim() ? { status: rec.status.trim() } : {}),
+      ...(rec.quantity !== undefined ? { quantity: Math.max(0, Math.round(rec.quantity)) } : {}),
+    };
+    const exists = (snap.items ?? []).some((x) => x.item_id === itemId);
+    snap.items = exists
+      ? (snap.items ?? []).map((x) => (x.item_id === itemId ? nextItem : x))
+      : [...(snap.items ?? []), nextItem];
+  } else if (kind === 'skill') {
+    const rec = record as Partial<ProtagonistSkill> & { name: string };
+    const name = rec.name.trim();
+    if (!name) return null;
+    const skillId = rec.skill_id || makeId('skl');
+    const nextSkill: ProtagonistSkill = {
+      skill_id: skillId,
+      name,
+      aliases: (rec.aliases ?? []).map((a) => a.trim()).filter((a) => a && a !== name),
+      ...(rec.kind?.trim() ? { kind: rec.kind.trim() } : {}),
+      ...(rec.level?.trim() ? { level: rec.level.trim() } : {}),
+      brief: (rec.brief ?? '').trim(),
+      ...(rec.effect?.trim() ? { effect: rec.effect.trim() } : {}),
+    };
+    const exists = (snap.skills ?? []).some((x) => x.skill_id === skillId);
+    snap.skills = exists
+      ? (snap.skills ?? []).map((x) => (x.skill_id === skillId ? nextSkill : x))
+      : [...(snap.skills ?? []), nextSkill];
+  } else {
+    const rec = record as Partial<ClueRecord> & { title: string; question: string };
+    const title = rec.title.trim();
+    const question = rec.question.trim();
+    if (!title || !question) return null;
+    const clueId = rec.clue_id || makeId('clu');
+    const nextClue: ClueRecord = {
+      clue_id: clueId,
+      title,
+      kind: rec.kind ?? 'clue',
+      visibility: rec.visibility ?? 'public',
+      question,
+      related_names: (rec.related_names ?? []).map((s) => s.trim()).filter(Boolean),
+      knowers: (rec.knowers ?? []).map((s) => s.trim()).filter(Boolean),
+      misinformed: (rec.misinformed ?? []).map((s) => s.trim()).filter(Boolean),
+      confirmed_facts: (rec.confirmed_facts ?? []).map((s) => s.trim()).filter(Boolean),
+      ...(rec.next_step?.trim() ? { next_step: rec.next_step.trim() } : {}),
+    };
+    const exists = (snap.clues ?? []).some((x) => x.clue_id === clueId);
+    snap.clues = exists
+      ? (snap.clues ?? []).map((x) => (x.clue_id === clueId ? nextClue : x))
+      : [...(snap.clues ?? []), nextClue];
+  }
+  return { ...head, snapshot: snap };
+}
+
+export function applyManualThreadPatch(
+  head: Revision,
+  threadId: string,
+  patch: Partial<
+    Pick<
+      ThreadRecord,
+      | 'title'
+      | 'content'
+      | 'status'
+      | 'visibility'
+      | 'due_label'
+      | 'clock_progress'
+      | 'clock_steps'
+      | 'result'
+    >
+  >,
+): Revision {
+  return {
+    ...head,
+    snapshot: {
+      ...head.snapshot,
+      threads: head.snapshot.threads.map((t) => {
+        if (t.thread_id !== threadId) return t;
+        const nextStatus = patch.status ?? t.status;
+        const isEnded =
+          nextStatus === 'completed' || nextStatus === 'missed' || nextStatus === 'cancelled';
+        const next: ThreadRecord = { ...t, ...patch };
+        if (isEnded) {
+          next.ended_day = t.ended_day ?? head.story_day;
+          next.ended_floor = t.ended_floor ?? head.floor;
+        } else if (patch.status !== undefined) {
+          delete next.ended_day;
+          delete next.ended_floor;
+        }
+        return next;
+      }),
+    },
+  };
+}
+
+export function applyManualMetricPatch(
+  head: Revision,
+  metricId: string,
+  patch: Partial<Pick<WorldMetric, 'name' | 'value' | 'trend' | 'visibility' | 'rationale'>>,
+): Revision {
+  return {
+    ...head,
+    snapshot: {
+      ...head.snapshot,
+      metrics: head.snapshot.metrics.map((m) =>
+        m.metric_id === metricId
+          ? {
+              ...m,
+              ...patch,
+              ...(patch.value !== undefined
+                ? { value: Math.max(0, Math.min(100, Math.round(patch.value))) }
+                : {}),
+            }
+          : m,
+      ),
+    },
+  };
+}
+
+export function applyManualRumorPatch(
+  head: Revision,
+  rumorId: string,
+  patch: Partial<Pick<RumorRecord, 'mutated_text' | 'core_fact' | 'status' | 'visibility'>>,
+): Revision {
+  return {
+    ...head,
+    snapshot: {
+      ...head.snapshot,
+      rumors: head.snapshot.rumors.map((rm) =>
+        rm.rumor_id === rumorId ? { ...rm, ...patch } : rm,
+      ),
+    },
+  };
+}
+
+export function applyManualRelationPatch(
+  head: Revision,
+  fromId: string,
+  toId: string,
+  patch: Partial<Pick<RelationEdge, 'relation_type' | 'summary'>>,
+): Revision {
+  return {
+    ...head,
+    snapshot: {
+      ...head.snapshot,
+      relations: head.snapshot.relations.map((r) =>
+        r.from_id === fromId && r.to_id === toId ? { ...r, ...patch } : r,
+      ),
+    },
+  };
+}

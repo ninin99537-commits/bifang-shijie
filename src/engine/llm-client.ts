@@ -48,10 +48,7 @@ export interface LlmResponse {
   raw?: unknown;
 }
 
-export type LlmCaller = ((req: LlmRequest) => Promise<LlmResponse>) & {
-  /** 是否支持原生 OpenAI function tools；宿主 generateRaw 适配器置为 false 以启用纯文本 JSON 契约 */
-  supportsTools?: boolean;
-};
+export type LlmCaller = (req: LlmRequest) => Promise<LlmResponse>;
 
 export function normalizeEndpoint(baseUrl: string): string {
   const clean = baseUrl.trim().replace(/\/+$/, '');
@@ -75,9 +72,14 @@ export function normalizeModelsEndpoint(baseUrl: string): string {
 function sanitizeErrorText(text: string, apiKey?: string, maxLen = 220): string {
   let out = String(text ?? '').trim().replace(/\s+/g, ' ');
   const key = apiKey?.trim();
-  if (key && key.length >= 6 && out.includes(key)) {
-    out = out.split(key).join('***');
+  if (key && key.length >= 6) {
+    if (out.includes(key)) out = out.split(key).join('***');
+    const encoded = encodeURIComponent(key);
+    if (encoded !== key && out.includes(encoded)) {
+      out = out.split(encoded).join('***');
+    }
   }
+  out = out.replace(/(Bearer\s+|sk-|AIza)[A-Za-z0-9._-]{8,}/gi, '$1***');
   return out.length > maxLen ? `${out.slice(0, maxLen)}…` : out;
 }
 
@@ -170,7 +172,7 @@ export function extractTokenUsage(rawUsage: unknown): TokenUsage {
   };
 }
 
-/** 为 Claude 静态前缀及多跳 user 尾精确附加 ephemeral 缓存断点（不改写 role:'tool' 为数组，防 OpenAI 兼容网关 HTTP 400） */
+/** 为 Claude 静态前缀及多跳尾精确附加 ephemeral 缓存断点（不改写 role:'tool' 为数组，防 OpenAI 兼容网关 HTTP 400） */
 export function formatMessagesForModel(
   model: string,
   messages: LlmMessage[],
@@ -187,6 +189,18 @@ export function formatMessagesForModel(
       ) {
         lastTailIdx = i;
         break;
+      }
+    }
+    if (lastTailIdx < 0) {
+      for (let i = messages.length - 1; i >= 2; i--) {
+        if (
+          messages[i].role === 'assistant' &&
+          typeof messages[i].content === 'string' &&
+          messages[i].content!.length > 0
+        ) {
+          lastTailIdx = i;
+          break;
+        }
       }
     }
   }
@@ -249,25 +263,38 @@ function tryParseJsonObject(text: string): Record<string, unknown> | null {
   return null;
 }
 
-/** 宽松提取 JSON 对象（剥离思维链、兼容多围栏与前后说明文字，优先取尾部最终对象） */
+/** 宽松提取 JSON 对象（先直解防误删合法标签、兼容未闭合思维链与多围栏、防尾部小示例偷家） */
 export function extractJsonObject(raw: string): Record<string, unknown> {
-  const stripped = String(raw ?? '')
+  const rawTrimmed = String(raw ?? '').trim();
+  const rawDirect = tryParseJsonObject(rawTrimmed);
+  if (rawDirect) return rawDirect;
+
+  const stripped = rawTrimmed
     .replace(/<(think|thought|thinking|reasoning)>[\s\S]*?<\/\1>/gi, '')
+    .replace(/^<(think|thought|thinking|reasoning)>[\s\S]*?(?=\{)/i, '')
     .trim();
 
-  // 1. 优先尝试直接解析全文
   const direct = tryParseJsonObject(stripped);
   if (direct) return direct;
 
-  // 2. 尝试所有 ```json / ``` 代码围栏（从后往前，防思考前言里的示例块抢占）
   const fences = [...stripped.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
-  for (let i = fences.length - 1; i >= 0; i--) {
-    const hit = tryParseJsonObject(fences[i][1]);
-    if (hit) return hit;
+  const fenceObjs: Array<{ obj: Record<string, unknown>; len: number; keys: number }> = [];
+  for (const f of fences) {
+    const hit = tryParseJsonObject(f[1]);
+    if (hit) {
+      fenceObjs.push({ obj: hit, len: f[1].trim().length, keys: Object.keys(hit).length });
+    }
+  }
+  if (fenceObjs.length > 0) {
+    const last = fenceObjs[fenceObjs.length - 1];
+    const biggest = fenceObjs.reduce((a, b) => (b.len > a.len ? b : a), fenceObjs[0]);
+    if (biggest !== last && biggest.len >= last.len * 3 && biggest.keys >= Math.max(2, last.keys * 2)) {
+      return biggest.obj;
+    }
+    return last.obj;
   }
 
-  // 3. 括号平衡扫描提取所有顶层合法 JSON 对象并优先返回最后一个（避免前言示例小对象抢占正文）
-  const objects: Record<string, unknown>[] = [];
+  const objects: Array<{ obj: Record<string, unknown>; len: number; keys: number }> = [];
   let cursor = 0;
   while (cursor < stripped.length) {
     const start = stripped.indexOf('{', cursor);
@@ -295,9 +322,10 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
       }
     }
     if (matchedEnd >= 0) {
-      const hit = tryParseJsonObject(stripped.slice(start, matchedEnd + 1));
+      const slice = stripped.slice(start, matchedEnd + 1);
+      const hit = tryParseJsonObject(slice);
       if (hit) {
-        objects.push(hit);
+        objects.push({ obj: hit, len: slice.length, keys: Object.keys(hit).length });
         cursor = matchedEnd + 1;
         continue;
       }
@@ -305,13 +333,27 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
     cursor = start + 1;
   }
   if (objects.length > 0) {
-    return objects[objects.length - 1];
+    const last = objects[objects.length - 1];
+    const biggest = objects.reduce((a, b) => (b.len > a.len ? b : a), objects[0]);
+    if (biggest !== last && biggest.len >= last.len * 3 && biggest.keys >= Math.max(2, last.keys * 2)) {
+      return biggest.obj;
+    }
+    return last.obj;
   }
 
   throw new Error('模型输出无法解析为 JSON 对象');
 }
 
-const RETRYABLE_HTTP = new Set([429, 502, 503, 504]);
+const RETRYABLE_HTTP = new Set([408, 429, 500, 502, 503, 504, 520, 522, 524]);
+
+function parseRetryAfterMs(headerVal: string | null): number | null {
+  if (!headerVal) return null;
+  const secs = Number(headerVal.trim());
+  if (Number.isFinite(secs) && secs >= 0) return Math.min(15_000, Math.round(secs * 1000));
+  const dt = Date.parse(headerVal);
+  if (Number.isFinite(dt)) return Math.min(15_000, Math.max(200, dt - Date.now()));
+  return null;
+}
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.reject(new DOMException('已中断', 'AbortError'));
@@ -330,8 +372,8 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 
 /** 记住拒绝自定义 x-session-id 预检头的严格 CORS 源，首跳自动回退无自定义头重试 */
 const corsNoSessionHeaderOrigins = new Set<string>();
-/** 记住不接受 Claude content 数组块断点的网关源，首跳 HTTP 400 自动回退纯字符串 */
-const plainMessageOrigins = new Set<string>();
+/** 按 origin::model 记住不接受 Claude content 数组块断点的网关模型组合，防止单模型 400 误杀整站缓存 */
+const plainMessageOriginModels = new Set<string>();
 
 function originKeyOf(url: string): string {
   try {
@@ -377,10 +419,13 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
       throw new Error('接口地址或模型名为空');
     }
     const originKey = originKeyOf(url);
-    const maxAttempts = 2;
+    const originModelKey = `${originKey}::${config.model.trim().toLowerCase()}`;
+    let httpRetries = 0;
+    let corsFallbackUsed = false;
+    let plainFallbackUsed = false;
     let lastError: unknown;
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    for (let step = 0; step < 5; step++) {
       if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
       const ctrl = new AbortController();
       const timeoutMs = config.timeoutMs ?? 120_000;
@@ -396,7 +441,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
 
       const sendSessionHeader =
         Boolean(req.cacheKey?.trim()) && !corsNoSessionHeaderOrigins.has(originKey);
-      const usePlainStrings = plainMessageOrigins.has(originKey);
+      const usePlainStrings = plainMessageOriginModels.has(originModelKey);
       const usedBreakpoints = !usePlainStrings && /claude/i.test(config.model) && req.messages.length >= 2;
 
       try {
@@ -407,7 +452,6 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
           max_tokens: req.maxTokens ?? config.maxTokens ?? 4096,
         };
         if (req.tools?.length) {
-          // 按工具名确定性排序，避免列表顺序抖动破坏前缀缓存
           body.tools = [...req.tools].sort((a, b) => a.function.name.localeCompare(b.function.name));
           body.tool_choice = req.tool_choice ?? 'auto';
         }
@@ -423,15 +467,17 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         });
         if (!res.ok) {
           const text = await res.text().catch(() => '');
-          // 若网关拒绝 Claude 数组 content 缓存断点返回 HTTP 400，记下该源并立即降级纯字符串重试一次
-          if (res.status === 400 && usedBreakpoints && attempt < maxAttempts && !req.signal?.aborted) {
-            plainMessageOrigins.add(originKey);
+          if (res.status === 400 && usedBreakpoints && !plainFallbackUsed && !req.signal?.aborted) {
+            plainFallbackUsed = true;
+            plainMessageOriginModels.add(originModelKey);
             continue;
           }
           const err = new Error(`HTTP ${res.status}: ${sanitizeErrorText(text, config.apiKey, 240)}`);
-          if (attempt < maxAttempts && RETRYABLE_HTTP.has(res.status) && !req.signal?.aborted) {
+          if (httpRetries < 2 && RETRYABLE_HTTP.has(res.status) && !req.signal?.aborted) {
+            httpRetries++;
             lastError = err;
-            await sleepAbortable(600 * attempt, req.signal);
+            const retryAfter = parseRetryAfterMs(res.headers?.get?.('retry-after') ?? null);
+            await sleepAbortable(retryAfter ?? 700 * httpRetries, req.signal);
             continue;
           }
           throw err;
@@ -448,7 +494,6 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
           }>;
           usage?: unknown;
         };
-        // 拦截中转站 HTTP 200 + { error: ... } 或缺失 choices 的隐式失败，避免伪装成空输出
         if (data?.error) {
           const rawMsg =
             typeof data.error === 'string'
@@ -464,6 +509,10 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         const choice = data.choices[0];
         const msg = choice?.message;
         const toolCalls = normalizeToolCalls(msg?.tool_calls);
+        const contentStr = extractMessageContent(msg?.content);
+        if (choice?.finish_reason === 'content_filter' && !contentStr.trim() && toolCalls.length === 0) {
+          throw new Error('模型输出被安全策略拦截（content_filter），请稍后重试或调整模型');
+        }
         const hasBrokenToolArgs = toolCalls.some((tc) => {
           try {
             JSON.parse(tc.function.arguments || '{}');
@@ -478,7 +527,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
           );
         }
         return {
-          content: extractMessageContent(msg?.content),
+          content: contentStr,
           ...(typeof msg?.reasoning_content === 'string' && msg.reasoning_content
             ? { reasoning_content: msg.reasoning_content }
             : {}),
@@ -487,22 +536,25 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
           raw: data,
         };
       } catch (err) {
-        // 明确区分超时与用户手动中断：超时抛普通 Error 供 Stage 2 降级保底，绝不伪装 AbortError 触发回滚
         if (timedOut && !req.signal?.aborted) {
           throw new Error(`请求超时（>${Math.round(timeoutMs / 1000)}s）`);
         }
         if (req.signal?.aborted) {
           throw new DOMException('已中断', 'AbortError');
         }
-        if (err instanceof TypeError && attempt < maxAttempts) {
-          // 若带了自定义 x-session-id 触发严格 CORS 预检失败，立刻拉黑该源自定义头并重试
-          if (sendSessionHeader) {
+        if (err instanceof TypeError) {
+          if (sendSessionHeader && !corsFallbackUsed) {
+            corsFallbackUsed = true;
             corsNoSessionHeaderOrigins.add(originKey);
-          } else {
-            await sleepAbortable(600 * attempt, req.signal);
+            lastError = err;
+            continue;
           }
-          lastError = err;
-          continue;
+          if (httpRetries < 1) {
+            httpRetries++;
+            await sleepAbortable(700 * httpRetries, req.signal);
+            lastError = err;
+            continue;
+          }
         }
         if (err instanceof Error) {
           throw new Error(sanitizeErrorText(err.message, config.apiKey, 240));
@@ -517,6 +569,5 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
       ? new Error(sanitizeErrorText(lastError.message, config.apiKey, 240))
       : new Error('LLM 请求失败');
   };
-  caller.supportsTools = true;
   return caller;
 }

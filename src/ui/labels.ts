@@ -183,8 +183,6 @@ export const TREND_LABEL: Record<WorldMetric['trend'], string> = {
 
 export const SCENE_KIND_LABEL: Record<SceneRecord['kind'], string> = {
   round_note: '幕后台账',
-  backstage_theater: '自动小剧场',
-  on_demand_theater: '按需小剧场',
 };
 
 export const STAGE2_STATUS_LABEL: Record<Revision['stage2_status'], string> = {
@@ -254,7 +252,6 @@ const TOOL_LABEL: Record<string, string> = {
   inspect_entity: '查人物',
   roll_resistance: '掷阻力签',
   resolve_conflict: '冲突裁决',
-  run_backstage_scene: '演小剧场',
   commit_world_delta: '提交变更',
 };
 

@@ -56,7 +56,7 @@ function makeMem(chatId: string, id: string, revId: string, summary: string, pin
     locked: false,
     reveal_order: 1,
     created_rev_id: revId,
-    invalidated_rev_id: null,
+    invalidated_rev_ids: [],
     content_hash: hashText(summary),
     story_time: '第1天',
     story_day: 1,

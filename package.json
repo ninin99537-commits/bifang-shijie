@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "vite build --watch",
     "build": "vite build",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "vue-tsc --noEmit",
     "test": "vitest run",
     "preview:build": "vite build --config vite.preview.config.ts",
     "preview:serve": "node preview/serve.mjs",
@@ -23,6 +23,7 @@
     "fake-indexeddb": "^6.0.0",
     "typescript": "^5.8.2",
     "vite": "^6.3.5",
-    "vitest": "^3.1.4"
+    "vitest": "^3.1.4",
+    "vue-tsc": "^3.4.5"
   }
 }

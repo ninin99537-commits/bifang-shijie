@@ -12,7 +12,6 @@ import {
   buildRecallQueriesFromMessages,
 } from '@/engine/pipeline';
 import { buildStage2Turn0Messages } from '@/engine/prompts';
-import { runIsolatedBackstageScene } from '@/engine/theater';
 import type { LlmCaller } from '@/engine/llm-client';
 import { prewarmMemoryVectors } from '@/memory/hybrid-retriever';
 import {
@@ -63,7 +62,6 @@ function makeSeedRev(chatId = 'c1'): Revision {
         doing: '',
         mood_state: '',
         next_intent: '',
-        core_changed_at_time: '第1天',
         core_stagnant_rounds: 0,
         changed_fields: [],
       },
@@ -90,7 +88,6 @@ function makeSeedRev(chatId = 'c1'): Revision {
           stage: 'delivered',
           unanswered_rounds: 0,
         },
-        core_changed_at_time: '第1天',
         core_stagnant_rounds: 0,
         changed_fields: [],
       },
@@ -112,7 +109,6 @@ function makeSeedRev(chatId = 'c1'): Revision {
         doing: '买药材',
         mood_state: '',
         next_intent: '',
-        core_changed_at_time: '第1天',
         core_stagnant_rounds: 0,
         changed_fields: [],
       },
@@ -133,7 +129,6 @@ function makeSeedRev(chatId = 'c1'): Revision {
         doing: '闲逛',
         mood_state: '',
         next_intent: '',
-        core_changed_at_time: '第1天',
         core_stagnant_rounds: 0,
         changed_fields: [],
       },
@@ -181,7 +176,6 @@ function makeSeedRev(chatId = 'c1'): Revision {
     status: 'active',
     due_day: 2,
     last_progress_time: '第1天',
-    stagnant_rounds: 0,
   });
   snap.metrics.push({
     metric_id: 'met_1',
@@ -653,7 +647,7 @@ describe('玩家体验核心修复回归验证', () => {
       locked: false,
       reveal_order: 1,
       created_rev_id: rev.rev_id,
-      invalidated_rev_id: null,
+      invalidated_rev_ids: [],
       content_hash: hashText(partial.summary ?? '普通纪要'),
       story_time: '第1天',
       story_day: 1,
@@ -752,7 +746,6 @@ describe('玩家体验核心修复回归验证', () => {
         doing: '清点货单',
         mood_state: '警惕',
         next_intent: '核查夜船账目',
-        core_changed_at_time: '第1天 19:00',
         core_stagnant_rounds: 0,
         changed_fields: [],
       },
@@ -857,141 +850,6 @@ describe('玩家体验核心修复回归验证', () => {
     expect(prewarmed2).toBe(0);
   });
 
-  it('手动小剧场支持可选沉淀主观记忆，且超 8 条历史记忆时按缘由相关性检索早期关键往事', async () => {
-    const repo = new MemoryWorldRepository();
-    const seed = makeSeedRev('c_th');
-    seed.snapshot.entities.push({
-      entity_id: 'npc_shen',
-      kind: 'npc',
-      name: '沈砚',
-      aliases: [],
-      identity_anchor: '漕帮少东家',
-      locked_fields: [],
-      status: 'active',
-      last_mentioned_floor: 1,
-      last_mentioned_day: 1,
-      state: {
-        location_region_id: 'reg_1',
-        location_detail: '码头',
-        doing: '巡视',
-        mood_state: '沉静',
-        next_intent: '查账',
-        core_changed_at_time: '第1天',
-        core_stagnant_rounds: 0,
-        changed_fields: [],
-      },
-    });
-    await repo.saveChat({ ...createDefaultChatMeta('c_th', '小剧场测试'), head_rev_id: seed.rev_id });
-    await repo.saveRevision(seed, true);
-
-    // 塞入 10 条林薇记忆：第 1 条是早期核心恩怨「青铜古镜」，后 9 条是无关日常
-    const mems: MemoryRecord[] = [
-      {
-        memory_id: 'm_early_mirror',
-        chat_id: 'c_th',
-        kind: 'episodic',
-        owner_ids: ['npc_1'],
-        entity_ids: ['npc_1', 'npc_shen'],
-        focal_entity_ids: ['npc_1'],
-        concepts: ['青铜古镜', '旧账'],
-        open_hooks: [],
-        summary: '三年前沈砚曾在码头借走林薇祖传的青铜古镜一直未还',
-        propagation_path: [],
-        source_type: 'witnessed',
-        source_detail: '早期往事',
-        visibility: 'public',
-        salience: 'high',
-        pinned: false,
-        locked: false,
-        reveal_order: 1,
-        created_rev_id: seed.rev_id,
-        invalidated_rev_id: null,
-        content_hash: hashText('early_mirror'),
-        story_time: '第1天',
-        story_day: 1,
-        created_at: 1,
-      },
-      ...Array.from({ length: 9 }, (_, i) => ({
-        memory_id: `m_daily_${i}`,
-        chat_id: 'c_th',
-        kind: 'episodic' as const,
-        owner_ids: ['npc_1'],
-        entity_ids: ['npc_1'],
-        focal_entity_ids: ['npc_1'],
-        concepts: ['日常'],
-        open_hooks: [],
-        summary: `第${i + 2}天在医馆晒草药并记账`,
-        propagation_path: [],
-        source_type: 'witnessed' as const,
-        source_detail: '日常',
-        visibility: 'public' as const,
-        salience: 'normal' as const,
-        pinned: false,
-        locked: false,
-        reveal_order: i + 2,
-        created_rev_id: seed.rev_id,
-        invalidated_rev_id: null,
-        content_hash: hashText(`daily_${i}`),
-        story_time: `第${i + 2}天`,
-        story_day: i + 2,
-        created_at: i + 2,
-      })),
-    ];
-    await repo.upsertMemories(mems);
-
-    const seenPrompts: string[] = [];
-    const theaterLlm: LlmCaller = async (req) => {
-      seenPrompts.push(req.messages.map((m) => m.content ?? '').join('\n'));
-      return {
-        content: JSON.stringify({
-          text: '你当年借走的古镜，今日该有个交代了。',
-          private_reflection: '他眼神闪躲，定是把古镜典当了。',
-        }),
-        tool_calls: [],
-        usage: { prompt: 60, completion: 30, cached: 0 },
-      };
-    };
-
-    const res = await runIsolatedBackstageScene(theaterLlm, {
-      chatId: 'c_th',
-      revId: seed.rev_id,
-      storyTime: '第12天',
-      storyDay: 12,
-      storyOrder: 12,
-      location: '医馆后院',
-      premise: '对质青铜古镜的旧账',
-      kind: 'on_demand_theater',
-      participants: seed.snapshot.entities.filter(
-        (e) => e.entity_id === 'npc_1' || e.entity_id === 'npc_shen',
-      ),
-      allMemories: mems,
-      rounds: 1,
-    });
-    expect(res.memories).toHaveLength(2);
-    // 林薇的上下文即使超过 8 条，依然靠相关性捞回了第 1 条「青铜古镜」
-    expect(seenPrompts[0]).toContain('青铜古镜');
-
-    const engine = new WorldEngine({ repo, llm: theaterLlm });
-    const beforeCount = (await repo.listMemories('c_th')).length;
-    await engine.expandSceneOnDemand({
-      chatId: 'c_th',
-      participantIds: ['npc_1', 'npc_shen'],
-      location: '医馆后院',
-      premise: '对质青铜古镜',
-      commitMemories: false,
-    });
-    expect((await repo.listMemories('c_th')).length).toBe(beforeCount);
-
-    await engine.expandSceneOnDemand({
-      chatId: 'c_th',
-      participantIds: ['npc_1', 'npc_shen'],
-      location: '医馆后院',
-      premise: '对质青铜古镜',
-      commitMemories: true,
-    });
-    expect((await repo.listMemories('c_th')).length).toBe(beforeCount + 2);
-  });
-
   it('活世界五项机制闭环：因果回声轮转、戏剧张弛节奏、事后物证余痕、群体风评与成长留痕门控', async () => {
     const rev = makeSeedRev('c_living');
     rev.story_day = 10;
@@ -1012,7 +870,6 @@ describe('玩家体验核心修复回归验证', () => {
         doing: '整顿水路货船',
         mood_state: '警惕',
         next_intent: '',
-        core_changed_at_time: '第10天',
         core_stagnant_rounds: 0,
         changed_fields: [],
       },
@@ -1055,7 +912,6 @@ describe('玩家体验核心修复回归验证', () => {
         external_sign: '码头的旧货栈门锁被撬坏，地上撒着细碎盐粒',
         ended_day: 8,
         last_progress_time: '第8天',
-        stagnant_rounds: 0,
       },
       {
         thread_id: 'T_old_done',
@@ -1072,7 +928,6 @@ describe('玩家体验核心修复回归验证', () => {
         external_sign: '应当消散的旧痕迹',
         ended_day: 4,
         last_progress_time: '第4天',
-        stagnant_rounds: 0,
       },
     );
     // 成长留痕投影到绿灯
@@ -1108,7 +963,7 @@ describe('玩家体验核心修复回归验证', () => {
       locked: false,
       reveal_order: order,
       created_rev_id: rev.rev_id,
-      invalidated_rev_id: null,
+      invalidated_rev_ids: [],
       content_hash: hashText(summary),
       story_time: `第${order}天`,
       story_day: order,
@@ -1270,7 +1125,6 @@ describe('玩家体验核心修复回归验证', () => {
         doing: '喝茶',
         mood_state: '平静',
         next_intent: '',
-        core_changed_at_time: '第1天 08:00',
         core_stagnant_rounds: 0,
         changed_fields: [],
       },
@@ -1338,7 +1192,7 @@ describe('玩家体验核心修复回归验证', () => {
       locked: false,
       reveal_order: 2,
       created_rev_id: 'rev_x',
-      invalidated_rev_id: null,
+      invalidated_rev_ids: [],
       content_hash: hashText('chr_long'),
       story_time: '第1天 18:00',
       story_day: 1,
@@ -1366,48 +1220,5 @@ describe('玩家体验核心修复回归验证', () => {
     const afterUpd = (await repo.listMemories('c_solo')).find((m) => m.memory_id === 'm_chr_long');
     expect(afterUpd?.owner_ids).toEqual([]);
     expect(afterUpd?.entity_ids).not.toContain('npc_only');
-
-    // 4. 隔离小剧场读取角色记忆时识别 merged_from_ids 合并谱系
-    const mergedActor = {
-      ...soloSnap.entities[0],
-      merged_from_ids: ['npc_old_prov'],
-    };
-    const partnerActor = {
-      ...soloSnap.entities[0],
-      entity_id: 'npc_partner',
-      name: '沈砚',
-    };
-    const oldMergedMem: MemoryRecord = {
-      ...chrLong,
-      memory_id: 'm_old_prov',
-      owner_ids: ['npc_old_prov'],
-      entity_ids: ['npc_old_prov'],
-      summary: '昔日蒙面时曾在码头留下暗号玉佩',
-    };
-    const promptsSeen: string[] = [];
-    await runIsolatedBackstageScene(
-      async (req) => {
-        promptsSeen.push(req.messages.map((m) => m.content ?? '').join('\n'));
-        return {
-          content: JSON.stringify({ text: '那块玉佩我一直留着。', private_reflection: '还好没忘。' }),
-          tool_calls: [],
-          usage: { prompt: 30, completion: 20, cached: 0 },
-        };
-      },
-      {
-        chatId: 'c_solo',
-        revId: 'rev_solo_1',
-        storyTime: '第1天 18:00',
-        storyDay: 1,
-        storyOrder: 2,
-        location: '码头',
-        premise: '核对暗号玉佩',
-        kind: 'on_demand_theater',
-        participants: [mergedActor, partnerActor],
-        allMemories: [oldMergedMem],
-        rounds: 1,
-      },
-    );
-    expect(promptsSeen[0]).toContain('暗号玉佩');
   });
 });

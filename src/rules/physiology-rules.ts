@@ -1,6 +1,6 @@
 import type { EntityRecord, PhysiologyEventInput, PhysiologyMeta } from '@/storage/schema';
 
-const PROTECTION_FACTOR: Record<string, number> = {
+export const PROTECTION_FACTOR: Record<string, number> = {
   无: 1.0,
   体外射精: 0.25,
   避孕套: 0.05,
@@ -10,6 +10,8 @@ const PROTECTION_FACTOR: Record<string, number> = {
   宫内节育器: 0.01,
   结扎: 0.0,
 };
+
+export const PROTECTION_LABELS = Object.keys(PROTECTION_FACTOR);
 
 function computePhase(cycleDay: number, cycleLen: number): string {
   const ovulation = Math.max(10, cycleLen - 14);
@@ -40,7 +42,6 @@ function cloneOrInitMeta(entity: EntityRecord, rng: () => number): PhysiologyMet
     cycle_day: 1 + Math.floor(rng() * cycleLen),
     awareness: '未知',
     last_checked_day: null,
-    warnings: [],
   };
 }
 
@@ -100,7 +101,6 @@ export function applyPhysiologyEvents(
     }
 
     const meta = cloneOrInitMeta(entity, rng);
-    const warnings: string[] = [];
 
     const cycleLen = meta.cycle_length_days ?? 28;
     meta.cycle_length_days = cycleLen;
@@ -118,7 +118,6 @@ export function applyPhysiologyEvents(
       if (initEv.awareness) meta.awareness = initEv.awareness;
     }
     if (!meta.applicable) {
-      meta.warnings = [];
       entity.physiology = meta;
       continue;
     }
@@ -195,6 +194,19 @@ export function applyPhysiologyEvents(
       storyDay !== null &&
       meta.last_intercourse_day != null &&
       meta.last_intercourse_day === storyDay;
+    // 同一天有多条 intercourse 事件时，按防护风险最高（PROTECTION_FACTOR 最大）的一条做受孕判定，防止第一条戴套跳过第二条无防护
+    const intercourseEvents = list
+      .filter((ev) => ev.kind === 'intercourse')
+      .map((ev) => {
+        const protKey = (ev.protection ?? meta.protection ?? '').trim();
+        const factor = protKey && Object.hasOwn(PROTECTION_FACTOR, protKey) ? PROTECTION_FACTOR[protKey] : -1;
+        return { ev, protKey, factor };
+      })
+      .filter((x) => x.factor >= 0)
+      .sort((a, b) => b.factor - a.factor || (b.ev.count ?? 1) - (a.ev.count ?? 1));
+    const highestRiskIntercourse = intercourseEvents[0];
+    let intercourseHandled = false;
+
     for (const ev of list) {
       if (ev.kind === 'awareness' && ev.awareness) {
         if (meta.conception_day == null) continue;
@@ -220,18 +232,16 @@ export function applyPhysiologyEvents(
         meta.phase = computePhase(1, cycleLen);
         notes.push(`${entity.name}断奶→生理周期恢复`);
       } else if (ev.kind === 'intercourse') {
-        if (meta.conception_day != null || judgedToday) continue;
-        const protKey = (ev.protection ?? meta.protection ?? '').trim();
-        if (!protKey || !Object.hasOwn(PROTECTION_FACTOR, protKey)) {
-          warnings.push(`防护缺失或无法识别（"${protKey || '空'}"），已跳过受孕判定`);
-          continue;
-        }
+        if (meta.conception_day != null || judgedToday || intercourseHandled || !highestRiskIntercourse) continue;
+        intercourseHandled = true;
+        const { ev: bestEv, protKey } = highestRiskIntercourse;
+        const totalCount = intercourseEvents.reduce((acc, x) => acc + Math.max(1, x.ev.count ?? 1), 0);
         judgedToday = true;
         if (storyDay !== null) meta.last_intercourse_day = storyDay;
         const base = baseConceptionProbability(meta.cycle_day ?? 14, cycleLen);
         const lactationFactor =
           meta.lactation_month !== undefined && meta.lactation_month < 6 ? 0.15 : 1.0;
-        const repeatBoost = Math.min(1.3, 1 + Math.max(0, (ev.count ?? 1) - 1) * 0.1);
+        const repeatBoost = Math.min(1.3, 1 + Math.max(0, Math.max(bestEv.count ?? 1, totalCount) - 1) * 0.1);
         const prob = Math.min(0.95, base * PROTECTION_FACTOR[protKey] * repeatBoost * lactationFactor);
         const roll = rng();
         if (roll < prob) {
@@ -254,14 +264,12 @@ export function applyPhysiologyEvents(
             meta.cycle_day = 1;
             meta.awareness = '未知';
             meta.phase = '孕0周';
-            warnings.push('当前剧本无明确数值日历，孕周需待出现日期后再自动推进');
             notes.push(`${entity.name}触发受孕（无日历锚点，p=${prob.toFixed(3)}）`);
           }
         }
       }
     }
 
-    meta.warnings = warnings;
     entity.physiology = meta;
   }
 

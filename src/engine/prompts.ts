@@ -98,6 +98,7 @@ export function buildStage1Messages(input: {
         tags.push(`隶属:${entityNameById.get(e.parent_id)}`);
       }
       if (e.status === 'deceased') tags.push('已故');
+      if (e.visibility === 'secret') tags.push('保密');
       if (e.name_provisional) tags.push('暂代名');
       if (e.kind === 'npc' && e.status !== 'deceased') {
         const relTag = formatNpcPlayerTag(e, playerRelByNpcId.get(e.entity_id), true, stanceOn);
@@ -111,7 +112,10 @@ export function buildStage1Messages(input: {
 
   const pendingNames = input.baseSnapshot.entities
     .filter((e) => e.status === 'unintroduced')
-    .map((e) => `${e.name}(${e.kind}${e.identity_anchor ? `:${e.identity_anchor}` : ''})`)
+    .map(
+      (e) =>
+        `${e.name}(${e.kind}${e.visibility === 'secret' ? ',保密' : ''}${e.identity_anchor ? `:${e.identity_anchor}` : ''})`,
+    )
     .join('；');
 
   const activePromises = input.baseSnapshot.threads
@@ -212,7 +216,7 @@ export function buildStage1Messages(input: {
       '  "weather": "仅正文明确提及天气/天时变化时填10字内短语如阴雨微凉/暴雨，未提务必省略",',
       '  "player_location": "大地区 / 具体细处（用 / 分隔，勿用 ·）",',
       '  "continuation_points": ["当前场景尚未回应的话茬/问题/待接动作(每轮重算,≤20字,无则空数组)"],',
-      '  "protagonist_update": {"identity":"仅新头衔/身份变化时填","outfit":"仅衣着变化时填","status":"仅伤病/疲劳/异常状态变化时填(恢复填正常)","status_until_label":"预计恢复时间/天数(选填)","resources":"仅金钱/体力/关键资源变化时填"},',
+      '  "protagonist_update": {"identity":"仅新头衔/身份变化时填","outfit":"仅衣着变化时填","status":"仅伤病/疲劳/异常状态变化时填(恢复填正常)","status_until_label":"预计恢复时间/天数(选填)","status_until_day":null,"resources":"仅金钱/体力/关键资源变化时填"},',
       '  "item_ops": [{"op":"upsert|remove","name":"关键物品名","aliases":["常用简称(选填)"],"owner":"主角或角色名","location":"存放处","brief":"≤20字一句话简介","detail":"仅需记住详细来历或效果时填(将作绿灯)","status":"如已装备/破损/遗失(选填)","quantity":1}],',
       '  "clue_ops": [{"op":"upsert|resolve","clue_id":"更新或结案已有线索时填","title":"线索简短称呼","kind":"clue|info_gap|foreshadow","visibility":"public|secret","question":"≤60字核心问题","related_names":[],"knowers":["知情者具体名"],"misinformed":["未知或误解者具体名"],"confirmed_facts":["已核实事实"],"next_step":"触发条件或下一步(选填)","resolution":"仅op=resolve时填一句话结案结果"}],',
       ...(input.chat.switches.skills
@@ -223,14 +227,14 @@ export function buildStage1Messages(input: {
       `  "presence_map": [{"name":"","mode":"on_scene|mentioned|remote","interaction_kind":"${romanceOn ? 'private|business|romantic_signal|conflict(仅on_scene/remote填：纯公事/点单/汇报填business，普通私聊填private，明确追求/私约/暧昧试探/危机相救填romantic_signal，正面冲突填conflict)' : 'private|business|conflict(仅on_scene/remote填：纯公事填business，普通私聊填private，正面冲突填conflict)'}"}],`,
       '  "new_entities": [{"name":"","aliases":["常用简称/名字部分/外号/称号(外文全名拆出常用名，禁填泛词或多人共用姓，选填)"],"kind":"npc|faction|region","gender":"female|male|other(仅npc填)","age":"年龄或大致年纪如18岁/三十出头(仅npc，正文提及才填)","birth_date":"YYYY-MM-DD或MM-DD(仅正文明确提生日才填；代码会自动按年龄推导)","appearance":"固定外貌/地区风貌/组织标识风格(正文提及才填)","personality":"核心性格与处事风格(仅npc，正文提及才填)","background":"公开身世来历或地区组织渊源1~2句(正文提及才填)","attachment_style":"secure|anxious|avoidant|disorganized(仅重要npc选填)","core_boundary":"1句绝对底线(选填)","parent_name":"子地区/子组织所属上级名(选填)","region_name":"常驻地区名(选填)","identity_anchor":"","speech_habit":"","current_goal":"","inner_burden":"","resources":"","location_detail":"","situation":"地区局势潜规则(仅region选填)","controller":"地区主事方(仅region选填)","adjacent_names":["邻近地区名(仅region选填)"],"leader_name":"组织负责人(仅faction选填)","faction_goal":"组织诉求(仅faction选填)","doctrine":"组织底线(仅faction选填)","leverage":"组织筹码(仅faction选填)","territory":"组织范围(仅faction选填)","external_relations":"外部关系(region/faction选填)","visibility":"public|secret(region/faction选填)","name_provisional":false}],',
       '  "entity_renames": [{"from_name":"旧暂代名","to_name":"正式真名"}],',
-      '  "on_scene_updates": [{"name":"","aliases":["正文新出现的常用简称或外号(选填，禁填泛词)"],"doing":"","mood_state":"","next_intent":"","location_detail":"","attire_items":"","injury_stamina":"仅明显伤势或体力异常变化时填，否则省略","afterglow_note":"","add_scar":"仅角色经历不可逆重大创伤/丧失/顿悟留下长期习惯或性格印记时填≤25字短句，普通日常严禁填","current_goal":"仅长期目标新变时填，否则省略","inner_burden":"仅新心结暴露时填，否则省略","anomaly_trace":"仅明显异常时填，否则省略","resources":"仅重大筹码变化时填，否则省略","gender":"仅首次明确性别时补填","age":"仅正文新透露年龄时补填","birth_date":"仅正文新透露真实生日时补填","appearance":"仅正文新补充固定外貌/风貌时填","personality":"仅正文新显露核心性格时填","background":"仅正文新透露过往来历/渊源时填","speech_habit":"仅首次明确口癖时补填","core_boundary":"仅首次明确绝对底线时补填","attachment_style":"仅首次明确依恋类型时补填","situation":"地区局势新变时填","controller":"地区主事方新变时填","adjacent_names":["新明确的邻近地区(选填)"],"leader_name":"组织负责人新揭晓时填","faction_goal":"组织诉求新变时填","doctrine":"组织底线新揭晓时填","leverage":"组织筹码新变时填","territory":"组织范围新变时填","external_relations":"外部关系新变时填"}],',
+      '  "on_scene_updates": [{"name":"","aliases":["正文新出现的常用简称或外号(选填，禁填泛词)"],"doing":"","mood_state":"","next_intent":"","location_detail":"","attire_items":"","injury_stamina":"仅明显伤势或体力异常变化时填，否则省略","afterglow_note":"","add_scar":"仅角色经历不可逆重大创伤/丧失/顿悟留下长期习惯或性格印记时填≤25字短句，普通日常严禁填","current_goal":"仅长期目标新变时填，否则省略","inner_burden":"仅新心结暴露时填，否则省略","anomaly_trace":"仅明显异常时填，否则省略","resources":"仅重大筹码变化时填，否则省略","gender":"仅首次明确性别时补填","age":"仅正文新透露年龄时补填","birth_date":"仅正文新透露真实生日时补填","appearance":"仅正文新补充固定外貌/风貌时填","personality":"仅正文新显露核心性格时填","background":"仅正文新透露过往来历/渊源时填","speech_habit":"仅首次明确口癖时补填","core_boundary":"仅首次明确绝对底线时补填","attachment_style":"仅首次明确依恋类型时补填","situation":"地区局势新变时填","controller":"地区主事方新变时填","adjacent_names":["新明确的邻近地区(选填)"],"leader_name":"组织负责人新揭晓时填","faction_goal":"组织诉求新变时填","doctrine":"组织底线新揭晓时填","leverage":"组织筹码新变时填","territory":"组织范围新变时填","external_relations":"外部关系新变时填","visibility":"仅当原标[保密]的人物/组织/地区在本轮正文露面或曝光时填public","reveal_note":"仅曝光转公开时填≤18字缘由(如当众现身/据点被撞破)"}],',
       '  "chronicle_entry": {"location":"","summary":"一句话纪要概要（供时间线目录）","detail":"完整客观事件经过","key_dialogue":"最值得记住的一两句原话台词（选填）","focal_names":[],"entity_names":[],"concepts":[],"open_hooks":[],"salience":"milestone|high|normal|low"},',
-      '  "new_promises": [{"owner_name":"","title":"","content":"","source_quote":"","due_label":"明天/周五/第5天（选填）"}],',
+      '  "new_promises": [{"owner_name":"","title":"","content":"","due_day":null,"due_label":"明天/周五/第5天（选填）"}],',
       '  "resolved_promise_ids": [{"thread_id":"T1","status":"completed|cancelled","result":""}],',
       ...(stanceOn ? ['  "stance_events": [],'] : []),
       ...(romanceOn ? ['  "romance_events": [],'] : []),
       ...(input.chat.switches.physiology ? ['  "physiology_events": [],'] : []),
-      '  "social_relation_ops": [{"from_name":"","to_name":"","relation_type":"","summary":"","trust_delta":0,"respect_delta":0,"bidirectional":false,"add_modifier":{"label":"具名心结或恩情","polarity":"positive|negative|complex","intensity":"微|小|中|大","ttl_days":30},"resolve_modifier_label":""}],',
+      '  "social_relation_ops": [{"from_name":"","to_name":"","relation_type":"","summary":"","trust_delta":0,"bidirectional":false,"add_modifier":{"label":"具名心结或恩情","polarity":"positive|negative|complex","intensity":"微|小|中|大","ttl_days":30},"resolve_modifier_label":""}],',
       '  "knowledge_propagations": [{"memory_hint":"源事件关键词","from_name":"转述者","to_name":"听者","medium":"当面/短信/传闻","distorted_summary":"若传歪则填走样版本，如实转述省略"}],',
       '  "memory_events": [{"owner_names":[],"entity_names":[],"focal_names":[],"concepts":[],"open_hooks":[],"summary":"","source_type":"witnessed|told|inferred|rumor","source_detail":"","salience":"milestone|high|normal|low","supersedes_hint":""}],',
       '  "world_ripples": [{"title":"","content":"","visibility":"public|secret","channels":[],"mutated_text":""}],',
@@ -284,8 +288,6 @@ export function buildStage2Turn0Messages(input: {
   peripheralFactionIds?: string[];
   /** 允许幕后可见的 NPC ID 集合（用于隔离在场与待登场角色的关系与个人暗线） */
   offscreenNpcIds?: readonly string[];
-  /** 是否支持原生 tools（false 如复用酒馆 generateRaw 时在末尾附紧凑 JSON 契约） */
-  toolsSupported?: boolean;
   hotMemories: MemoryRecord[];
   consequenceEchoes?: MemoryRecord[];
   worldLore?: string;
@@ -303,7 +305,7 @@ export function buildStage2Turn0Messages(input: {
   const peripheralNpcs = input.snapshot.entities.filter(
     (e) => e.kind === 'npc' && e.status === 'active' && peripheralSet.has(e.entity_id),
   );
-  const factionOn = Boolean(input.chat.switches.faction_turn);
+  const factionOn = isPluginEnabled('faction-turn', input.chat, input.snapshot, input.storyDay);
   const factionSet = input.peripheralFactionIds ? new Set(input.peripheralFactionIds) : null;
   const activeFactions = factionOn
     ? input.snapshot.entities.filter(
@@ -364,7 +366,7 @@ export function buildStage2Turn0Messages(input: {
       const rel = playerRelByNpcId.get(e.entity_id);
       const relTag = formatNpcPlayerTag(e, rel, false, input.chat.switches.stance);
       return (
-        `- ${e.name}(id=${e.entity_id})｜${e.identity_anchor}` +
+        `- ${e.name}(id=${e.entity_id}${e.visibility === 'secret' ? ',保密' : ''})｜${e.identity_anchor}` +
         (e.speech_habit ? `｜腔调:${e.speech_habit}` : '') +
         (relTag ? `｜对主角:${relTag}` : '') +
         `｜位置:${e.state.location_detail || '未知'}｜在做:${e.state.doing || '未知'}｜意图:${e.state.next_intent || '无'}` +
@@ -379,7 +381,7 @@ export function buildStage2Turn0Messages(input: {
   const peripheralNpcText = peripheralNpcs
     .map(
       (e) =>
-        `- ${e.name}(id=${e.entity_id})｜位置:${e.state.location_detail || '未知'}｜在做:${e.state.doing || '静处'}` +
+        `- ${e.name}(id=${e.entity_id}${e.visibility === 'secret' ? ',保密' : ''})｜位置:${e.state.location_detail || '未知'}｜在做:${e.state.doing || '静处'}` +
         (e.state.current_goal ? `｜目标:${e.state.current_goal}` : ''),
     )
     .join('\n');
@@ -422,7 +424,7 @@ export function buildStage2Turn0Messages(input: {
   const regionText = regions
     .map(
       (r) =>
-        `- ${r.name}(id=${r.entity_id}${r.parent_id ? `,隶属:${nameOf(r.parent_id)}` : ''})` +
+        `- ${r.name}(id=${r.entity_id}${r.visibility === 'secret' ? ',保密' : ''}${r.parent_id ? `,隶属:${nameOf(r.parent_id)}` : ''})` +
         (r.controller ? `｜主事:${r.controller}` : '') +
         (r.situation ? `｜局势:${r.situation}` : r.identity_anchor ? `｜${r.identity_anchor}` : ''),
     )
@@ -645,10 +647,7 @@ export function buildStage2Turn0Messages(input: {
     rumorText ? `【活跃传闻】\n${rumorText}` : '',
     memText ? `【预筛热记忆】\n${memText}` : '',
     echoBlock,
-    input.toolsSupported === false
-      ? '【当前接口不支持原生工具调用：请直接输出单个合法 JSON 对象（不要包裹 Markdown 解释），结构为】\n' +
-        '{"narrative_note":"3~5条客观幕后台账","focal_highlights":["1~3条头条"],"voice_snippets":[{"entity_name":"","text":""}],"entity_updates":[{"name":"","doing":"","mood_state":"","next_intent":"","current_goal":"","inner_burden":"","secret_scheme":"","anomaly_trace":"","resources":"","location_detail":"","afterglow_note":"","proactive_reach":{"medium":"","message":""}}],"thread_ops":[{"op":"add|update|complete|cancel","thread_id":"","kind":"personal_plot|world_plot|schedule","owner_id":"","title":"","content":"","visibility":"public|secret","clock_steps":6,"clock_delta":1,"external_sign":"","result":""}],"metric_ops":[],"rumor_ops":[],"disclosure_ops":[],"memory_appends":[],"reflections":[],"social_relation_ops":[],"autonomous_relation_ops":[],"knowledge_propagations":[],"clue_ops":[]}\n若无实质变动，仅填 narrative_note 与空数组即可。'
-      : `请开始推演：结合各人物的目标/心事/暗线账本${factionOn ? '与组织的诉求/动向' : ''}推进实质变化；暗线行动在外留下可观察伏笔时可写入 anomaly_trace、external_sign 或 rumor_ops（绝不向公开字段泄底牌）。如已掌握全部信息，可直接调用 commit_world_delta；若本轮确实无实质幕后变动，提交空变更集即可。`,
+    `请开始推演：结合各人物的目标/心事/暗线账本${factionOn ? '与组织的诉求/动向' : ''}推进实质变化；暗线行动在外留下可观察伏笔时可写入 anomaly_trace、external_sign 或 rumor_ops（绝不向公开字段泄底牌）。如已掌握全部信息，可直接调用 commit_world_delta；若本轮确实无实质幕后变动，提交空变更集即可。`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -663,9 +662,8 @@ export function buildStage2Turn0Messages(input: {
   ];
 }
 
-// ── Stage 2 正交工具集（4 把核心；开启小剧场开关才下发第 5 把） ──
+// ── Stage 2 正交工具集（4 把核心查询/裁决 + 1 把提交） ──────────
 export function buildStage2Tools(options?: {
-  theaterEnabled?: boolean;
   factionTurnEnabled?: boolean;
 }): LlmToolDef[] {
   const tools: LlmToolDef[] = [
@@ -745,31 +743,6 @@ export function buildStage2Tools(options?: {
     },
   ];
 
-  if (options?.theaterEnabled) {
-    tools.push({
-      type: 'function',
-      function: {
-        name: 'run_backstage_scene',
-        description:
-          '每轮最多调用 1 次：拉 2~3 名在世未出场 NPC 进入各自隔离视角的对手戏实演，生成带偏见的主观记忆。',
-        parameters: {
-          type: 'object',
-          properties: {
-            participant_ids: {
-              type: 'array',
-              items: { type: 'string' },
-              minItems: 2,
-              maxItems: 3,
-            },
-            location: { type: 'string' },
-            premise: { type: 'string' },
-          },
-          required: ['participant_ids', 'location', 'premise'],
-        },
-      },
-    });
-  }
-
   tools.push({
     type: 'function',
     function: {
@@ -833,7 +806,11 @@ export function buildStage2Tools(options?: {
                 visibility: {
                   type: 'string',
                   enum: ['public', 'secret'],
-                  description: '仅当原保密组织/地区曝光转公开时填 public；严禁把已公开的社团/地区改为 secret（保密计划写进 secret_scheme 或 thread_ops）',
+                  description: '当原保密人物/组织/地区因走漏风声、身份败露或主动走向前台时填 public（并填 reveal_note）；严禁把已公开实体改为 secret',
+                },
+                reveal_note: {
+                  type: 'string',
+                  description: '仅当 visibility 由 secret 转为 public 时填≤20字曝光经过（如主动亮明旗号/据点泄露）',
                 },
                 proactive_reach: {
                   type: 'object',
@@ -859,7 +836,11 @@ export function buildStage2Tools(options?: {
                 location_region_id: { type: 'string', description: '线索关联地区名或 ID（无归属者的公共/区域世界线建议填）' },
                 title: { type: 'string' },
                 content: { type: 'string' },
-                visibility: { type: 'string', enum: ['public', 'secret'] },
+                visibility: {
+                  type: 'string',
+                  enum: ['public', 'secret'],
+                  description: '默认 world_plot/schedule 为 public、personal_plot 为 secret；当暗线因走漏或摊牌公开败露时可改为 public 并在 content/external_sign 说明曝光经过',
+                },
                 catalyst: { type: 'string' },
                 due_day: { type: 'number' },
                 due_label: { type: 'string' },
@@ -886,7 +867,11 @@ export function buildStage2Tools(options?: {
                 trend: { type: 'string', enum: ['rising', 'stable', 'falling'] },
                 region_id: { type: 'string' },
                 ...(options?.factionTurnEnabled ? { faction_id: { type: 'string' } } : {}),
-                visibility: { type: 'string', enum: ['public', 'secret'] },
+                visibility: {
+                  type: 'string',
+                  enum: ['public', 'secret'],
+                  description: '默认 world_plot/schedule 为 public、personal_plot 为 secret；当暗线因走漏或摊牌公开败露时可改为 public 并在 content/external_sign 说明曝光经过',
+                },
                 rationale: { type: 'string' },
               },
               required: ['name'],
@@ -904,7 +889,11 @@ export function buildStage2Tools(options?: {
                 channels: { type: 'array', items: { type: 'string' } },
                 earliest_reveal_day: { type: 'number' },
                 ttl_days: { type: 'number' },
-                visibility: { type: 'string', enum: ['public', 'secret'] },
+                visibility: {
+                  type: 'string',
+                  enum: ['public', 'secret'],
+                  description: '默认 world_plot/schedule 为 public、personal_plot 为 secret；当暗线因走漏或摊牌公开败露时可改为 public 并在 content/external_sign 说明曝光经过',
+                },
                 origin_region_id: { type: 'string', description: '传闻发源地区名或 ID' },
                 spread_scope: {
                   type: 'string',
@@ -981,7 +970,6 @@ export function buildStage2Tools(options?: {
                 relation_type: { type: 'string' },
                 summary: { type: 'string' },
                 trust_delta: { type: 'number' },
-                respect_delta: { type: 'number' },
                 bidirectional: { type: 'boolean' },
                 add_modifier: {
                   type: 'object',
@@ -1045,7 +1033,11 @@ export function buildStage2Tools(options?: {
                 clue_id: { type: 'string' },
                 title: { type: 'string' },
                 kind: { type: 'string', enum: ['clue', 'info_gap', 'foreshadow'] },
-                visibility: { type: 'string', enum: ['public', 'secret'] },
+                visibility: {
+                  type: 'string',
+                  enum: ['public', 'secret'],
+                  description: '默认 world_plot/schedule 为 public、personal_plot 为 secret；当暗线因走漏或摊牌公开败露时可改为 public 并在 content/external_sign 说明曝光经过',
+                },
                 question: { type: 'string' },
                 related_names: { type: 'array', items: { type: 'string' } },
                 knowers: { type: 'array', items: { type: 'string' } },

@@ -781,3 +781,13 @@
     min-height: 44px;
   }
 }
+
+/* 查记忆实时计时胶囊 */
+#elsewhere-world-root .ew-toast.is-recall .ew-toast-dot {
+  background: var(--ew-accent);
+  box-shadow: 0 0 8px var(--ew-accent);
+}
+#elsewhere-world-root .ew-recall-live {
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+}

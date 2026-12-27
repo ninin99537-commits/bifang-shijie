@@ -218,17 +218,46 @@ export function loadGlobalSettings(): GlobalSettings {
     try {
       return GlobalSettingsSchema.parse(JSON.parse(rawV2));
     } catch (err) {
-      // 严禁在单字段校验失败时用空默认覆盖 SETTINGS_V2_KEY（否则会永久清空用户已保存的 API Key 与预设）
+      // 严禁在单字段校验失败时整块清空 llm/presets/memory 导致用户 API Key 丢失：做字段级安全抢救且不覆写原存储
       console.warn('[彼方世界] 读取本地配置部分字段异常，已尝试无损抢救且不覆写原存储:', err);
       try {
         const obj = JSON.parse(rawV2) as Record<string, unknown>;
         if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
           const salvaged: Record<string, unknown> = {};
           const defaults = GlobalSettingsSchema.parse({});
+          const salvageLlmBlock = (raw: unknown): Record<string, unknown> | undefined => {
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+            const r = raw as Record<string, unknown>;
+            const out: Record<string, unknown> = {};
+            if (typeof r.baseUrl === 'string') out.baseUrl = r.baseUrl;
+            if (typeof r.apiKey === 'string') out.apiKey = r.apiKey;
+            if (typeof r.model === 'string') out.model = r.model;
+            if (typeof r.temperature === 'number' && Number.isFinite(r.temperature)) {
+              out.temperature = Math.max(0, Math.min(2, r.temperature));
+            }
+            if (typeof r.maxTokens === 'number' && Number.isFinite(r.maxTokens)) {
+              out.maxTokens = Math.max(256, Math.min(65536, Math.round(r.maxTokens)));
+            }
+            if (typeof r.timeoutMs === 'number' && Number.isFinite(r.timeoutMs)) {
+              out.timeoutMs = Math.max(5000, Math.min(600000, Math.round(r.timeoutMs)));
+            }
+            return out;
+          };
           for (const key of Object.keys(defaults)) {
-            if (Object.hasOwn(obj, key)) {
-              const probe = GlobalSettingsSchema.safeParse({ [key]: obj[key] });
-              if (probe.success) salvaged[key] = obj[key];
+            if (!Object.hasOwn(obj, key)) continue;
+            const probe = GlobalSettingsSchema.safeParse({ [key]: obj[key] });
+            if (probe.success) {
+              salvaged[key] = obj[key];
+            } else if (key === 'llm' || key === 'backstage_llm') {
+              const fixed = salvageLlmBlock(obj[key]);
+              if (fixed) salvaged[key] = fixed;
+            } else if (key === 'presets' && obj.presets && typeof obj.presets === 'object' && !Array.isArray(obj.presets)) {
+              const nextPresets: Record<string, unknown> = {};
+              for (const [pk, pv] of Object.entries(obj.presets as Record<string, unknown>)) {
+                const fixed = salvageLlmBlock(pv);
+                if (fixed) nextPresets[pk] = fixed;
+              }
+              salvaged.presets = nextPresets;
             }
           }
           const parsed = GlobalSettingsSchema.safeParse(salvaged);
@@ -276,11 +305,12 @@ export function loadGlobalSettings(): GlobalSettings {
   return migrated;
 }
 
-export function saveGlobalSettings(settings: GlobalSettings): void {
+export function saveGlobalSettings(settings: GlobalSettings): boolean {
   try {
     localStorage.setItem(SETTINGS_V2_KEY, JSON.stringify(GlobalSettingsSchema.parse(settings)));
+    return true;
   } catch {
-    // ignore storage quota errors
+    return false;
   }
 }
 
@@ -310,6 +340,7 @@ export function createStFilesTransport(fetchFn: typeof fetch = fetch): SyncTrans
     async readJson<T>(relPath: string): Promise<T | null> {
       const flatName = toFlatName(relPath);
       const res = await fetchFn(`/user/files/${encodeURIComponent(flatName)}?t=${Date.now()}`, {
+        headers: getHeaders(),
         cache: 'no-store',
       });
       if (res.status === 404) return null;
@@ -331,65 +362,6 @@ export function createStFilesTransport(fetchFn: typeof fetch = fetch): SyncTrans
       if (!res.ok) throw new Error(`Sync upload failed: HTTP ${res.status}`);
     },
   };
-}
-
-export function canUseHostLlm(): boolean {
-  return typeof getSt()?.getContext?.()?.generateRaw === 'function';
-}
-
-/** 复用 SillyTavern 当前主接口（免填 API Key，结构兼容 engine LlmCaller；标记 supportsTools=false 并响应 AbortSignal） */
-export function createHostLlmCaller() {
-  const caller = async (req: {
-    messages: Array<{ role: string; content: string | null }>;
-    maxTokens?: number;
-    signal?: AbortSignal;
-  }): Promise<{
-    content: string;
-    tool_calls: [];
-    usage: { prompt: number; completion: number; cached: number };
-  }> => {
-    if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
-    const gen = getSt()?.getContext?.()?.generateRaw;
-    if (typeof gen !== 'function') {
-      throw new Error('当前酒馆环境未提供 generateRaw 接口，请关闭「复用酒馆主接口」并配置自定义接口');
-    }
-    const systemPrompt = req.messages
-      .filter((m) => m.role === 'system' && m.content)
-      .map((m) => m.content)
-      .join('\n\n');
-    const prompt = req.messages
-      .filter((m) => m.role !== 'system' && m.content)
-      .map((m) => (m.role === 'assistant' ? `[Assistant]\n${m.content}` : m.content))
-      .join('\n\n');
-    const genPromise = Promise.resolve(
-      gen({
-        prompt,
-        systemPrompt: systemPrompt || undefined,
-        responseLength: req.maxTokens,
-        quietToLoud: false,
-      }),
-    );
-    let onAbort: (() => void) | null = null;
-    const raw = await (req.signal
-      ? Promise.race([
-          genPromise,
-          new Promise<never>((_, reject) => {
-            onAbort = () => reject(new DOMException('已中断', 'AbortError'));
-            req.signal!.addEventListener('abort', onAbort, { once: true });
-          }),
-        ]).finally(() => {
-          if (onAbort) req.signal?.removeEventListener('abort', onAbort);
-        })
-      : genPromise);
-    if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
-    return {
-      content: String(raw ?? ''),
-      tool_calls: [],
-      usage: { prompt: 0, completion: 0, cached: 0 },
-    };
-  };
-  (caller as typeof caller & { supportsTools?: boolean }).supportsTools = false;
-  return caller as typeof caller & { supportsTools?: boolean };
 }
 
 /** 在 SillyTavern 扩展菜单 (#extensionsMenu) 挂载入口项，支持隐藏悬浮球后仍可一键呼出 */
@@ -766,9 +738,20 @@ function sameStringKeys(a: unknown, b: readonly string[]): boolean {
   return true;
 }
 
+const GENERATED_WB_EXACT_NAMES = new Set([
+  '【彼方世界】世界与众人概览', '【彼方世界】未解线索与信息差', '【彼方世界】剧情纪要目录',
+  '【彼方世界】铭刻记忆', '【彼方世界】相关历史记忆回溯',
+]);
+const GENERATED_WB_PREFIXES = [
+  '【彼方世界】人物明细·', '【彼方世界】组织动态·', '【彼方世界】地区动态·',
+  '【彼方世界】阔别重逢·', '【彼方世界】未照面档案·', '【彼方世界】冷档案·',
+  '【彼方世界】已故档案·', '【彼方世界】重要物品·', '【彼方世界】主角技能·',
+];
 function isTaggedWorldbookEntry(entry: Record<string, unknown>): boolean {
   const extra = entry.extra as Record<string, unknown> | undefined;
-  return Boolean(extra && extra[WORLDBOOK_TAG] === true);
+  if (extra && extra[WORLDBOOK_TAG] === true) return true;
+  const name = String(entry.name ?? entry.comment ?? '').trim();
+  return GENERATED_WB_EXACT_NAMES.has(name) || GENERATED_WB_PREFIXES.some((p) => name.startsWith(p));
 }
 
 function buildTargetWorldbookPosition(
@@ -862,26 +845,21 @@ export interface WorldbookDiffPlan {
   nextEntries: Array<Record<string, unknown>>;
 }
 
-/**
- * 纯函数：对本扩展管理的世界书条目执行精确增量 Diff：
- * - 非本扩展条目原样不动；
- * - 未变化的本扩展条目原对象保留（含原始 uid 与顺序）；
- * - 有变动的条目原地保留 uid 覆盖字段；
- * - 零变更时 changed=false，调用方直接 0 次落盘跳过。
- */
+/** 纯函数：对本扩展管理的世界书条目执行精确增量 Diff（含 extra 丢失孤儿条目按名认回与去重） */
 export function planWorldbookDiff(
   existing: ReadonlyArray<Record<string, unknown>>,
   specs: readonly WorldbookEntrySpec[],
   placement?: InjectionPlacement,
 ): WorldbookDiffPlan {
   const specById = new Map<string, { spec: WorldbookEntrySpec; idx: number }>();
-  specs.forEach((spec, idx) => specById.set(spec.id, { spec, idx }));
-
+  const specByComment = new Map<string, { spec: WorldbookEntrySpec; idx: number }>();
+  specs.forEach((spec, idx) => {
+    specById.set(spec.id, { spec, idx });
+    specByComment.set(spec.comment, { spec, idx });
+  });
   const seenSpecIds = new Set<string>();
   const nextEntries: Array<Record<string, unknown>> = [];
-  let updated = 0;
-  let deleted = 0;
-  let unchanged = 0;
+  let updated = 0, deleted = 0, unchanged = 0;
 
   for (const item of existing) {
     if (!isTaggedWorldbookEntry(item)) {
@@ -890,12 +868,13 @@ export function planWorldbookDiff(
     }
     const extra = item.extra as Record<string, unknown> | undefined;
     const specId = typeof extra?.specId === 'string' ? extra.specId : '';
-    const match = specId ? specById.get(specId) : undefined;
-    if (!match || seenSpecIds.has(specId)) {
+    const itemName = String(item.name ?? item.comment ?? '').trim();
+    const match = (specId ? specById.get(specId) : undefined) ?? specByComment.get(itemName);
+    if (!match || seenSpecIds.has(match.spec.id)) {
       deleted++;
       continue;
     }
-    seenSpecIds.add(specId);
+    seenSpecIds.add(match.spec.id);
     if (isWorldbookEntryInSync(item, match.spec, placement)) {
       unchanged++;
       nextEntries.push(item);
@@ -904,22 +883,13 @@ export function planWorldbookDiff(
       nextEntries.push(buildWorldbookEntryPayload(match.spec, 900 + match.idx, item, placement));
     }
   }
-
   let created = 0;
   specs.forEach((spec, idx) => {
     if (seenSpecIds.has(spec.id)) return;
     created++;
     nextEntries.push(buildWorldbookEntryPayload(spec, 900 + idx, undefined, placement));
   });
-
-  return {
-    changed: created > 0 || updated > 0 || deleted > 0,
-    created,
-    updated,
-    deleted,
-    unchanged,
-    nextEntries,
-  };
+  return { changed: created > 0 || updated > 0 || deleted > 0, created, updated, deleted, unchanged, nextEntries };
 }
 
 function loadPersistedWrittenBooks(): Set<string> {
@@ -1094,12 +1064,16 @@ export async function applyWorldInjection(
     deleteEmptyChatBook?: boolean;
     placement?: Partial<InjectionPlacement>;
     forceActivateIds?: ReadonlySet<string>;
+    /** 绑定目标聊天 ID：任何 await 挂起期间若用户切聊，立刻中止后续写/解绑防误伤新聊天 */
+    expectedChatId?: string;
   },
 ): Promise<boolean> {
   const myGen = ++injectionGen;
+  const expectedChatId = options?.expectedChatId;
+  const isStaleChat = () =>
+    Boolean(expectedChatId && currentChatId() && currentChatId() !== expectedChatId);
   const run = async (): Promise<boolean> => {
-    // 已有更新的注入请求排队时跳过陈旧写入，避免关开关或切聊后被在途提交反写覆盖
-    if (myGen !== injectionGen) return false;
+    if (myGen !== injectionGen || isStaleChat()) return false;
     if (target === 'off') {
       syncMemoryPrompt('');
       await clearTaggedEntriesInOtherBooks(
@@ -1118,28 +1092,37 @@ export async function applyWorldInjection(
         Boolean(options?.sweepStaleBooks),
         Boolean(options?.deleteEmptyChatBook),
       );
-      if (myGen !== injectionGen || loadGlobalSettings().enabled === false) return false;
+      if (myGen !== injectionGen || isStaleChat() || loadGlobalSettings().enabled === false) {
+        return false;
+      }
       return syncMemoryPrompt(renderMemoryPrompt(entries, recentText, forceActivateIds), placement);
     }
+    // 语义强补亮的绿灯条目本轮经内存注入一次，同步从世界书写入中剔除防同轮双重注入；仅 memory 条目永不入世界书
     const transientMemories = entries.filter(
       (e) => e.role === 'memory' || Boolean(forceActivateIds?.has(e.id)),
     );
     const persistentEntries = entries.filter((e) => e.role !== 'memory');
     const ok = await syncWorldbookEntries(persistentEntries, target, placement);
-    if (myGen !== injectionGen || loadGlobalSettings().enabled === false) {
+    if (myGen !== injectionGen || isStaleChat() || loadGlobalSettings().enabled === false) {
       return false;
     }
     if (ok) {
+      // 仅对“未被世界书关键词命中”的语义补亮条目与 memory 条目走内存注入，避免同一份档案在世界书和内存重复出现两遍
+      const dedupedTransient = transientMemories.filter(
+        (e) =>
+          e.role === 'memory' ||
+          !(e.keys.length > 0 && e.keys.some((k) => k && recentText.toLowerCase().includes(k.toLowerCase()))),
+      );
       syncMemoryPrompt(
-        transientMemories.length > 0
-          ? renderMemoryPrompt(transientMemories, recentText, forceActivateIds)
+        dedupedTransient.length > 0
+          ? renderMemoryPrompt(dedupedTransient, recentText, forceActivateIds)
           : '',
         placement,
       );
     } else {
-      // 世界书写入未生效时同步清空旧内存注入，避免停留在上一次 memory 模式的陈旧内容
       syncMemoryPrompt('');
     }
+    if (myGen !== injectionGen || isStaleChat()) return ok;
     const th = getTh();
     const activeBook =
       target === 'char_primary'

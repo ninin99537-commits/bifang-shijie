@@ -22,7 +22,6 @@ const props = defineProps<{
   scenes: SceneRecord[];
   immersive: boolean;
   busy: boolean;
-  theaterEnabled: boolean;
   skillsEnabled: boolean;
   bootstrapCatalog: BootstrapLoreCatalog | null;
   bootstrapSelectedKeys: string[];
@@ -55,15 +54,9 @@ const emit = defineEmits<{
   (e: 'remove-item', itemId: string): void;
   (e: 'upsert-skill', skill: Partial<ProtagonistSkill> & { name: string }): void;
   (e: 'remove-skill', skillId: string): void;
-  (e: 'expand-scene', payload: { participantIds: string[]; location: string; premise: string; commitMemories?: boolean }): void;
   (e: 'go-settings'): void;
 }>();
 
-const expandOpen = ref(false);
-const selectedCast = ref<string[]>([]);
-const sceneLoc = ref('');
-const scenePremise = ref('');
-const sceneCommitMemories = ref(true);
 const loreSearch = ref('');
 const showDisabledLore = ref(false);
 const showGlobalLore = ref(false);
@@ -156,7 +149,7 @@ function openItemEdit(it?: KeyItemRecord): void {
 function saveItemEdit(): void {
   if (!itemDraft.value.name.trim()) return;
   const rawQty = Number(itemDraft.value.quantity);
-  const quantity = Number.isFinite(rawQty) && rawQty >= 1 ? Math.round(rawQty) : 1;
+  const quantity = Number.isFinite(rawQty) && rawQty >= 0 ? Math.round(rawQty) : 1;
   emit('upsert-item', { ...itemDraft.value, quantity });
   editingItemId.value = null;
 }
@@ -228,12 +221,29 @@ const visibleLoreEntries = computed(() => {
 const groupedVisibleLore = computed(() => {
   const groups = new Map<
     string,
-    { bookName: string; sourceKind: BootstrapLoreCandidate['source_kind']; items: BootstrapLoreCandidate[] }
+    {
+      bookName: string;
+      sourceKind: BootstrapLoreCandidate['source_kind'];
+      items: BootstrapLoreCandidate[];
+      selectedCount: number;
+      allSelected: boolean;
+    }
   >();
   for (const item of visibleLoreEntries.value) {
-    const g = groups.get(item.book_name);
-    if (g) g.items.push(item);
-    else groups.set(item.book_name, { bookName: item.book_name, sourceKind: item.source_kind, items: [item] });
+    let g = groups.get(item.book_name);
+    if (!g) {
+      g = {
+        bookName: item.book_name,
+        sourceKind: item.source_kind,
+        items: [],
+        selectedCount: 0,
+        allSelected: true,
+      };
+      groups.set(item.book_name, g);
+    }
+    g.items.push(item);
+    if (selectedLoreSet.value.has(item.entry_key)) g.selectedCount++;
+    else g.allSelected = false;
   }
   return [...groups.values()];
 });
@@ -316,18 +326,6 @@ const protagonistItems = computed(() => props.revision?.snapshot.items ?? []);
 const protagonistSkills = computed(() =>
   props.skillsEnabled ? (props.revision?.snapshot.skills ?? []) : [],
 );
-const hasProtagonistSection = computed(
-  () =>
-    Boolean(
-      protagonist.value &&
-        (protagonist.value.identity ||
-          protagonist.value.outfit ||
-          protagonist.value.status ||
-          protagonist.value.resources),
-    ) ||
-    protagonistItems.value.length > 0 ||
-    protagonistSkills.value.length > 0,
-);
 const activeNpcs = computed(() =>
   (props.revision?.snapshot.entities ?? []).filter(
     (e) =>
@@ -345,15 +343,6 @@ watch(
     editingItemId.value = null;
     editingSkillId.value = null;
     catchupOpen.value = false;
-    expandOpen.value = false;
-  },
-);
-
-watch(
-  () => [props.revision?.chat_id, activeNpcs.value.map((e) => e.entity_id).join(',')],
-  () => {
-    const valid = new Set(activeNpcs.value.map((e) => e.entity_id));
-    selectedCast.value = selectedCast.value.filter((id) => valid.has(id));
   },
 );
 
@@ -390,28 +379,6 @@ const storyLine = computed(() => {
 function changedText(fields: string[]): string {
   return fields.map(stateFieldLabel).join('、');
 }
-
-function toggleCast(id: string): void {
-  if (selectedCast.value.includes(id)) {
-    selectedCast.value = selectedCast.value.filter((x) => x !== id);
-  } else if (selectedCast.value.length < 3) {
-    selectedCast.value = [...selectedCast.value, id];
-  }
-}
-
-function submitExpand(): void {
-  if (selectedCast.value.length < 2) return;
-  emit('expand-scene', {
-    participantIds: [...selectedCast.value],
-    location: sceneLoc.value.trim() || '静处',
-    premise: scenePremise.value.trim() || '私下聊起近况',
-    commitMemories: sceneCommitMemories.value,
-  });
-  expandOpen.value = false;
-  selectedCast.value = [];
-  sceneLoc.value = '';
-  scenePremise.value = '';
-}
 </script>
 
 <template>
@@ -431,16 +398,6 @@ function submitExpand(): void {
           @click="catchupOpen = !catchupOpen"
         >
           补录历史（{{ unprocessedAiFloors.length }}楼）
-        </button>
-        <button
-          v-if="theaterEnabled && activeNpcs.length >= 2"
-          type="button"
-          class="ew-btn ew-btn-ghost"
-          :aria-expanded="expandOpen"
-          :disabled="busy"
-          @click="expandOpen = !expandOpen"
-        >
-          展开这一幕
         </button>
         <button v-if="busy || bootstrapAiBusy" type="button" class="ew-btn ew-btn-danger" @click="emit('abort')">
           中断
@@ -616,7 +573,7 @@ function submitExpand(): void {
             <span class="ew-lore-book">{{ group.bookName }}</span>
             <span class="ew-pill">{{ sourceKindLabel(group.sourceKind) }}</span>
             <span class="ew-muted">
-              {{ group.items.filter((e) => selectedLoreSet.has(e.entry_key)).length }} / {{ group.items.length }}
+              {{ group.selectedCount }} / {{ group.items.length }}
             </span>
             <button
               type="button"
@@ -624,7 +581,7 @@ function submitExpand(): void {
               :disabled="busy || bootstrapAiBusy"
               @click="toggleBookAll(group.items)"
             >
-              {{ group.items.every((e) => selectedLoreSet.has(e.entry_key)) ? '取消本组' : '全选本组' }}
+              {{ group.allSelected ? '取消本组' : '全选本组' }}
             </button>
           </div>
           <label
@@ -673,63 +630,6 @@ function submitExpand(): void {
         >
           取消
         </button>
-      </div>
-    </section>
-
-    <section v-if="theaterEnabled && expandOpen" class="ew-card" aria-label="按需触发隔离幕间小剧场">
-      <h2 class="ew-h">按需触发 · 隔离幕间小剧场</h2>
-      <p class="ew-note">选 2 到 3 位在场人物，指定地点与缘由，实演一场镜头之外的对手戏。</p>
-      <div class="ew-row ew-cast" role="group" aria-label="出场人物">
-        <button
-          v-for="npc in activeNpcs"
-          :key="npc.entity_id"
-          type="button"
-          class="ew-btn ew-chip"
-          :aria-pressed="selectedCast.includes(npc.entity_id)"
-          @click="toggleCast(npc.entity_id)"
-        >
-          {{ npc.name }}
-        </button>
-      </div>
-      <div class="ew-fields ew-form-block">
-        <div class="ew-field">
-          <label for="ew-scene-loc">地点</label>
-          <input
-            id="ew-scene-loc"
-            v-model="sceneLoc"
-            class="ew-input"
-            name="scene-location"
-            autocomplete="off"
-            placeholder="医馆后院"
-          />
-        </div>
-        <div class="ew-field">
-          <label for="ew-scene-premise">缘由</label>
-          <input
-            id="ew-scene-premise"
-            v-model="scenePremise"
-            class="ew-input"
-            name="scene-premise"
-            autocomplete="off"
-            placeholder="对质旧账"
-          />
-        </div>
-      </div>
-      <div class="ew-row">
-        <label class="ew-check-inline">
-          <input v-model="sceneCommitMemories" type="checkbox" />
-          <span>将本幕主观印象沉淀给参演角色</span>
-        </label>
-        <span class="ew-spacer"></span>
-        <button
-          type="button"
-          class="ew-btn ew-btn-primary"
-          :disabled="busy || selectedCast.length < 2"
-          @click="submitExpand"
-        >
-          开始实演
-        </button>
-        <button type="button" class="ew-btn ew-btn-ghost" @click="expandOpen = false">取消</button>
       </div>
     </section>
 
@@ -801,20 +701,20 @@ function submitExpand(): void {
       <div v-if="editingProto" class="ew-form-block">
         <div class="ew-fields">
           <div class="ew-field">
-            <label>当前身份</label>
-            <input v-model="protoDraft.identity" class="ew-input" placeholder="如：游历账房" />
+            <label for="ew-proto-identity">当前身份</label>
+            <input id="ew-proto-identity" v-model="protoDraft.identity" class="ew-input" placeholder="如：游历账房" />
           </div>
           <div class="ew-field">
-            <label>衣着</label>
-            <input v-model="protoDraft.outfit" class="ew-input" placeholder="如：湿透的青布长衫" />
+            <label for="ew-proto-outfit">衣着</label>
+            <input id="ew-proto-outfit" v-model="protoDraft.outfit" class="ew-input" placeholder="如：湿透的青布长衫" />
           </div>
           <div class="ew-field">
-            <label>身体/状态</label>
-            <input v-model="protoDraft.status" class="ew-input" placeholder="留空表示正常" />
+            <label for="ew-proto-status">身体/状态</label>
+            <input id="ew-proto-status" v-model="protoDraft.status" class="ew-input" placeholder="留空表示正常" />
           </div>
           <div class="ew-field">
-            <label>随身资源</label>
-            <input v-model="protoDraft.resources" class="ew-input" placeholder="如：碎银三两" />
+            <label for="ew-proto-resources">随身资源</label>
+            <input id="ew-proto-resources" v-model="protoDraft.resources" class="ew-input" placeholder="如：碎银三两" />
           </div>
         </div>
         <div class="ew-row">
@@ -858,34 +758,34 @@ function submitExpand(): void {
         <h3 class="ew-block-title">{{ editingItemId === '__new__' ? '新增重要物品' : '编辑重要物品' }}</h3>
         <div class="ew-fields">
           <div class="ew-field">
-            <label>物品名</label>
-            <input v-model="itemDraft.name" class="ew-input" placeholder="如：青铜钥匙" />
+            <label for="ew-item-name">物品名</label>
+            <input id="ew-item-name" v-model="itemDraft.name" class="ew-input" placeholder="如：青铜钥匙" />
           </div>
           <div class="ew-field">
-            <label>归属</label>
-            <input v-model="itemDraft.owner" class="ew-input" placeholder="主角" />
+            <label for="ew-item-owner">归属</label>
+            <input id="ew-item-owner" v-model="itemDraft.owner" class="ew-input" placeholder="主角" />
           </div>
           <div class="ew-field">
-            <label>存放处</label>
-            <input v-model="itemDraft.location" class="ew-input" placeholder="随身/行囊" />
+            <label for="ew-item-loc">存放处</label>
+            <input id="ew-item-loc" v-model="itemDraft.location" class="ew-input" placeholder="随身/行囊" />
           </div>
           <div class="ew-field">
-            <label>状态</label>
-            <input v-model="itemDraft.status" class="ew-input" placeholder="如：已装备/破损" />
+            <label for="ew-item-status">状态</label>
+            <input id="ew-item-status" v-model="itemDraft.status" class="ew-input" placeholder="如：已装备/破损" />
           </div>
           <div class="ew-field">
-            <label>数量</label>
-            <input v-model.number="itemDraft.quantity" type="number" min="0" class="ew-input" />
+            <label for="ew-item-qty">数量</label>
+            <input id="ew-item-qty" v-model.number="itemDraft.quantity" type="number" min="0" class="ew-input" />
           </div>
         </div>
         <div class="ew-fields">
           <div class="ew-field">
-            <label>一句话简介（入蓝灯）</label>
-            <input v-model="itemDraft.brief" class="ew-input" />
+            <label for="ew-item-brief">一句话简介（入蓝灯）</label>
+            <input id="ew-item-brief" v-model="itemDraft.brief" class="ew-input" />
           </div>
           <div class="ew-field">
-            <label>详情（选填，入绿灯）</label>
-            <input v-model="itemDraft.detail" class="ew-input" />
+            <label for="ew-item-detail">详情（选填，入绿灯）</label>
+            <input id="ew-item-detail" v-model="itemDraft.detail" class="ew-input" />
           </div>
         </div>
         <div class="ew-row">
@@ -931,26 +831,26 @@ function submitExpand(): void {
         <h3 class="ew-block-title">{{ editingSkillId === '__new__' ? '新增主角技能' : '编辑主角技能' }}</h3>
         <div class="ew-fields">
           <div class="ew-field">
-            <label>技能名</label>
-            <input v-model="skillDraft.name" class="ew-input" />
+            <label for="ew-skill-name">技能名</label>
+            <input id="ew-skill-name" v-model="skillDraft.name" class="ew-input" />
           </div>
           <div class="ew-field">
-            <label>类别</label>
-            <input v-model="skillDraft.kind" class="ew-input" placeholder="主动/被动" />
+            <label for="ew-skill-kind">类别</label>
+            <input id="ew-skill-kind" v-model="skillDraft.kind" class="ew-input" placeholder="主动/被动" />
           </div>
           <div class="ew-field">
-            <label>阶段/等级</label>
-            <input v-model="skillDraft.level" class="ew-input" />
+            <label for="ew-skill-level">阶段/等级</label>
+            <input id="ew-skill-level" v-model="skillDraft.level" class="ew-input" />
           </div>
         </div>
         <div class="ew-fields">
           <div class="ew-field">
-            <label>简介（入蓝灯）</label>
-            <input v-model="skillDraft.brief" class="ew-input" />
+            <label for="ew-skill-brief">简介（入蓝灯）</label>
+            <input id="ew-skill-brief" v-model="skillDraft.brief" class="ew-input" />
           </div>
           <div class="ew-field">
-            <label>详细效果（选填，入绿灯）</label>
-            <input v-model="skillDraft.effect" class="ew-input" />
+            <label for="ew-skill-effect">详细效果（选填，入绿灯）</label>
+            <input id="ew-skill-effect" v-model="skillDraft.effect" class="ew-input" />
           </div>
         </div>
         <div class="ew-row">
@@ -1054,34 +954,21 @@ function submitExpand(): void {
     </section>
 
     <section class="ew-card">
-      <h2 class="ew-h">{{ theaterEnabled ? '幕后纪要与小剧场' : '幕后纪要' }}</h2>
+      <h2 class="ew-h">幕后纪要</h2>
       <p v-if="visibleScenes.length === 0" class="ew-empty">
         {{
           immersive && scenes.length > 0
             ? '沉浸见闻下已隐藏幕后完整台账（防剧透），镜头外的变化将通过「彼方来信」与「世界」自然渗入；切至顶栏「上帝视角」可查阅全部幕后纪要。'
-            : theaterEnabled
-              ? '暂无幕后纪要。完成一轮推演或点「展开这一幕」后，这里会记录镜头之外发生了什么。'
-              : '暂无幕后纪要。完成一轮推演后，这里会简明记录镜头之外发生了什么。'
+            : '暂无幕后纪要。完成一轮推演后，这里会简明记录镜头之外发生了什么。'
         }}
       </p>
       <div v-else class="ew-stack">
         <article v-for="sc in visibleScenes" :key="sc.scene_id" class="ew-scene">
           <div class="ew-scene-head">
             <h3>{{ sc.title }}</h3>
-            <span class="ew-pill" :class="sc.kind !== 'round_note' ? 'is-accent' : ''">
-              {{ SCENE_KIND_LABEL[sc.kind] }}
-            </span>
+            <span class="ew-pill">{{ SCENE_KIND_LABEL[sc.kind] }}</span>
           </div>
-          <div v-if="sc.turns && sc.turns.length > 0" class="ew-turns">
-            <div v-for="(turn, idx) in sc.turns" :key="idx" class="ew-turn">
-              <div class="ew-turn-name">{{ turn.speaker_name }}</div>
-              <p>{{ turn.text }}</p>
-              <p v-if="!immersive && turn.private_reflection" class="ew-voice">
-                内心：{{ turn.private_reflection }}
-              </p>
-            </div>
-          </div>
-          <p v-else class="ew-prose">{{ sc.narrative_markdown }}</p>
+          <p class="ew-prose">{{ sc.narrative_markdown }}</p>
         </article>
       </div>
     </section>

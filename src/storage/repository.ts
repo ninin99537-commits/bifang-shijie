@@ -1,10 +1,16 @@
-import { ChatBackupSchema, ChatSwitchesSchema } from './schema';
+import {
+  ChatBackupSchema,
+  ChatSwitchesSchema,
+  createDefaultChatMeta,
+  extractRevisionHeader,
+} from './schema';
 import type {
   ChatBackup,
   ChatMeta,
   MemoryRecord,
   MemoryVector,
   Revision,
+  RevisionHeader,
   RunTrace,
   SceneRecord,
 } from './schema';
@@ -26,6 +32,13 @@ export interface SyncPullCommitPayload {
   scenes: SceneRecord[];
 }
 
+export interface RoundCommitPayload {
+  revision: Revision;
+  advanceHead?: boolean;
+  memories?: MemoryRecord[];
+  scene?: SceneRecord | null;
+}
+
 export interface WorldRepository {
   getChat(chatId: string): Promise<ChatMeta | null>;
   saveChat(meta: ChatMeta): Promise<void>;
@@ -36,9 +49,14 @@ export interface WorldRepository {
     swipeId: number,
     branchRevIds?: Set<string>,
   ): Promise<Revision | null>;
+  /** 仅读取轻量楼层目录头（不含大体积 snapshot），供版本树/祖先链与列表展示高频调用 */
+  listRevisionHeaders(chatId: string): Promise<RevisionHeader[]>;
   listRevisions(chatId: string): Promise<Revision[]>;
   saveRevision(rev: Revision, advanceHead?: boolean): Promise<void>;
+  /** 单事务原子提交整轮变更（记忆 + 快照 + 推进头指针 + 可选幕后台账） */
+  commitRound(payload: RoundCommitPayload): Promise<void>;
 
+  getMemory(chatId: string, memoryId: string): Promise<MemoryRecord | null>;
   listMemories(
     chatId: string,
     filter?: { revIds?: Set<string>; maxRevealOrder?: number },
@@ -62,7 +80,7 @@ export interface WorldRepository {
   resetChatData(chatId: string, clearedAfterFloor: number | null): Promise<void>;
   exportChatBundle(chatId: string): Promise<ChatBackup | null>;
   importChatBundle(bundle: ChatBackup): Promise<void>;
-  /** 单事务原子提交跨端同步拉取结果（含删除对账） */
+  /** 单事务原子提交跨端同步拉取结果（含跨聊天主键冲突校验与删除对账） */
   commitSyncPull(payload: SyncPullCommitPayload): Promise<void>;
 }
 
@@ -71,25 +89,45 @@ export function normalizeChatMeta(meta: ChatMeta): ChatMeta {
     ...ChatSwitchesSchema.parse({}),
     ...(meta.switches ?? {}),
   });
+  const avatars: Record<string, string> = {};
+  if (meta.entity_avatars && typeof meta.entity_avatars === 'object') {
+    for (const [k, v] of Object.entries(meta.entity_avatars)) {
+      if (typeof v === 'string' && v.startsWith('data:image/')) {
+        avatars[k] = v;
+      }
+    }
+  }
   return {
     ...meta,
     world_baseline: typeof meta.world_baseline === 'string' ? meta.world_baseline : '',
     switches: switches.success ? switches.data : ChatSwitchesSchema.parse({}),
+    entity_avatars: avatars,
     sync_cursor:
       meta.sync_cursor && typeof meta.sync_cursor === 'object' ? { ...meta.sync_cursor } : {},
   };
 }
 
 export function normalizeMemoryRecord(rec: MemoryRecord): MemoryRecord {
-  return {
+  // 若本地老存档仍留有旧单值 invalidated_rev_id，读取时一次性吸收进 invalidated_rev_ids
+  const legacyRaw = rec as MemoryRecord & { invalidated_rev_id?: string | null };
+  const mergedInvalidated = new Set<string>(
+    Array.isArray(rec.invalidated_rev_ids) ? rec.invalidated_rev_ids.filter(Boolean) : [],
+  );
+  if (typeof legacyRaw.invalidated_rev_id === 'string' && legacyRaw.invalidated_rev_id) {
+    mergedInvalidated.add(legacyRaw.invalidated_rev_id);
+  }
+  const normalized: MemoryRecord = {
     ...rec,
     owner_ids: Array.isArray(rec.owner_ids) ? rec.owner_ids : [],
     entity_ids: Array.isArray(rec.entity_ids) ? rec.entity_ids : [],
     focal_entity_ids: Array.isArray(rec.focal_entity_ids) ? rec.focal_entity_ids : [],
     concepts: Array.isArray(rec.concepts) ? rec.concepts : [],
     open_hooks: Array.isArray(rec.open_hooks) ? rec.open_hooks : [],
-    ...(Array.isArray(rec.propagation_path) ? { propagation_path: rec.propagation_path } : {}),
+    propagation_path: Array.isArray(rec.propagation_path) ? rec.propagation_path : [],
+    invalidated_rev_ids: [...mergedInvalidated],
   };
+  delete (normalized as MemoryRecord & { invalidated_rev_id?: unknown }).invalidated_rev_id;
+  return normalized;
 }
 
 /** 统一归一快照默认值：以 ...s 保留所有新增快照字段（含 backstage_clock 等），避免漏列导致静默丢失 */
@@ -107,7 +145,6 @@ export function normalizeRevision(rev: Revision): Revision {
       doing: raw.state?.doing ?? '',
       mood_state: raw.state?.mood_state ?? '',
       next_intent: raw.state?.next_intent ?? '',
-      core_changed_at_time: raw.state?.core_changed_at_time ?? '',
       core_stagnant_rounds: raw.state?.core_stagnant_rounds ?? 0,
       changed_fields: Array.isArray(raw.state?.changed_fields) ? raw.state.changed_fields : [],
     },
@@ -139,16 +176,12 @@ export function normalizeRevision(rev: Revision): Revision {
   };
 }
 
-/** 分支级双时态失效判定：兼容旧单值 invalidated_rev_id 与多分支数组 invalidated_rev_ids */
+/** 分支级双时态失效判定（仅以 invalidated_rev_ids 为唯一事实源） */
 export function isMemoryInvalidatedInBranch(
-  m: Pick<MemoryRecord, 'invalidated_rev_id' | 'invalidated_rev_ids'>,
+  m: Pick<MemoryRecord, 'invalidated_rev_ids'>,
   ancestorRevIds?: Set<string>,
 ): boolean {
-  const ids: string[] = [];
-  if (m.invalidated_rev_id) ids.push(m.invalidated_rev_id);
-  if (Array.isArray(m.invalidated_rev_ids)) {
-    for (const id of m.invalidated_rev_ids) if (id) ids.push(id);
-  }
+  const ids = Array.isArray(m.invalidated_rev_ids) ? m.invalidated_rev_ids.filter(Boolean) : [];
   if (ids.length === 0) return false;
   if (!ancestorRevIds) return true;
   return ids.some((id) => ancestorRevIds.has(id));
@@ -156,28 +189,18 @@ export function isMemoryInvalidatedInBranch(
 
 /** GC 清理孤儿分支失效锚点，返回是否有字段变更 */
 export function pruneInvalidatedRevs(m: MemoryRecord, keepRevIds: Set<string>): boolean {
-  let dirty = false;
-  if (m.invalidated_rev_id && !keepRevIds.has(m.invalidated_rev_id)) {
-    m.invalidated_rev_id = null;
-    dirty = true;
+  const cur = Array.isArray(m.invalidated_rev_ids) ? m.invalidated_rev_ids : [];
+  const next = cur.filter((id) => keepRevIds.has(id));
+  if (next.length !== cur.length) {
+    m.invalidated_rev_ids = next;
+    return true;
   }
-  if (Array.isArray(m.invalidated_rev_ids)) {
-    const next = m.invalidated_rev_ids.filter((id) => keepRevIds.has(id));
-    if (next.length !== m.invalidated_rev_ids.length) {
-      m.invalidated_rev_ids = next.length > 0 ? next : undefined;
-      dirty = true;
-    }
-    if (!m.invalidated_rev_id && next.length > 0) {
-      m.invalidated_rev_id = next[next.length - 1];
-      dirty = true;
-    }
-  }
-  return dirty;
+  return false;
 }
 
-// ── 版本树纯函数工具（所有 Repository 实现共用） ─────────────
+// ── 版本树纯函数工具（所有 Repository 实现共用，兼容完整 Revision 与轻量 RevisionHeader） ──
 export function collectAncestorRevIds(
-  revisions: Revision[],
+  revisions: ReadonlyArray<Pick<RevisionHeader, 'rev_id' | 'parent_rev_id'>>,
   headRevId: string | null,
 ): Set<string> {
   const byId = new Map(revisions.map((r) => [r.rev_id, r]));
@@ -193,11 +216,9 @@ export function collectAncestorRevIds(
 }
 
 /** 删楼后寻址：沿当前 head 祖先链回退到 floor <= maxFloor 的最近节点 */
-export function resolveRollbackOnDelete(
-  revisions: Revision[],
-  headRevId: string | null,
-  maxFloor: number,
-): Revision | null {
+export function resolveRollbackOnDelete<
+  T extends Pick<RevisionHeader, 'rev_id' | 'parent_rev_id' | 'floor'>,
+>(revisions: readonly T[], headRevId: string | null, maxFloor: number): T | null {
   const byId = new Map(revisions.map((r) => [r.rev_id, r]));
   const seen = new Set<string>();
   let cur = headRevId;
@@ -212,14 +233,16 @@ export function resolveRollbackOnDelete(
 }
 
 /** 楼层编辑后寻址：沿当前 head 祖先链回退到该楼层之前的最近未受影响节点 */
-export function resolveRollbackOnEdit(
-  revisions: Revision[],
+export function resolveRollbackOnEdit<
+  T extends Pick<RevisionHeader, 'rev_id' | 'parent_rev_id' | 'floor' | 'floor_content_hash'>,
+>(
+  revisions: readonly T[],
   headRevId: string | null,
   editedFloor: number,
   newContentHash: string,
-): { target: Revision | null; invalidated: boolean } {
+): { target: T | null; invalidated: boolean } {
   const byId = new Map(revisions.map((r) => [r.rev_id, r]));
-  const chain: Revision[] = [];
+  const chain: T[] = [];
   const seen = new Set<string>();
   let cur = headRevId;
   while (cur && !seen.has(cur)) {
@@ -277,13 +300,24 @@ export class MemoryWorldRepository implements WorldRepository {
     swipeId: number,
     branchRevIds?: Set<string>,
   ): Promise<Revision | null> {
-    let best: Revision | null = null;
+    const candidates: Revision[] = [];
     for (const r of this.revisions.values()) {
       if (r.chat_id !== chatId || r.floor !== floor || r.swipe_id !== swipeId) continue;
       if (branchRevIds && !branchRevIds.has(r.rev_id)) continue;
-      if (!best || r.created_at >= best.created_at) best = r;
+      candidates.push(r);
     }
-    return best ? normalizeRevision(structuredClone(best)) : null;
+    if (!candidates.length) return null;
+    candidates.sort(
+      (a, b) => Number(b.stage1_ok) - Number(a.stage1_ok) || b.created_at - a.created_at,
+    );
+    return normalizeRevision(structuredClone(candidates[0]));
+  }
+
+  async listRevisionHeaders(chatId: string): Promise<RevisionHeader[]> {
+    return [...this.revisions.values()]
+      .filter((r) => r.chat_id === chatId)
+      .sort((a, b) => a.floor - b.floor || a.created_at - b.created_at)
+      .map(extractRevisionHeader);
   }
 
   async listRevisions(chatId: string): Promise<Revision[]> {
@@ -294,14 +328,30 @@ export class MemoryWorldRepository implements WorldRepository {
   }
 
   async saveRevision(rev: Revision, advanceHead = true): Promise<void> {
-    this.revisions.set(rev.rev_id, structuredClone(rev));
-    if (advanceHead) {
-      const chat = this.chats.get(rev.chat_id);
-      if (chat) {
-        chat.head_rev_id = rev.rev_id;
-        chat.updated_at = Date.now();
-      }
+    await this.commitRound({ revision: rev, advanceHead });
+  }
+
+  async commitRound(payload: RoundCommitPayload): Promise<void> {
+    const { revision, advanceHead = true, memories = [], scene } = payload;
+    for (const rec of memories) {
+      this.memories.set(rec.memory_id, structuredClone(rec));
     }
+    this.revisions.set(revision.rev_id, structuredClone(revision));
+    if (scene) {
+      this.scenes.set(scene.scene_id, structuredClone(scene));
+    }
+    if (advanceHead) {
+      const chat = this.chats.get(revision.chat_id) ?? createDefaultChatMeta(revision.chat_id);
+      chat.head_rev_id = revision.rev_id;
+      chat.updated_at = Date.now();
+      this.chats.set(chat.chat_id, chat);
+    }
+  }
+
+  async getMemory(chatId: string, memoryId: string): Promise<MemoryRecord | null> {
+    const m = this.memories.get(memoryId);
+    if (!m || m.chat_id !== chatId) return null;
+    return normalizeMemoryRecord(structuredClone(m));
   }
 
   async listMemories(
@@ -311,7 +361,7 @@ export class MemoryWorldRepository implements WorldRepository {
     return [...this.memories.values()]
       .filter((m) => {
         if (m.chat_id !== chatId) return false;
-        if (filter?.revIds && m.created_rev_id && !filter.revIds.has(m.created_rev_id)) {
+        if (filter?.revIds && (!m.created_rev_id || !filter.revIds.has(m.created_rev_id))) {
           return false;
         }
         if (filter?.maxRevealOrder !== undefined && m.reveal_order > filter.maxRevealOrder) {
@@ -412,7 +462,7 @@ export class MemoryWorldRepository implements WorldRepository {
     const liveMemIds = new Set<string>();
     for (const [id, m] of this.memories) {
       if (m.chat_id !== chatId) continue;
-      if (m.created_rev_id && !keepRevIds.has(m.created_rev_id)) {
+      if (!m.created_rev_id || !keepRevIds.has(m.created_rev_id)) {
         this.memories.delete(id);
         deletedMemories++;
       } else {
@@ -427,6 +477,11 @@ export class MemoryWorldRepository implements WorldRepository {
       if (s.chat_id === chatId && !keepRevIds.has(s.rev_id)) {
         this.scenes.delete(id);
         deletedScenes++;
+      }
+    }
+    for (const [id, t] of this.traces) {
+      if (t.chat_id === chatId && t.rev_id && !keepRevIds.has(t.rev_id)) {
+        this.traces.delete(id);
       }
     }
     return { deletedRevisions, deletedMemories, deletedScenes };
@@ -454,6 +509,7 @@ export class MemoryWorldRepository implements WorldRepository {
       existing.cleared_after_floor = clearedAfterFloor;
       existing.world_baseline = '';
       existing.bootstrapped_at = null;
+      existing.entity_avatars = {};
       existing.sync_cursor = {};
       delete existing.comm_speed;
       existing.updated_at = Date.now();
@@ -511,6 +567,28 @@ export class MemoryWorldRepository implements WorldRepository {
 
   async commitSyncPull(payload: SyncPullCommitPayload): Promise<void> {
     const chatId = payload.chat.chat_id;
+    // 跨聊天主键冲突校验，防止篡改同步包覆写本地其他聊天
+    const allRevs = payload.headRev
+      ? [...payload.revisions, payload.headRev]
+      : payload.revisions;
+    for (const r of allRevs) {
+      const ex = this.revisions.get(r.rev_id);
+      if (ex && ex.chat_id !== chatId) {
+        throw new Error(`同步校验失败：版本 ${r.rev_id} 属于其他聊天`);
+      }
+    }
+    for (const m of payload.memories) {
+      const ex = this.memories.get(m.memory_id);
+      if (ex && ex.chat_id !== chatId) {
+        throw new Error(`同步校验失败：记忆 ${m.memory_id} 属于其他聊天`);
+      }
+    }
+    for (const s of payload.scenes) {
+      const ex = this.scenes.get(s.scene_id);
+      if (ex && ex.chat_id !== chatId) {
+        throw new Error(`同步校验失败：场景 ${s.scene_id} 属于其他聊天`);
+      }
+    }
     for (const r of payload.revisions) {
       this.revisions.set(r.rev_id, normalizeRevision(structuredClone(r)));
     }

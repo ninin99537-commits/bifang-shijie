@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onErrorCaptured, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import type { WorldEngine } from '@/engine/pipeline';
 import { BootstrapBatchError, type BootstrapSource } from '@/engine/bootstrap';
 import { createOpenAiCaller, fetchModelList } from '@/engine/llm-client';
@@ -28,6 +28,7 @@ import {
   type ProtagonistSkill,
   type ProtagonistState,
   type Revision,
+  type RevisionHeader,
   type RumorRecord,
   type RunTrace,
   type SceneRecord,
@@ -38,8 +39,6 @@ import {
 import {
   applyWorldInjection,
   buildWorldLoreSourceFromCatalog,
-  canUseHostLlm,
-  createHostLlmCaller,
   createStFilesTransport,
   currentChatId,
   fillChatInput,
@@ -95,10 +94,44 @@ const fetchingBackstageModels = ref(false);
 const lastSkip = ref<{ time: number; floor?: number; reason: string } | null>(null);
 const lastRecall = ref<MainAiRecallSnapshot | null>(null);
 const recallRefreshing = ref(false);
+const recallLive = ref<{ stage: string; startedAt: number } | null>(null);
+const recallElapsedSec = ref(0);
+let recallClockTimer: ReturnType<typeof setInterval> | null = null;
+const recallStatusText = computed(() => {
+  if (!recallLive.value) return '';
+  return `正在找记忆 · ${recallLive.value.stage} · ${recallElapsedSec.value.toFixed(1)}s`;
+});
+
+function stopRecallClock(): void {
+  if (recallClockTimer) {
+    clearInterval(recallClockTimer);
+    recallClockTimer = null;
+  }
+  recallLive.value = null;
+  recallElapsedSec.value = 0;
+}
+
+function updateRecallLive(active: boolean, stage?: string, startedAt?: number): void {
+  if (!active) {
+    stopRecallClock();
+    return;
+  }
+  const baseStart = startedAt ?? recallLive.value?.startedAt ?? Date.now();
+  recallLive.value = { stage: stage || '检索中', startedAt: baseStart };
+  recallElapsedSec.value = Math.max(0, (Date.now() - baseStart) / 1000);
+  if (!recallClockTimer) {
+    recallClockTimer = setInterval(() => {
+      if (!recallLive.value) {
+        stopRecallClock();
+        return;
+      }
+      recallElapsedSec.value = Math.max(0, (Date.now() - recallLive.value.startedAt) / 1000);
+    }, 100);
+  }
+}
 const syncStatusText = ref('');
 const syncConflict = ref<{ local_head: string | null; remote_head: string | null } | null>(null);
 const remoteUpdateAvailable = ref(false);
-const hostLlmAvailable = computed(() => canUseHostLlm());
 const bootstrapCatalog = ref<BootstrapLoreCatalog | null>(null);
 const bootstrapSelectedKeys = ref<string[]>([]);
 const bootstrapExcludedReasons = ref<Record<string, string>>({});
@@ -236,21 +269,43 @@ function onOrbClick(): void {
 }
 
 const chat = ref<ChatMeta | null>(null);
-const revisions = ref<Revision[]>([]);
-const revision = ref<Revision | null>(null);
-const memories = ref<MemoryRecord[]>([]);
-const scenes = ref<SceneRecord[]>([]);
-const traces = ref<RunTrace[]>([]);
+const revisions = shallowRef<RevisionHeader[]>([]);
+const rawRevision = shallowRef<Revision | null>(null);
+/** 合并聊天级单份头像后的当前展示快照（仅叠加当前这一份 head，绝不污染数百份历史快照） */
+const revision = computed<Revision | null>(() => {
+  const rev = rawRevision.value;
+  if (!rev) return null;
+  const avatars = chat.value?.entity_avatars;
+  if (!avatars || Object.keys(avatars).length === 0) return rev;
+  let changed = false;
+  const entities = rev.snapshot.entities.map((e) => {
+    const av = avatars[e.entity_id];
+    if (av && e.avatar_ref !== av) {
+      changed = true;
+      return { ...e, avatar_ref: av };
+    }
+    return e;
+  });
+  return changed ? { ...rev, snapshot: { ...rev.snapshot, entities } } : rev;
+});
+const memories = shallowRef<MemoryRecord[]>([]);
+const scenes = shallowRef<SceneRecord[]>([]);
+const traces = shallowRef<RunTrace[]>([]);
 
 let epoch = 0;
 let refreshSeq = 0;
 let swipeSeq = 0;
+let deleteSeq = 0;
+let editSeq = 0;
+let syncingInFlight = false;
+let toggleEnabledInFlight = false;
 let pendingAutoRun = false;
 let abortCtrl: AbortController | null = null;
 let autoTimer: ReturnType<typeof setTimeout> | null = null;
 let bootRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let disposeEvents: (() => void) | null = null;
 let disposeRecallEvent: (() => void) | null = null;
+let disposeRecallProgressEvent: (() => void) | null = null;
 let disposeStage1Event: (() => void) | null = null;
 let disposeMenuEntry: (() => void) | null = null;
 const syncTransport = createStFilesTransport();
@@ -300,7 +355,6 @@ const worldbookPreview = computed(() =>
               m.pinned &&
               m.kind !== 'reflection' &&
               m.visibility !== 'secret' &&
-              !m.invalidated_rev_id &&
               !(m.invalidated_rev_ids?.length),
           )
           .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at),
@@ -308,7 +362,6 @@ const worldbookPreview = computed(() =>
           .filter(
             (m) =>
               m.kind === 'chronicle' &&
-              !m.invalidated_rev_id &&
               !(m.invalidated_rev_ids?.length),
           )
           .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at),
@@ -334,21 +387,16 @@ function invalidateInFlight(): void {
 }
 
 function hasStage1ModelReady(settings = globalSettings.value): boolean {
-  if (settings.use_host_llm && canUseHostLlm()) return true;
   return Boolean(settings.llm.baseUrl.trim() && settings.llm.model.trim());
 }
 
 function syncEngineLlmCallers(settings: GlobalSettings): void {
-  const useHost = Boolean(settings.use_host_llm && canUseHostLlm());
-  props.engine.setLlmCaller(useHost ? createHostLlmCaller() : createOpenAiCaller(settings.llm));
-  props.engine.setModelName(useHost ? '酒馆当前主接口' : settings.llm.model);
+  props.engine.setLlmCaller(createOpenAiCaller(settings.llm));
+  props.engine.setModelName(settings.llm.model);
   const bs = settings.backstage_llm;
   if (bs?.baseUrl?.trim() && bs?.model?.trim()) {
     props.engine.setBackstageLlmCaller(createOpenAiCaller(bs));
     props.engine.setStage2ModelName(bs.model);
-  } else if (useHost && settings.llm.baseUrl.trim() && settings.llm.model.trim()) {
-    props.engine.setBackstageLlmCaller(createOpenAiCaller(settings.llm));
-    props.engine.setStage2ModelName(settings.llm.model);
   } else {
     props.engine.setBackstageLlmCaller(undefined);
     props.engine.setStage2ModelName('');
@@ -424,11 +472,28 @@ async function probeRemoteSync(chatId: string): Promise<void> {
   }
 }
 
-function persistSettings(next: GlobalSettings): void {
+function persistSettings(next: GlobalSettings, okMsg?: string): boolean {
+  const saved = saveGlobalSettings(next);
+  if (!saved) {
+    setProgress('保存全局设置失败（浏览器存储空间可能已满），请清理空间或先导出备份', true);
+    if (!open.value) showToast('保存全局设置失败：浏览器存储空间可能已满', 'error');
+    return false;
+  }
   globalSettings.value = next;
-  saveGlobalSettings(next);
   syncEngineLlmCallers(next);
+  if (okMsg) setProgress(okMsg);
+  return true;
 }
+
+onErrorCaptured((err) => {
+  console.error('[彼方世界] 面板页面渲染异常，已自动退回「此刻」页:', err);
+  activeTab.value = 'now';
+  open.value = false;
+  const msg = `页面渲染异常已安全退回首页：${err instanceof Error ? err.message : String(err)}`;
+  setProgress(msg, true);
+  showToast(msg, 'error', 'now');
+  return false;
+});
 
 async function refresh(): Promise<void> {
   const seq = ++refreshSeq;
@@ -437,10 +502,12 @@ async function refresh(): Promise<void> {
     if (!ctx) return;
     const meta = await props.engine.ensureChat(ctx.chatId, ctx.title);
     if (seq !== refreshSeq || currentChatId() !== ctx.chatId) return;
-    const revs = await props.engine.repo.listRevisions(ctx.chatId);
+    const [headers, head] = await Promise.all([
+      props.engine.repo.listRevisionHeaders(ctx.chatId),
+      meta.head_rev_id ? props.engine.repo.getRevision(meta.head_rev_id) : Promise.resolve(null),
+    ]);
     if (seq !== refreshSeq || currentChatId() !== ctx.chatId) return;
-    const head = meta.head_rev_id ? (revs.find((r) => r.rev_id === meta.head_rev_id) ?? null) : null;
-    const ancestors = head ? collectAncestorRevIds(revs, head.rev_id) : new Set<string>();
+    const ancestors = head ? collectAncestorRevIds(headers, head.rev_id) : new Set<string>();
     const [mems, ancScenes, trs] = await Promise.all([
       head
         ? props.engine.repo.listMemories(ctx.chatId, {
@@ -455,13 +522,13 @@ async function refresh(): Promise<void> {
     ]);
     if (seq !== refreshSeq || currentChatId() !== ctx.chatId) return;
     chat.value = meta;
-    revisions.value = [...revs].sort((a, b) => b.floor - a.floor || b.created_at - a.created_at);
-    revision.value = head;
+    revisions.value = [...headers].sort((a, b) => b.floor - a.floor || b.created_at - a.created_at);
+    rawRevision.value = head;
     // 分支级双时态视图：仅将指向当前祖先链的失效标记视为失效，防回滚/切 swipe 后界面隐藏已复活记忆
     memories.value = mems.map((m) =>
       isMemoryInvalidatedInBranch(m, ancestors)
         ? m
-        : { ...m, invalidated_rev_id: null, invalidated_rev_ids: undefined },
+        : { ...m, invalidated_rev_ids: [] },
     );
     scenes.value = ancScenes;
     traces.value = trs;
@@ -643,7 +710,7 @@ async function onBatchCatchup(payload: { startFloor: number; batchSize: number }
   const ctx = readCurrentChatContext();
   if (!ctx) return;
   if (!hasStage1ModelReady()) {
-    setProgress('请先配置主接口模型或开启复用酒馆主接口', true);
+    setProgress('请先在「轨迹与设置」填写主接口地址与模型名', true);
     activeTab.value = 'trace';
     return;
   }
@@ -694,11 +761,13 @@ async function onBatchCatchup(payload: { startFloor: number; batchSize: number }
     let doneCount = 0;
     for (let idx = 0; idx < groups.length; idx++) {
       if (ticket !== epoch || currentChatId() !== startedChatId || abortCtrl.signal.aborted) break;
+      const freshCtx = readCurrentChatContext();
+      if (!freshCtx || freshCtx.chatId !== startedChatId) break;
       const group = groups[idx];
       const endFloor = group[group.length - 1];
-      const endMsg = ctx.messages.find((m) => m.floor === endFloor);
+      const endMsg = freshCtx.messages.find((m) => m.floor === endFloor);
       if (!endMsg) continue;
-      const floorPayload = buildFloorRangePayload(ctx.messages, prevBoundary, endFloor);
+      const floorPayload = buildFloorRangePayload(freshCtx.messages, prevBoundary, endFloor);
       setProgress(
         `批量补录 (${idx + 1}/${groups.length}) · 第 ${group[0]}–${endFloor} 楼…`,
       );
@@ -710,8 +779,8 @@ async function onBatchCatchup(payload: { startFloor: number; batchSize: number }
         latestFloorRawText: floorPayload.latestFloorRawText,
         isMultiFloorBatch: floorPayload.isMultiFloorBatch,
         userInput: floorPayload.userInput,
-        playerName: ctx.playerName,
-        playerPersona: ctx.playerPersona,
+        playerName: freshCtx.playerName,
+        playerPersona: freshCtx.playerPersona,
         recentContext: floorPayload.recentContext || undefined,
         signal: abortCtrl.signal,
         onProgress: (stage) => {
@@ -777,7 +846,7 @@ async function onAiFilterBootstrap(targetKeys: string[]): Promise<void> {
   }
   if (busy.value || bootstrapAiBusy.value || !bootstrapCatalog.value) return;
   if (!hasStage1ModelReady()) {
-    setProgress('请先在「轨迹与设置」填写主接口地址与模型名，或开启复用酒馆主接口', true);
+    setProgress('请先在「轨迹与设置」填写主接口地址与模型名', true);
     activeTab.value = 'trace';
     return;
   }
@@ -893,7 +962,7 @@ async function onConfirmBootstrap(): Promise<void> {
   const ctx = readCurrentChatContext();
   if (!ctx) return;
   if (!hasStage1ModelReady()) {
-    setProgress('请先在「轨迹与设置」填写主接口地址与模型名，或开启复用酒馆主接口', true);
+    setProgress('请先在「轨迹与设置」填写主接口地址与模型名', true);
     activeTab.value = 'trace';
     return;
   }
@@ -930,37 +999,24 @@ function onDiscardBootstrapResume(): void {
 
 function onSaveBootstrapBatchChars(chars: number): void {
   const safe = Math.max(10_000, Math.min(300_000, Math.round(chars) || 60_000));
-  persistSettings({ ...globalSettings.value, bootstrap_batch_chars: safe });
-  setProgress(`冷启动单批字数上限已设为 ${Math.round(safe / 1000)}k 字`);
+  persistSettings({ ...globalSettings.value, bootstrap_batch_chars: safe }, `冷启动单批字数上限已设为 ${Math.round(safe / 1000)}k 字`);
 }
 
-function onToggleHostLlm(on: boolean): void {
-  persistSettings({ ...globalSettings.value, use_host_llm: on });
-  setProgress(on ? '已开启复用酒馆当前主接口' : '已切换为自定义主接口');
-}
-
-async function onSaveInjectionPlacement(cfg: {
-  position: InjectionPosition;
-  depth: number;
-  role: InjectionRole;
-}): Promise<void> {
+async function onSaveInjectionPlacement(cfg: { position: InjectionPosition; depth: number; role: InjectionRole }): Promise<void> {
   await runUiAction('保存注入位置', async () => {
-    persistSettings({
-      ...globalSettings.value,
-      injection_position: cfg.position,
-      injection_depth: Math.max(0, Math.min(20, Math.round(cfg.depth))),
-      injection_role: cfg.role,
-    });
-    setProgress('注入位置与深度已更新');
-    if (pluginEnabled.value && chat.value) {
-      await props.engine.syncWorldbookForChat(chat.value.chat_id);
-    }
+    const ok = persistSettings(
+      { ...globalSettings.value, injection_position: cfg.position, injection_depth: Math.max(0, Math.min(20, Math.round(cfg.depth))), injection_role: cfg.role },
+      '注入位置与深度已更新',
+    );
+    if (ok && pluginEnabled.value && chat.value) await props.engine.syncWorldbookForChat(chat.value.chat_id);
   });
 }
 
 function onToggleHideOrb(hide: boolean): void {
-  persistSettings({ ...globalSettings.value, hide_orb: hide });
-  setProgress(hide ? '已隐藏页面悬浮球（可从酒馆扩展菜单打开彼方世界）' : '已显示页面悬浮球');
+  persistSettings(
+    { ...globalSettings.value, hide_orb: hide },
+    hide ? '已隐藏页面悬浮球（可从酒馆扩展菜单打开彼方世界）' : '已显示页面悬浮球',
+  );
 }
 
 function onResetOrbPos(): void {
@@ -994,9 +1050,7 @@ async function onImportSettings(file: File): Promise<void> {
   try {
     const raw = JSON.parse(await file.text());
     const parsed = GlobalSettingsSchema.parse(raw);
-    persistSettings(parsed);
-    setProgress('已导入全局配置并生效');
-    if (pluginEnabled.value && chat.value) {
+    if (persistSettings(parsed, '已导入全局配置并生效') && pluginEnabled.value && chat.value) {
       await props.engine.syncWorldbookForChat(chat.value.chat_id);
     }
   } catch (err) {
@@ -1004,95 +1058,38 @@ async function onImportSettings(file: File): Promise<void> {
   }
 }
 
-async function onExpandScene(payload: {
-  participantIds: string[];
-  location: string;
-  premise: string;
-  commitMemories?: boolean;
-}): Promise<void> {
-  if (!pluginEnabled.value) {
-    setProgress('彼方世界已全局关闭，请先开启顶栏总开关', true);
-    return;
-  }
-  if (!chat.value || busy.value || bootstrapAiBusy.value) return;
-  const ticket = epoch;
-  const startedChatId = chat.value.chat_id;
-  busy.value = true;
-  setProgress('正在实演隔离幕间小剧场…');
-  abortCtrl = new AbortController();
-  syncEngineLlmCallers(globalSettings.value);
-  try {
-    await props.engine.expandSceneOnDemand({
-      chatId: startedChatId,
-      participantIds: payload.participantIds,
-      location: payload.location,
-      premise: payload.premise,
-      commitMemories: payload.commitMemories,
-      signal: abortCtrl.signal,
-    });
-    if (ticket !== epoch || currentChatId() !== startedChatId) return;
-    setProgress(
-      payload.commitMemories ? '幕间小剧场已生成并沉淀参演角色记忆' : '幕间小剧场已生成',
-    );
-    await refresh();
-  } catch (err) {
-    if (ticket !== epoch) return;
-    setProgress(`小剧场失败：${err instanceof Error ? err.message : String(err)}`, true);
-  } finally {
-    if (ticket === epoch) {
-      busy.value = false;
-      abortCtrl = null;
-    }
-  }
-}
-
 function onSaveLlm(cfg: LlmConfig): void {
-  persistSettings({
-    ...globalSettings.value,
-    llm: {
-      baseUrl: cfg.baseUrl,
-      apiKey: cfg.apiKey,
-      model: cfg.model,
-      temperature: cfg.temperature ?? 0.3,
-      maxTokens: cfg.maxTokens ?? 4096,
-      ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
-    },
-  });
-  setProgress('主接口配置已保存');
+  const llm = {
+    baseUrl: cfg.baseUrl, apiKey: cfg.apiKey, model: cfg.model,
+    temperature: cfg.temperature ?? 0.3, maxTokens: cfg.maxTokens ?? 4096,
+    ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
+  };
+  persistSettings({ ...globalSettings.value, llm }, '主接口配置已保存');
 }
 
 function onSaveBackstageLlm(cfg: LlmConfig | null): void {
   if (!cfg || !cfg.baseUrl.trim() || !cfg.model.trim()) {
     const next = { ...globalSettings.value };
     delete next.backstage_llm;
-    persistSettings(next);
-    setProgress('已关闭独立幕后模型（与主接口共用）');
+    persistSettings(next, '已关闭独立幕后模型（与主接口共用）');
     return;
   }
-  persistSettings({
-    ...globalSettings.value,
-    backstage_llm: {
-      baseUrl: cfg.baseUrl,
-      apiKey: cfg.apiKey,
-      model: cfg.model,
-      temperature: cfg.temperature ?? 0.45,
-      maxTokens: cfg.maxTokens ?? 4096,
-      ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
-    },
-  });
-  setProgress('幕后推演独立模型已保存');
+  const backstage_llm = {
+    baseUrl: cfg.baseUrl, apiKey: cfg.apiKey, model: cfg.model,
+    temperature: cfg.temperature ?? 0.45, maxTokens: cfg.maxTokens ?? 4096,
+    ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
+  };
+  persistSettings({ ...globalSettings.value, backstage_llm }, '幕后推演独立模型已保存');
 }
 
 function onSaveMemoryCfg(cfg: MemoryRuntimeConfig): void {
-  persistSettings({ ...globalSettings.value, memory: cfg });
-  setProgress('记忆增强配置已保存');
+  persistSettings({ ...globalSettings.value, memory: cfg }, '记忆增强配置已保存');
 }
 
 async function onSaveWorldbookTarget(target: WorldbookTarget): Promise<void> {
   await runUiAction('切换注入方式', async () => {
     const prevTarget = globalSettings.value.worldbook_target;
-    persistSettings({ ...globalSettings.value, worldbook_target: target });
-    setProgress(`注入方式已切至：${WORLDBOOK_TARGET_LABEL[target]}`);
+    if (!persistSettings({ ...globalSettings.value, worldbook_target: target }, `注入方式已切至：${WORLDBOOK_TARGET_LABEL[target]}`)) return;
     if (!pluginEnabled.value) return;
     if ((prevTarget === 'chat' || prevTarget === 'char_primary') && prevTarget !== target) {
       await applyWorldInjection([], 'off', '', {
@@ -1105,35 +1102,41 @@ async function onSaveWorldbookTarget(target: WorldbookTarget): Promise<void> {
 }
 
 async function onToggleEnabled(next: boolean): Promise<void> {
-  await runUiAction(next ? '开启扩展' : '关闭扩展', async () => {
-    persistSettings({ ...globalSettings.value, enabled: next });
-    if (!next) {
-      invalidateInFlight();
-      lastRecall.value = null;
-      await applyWorldInjection([], 'off', '', {
-        sweepStaleBooks: true,
-        deleteEmptyChatBook: true,
-      }).catch(() => {});
-      setProgress('已关闭彼方世界：不再调用模型，已清理当前世界书条目与内存注入（历史数据完整保留）');
-      return;
-    }
-    setProgress('已开启彼方世界，正在恢复当前聊天注入…');
-    const ctx = readCurrentChatContext();
-    if (ctx) {
-      const meta = await props.engine.repo.getChat(ctx.chatId);
-      const head = meta?.head_rev_id ? await props.engine.repo.getRevision(meta.head_rev_id) : null;
-      const maxFloor = Math.max(-1, ctx.messages.length - 1);
-      if (head && head.floor > maxFloor) {
-        await props.engine.rollbackFloorDelete(ctx.chatId, maxFloor);
+  if (toggleEnabledInFlight) return;
+  toggleEnabledInFlight = true;
+  try {
+    await runUiAction(next ? '开启扩展' : '关闭扩展', async () => {
+      persistSettings({ ...globalSettings.value, enabled: next });
+      if (!next) {
+        invalidateInFlight();
+        lastRecall.value = null;
+        await applyWorldInjection([], 'off', '', {
+          sweepStaleBooks: true,
+          deleteEmptyChatBook: true,
+        }).catch(() => {});
+        setProgress('已关闭彼方世界：不再调用模型，已清理当前世界书条目与内存注入（历史数据完整保留）');
+        return;
       }
-    }
-    await refresh();
-    const id = currentChatId();
-    if (id) {
-      await props.engine.syncWorldbookForChat(id);
-    }
-    setProgress('彼方世界已恢复运行');
-  });
+      setProgress('已开启彼方世界，正在恢复当前聊天注入…');
+      const ctx = readCurrentChatContext();
+      if (ctx) {
+        const meta = await props.engine.repo.getChat(ctx.chatId);
+        const head = meta?.head_rev_id ? await props.engine.repo.getRevision(meta.head_rev_id) : null;
+        const maxFloor = Math.max(-1, ctx.messages.length - 1);
+        if (head && head.floor > maxFloor) {
+          await props.engine.rollbackFloorDelete(ctx.chatId, maxFloor);
+        }
+      }
+      await refresh();
+      const id = currentChatId();
+      if (id) {
+        await props.engine.syncWorldbookForChat(id);
+      }
+      setProgress('彼方世界已恢复运行');
+    });
+  } finally {
+    toggleEnabledInFlight = false;
+  }
 }
 
 async function onRefreshRecall(): Promise<void> {
@@ -1149,35 +1152,24 @@ async function onRefreshRecall(): Promise<void> {
 }
 
 function onSavePreset(name: string, cfg: LlmConfig): void {
-  persistSettings({
-    ...globalSettings.value,
-    presets: {
-      ...globalSettings.value.presets,
-      [name]: {
-        baseUrl: cfg.baseUrl,
-        apiKey: cfg.apiKey,
-        model: cfg.model,
-        temperature: cfg.temperature ?? 0.3,
-        maxTokens: cfg.maxTokens ?? 4096,
-        ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
-      },
-    },
-  });
-  setProgress(`已保存预设「${name}」`);
+  const preset = {
+    baseUrl: cfg.baseUrl, apiKey: cfg.apiKey, model: cfg.model,
+    temperature: cfg.temperature ?? 0.3, maxTokens: cfg.maxTokens ?? 4096,
+    ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
+  };
+  persistSettings({ ...globalSettings.value, presets: { ...globalSettings.value.presets, [name]: preset } }, `已保存预设「${name}」`);
 }
 
 function onLoadPreset(name: string): void {
   const preset = globalSettings.value.presets[name];
   if (!preset) return;
-  persistSettings({ ...globalSettings.value, llm: { ...preset } });
-  setProgress(`已加载预设「${name}」`);
+  persistSettings({ ...globalSettings.value, llm: { ...preset } }, `已加载预设「${name}」`);
 }
 
 function onDeletePreset(name: string): void {
   const nextPresets = { ...globalSettings.value.presets };
   delete nextPresets[name];
-  persistSettings({ ...globalSettings.value, presets: nextPresets });
-  setProgress(`已删除预设「${name}」`);
+  persistSettings({ ...globalSettings.value, presets: nextPresets }, `已删除预设「${name}」`);
 }
 
 async function onFetchModels(cfg: LlmConfig): Promise<void> {
@@ -1254,7 +1246,7 @@ async function onSaveWorldBaseline(patch: {
 }
 
 async function onCheckoutRev(revId: string): Promise<void> {
-  if (!chat.value) return;
+  if (!chat.value || busy.value) return;
   const chatId = chat.value.chat_id;
   await runUiAction('切换快照', async () => {
     invalidateInFlight();
@@ -1313,7 +1305,7 @@ async function onImportChat(file: File): Promise<void> {
 
 async function onClearChat(): Promise<void> {
   const ctx = readCurrentChatContext();
-  if (!chat.value) return;
+  if (!chat.value || busy.value) return;
   const chatId = chat.value.chat_id;
   await runUiAction('清空世界数据', async () => {
     invalidateInFlight();
@@ -1607,11 +1599,13 @@ async function onRemoveSnapshotRecord(kind: 'item' | 'skill' | 'clue', id: strin
 }
 
 async function onSyncPull(force = false): Promise<void> {
-  if (!chat.value) return;
+  if (!chat.value || syncingInFlight) return;
+  syncingInFlight = true;
   const targetChatId = chat.value.chat_id;
   invalidateInFlight();
   try {
     const res = await syncChatPull(props.engine.repo, syncTransport, targetChatId, { force });
+    if (currentChatId() !== targetChatId) return;
     if (res.status === 'conflict') {
       syncConflict.value = { local_head: res.local_head, remote_head: res.remote_head };
       syncStatusText.value = '拉取检测到本地有未同步进度，已阻止覆盖';
@@ -1625,13 +1619,18 @@ async function onSyncPull(force = false): Promise<void> {
     await props.engine.syncWorldbookForChat(targetChatId);
   } catch (err) {
     syncStatusText.value = `拉取失败：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    syncingInFlight = false;
   }
 }
 
 async function onSyncPush(force = false): Promise<void> {
-  if (!chat.value || busy.value) return;
+  if (!chat.value || busy.value || syncingInFlight) return;
+  syncingInFlight = true;
+  const targetChatId = chat.value.chat_id;
   try {
-    const res = await syncChatPush(props.engine.repo, syncTransport, chat.value.chat_id, { force });
+    const res = await syncChatPush(props.engine.repo, syncTransport, targetChatId, { force });
+    if (currentChatId() !== targetChatId) return;
     if (res.status === 'conflict') {
       syncConflict.value = { local_head: res.local_head, remote_head: res.remote_head };
       syncStatusText.value = '检测到冲突';
@@ -1642,6 +1641,8 @@ async function onSyncPush(force = false): Promise<void> {
       res.status === 'noop' ? '无可推送内容' : `已推送 ${res.files_count} 个文件`;
   } catch (err) {
     syncStatusText.value = `推送失败：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    syncingInFlight = false;
   }
 }
 
@@ -1735,15 +1736,16 @@ function resetChatScopedUiState(clearData = false): void {
   invalidateInFlight();
   lastSkip.value = null;
   lastRecall.value = null;
+  stopRecallClock();
   remoteUpdateAvailable.value = false;
-  syncConflict.value = false;
+  syncConflict.value = null;
   syncStatusText.value = '';
   setProgress('');
   bootstrapCatalog.value = null;
   bootstrapExcludedReasons.value = {};
   if (clearData) {
     chat.value = null;
-    revision.value = null;
+    rawRevision.value = null;
     revisions.value = [];
     memories.value = [];
     scenes.value = [];
@@ -1763,6 +1765,10 @@ onMounted(() => {
       return;
     }
     lastRecall.value = payload;
+  });
+  disposeRecallProgressEvent = props.engine.events.on('recall:progress', (payload) => {
+    if (payload.chatId !== currentChatId()) return;
+    updateRecallLive(payload.active, payload.stage, payload.startedAt);
   });
   disposeStage1Event = props.engine.events.on('stage1:committed', (payload) => {
     if (payload.chatId !== currentChatId()) return;
@@ -1791,9 +1797,12 @@ onMounted(() => {
       if (!pluginEnabled.value) return;
       const ctx = readCurrentChatContext();
       if (!ctx) return;
+      const targetChatId = ctx.chatId;
       invalidateInFlight();
+      const myDeleteSeq = ++deleteSeq;
       await runUiAction('删楼回退', async () => {
-        await props.engine.rollbackFloorDelete(ctx.chatId, maxFloor);
+        await props.engine.rollbackFloorDelete(targetChatId, maxFloor);
+        if (myDeleteSeq !== deleteSeq || currentChatId() !== targetChatId) return;
         await refresh();
       });
     },
@@ -1833,9 +1842,10 @@ onMounted(() => {
       const targetChatId = ctx.chatId;
       const wasBusy = busy.value;
       if (wasBusy) invalidateInFlight();
+      const myEditSeq = ++editSeq;
       await runUiAction('编辑楼层回退', async () => {
         const res = await props.engine.invalidateEditedFloor(targetChatId, floor, hashText(newText));
-        if (currentChatId() !== targetChatId || !pluginEnabled.value) return;
+        if (myEditSeq !== editSeq || currentChatId() !== targetChatId || !pluginEnabled.value) return;
         if (res.invalidated) {
           invalidateInFlight();
           setProgress(`检测到第 ${floor} 楼已修改，已自动回退至修改前快照，可点击「立即推演本楼」重算`);
@@ -1845,7 +1855,7 @@ onMounted(() => {
           const headRev = meta?.head_rev_id
             ? await props.engine.repo.getRevision(meta.head_rev_id)
             : null;
-          if (currentChatId() !== targetChatId || !pluginEnabled.value) return;
+          if (myEditSeq !== editSeq || currentChatId() !== targetChatId || !pluginEnabled.value) return;
           if (floor >= (headRev?.floor ?? -1) && meta?.switches.auto_update) {
             scheduleAutoRun();
           }
@@ -1933,7 +1943,7 @@ function syncWithHostChat(): void {
 watch(open, (isOpen) => {
   if (isOpen) {
     syncWithHostChat();
-    if (!chatWatchTimer) chatWatchTimer = window.setInterval(syncWithHostChat, 1500);
+    if (!chatWatchTimer) chatWatchTimer = setInterval(syncWithHostChat, 1500);
   } else if (chatWatchTimer) {
     clearInterval(chatWatchTimer);
     chatWatchTimer = null;
@@ -1949,11 +1959,14 @@ onUnmounted(() => {
   bootRetryTimer = null;
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = null;
+  stopRecallClock();
   invalidateInFlight();
   disposeEvents?.();
   disposeEvents = null;
   disposeRecallEvent?.();
   disposeRecallEvent = null;
+  disposeRecallProgressEvent?.();
+  disposeRecallProgressEvent = null;
   disposeStage1Event?.();
   disposeStage1Event = null;
   disposeMenuEntry?.();
@@ -1962,7 +1975,11 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="!open && toast" class="ew-toast" :class="`is-${toast.tone}`" role="status" aria-live="polite">
+  <div v-if="!open && recallStatusText" class="ew-toast is-recall" role="status" aria-live="polite">
+    <span class="ew-toast-dot" aria-hidden="true" />
+    <span class="ew-toast-body ew-recall-live">{{ recallStatusText }}</span>
+  </div>
+  <div v-else-if="!open && toast" class="ew-toast" :class="`is-${toast.tone}`" role="status" aria-live="polite">
     <span class="ew-toast-dot" aria-hidden="true" />
     <button type="button" class="ew-toast-body" @click="openFromToast">
       {{ toast.text }}
@@ -1979,7 +1996,7 @@ onUnmounted(() => {
     class="ew-orb"
     :class="{
       'is-paused': !pluginEnabled,
-      'is-busy': busy,
+      'is-busy': busy || Boolean(recallLive),
       'is-alert': pluginEnabled && (hasUnreadReach || remoteUpdateAvailable),
       'is-open': open,
     }"
@@ -2005,7 +2022,7 @@ onUnmounted(() => {
       <path class="ew-mark-lit" d="M12 4.8a7.2 7.2 0 0 0 0 14.4 4.1 7.2 0 0 1 0-14.4z" />
       <circle class="ew-mark-star" cx="16.2" cy="8.4" r="1.15" />
     </svg>
-    <svg v-if="busy" class="ew-orb-ring" viewBox="0 0 52 52" aria-hidden="true">
+    <svg v-if="busy || Boolean(recallLive)" class="ew-orb-ring" viewBox="0 0 52 52" aria-hidden="true">
       <circle cx="26" cy="26" r="25" />
     </svg>
     <span v-if="pluginEnabled && (hasUnreadReach || remoteUpdateAvailable)" class="ew-orb-dot" aria-hidden="true" />
@@ -2123,10 +2140,14 @@ onUnmounted(() => {
       </header>
 
       <div class="ew-body">
-        <div v-if="progressText" class="ew-status" :class="{ 'is-busy': busy, 'is-error': progressIsError }">
-          <p class="ew-status-text" role="status" aria-live="polite">{{ progressText }}</p>
+        <div
+          v-if="recallStatusText || progressText"
+          class="ew-status"
+          :class="{ 'is-busy': busy || Boolean(recallLive), 'is-error': !recallStatusText && progressIsError }"
+        >
+          <p class="ew-status-text" role="status" aria-live="polite">{{ recallStatusText || progressText }}</p>
           <button
-            v-if="!busy"
+            v-if="!busy && !recallLive"
             type="button"
             class="ew-status-x"
             aria-label="关闭提示"
@@ -2145,7 +2166,6 @@ onUnmounted(() => {
           :scenes="scenes"
           :immersive="immersive"
           :busy="busy"
-          :theater-enabled="Boolean(chat?.switches.backstage_theater)"
           :skills-enabled="Boolean(chat?.switches.skills)"
           :bootstrap-catalog="bootstrapCatalog"
           :bootstrap-selected-keys="bootstrapSelectedKeys"
@@ -2173,9 +2193,8 @@ onUnmounted(() => {
           @update-continuations="onUpdateContinuations"
           @upsert-item="(item) => onUpsertSnapshotRecord('item', item)"
           @remove-item="(id) => onRemoveSnapshotRecord('item', id)"
-          @upsert-skill="(skill) => onUpsertSnapshotRecord('skill', skill)"
-          @remove-skill="(id) => onRemoveSnapshotRecord('skill', id)"
-          @expand-scene="onExpandScene"
+          @upsert-skill="onUpsertSnapshotRecord('skill', $event)"
+          @remove-skill="onRemoveSnapshotRecord('skill', $event)"
           @go-settings="activeTab = 'trace'"
         />
         <CharactersPage
@@ -2205,8 +2224,8 @@ onUnmounted(() => {
           @delete-metric="onDeleteMetric"
           @update-rumor="onUpdateRumor"
           @delete-rumor="onDeleteRumor"
-          @upsert-clue="(clue) => onUpsertSnapshotRecord('clue', clue)"
-          @remove-clue="(id) => onRemoveSnapshotRecord('clue', id)"
+          @upsert-clue="onUpsertSnapshotRecord('clue', $event)"
+          @remove-clue="onRemoveSnapshotRecord('clue', $event)"
           @update-thread="onUpdateThread"
           @delete-thread="onDeleteThread"
           @delete-relation="onDeleteRelation"
@@ -2247,10 +2266,8 @@ onUnmounted(() => {
           :sync-status-text="syncStatusText"
           :sync-conflict="syncConflict"
           :remote-update-available="remoteUpdateAvailable"
-          :host-llm-available="hostLlmAvailable"
           :busy="busy"
           @toggle-enabled="onToggleEnabled"
-          @toggle-host-llm="onToggleHostLlm"
           @save-injection-placement="onSaveInjectionPlacement"
           @save-bootstrap-batch-chars="onSaveBootstrapBatchChars"
           @toggle-hide-orb="onToggleHideOrb"

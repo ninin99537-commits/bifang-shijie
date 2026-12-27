@@ -1,4 +1,5 @@
 import { isEntityRomanceActive, type ChatMeta, type WorldSnapshot } from '@/storage/schema';
+import { PROTECTION_LABELS } from './physiology-rules';
 
 export interface ModulePlugin {
   id: string;
@@ -44,7 +45,7 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
     stage1Prompt: () =>
       [
         '【女性生理事件（仅可怀孕角色，开关已启用）】',
-        '只报事实：physiology_events 每项含 entity_name、kind("init"|"intercourse"|"awareness"|"birth"|"wean")、applicable(布尔，选填)、cycle_day(1~32，init选填)、protection(必须写明具体措施如"避孕套"/"无"/"短效避孕药"/"体外射精"/"紧急避孕药"/"宫内节育器"/"结扎")、count、awareness("未知"|"疑似"|"已确认")、evidence。严禁自行判断是否怀孕。',
+        `只报事实：physiology_events 每项含 entity_name、kind("init"|"intercourse"|"awareness"|"birth"|"wean")、applicable(布尔，选填)、cycle_day(1~40，init选填)、protection(必须写明具体措施如${PROTECTION_LABELS.map((x) => `"${x}"`).join('/')})、count、awareness("未知"|"疑似"|"已确认")、evidence。严禁自行判断是否怀孕。`,
       ].join('\n'),
   },
   {
@@ -70,6 +71,8 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
         return snapshot.last_faction_turn_day === null ? true : highPressure;
       }
       if (snapshot.last_faction_turn_day === null) return true;
+      // 兼容：从无日历哨兵 0 首次进入 1970 年前负纪元日时放行，避免 elapsed < 0 永久锁死
+      if (storyDay < 0 && snapshot.last_faction_turn_day === 0) return true;
       const elapsed = storyDay - snapshot.last_faction_turn_day;
       if (elapsed >= FACTION_TURN_INTERVAL_DAYS) return true;
       // 高压刻度可提前触发，但同一剧情日内仍保持冷却防连环刷屏

@@ -16,14 +16,13 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     cssCodeSplit: false,
-    lib: {
-      entry: resolve(__dirname, 'src/index.ts'),
-      name: 'ElsewhereWorld',
-      formats: ['es'],
-      fileName: () => 'index.js',
-    },
+    minify: 'esbuild',
     rollupOptions: {
+      input: resolve(__dirname, 'src/index.ts'),
       output: {
+        format: 'es',
+        entryFileNames: 'index.js',
+        inlineDynamicImports: true,
         assetFileNames: (assetInfo) => {
           if (assetInfo.name && assetInfo.name.endsWith('.css')) {
             return 'style.css';

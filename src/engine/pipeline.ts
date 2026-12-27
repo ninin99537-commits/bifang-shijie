@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import {
   collectAncestorRevIds,
-  isMemoryInvalidatedInBranch,
   resolveRollbackOnDelete,
   resolveRollbackOnEdit,
   type GcResult,
@@ -17,13 +16,9 @@ import {
   type BootstrapBatchOutput,
   type BootstrapLoreCandidate,
   type ChatMeta,
-  type ClueRecord,
   type CommSpeed,
-  type EntityRecord,
-  type KeyItemRecord,
   type MemoryMode,
   type MemoryRecord,
-  type ProtagonistSkill,
   type ProtagonistState,
   type RelationEdge,
   type Revision,
@@ -50,19 +45,33 @@ import {
   detectMetricCrises,
   findEntity,
   inferCommSpeed,
-  migrateMergedEntityRefs,
   parseStoryDay,
   pickConsequenceEchoes,
   resolveConflict,
   rollResistance,
 } from '@/rules/world-rules';
-import { filterVisibleMemories, resolveQueryEntityIds } from '@/memory/retrieval';
+import { filterVisibleMemories, resolveQueryEntityIds, searchMemoriesL1 } from '@/memory/retrieval';
 import {
+  applyManualEntityDelete,
+  applyManualEntityMerge,
+  applyManualEntityPatch,
+  applyManualMetricPatch,
+  applyManualProtagonistPatch,
+  applyManualRelationPatch,
+  applyManualRumorPatch,
+  applyManualSnapshotUpsert,
+  applyManualThreadPatch,
+  type ManualEntityPatch,
+  type ManualSnapshotUpsertRecord,
+} from './manual-ops';
+import {
+  clearRetrieverCaches,
   prewarmMemoryVectors,
   searchMemoriesHybrid,
   selectSemanticGreenlightEntries,
   type SemanticGreenlightHit,
 } from '@/memory/hybrid-retriever';
+import { isPluginEnabled } from '@/rules/plugins';
 import {
   buildSnapshotRecallCandidates,
   CHRONICLE_INDEX_LIMIT,
@@ -79,7 +88,6 @@ import {
   type BootstrapResult,
   type BootstrapSource,
 } from './bootstrap';
-import { runIsolatedBackstageScene } from './theater';
 
 export interface RunRoundRequest {
   chatId: string;
@@ -309,10 +317,6 @@ function mergeMemoryMode(
   return MEMORY_MODE_RANK[next] > MEMORY_MODE_RANK[current] ? next : current;
 }
 
-function summarizeToolArgs(raw: string): string {
-  return raw.length > 160 ? `${raw.slice(0, 160)}…` : raw;
-}
-
 export class WorldEngine {
   readonly repo: WorldRepository;
   readonly events: WorldEventBus;
@@ -334,6 +338,32 @@ export class WorldEngine {
   private chatRunQueues = new Map<string, Promise<unknown>>();
   /** 按 chatId 维护重置/导入代际号：防止被清空或重导的聊天被在途中断的 runRound catch 块写回旧轨迹或旧 head */
   private chatEpochs = new Map<string, number>();
+  /** 按 chatId 跟踪在途 LLM 请求的 AbortController：代际推进（删楼/回滚/切分支/清聊）时立刻真正中止在途网络请求 */
+  private activeControllers = new Map<string, Set<AbortController>>();
+
+  private createRunSignal(chatId: string, outer?: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
+    const ctrl = new AbortController();
+    if (outer?.aborted) {
+      ctrl.abort(outer.reason ?? new DOMException('已中断', 'AbortError'));
+      return { signal: ctrl.signal, cleanup: () => {} };
+    }
+    const set = this.activeControllers.get(chatId) ?? new Set<AbortController>();
+    set.add(ctrl);
+    this.activeControllers.set(chatId, set);
+    const onOuter = () => ctrl.abort(outer?.reason ?? new DOMException('已中断', 'AbortError'));
+    outer?.addEventListener('abort', onOuter, { once: true });
+    return {
+      signal: ctrl.signal,
+      cleanup: () => {
+        outer?.removeEventListener('abort', onOuter);
+        const cur = this.activeControllers.get(chatId);
+        if (cur) {
+          cur.delete(ctrl);
+          if (cur.size === 0) this.activeControllers.delete(chatId);
+        }
+      },
+    };
+  }
 
   private enqueueChatRun<T>(chatId: string, task: () => Promise<T>): Promise<T> {
     const prev = this.chatRunQueues.get(chatId) ?? Promise.resolve();
@@ -356,6 +386,17 @@ export class WorldEngine {
 
   bumpChatEpoch(chatId: string): void {
     this.chatEpochs.set(chatId, this.getChatEpoch(chatId) + 1);
+    const ctrls = this.activeControllers.get(chatId);
+    if (ctrls) {
+      for (const c of [...ctrls]) {
+        try {
+          c.abort(new DOMException('已中断', 'AbortError'));
+        } catch {
+          // ignore
+        }
+      }
+      this.activeControllers.delete(chatId);
+    }
   }
 
   private enqueueChatMutation<T>(chatId: string, task: () => Promise<T>): Promise<T> {
@@ -471,6 +512,7 @@ export class WorldEngine {
    * 世界冷启动初始化：读取角色卡与绑定世界书（按完整条目分批、绝不截断），
    * 生成 floor 0 基准快照与固定世界观基线（不强行触发 Stage 2 幕后推演）。
    */
+  /** 世界冷启动（纳入 chatRunQueues 串行队列，防手动冷启动与自动推演并发覆盖） */
   async bootstrapWorld(req: {
     chatId: string;
     title?: string;
@@ -481,7 +523,22 @@ export class WorldEngine {
     signal?: AbortSignal;
     onProgress?: (stage: string) => void;
   }): Promise<{ revision: Revision; result: BootstrapResult }> {
+    return this.enqueueChatRun(req.chatId, () => this.bootstrapWorldImpl(req));
+  }
+
+  private async bootstrapWorldImpl(req: {
+    chatId: string;
+    title?: string;
+    source: BootstrapSource;
+    maxBatchChars?: number;
+    resumeOutputs?: readonly BootstrapBatchOutput[];
+    onBatchComplete?: (batchIndex: number, output: BootstrapBatchOutput, totalBatches: number) => void;
+    signal?: AbortSignal;
+    onProgress?: (stage: string) => void;
+  }): Promise<{ revision: Revision; result: BootstrapResult }> {
     const started = Date.now();
+    const { signal: runSignal, cleanup: cleanupSignal } = this.createRunSignal(req.chatId, req.signal);
+    try {
     // 必须在冷启动 LLM 调用之前捕获代际号，防止冷启动期间清空/导入聊天后被旧任务覆盖
     const bootEpoch = this.getChatEpoch(req.chatId);
     const chat = await this.ensureChat(req.chatId, req.title ?? req.source.charName);
@@ -495,7 +552,7 @@ export class WorldEngine {
         skillsEnabled: Boolean(chat.switches.skills),
         resumeOutputs: req.resumeOutputs,
         onBatchComplete: req.onBatchComplete,
-        signal: req.signal,
+        signal: runSignal,
         onProgress: req.onProgress,
       },
     );
@@ -562,6 +619,9 @@ export class WorldEngine {
       entityCount: result.snapshot.entities.length,
     });
     return { revision: rev, result };
+    } finally {
+      cleanupSignal();
+    }
   }
 
   /**
@@ -585,6 +645,7 @@ export class WorldEngine {
       indexLimit?: number;
       recentIndexFixed?: number;
       recentDetailFixed?: number;
+      onProgress?: (stage: string) => void;
       signal?: AbortSignal;
     },
   ): Promise<{
@@ -607,8 +668,10 @@ export class WorldEngine {
     };
     const chat = await this.repo.getChat(chatId);
     if (!chat?.head_rev_id) return empty;
-    const allRevs = await this.repo.listRevisions(chatId);
-    const head = allRevs.find((r) => r.rev_id === chat.head_rev_id);
+    const [allHeaders, head] = await Promise.all([
+      this.repo.listRevisionHeaders(chatId),
+      this.repo.getRevision(chat.head_rev_id),
+    ]);
     if (!head) return empty;
 
     const query = recentText.trim();
@@ -627,7 +690,7 @@ export class WorldEngine {
         )
       : [];
 
-    const ancestorIds = collectAncestorRevIds(allRevs, head.rev_id);
+    const ancestorIds = collectAncestorRevIds(allHeaders, head.rev_id);
     const allMemories = await this.repo.listMemories(chatId, {
       revIds: ancestorIds,
       maxRevealOrder: head.story_order,
@@ -747,6 +810,7 @@ export class WorldEngine {
             l2TimeoutMs: options?.l2TimeoutMs,
             l3TimeoutMs: options?.l3TimeoutMs,
             minDecisionScore: this.memoryConfig?.decisions?.minScore ?? 1.8,
+            onProgress: options?.onProgress,
             fetchFn: this.fetchFn,
             signal: options?.signal,
           })
@@ -767,6 +831,7 @@ export class WorldEngine {
               comment: e.comment,
               content: e.content,
             })),
+            onProgress: options?.onProgress,
             fetchFn: this.fetchFn,
             signal: options?.signal,
           })
@@ -798,6 +863,77 @@ export class WorldEngine {
       mode,
       degradeReasons,
       fixedIds: [...fixedDetailIds],
+    };
+  }
+
+  /**
+   * 极端超时或网络异常时的毫秒级本地 L1 兜底召回（与主路径共享筛选与固定近 2 条规则，绝不向主 AI 输出空目录）
+   */
+  async prepareMainAiContextLocalFallback(
+    chatId: string,
+    rev: Revision,
+    focusedQuery: string,
+    reason: string,
+    detailLimit = 12,
+  ): Promise<Awaited<ReturnType<WorldEngine['prepareMainAiContext']>>> {
+    const allHeaders = await this.repo.listRevisionHeaders(chatId).catch(() => []);
+    const anc = collectAncestorRevIds(allHeaders, rev.rev_id);
+    const allMems = await this.repo
+      .listMemories(chatId, { revIds: anc, maxRevealOrder: rev.story_order })
+      .catch(() => []);
+    const visibleAll = filterVisibleMemories(allMems, anc, rev.story_order);
+    const pinnedMemories = visibleAll
+      .filter((m) => m.pinned && m.kind !== 'reflection' && m.visibility !== 'secret')
+      .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
+    const pinnedIds = new Set(pinnedMemories.map((m) => m.memory_id));
+    const visibleChronicles = visibleAll
+      .filter((m) => m.kind === 'chronicle')
+      .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
+    const chronicleIndex = visibleChronicles.slice(-CHRONICLE_INDEX_LIMIT);
+    const fixedDetail =
+      visibleChronicles.length > 1
+        ? visibleChronicles
+            .slice(Math.max(0, visibleChronicles.length - 3), visibleChronicles.length - 1)
+            .filter((m) => !pinnedIds.has(m.memory_id))
+        : [];
+    const fixedIds = new Set(fixedDetail.map((m) => m.memory_id));
+    const l1Pool = visibleAll.filter(
+      (m) =>
+        m.visibility !== 'secret' &&
+        !pinnedIds.has(m.memory_id) &&
+        m.kind !== 'reflection' &&
+        !(
+          m.created_rev_id === rev.rev_id &&
+          !m.pinned &&
+          (m.kind === 'chronicle' ||
+            (m.kind === 'episodic' &&
+              m.source_type === 'witnessed' &&
+              m.source_detail.startsWith('第 ')))
+        ),
+    );
+    const l1Hits = focusedQuery
+      ? searchMemoriesL1(l1Pool, rev.snapshot.disclosure_edges, {
+          query: focusedQuery,
+          entities: rev.snapshot.entities,
+          kinds: ['chronicle', 'episodic', 'rumor', 'pinned'],
+          limit: detailLimit,
+          max_order: rev.story_order,
+          ancestor_rev_ids: anc,
+        }).hits
+          .map((h) => h.memory)
+          .filter((m) => !fixedIds.has(m.memory_id))
+          .slice(0, Math.max(0, detailLimit - fixedDetail.length))
+      : [];
+    return {
+      pinnedMemories,
+      chronicleIndex,
+      recalledMemories: [...fixedDetail, ...l1Hits].sort(
+        (a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at,
+      ),
+      semanticGreenlightHits: [],
+      mode: 'fallback_local',
+      degradeReasons: [reason],
+      fixedIds: [...fixedIds],
     };
   }
 
@@ -836,8 +972,8 @@ export class WorldEngine {
       };
     }
     if (chat?.head_rev_id) {
-      const allRevs = await this.repo.listRevisions(req.chatId);
-      const anc = collectAncestorRevIds(allRevs, chat.head_rev_id);
+      const allHeaders = await this.repo.listRevisionHeaders(req.chatId);
+      const anc = collectAncestorRevIds(allHeaders, chat.head_rev_id);
       const existing = await this.repo.findRevisionByFloorSwipe(
         req.chatId,
         req.floor,
@@ -847,7 +983,7 @@ export class WorldEngine {
       if (existing && existing.stage1_ok && existing.floor_content_hash === hashText(req.text)) {
         return { ok: false, reason: '该楼层与当前分支已推演过' };
       }
-      const head = allRevs.find((r) => r.rev_id === chat.head_rev_id);
+      const head = allHeaders.find((r) => r.rev_id === chat.head_rev_id);
       if (head && head.floor > req.floor) {
         return { ok: false, reason: '非最新楼层' };
       }
@@ -862,9 +998,12 @@ export class WorldEngine {
   private async runRoundImpl(req: RunRoundRequest): Promise<RunRoundResult> {
     const started = Date.now();
     const runEpoch = this.getChatEpoch(req.chatId);
+    const { signal: runSignal, cleanup: cleanupSignal } = this.createRunSignal(req.chatId, req.signal);
     const notes: string[] = [];
     let baseRevCommitted: Revision | null = null;
+    let committedStage1MemoryIds: string[] = [];
     let chat = await this.ensureChat(req.chatId);
+    try {
 
     // 若该聊天尚未建档且提供了角色卡/世界书源资料，自动先跑一次世界冷启动（不强演幕后）
     if (!chat.head_rev_id && !chat.bootstrapped_at && req.bootstrapSource) {
@@ -872,12 +1011,12 @@ export class WorldEngine {
         req.bootstrapSource.entries.length > 0 ||
         Boolean(req.bootstrapSource.description.trim() || req.bootstrapSource.scenario.trim());
       if (hasLore) {
-        const boot = await this.bootstrapWorld({
+        const boot = await this.bootstrapWorldImpl({
           chatId: req.chatId,
           title: chat.title,
           source: req.bootstrapSource,
           maxBatchChars: req.bootstrapMaxBatchChars,
-          signal: req.signal,
+          signal: runSignal,
           onProgress: req.onProgress,
         });
         notes.push(...boot.result.notes);
@@ -885,24 +1024,31 @@ export class WorldEngine {
       }
     }
 
-    const allRevs = await this.repo.listRevisions(req.chatId);
-    const prevRev =
-      (chat.head_rev_id ? allRevs.find((r) => r.rev_id === chat.head_rev_id) : undefined) ??
+    const allHeaders = await this.repo.listRevisionHeaders(req.chatId);
+    const prevHeader =
+      (chat.head_rev_id ? allHeaders.find((r) => r.rev_id === chat.head_rev_id) : undefined) ??
       null;
 
     // 平行 swipe 时挂回上一楼祖先，否则挂当前 head
-    let parentRev: Revision | null = prevRev;
-    if (prevRev && prevRev.floor >= req.floor) {
-      const chain = collectAncestorRevIds(allRevs, prevRev.rev_id);
-      const older = allRevs
+    let parentHeader = prevHeader;
+    if (prevHeader && prevHeader.floor >= req.floor) {
+      const chain = collectAncestorRevIds(allHeaders, prevHeader.rev_id);
+      const older = allHeaders
         .filter((r) => chain.has(r.rev_id) && r.floor < req.floor)
         .sort((a, b) => b.floor - a.floor);
-      parentRev = older[0] ?? null;
+      parentHeader = older[0] ?? null;
     }
+    const prevRev = prevHeader ? await this.repo.getRevision(prevHeader.rev_id) : null;
+    const parentRev =
+      parentHeader && parentHeader.rev_id === prevRev?.rev_id
+        ? prevRev
+        : parentHeader
+          ? await this.repo.getRevision(parentHeader.rev_id)
+          : null;
 
     const baseSnapshot: WorldSnapshot = parentRev?.snapshot ?? createEmptySnapshot();
     const effectiveWorldLore = req.worldLore ?? chat.world_baseline;
-    const parentAncestors = collectAncestorRevIds(allRevs, parentRev?.rev_id ?? null);
+    const parentAncestors = collectAncestorRevIds(allHeaders, parentRev?.rev_id ?? null);
     const existingVisibleMemories = parentRev
       ? await this.repo.listMemories(req.chatId, {
           revIds: parentAncestors,
@@ -948,18 +1094,49 @@ export class WorldEngine {
         recentContext: cleanedRecent,
         worldLore: effectiveWorldLore,
       });
-      const s1Resp = await this.llm({
-        messages: stage1Messages,
-        cacheKey: `ew:${hashText(req.chatId)}`,
-        signal: req.signal,
-      });
-      if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
-      trace.stage1_usage = s1Resp.usage;
-      trace.stage1_preview = {
-        request: truncatePreview(stage1Messages.map((m) => `[${m.role}]\n${m.content ?? ''}`).join('\n\n---\n\n')),
-        response: truncatePreview(s1Resp.content),
-      };
-      const s1Parsed = Stage1OutputSchema.parse(extractJsonObject(s1Resp.content));
+      // Stage 1：防空对象静默吞剧情 + 解析异常自动重试 1 次
+      const STAGE1_KNOWN_KEYS = new Set(Object.keys(Stage1OutputSchema.shape));
+      let s1Parsed: ReturnType<typeof Stage1OutputSchema.parse> | null = null;
+      let s1LastErr: unknown = null;
+      for (let s1Attempt = 1; s1Attempt <= 2; s1Attempt++) {
+        if (runSignal.aborted) throw new DOMException('已中断', 'AbortError');
+        if (s1Attempt > 1) {
+          req.onProgress?.('Stage 1 · 格式异常，自动重试中…');
+        }
+        const s1Resp = await this.llm({
+          messages: stage1Messages,
+          cacheKey: `ew:${hashText(req.chatId)}`,
+          signal: runSignal,
+        });
+        if (runSignal.aborted) throw new DOMException('已中断', 'AbortError');
+        trace.stage1_usage = {
+          prompt: trace.stage1_usage.prompt + s1Resp.usage.prompt,
+          completion: trace.stage1_usage.completion + s1Resp.usage.completion,
+          cached: trace.stage1_usage.cached + s1Resp.usage.cached,
+        };
+        trace.stage1_preview = {
+          request: truncatePreview(stage1Messages.map((m) => `[${m.role}]\n${m.content ?? ''}`).join('\n\n---\n\n')),
+          response: truncatePreview(s1Resp.content),
+        };
+        try {
+          const extracted = extractJsonObject(s1Resp.content);
+          const candidate =
+            extracted.data && typeof extracted.data === 'object' && !Array.isArray(extracted.data)
+              ? (extracted.data as Record<string, unknown>)
+              : extracted.result && typeof extracted.result === 'object' && !Array.isArray(extracted.result)
+                ? (extracted.result as Record<string, unknown>)
+                : extracted;
+          if (!Object.keys(candidate).some((k) => STAGE1_KNOWN_KEYS.has(k))) {
+            throw new Error('Stage 1 返回 JSON 缺少有效业务字段（疑似空对象或错误响应）');
+          }
+          s1Parsed = Stage1OutputSchema.parse(candidate);
+          break;
+        } catch (parseErr) {
+          s1LastErr = parseErr;
+          if (s1Attempt >= 2) throw parseErr;
+        }
+      }
+      if (!s1Parsed) throw s1LastErr ?? new Error('Stage 1 解析失败');
 
       const clampedTime = clampStoryTime(s1Parsed.story_time, parentRev?.story_time ?? '');
       if (clampedTime.note) notes.push(clampedTime.note);
@@ -1070,6 +1247,14 @@ export class WorldEngine {
         ? clockStep.clockIfSkipped
         : { pending_hours: 0, rhythm_hours: 0 };
 
+      // 将老档快照里残留的 Base64 头像一次性迁出到 chat.entity_avatars，避免新楼层重复拷贝大图片
+      const migratedAvatars: Record<string, string> = {};
+      for (const ent of s1Applied.snapshot.entities) {
+        if (ent.avatar_ref && ent.avatar_ref.startsWith('data:image/')) {
+          migratedAvatars[ent.entity_id] = ent.avatar_ref;
+          delete ent.avatar_ref;
+        }
+      }
       const baseRev: Revision = {
         rev_id: revId,
         chat_id: req.chatId,
@@ -1089,16 +1274,26 @@ export class WorldEngine {
       await this.enqueueChatMutation(req.chatId, async () => {
         if (req.signal?.aborted || this.getChatEpoch(req.chatId) !== runEpoch) return;
         const latestChat = await this.repo.getChat(req.chatId);
-        if (latestChat && latestChat.cleared_after_floor != null) {
-          latestChat.cleared_after_floor = null;
+        const hasMigratedAvatars = Object.keys(migratedAvatars).length > 0;
+        if (latestChat && (latestChat.cleared_after_floor != null || hasMigratedAvatars)) {
+          if (latestChat.cleared_after_floor != null) latestChat.cleared_after_floor = null;
+          if (hasMigratedAvatars) {
+            latestChat.entity_avatars = { ...latestChat.entity_avatars, ...migratedAvatars };
+          }
           latestChat.updated_at = Date.now();
           await this.repo.saveChat(latestChat);
         }
-        await this.repo.upsertMemories(s1Applied.memories);
-        await this.repo.saveRevision(baseRev, true);
+        await this.repo.commitRound({
+          revision: baseRev,
+          advanceHead: true,
+          memories: s1Applied.memories,
+        });
+        committedStage1MemoryIds = s1Applied.memories
+          .filter((m) => m.created_rev_id === revId)
+          .map((m) => m.memory_id);
         baseRevCommitted = baseRev;
       });
-      if (req.signal?.aborted || this.getChatEpoch(req.chatId) !== runEpoch) {
+      if (runSignal.aborted || this.getChatEpoch(req.chatId) !== runEpoch) {
         throw new DOMException('已中断', 'AbortError');
       }
 
@@ -1134,7 +1329,7 @@ export class WorldEngine {
         );
       } else {
         try {
-          const ancestorIds = collectAncestorRevIds([...allRevs, baseRev], revId);
+          const ancestorIds = collectAncestorRevIds([...allHeaders, baseRev], revId);
           const rawBranchMemories = await this.repo.listMemories(req.chatId, {
             revIds: ancestorIds,
             maxRevealOrder: storyOrder,
@@ -1168,6 +1363,8 @@ export class WorldEngine {
                     ancestor_rev_ids: ancestorIds,
                   },
                   config: this.memoryConfig,
+                  // 方案 A：幕后开场预筛仅走本地+向量（零点几秒低成本），将昂贵的 L3 精排留给主 AI 发消息前
+                  skipL3: true,
                   fetchFn: this.fetchFn,
                   signal: req.signal,
                 })
@@ -1216,7 +1413,6 @@ export class WorldEngine {
           }
 
           const backstageLlm = this.getBackstageLlm();
-          const toolsSupported = backstageLlm.supportsTools !== false;
           const prevPendingHours = parentRev?.snapshot.backstage_clock?.pending_hours ?? 0;
           const displayTimeSpanHours =
             timeSpanHours === null && clockStep.dayAdvanced === 0 && prevPendingHours === 0
@@ -1237,7 +1433,6 @@ export class WorldEngine {
             peripheralNpcIds: lod.peripheralNpcIds,
             peripheralFactionIds: lod.peripheralFactionIds,
             offscreenNpcIds: offscreenIds,
-            toolsSupported,
             hotMemories: hotSearch.hits.map((h) => h.memory),
             consequenceEchoes,
             worldLore: effectiveWorldLore,
@@ -1247,16 +1442,12 @@ export class WorldEngine {
             autonomousRelationSignals,
             pacingSignal,
           });
-          const tools = toolsSupported
-            ? buildStage2Tools({
-                theaterEnabled: chat.switches.backstage_theater,
-                factionTurnEnabled: Boolean(chat.switches.faction_turn),
-              })
-            : undefined;
-          const maxTurns = toolsSupported ? chat.switches.max_turns : 2;
-          let theaterUsed = false;
-          const pendingTheaterScenes: SceneRecord[] = [];
-          const pendingTheaterMemories: MemoryRecord[] = [];
+          const factionTurnActive = isPluginEnabled('faction-turn', chat, s1Applied.snapshot, storyDay);
+          const tools = buildStage2Tools({
+            factionTurnEnabled: factionTurnActive,
+          });
+          const commitOnlyTools = tools.filter((t) => t.function.name === 'commit_world_delta');
+          const maxTurns = chat.switches.max_turns;
           let committedDelta: WorldDelta | null = null;
           let committedDeltaRaw = '';
           const turn0Preview = truncatePreview(
@@ -1284,22 +1475,24 @@ export class WorldEngine {
 
           let nudgedNoToolCall = false;
           for (let turn = 1; turn <= maxTurns; turn++) {
-            if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
+            if (runSignal.aborted) throw new DOMException('已中断', 'AbortError');
             req.onProgress?.(`Stage 2 · 幕后主脑思考 (${turn}/${maxTurns})…`);
             const isLast = turn === maxTurns;
             if (isLast && turn > 1) {
               messages.push({
                 role: 'user',
                 content:
-                  '已到达最后一轮，请立即停止调用查询工具，直接输出一个合法的 commit_world_delta JSON 对象以结束本轮。',
+                  '已到达最后一轮，请立即停止调用查询工具，直接调用 commit_world_delta 提交本轮幕后变更集。',
               });
             }
             const tReq = Date.now();
+            // 最后一轮仅保留 commit_world_delta 工具而非 tool_choice:'none'，确保中转站不剥离工具定义
+            const activeTools = isLast && commitOnlyTools.length > 0 ? commitOnlyTools : tools;
             const resp = await backstageLlm({
               messages,
-              ...(tools ? { tools, tool_choice: isLast ? 'none' : 'auto' } : {}),
+              ...(activeTools.length ? { tools: activeTools, tool_choice: 'auto' } : {}),
               cacheKey: `ew:${hashText(req.chatId)}`,
-              signal: req.signal,
+              signal: runSignal,
             });
             const llmMs = Date.now() - tReq;
 
@@ -1424,6 +1617,8 @@ export class WorldEngine {
                     ancestor_rev_ids: ancestorIds,
                   },
                   config: this.memoryConfig,
+                  // 方案 A：幕后主动查旧账走本地+向量（精准且快），不重复触发昂贵的 L3 远程精排
+                  skipL3: true,
                   fetchFn: this.fetchFn,
                   signal: req.signal,
                 });
@@ -1440,65 +1635,6 @@ export class WorldEngine {
                 });
                 resultText = [...lines, res.radar].join('\n');
                 summary = `命中 ${res.hits.length} 条 (${res.mode})`;
-              } else if (fnName === 'run_backstage_scene') {
-                if (!chat.switches.backstage_theater) {
-                  resultText = JSON.stringify({ error: '隔离小剧场开关未开启' });
-                  summary = '未开启';
-                } else if (theaterUsed) {
-                  resultText = JSON.stringify({ error: '本轮自动小剧场额度已用尽（硬限 1 场）' });
-                  summary = '超出单轮硬限';
-                } else {
-                  const ids = Array.isArray(parsedArgs.participant_ids)
-                    ? (parsedArgs.participant_ids as string[])
-                    : [];
-                  const seenCastIds = new Set<string>();
-                  const cast = ids
-                    .map((id) => {
-                      const hit = findEntity(s1Applied.snapshot.entities, id);
-                      return hit &&
-                        hit.kind === 'npc' &&
-                        hit.status === 'active' &&
-                        offscreenIdSet.has(hit.entity_id)
-                        ? hit
-                        : undefined;
-                    })
-                    .filter((x): x is NonNullable<typeof x> => {
-                      if (!x || seenCastIds.has(x.entity_id)) return false;
-                      seenCastIds.add(x.entity_id);
-                      return true;
-                    });
-                  if (cast.length < 2) {
-                    resultText = JSON.stringify({ error: '至少需要 2 名不同的活跃幕后 NPC' });
-                    summary = '人数不足';
-                  } else {
-                    theaterUsed = true;
-                    const activeMems = allMemories.filter(
-                      (m) => !isMemoryInvalidatedInBranch(m, ancestorIds),
-                    );
-                    const tr = await runIsolatedBackstageScene(this.getBackstageLlm(), {
-                      chatId: req.chatId,
-                      revId,
-                      storyTime: clampedTime.storyTime,
-                      storyDay,
-                      storyOrder,
-                      location: String(parsedArgs.location ?? '未知地点'),
-                      premise: String(parsedArgs.premise ?? '私下会面'),
-                      kind: 'backstage_theater',
-                      participants: cast,
-                      allMemories: activeMems,
-                      signal: req.signal,
-                    });
-                    // 计入本轮小剧场 Token 消耗；暂存到 Stage 2 最终原子提交再落盘，防止降级留下孤立实录
-                    resp.usage.prompt += tr.totalUsage.prompt;
-                    resp.usage.completion += tr.totalUsage.completion;
-                    resp.usage.cached += tr.totalUsage.cached;
-                    pendingTheaterScenes.push(tr.scene);
-                    pendingTheaterMemories.push(...tr.memories);
-                    allMemories.push(...tr.memories);
-                    resultText = tr.summariesForDirector.join('\n');
-                    summary = `实演 ${tr.scene.turns?.length ?? 0} 拍`;
-                  }
-                }
               } else if (fnName === 'inspect_entity') {
                 const ids = Array.isArray(parsedArgs.entity_ids)
                   ? (parsedArgs.entity_ids as string[])
@@ -1648,7 +1784,6 @@ export class WorldEngine {
               messages.push({ role: 'tool', tool_call_id: tc.id, content: resultText });
               callLogs.push({
                 name: fnName,
-                args_preview: summarizeToolArgs(rawArgs),
                 summary,
                 ms: Date.now() - cStart,
               });
@@ -1675,9 +1810,11 @@ export class WorldEngine {
           if (committedDelta) {
             const applied2 = applyWorldDelta(s1Applied.snapshot, committedDelta, {
               ...applyCtx,
+              factionTurnEnabled: factionTurnActive,
               ancestorRevIds: ancestorIds,
               existingMemories: allMemories,
               allowedOffscreenIds: offscreenIdSet,
+              focusNpcIds: new Set(lod.focusNpcIds),
               rhythmSteps: clockStep.rhythmSteps,
               scarEligibleEntityIds,
             });
@@ -1729,19 +1866,16 @@ export class WorldEngine {
               if (req.signal?.aborted || this.getChatEpoch(req.chatId) !== runEpoch) return;
               const latestChat = await this.repo.getChat(req.chatId);
               if (!latestChat || latestChat.head_rev_id !== baseRev.rev_id) return;
-              const allStage2Mems = [...pendingTheaterMemories, ...applied2.memories];
-              if (allStage2Mems.length > 0) await this.repo.upsertMemories(allStage2Mems);
-              await this.repo.saveRevision(finalRev, true);
-              for (const thScn of pendingTheaterScenes) {
-                await this.repo.saveScene(thScn);
-              }
-              if (candidateScene) {
-                await this.repo.saveScene(candidateScene);
-                scene = candidateScene;
-              }
+              await this.repo.commitRound({
+                revision: finalRev,
+                advanceHead: true,
+                memories: applied2.memories,
+                scene: candidateScene,
+              });
+              if (candidateScene) scene = candidateScene;
               stage2Committed = true;
             });
-            committedStage2Memories = [...pendingTheaterMemories, ...applied2.memories];
+            committedStage2Memories = applied2.memories;
             if (!stage2Committed) {
               throw new DOMException('已中断', 'AbortError');
             }
@@ -1845,16 +1979,20 @@ export class WorldEngine {
           const latestChat = await this.repo.getChat(req.chatId).catch(() => null);
           if (latestChat && latestChat.head_rev_id === baseRevCommitted.rev_id) {
             if (isAbort) {
-              // 中断时标记半成品并把 head_rev_id 退回本轮前指针，防止 switchSwipe 误捞半成品
+              // 中断时标记半成品、清理本轮 Stage 1 新建的孤儿记忆、回退指针并重同步世界书
               await this.repo
                 .saveRevision(
                   { ...baseRevCommitted, stage1_ok: false, stage2_status: 'failed' },
                   false,
                 )
                 .catch(() => undefined);
+              for (const memId of committedStage1MemoryIds) {
+                await this.repo.deleteMemory(req.chatId, memId).catch(() => undefined);
+              }
               latestChat.head_rev_id = prevRev?.rev_id ?? null;
               latestChat.updated_at = Date.now();
               await this.repo.saveChat(latestChat).catch(() => undefined);
+              await this.onWorldCommitted?.(prevRev, req.chatId);
             } else {
               await this.onWorldCommitted?.(baseRevCommitted, req.chatId);
             }
@@ -1862,6 +2000,9 @@ export class WorldEngine {
         }
       });
       throw err instanceof z.ZodError ? new Error(trace.error) : err;
+    }
+    } finally {
+      cleanupSignal();
     }
   }
 
@@ -1879,8 +2020,9 @@ export class WorldEngine {
         await this.repo.saveChat(chat);
         return null;
       }
-      const revs = await this.repo.listRevisions(chatId);
-      const target = resolveRollbackOnDelete(revs, chat.head_rev_id, maxFloor);
+      const headers = await this.repo.listRevisionHeaders(chatId);
+      const targetHeader = resolveRollbackOnDelete(headers, chat.head_rev_id, maxFloor);
+      const target = targetHeader ? await this.repo.getRevision(targetHeader.rev_id) : null;
       chat.head_rev_id = target?.rev_id ?? null;
       chat.updated_at = Date.now();
       await this.repo.saveChat(chat);
@@ -1898,38 +2040,44 @@ export class WorldEngine {
     return this.enqueueChatMutation(chatId, async () => {
       const chat = await this.repo.getChat(chatId);
       if (!chat) return { revision: null, matched: false };
-      const revs = await this.repo.listRevisions(chatId);
-      const head = chat.head_rev_id ? (revs.find((r) => r.rev_id === chat.head_rev_id) ?? null) : null;
-      const headChain = head ? collectAncestorRevIds(revs, head.rev_id) : new Set<string>();
-      const sameFloorSwipe = revs
+      const headers = await this.repo.listRevisionHeaders(chatId);
+      const headHeader = chat.head_rev_id
+        ? (headers.find((r) => r.rev_id === chat.head_rev_id) ?? null)
+        : null;
+      const headChain = headHeader
+        ? collectAncestorRevIds(headers, headHeader.rev_id)
+        : new Set<string>();
+      const sameFloorSwipe = headers
         .filter((r) => r.floor === floor && r.swipe_id === swipeId && r.stage1_ok)
         .sort((a, b) => b.created_at - a.created_at);
       // 同楼同 swipe 多分支并存时，按最新重算优先命中当前分支祖先链下的修订版
-      const target =
+      const targetHeader =
         sameFloorSwipe.find(
           (r) => headChain.has(r.rev_id) || (r.parent_rev_id !== null && headChain.has(r.parent_rev_id)),
         ) ??
         sameFloorSwipe[0] ??
         null;
-      if (target) {
-        chat.head_rev_id = target.rev_id;
+      if (targetHeader) {
+        const target = await this.repo.getRevision(targetHeader.rev_id);
+        chat.head_rev_id = target?.rev_id ?? null;
         chat.updated_at = Date.now();
         await this.repo.saveChat(chat);
         await this.onWorldCommitted?.(target, chatId);
-        return { revision: target, matched: true };
+        return { revision: target, matched: Boolean(target) };
       }
       // 切到了尚未推演的新 swipe：若当前 head 覆盖了该楼层，回退到上一楼祖先
-      if (head && head.floor >= floor) {
-        const older = revs
+      if (headHeader && headHeader.floor >= floor) {
+        const older = headers
           .filter((r) => headChain.has(r.rev_id) && r.floor < floor)
           .sort((a, b) => b.floor - a.floor);
-        const fallback = older[0] ?? null;
+        const fallback = older[0] ? await this.repo.getRevision(older[0].rev_id) : null;
         chat.head_rev_id = fallback?.rev_id ?? null;
         chat.updated_at = Date.now();
         await this.repo.saveChat(chat);
         await this.onWorldCommitted?.(fallback, chatId);
         return { revision: fallback, matched: false };
       }
+      const head = headHeader ? await this.repo.getRevision(headHeader.rev_id) : null;
       return { revision: head, matched: false };
     });
   }
@@ -1943,15 +2091,16 @@ export class WorldEngine {
     return this.enqueueChatMutation(chatId, async () => {
       const chat = await this.repo.getChat(chatId);
       if (!chat || !chat.head_rev_id) return { target: null, invalidated: false };
-      const revs = await this.repo.listRevisions(chatId);
-      const res = resolveRollbackOnEdit(revs, chat.head_rev_id, floor, newContentHash);
+      const headers = await this.repo.listRevisionHeaders(chatId);
+      const res = resolveRollbackOnEdit(headers, chat.head_rev_id, floor, newContentHash);
+      const target = res.target ? await this.repo.getRevision(res.target.rev_id) : null;
       if (res.invalidated) {
-        chat.head_rev_id = res.target?.rev_id ?? null;
+        chat.head_rev_id = target?.rev_id ?? null;
         chat.updated_at = Date.now();
         await this.repo.saveChat(chat);
-        await this.onWorldCommitted?.(res.target, chatId);
+        await this.onWorldCommitted?.(target, chatId);
       }
-      return res;
+      return { target, invalidated: res.invalidated };
     });
   }
 
@@ -1974,8 +2123,8 @@ export class WorldEngine {
     return this.enqueueChatMutation(chatId, async () => {
       const chat = await this.repo.getChat(chatId);
       if (!chat) return { deletedRevisions: 0, deletedMemories: 0, deletedScenes: 0 };
-      const revs = await this.repo.listRevisions(chatId);
-      const keepIds = collectAncestorRevIds(revs, chat.head_rev_id);
+      const headers = await this.repo.listRevisionHeaders(chatId);
+      const keepIds = collectAncestorRevIds(headers, chat.head_rev_id);
       return this.repo.gcOrphans(chatId, keepIds);
     });
   }
@@ -1985,6 +2134,7 @@ export class WorldEngine {
     return this.enqueueChatMutation(chatId, async () => {
       await this.ensureChat(chatId);
       await this.repo.resetChatData(chatId, currentMaxFloor);
+      clearRetrieverCaches(chatId);
       await this.onWorldCommitted?.(null, chatId);
     });
   }
@@ -2042,256 +2192,61 @@ export class WorldEngine {
     });
   }
 
-  /** 玩家按需手动触发「展开这一幕」（默认仅存剧场文本；勾选 commitMemories 时同步沉淀参演角色主观记忆） */
-  async expandSceneOnDemand(req: {
-    chatId: string;
-    participantIds: string[];
-    location: string;
-    premise: string;
-    commitMemories?: boolean;
-    signal?: AbortSignal;
-  }): Promise<SceneRecord> {
-    const sceneEpoch = this.getChatEpoch(req.chatId);
-    const chat = await this.repo.getChat(req.chatId);
-    if (!chat?.head_rev_id) throw new Error('尚无可用修订版');
-    const head = await this.repo.getRevision(chat.head_rev_id);
-    if (!head) throw new Error('找不到当前修订版');
-    const seenCast = new Set<string>();
-    const cast = req.participantIds
-      .map((id) =>
-        head.snapshot.entities.find(
-          (e) =>
-            e.kind === 'npc' &&
-            e.status !== 'deceased' &&
-            e.status !== 'unintroduced' &&
-            e.status !== 'archived' &&
-            (e.entity_id === id || e.name === id),
-        ),
-      )
-      .filter((x): x is NonNullable<typeof x> => {
-        if (!x || seenCast.has(x.entity_id)) return false;
-        seenCast.add(x.entity_id);
-        return true;
-      });
-    const revs = await this.repo.listRevisions(req.chatId);
-    const anc = collectAncestorRevIds(revs, head.rev_id);
-    const mems = (
-      await this.repo.listMemories(req.chatId, {
-        revIds: anc,
-        maxRevealOrder: head.story_order,
-      })
-    ).filter((m) => !isMemoryInvalidatedInBranch(m, anc));
-    const result = await runIsolatedBackstageScene(this.getBackstageLlm(), {
-      chatId: req.chatId,
-      revId: head.rev_id,
-      storyTime: head.story_time,
-      storyDay: head.story_day,
-      storyOrder: head.story_order,
-      location: req.location || '某处',
-      premise: req.premise || '私下相遇',
-      kind: 'on_demand_theater',
-      participants: cast,
-      allMemories: mems,
-      signal: req.signal,
-    });
-    if (req.signal?.aborted || this.getChatEpoch(req.chatId) !== sceneEpoch) {
-      throw new DOMException('已中断', 'AbortError');
-    }
-    let saved = false;
-    await this.enqueueChatMutation(req.chatId, async () => {
-      if (req.signal?.aborted || this.getChatEpoch(req.chatId) !== sceneEpoch) return;
-      await this.repo.saveScene(result.scene);
-      if (req.commitMemories && result.memories.length > 0) {
-        await this.repo.upsertMemories(result.memories);
-      }
-      saved = true;
-    });
-    if (!saved) throw new DOMException('已中断', 'AbortError');
-    return result.scene;
-  }
-
-  /** 实体全字段手动纠错（人物 / 地区 / 组织通用，含 state 子字段） */
+  /** 实体全字段手动纠错（人物 / 地区 / 组织通用，含 state 子字段；头像独立存进 chat.entity_avatars 避免随楼层快照复制） */
   async updateEntityPatch(
     chatId: string,
     entityId: string,
-    patch: Partial<
-      Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
-        state?: Partial<EntityRecord['state']>;
-      }
-    >,
+    patch: ManualEntityPatch,
   ): Promise<Revision | null> {
-    return this.mutateHeadRevision(chatId, (head) => {
-      const { state: statePatch, ...restPatch } = patch;
-      const nextEntities = head.snapshot.entities.map((e) => {
-        if (e.entity_id !== entityId) return e;
-        const merged: EntityRecord = {
-          ...e,
-          ...restPatch,
-          ...(restPatch.name !== undefined && restPatch.name.trim()
-            ? { name: restPatch.name.trim() }
-            : {}),
-          ...(restPatch.aliases !== undefined
-            ? {
-                aliases: [
-                  ...new Set(
-                    restPatch.aliases
-                      .map((a) => a.trim())
-                      .filter((a) => a && a !== (restPatch.name?.trim() || e.name)),
-                  ),
-                ],
-              }
-            : {}),
-          state: statePatch ? { ...e.state, ...statePatch } : { ...e.state },
-        };
-        if (restPatch.status === 'deceased') {
-          merged.deceased_at = restPatch.deceased_at?.trim() || head.story_time || merged.deceased_at;
-          merged.state = { ...merged.state, proactive_reach: null };
-        } else if (restPatch.status === 'active' && e.status === 'deceased') {
-          delete merged.deceased_at;
-          delete merged.deceased_reason;
+    if ('avatar_ref' in patch) {
+      const nextAvatar = patch.avatar_ref;
+      await this.enqueueChatMutation(chatId, async () => {
+        const chat = await this.ensureChat(chatId);
+        const nextMap = { ...chat.entity_avatars };
+        if (typeof nextAvatar === 'string' && nextAvatar.startsWith('data:image/')) {
+          nextMap[entityId] = nextAvatar;
+        } else {
+          delete nextMap[entityId];
         }
-        return merged;
+        chat.entity_avatars = nextMap;
+        chat.updated_at = Date.now();
+        await this.repo.saveChat(chat);
       });
-      const nextThreads =
-        restPatch.status === 'deceased'
-          ? head.snapshot.threads.map((t) =>
-              t.owner_id === entityId &&
-              t.kind !== 'promise' &&
-              (t.status === 'active' || t.status === 'incubating' || t.status === 'converging')
-                ? {
-                    ...t,
-                    status: 'cancelled' as const,
-                    result: '因角色已故中止',
-                    ended_day: head.story_day,
-                    last_progress_time: head.story_time,
-                  }
-                : t,
-            )
-          : head.snapshot.threads;
-      return {
-        ...head,
-        snapshot: { ...head.snapshot, entities: nextEntities, threads: nextThreads },
-      };
-    });
+      const { avatar_ref: _dropAvatar, ...restWithoutAvatar } = patch;
+      void _dropAvatar;
+      if (Object.keys(restWithoutAvatar).length === 0) {
+        const chat = await this.repo.getChat(chatId);
+        return chat?.head_rev_id ? this.repo.getRevision(chat.head_rev_id) : null;
+      }
+      patch = restWithoutAvatar;
+    }
+    return this.mutateHeadRevision(chatId, (head) =>
+      applyManualEntityPatch(head, entityId, patch),
+    );
   }
 
-  /** 将分裂的重复实体 sourceId 干净合并至 targetId（复用 world-rules 的 SSOT migrateMergedEntityRefs，保留全量关系/生理/恋爱/名称引用） */
+  /** 将分裂的重复实体 sourceId 干净合并至 targetId */
   async mergeEntities(
     chatId: string,
     sourceId: string,
     targetId: string,
   ): Promise<Revision | null> {
     if (!sourceId || !targetId || sourceId === targetId) return null;
-    return this.mutateHeadRevision(chatId, (head) => {
-      const snap = structuredClone(head.snapshot);
-      const src = snap.entities.find((e) => e.entity_id === sourceId);
-      const dst = snap.entities.find((e) => e.entity_id === targetId);
-      if (!src || !dst || src.kind !== dst.kind) return null;
-
-      if (src.name !== dst.name && !dst.aliases.includes(src.name)) {
-        dst.aliases.push(src.name);
-      }
-      for (const a of src.aliases) {
-        const clean = a.trim();
-        if (clean && clean !== dst.name && !dst.aliases.includes(clean)) {
-          dst.aliases.push(clean);
-        }
-      }
-      const dstWasUnintroduced = dst.status === 'unintroduced';
-      if (
-        (dst.status === 'unintroduced' || dst.status === 'sleeping_auto') &&
-        src.status === 'active'
-      ) {
-        dst.status = 'active';
-      }
-      dst.name_provisional = false;
-      if (src.visibility !== 'secret' && dst.visibility === 'secret') {
-        dst.visibility = 'public';
-      }
-      migrateMergedEntityRefs(snap, src, dst, dstWasUnintroduced);
-      snap.entities = snap.entities.filter((e) => e.entity_id !== sourceId);
-      return {
-        ...head,
-        player_region_id: head.player_region_id === sourceId ? targetId : head.player_region_id,
-        snapshot: snap,
-      };
-    });
+    return this.mutateHeadRevision(chatId, (head) =>
+      applyManualEntityMerge(head, sourceId, targetId),
+    );
   }
 
   /** 手动删除错建实体（路人/错误地区/错误组织），并清扫全部悬空引用（含传闻） */
   async deleteEntity(chatId: string, entityId: string): Promise<Revision | null> {
-    return this.mutateHeadRevision(chatId, (head) => {
-      if (!head.snapshot.entities.some((e) => e.entity_id === entityId)) return null;
-      const nextEntities = head.snapshot.entities
-        .filter((e) => e.entity_id !== entityId)
-        .map((e) => ({
-          ...e,
-          parent_id: e.parent_id === entityId ? null : e.parent_id,
-          ruler_faction_id: e.ruler_faction_id === entityId ? null : e.ruler_faction_id,
-          adjacent_region_ids: e.adjacent_region_ids?.filter((id) => id !== entityId),
-          state: {
-            ...e.state,
-            location_region_id:
-              e.state.location_region_id === entityId ? null : e.state.location_region_id,
-          },
-        }));
-      return {
-        ...head,
-        player_region_id: head.player_region_id === entityId ? null : head.player_region_id,
-        snapshot: {
-          ...head.snapshot,
-          entities: nextEntities,
-          relations: head.snapshot.relations.filter(
-            (r) => r.from_id !== entityId && r.to_id !== entityId,
-          ),
-          threads: head.snapshot.threads.map((t) => ({
-            ...t,
-            owner_id: t.owner_id === entityId ? null : t.owner_id,
-            location_region_id: t.location_region_id === entityId ? null : t.location_region_id,
-            counterparty_ids: t.counterparty_ids.filter((id) => id !== entityId),
-          })),
-          disclosure_edges: head.snapshot.disclosure_edges.filter(
-            (d) => d.subject_id !== entityId && d.object_id !== entityId,
-          ),
-          metrics: head.snapshot.metrics.map((m) => ({
-            ...m,
-            region_id: m.region_id === entityId ? null : m.region_id,
-            faction_id: m.faction_id === entityId ? null : m.faction_id,
-          })),
-          rumors: head.snapshot.rumors.map((rm) => ({
-            ...rm,
-            origin_region_id: rm.origin_region_id === entityId ? null : rm.origin_region_id,
-            channels: rm.channels.filter((c) => c !== entityId),
-          })),
-        },
-      };
-    });
+    return this.mutateHeadRevision(chatId, (head) => applyManualEntityDelete(head, entityId));
   }
 
   async updateProtagonist(
     chatId: string,
     patch: Partial<ProtagonistState>,
   ): Promise<Revision | null> {
-    return this.mutateHeadRevision(chatId, (head) => {
-      const prev: ProtagonistState = head.snapshot.protagonist ?? {
-        identity: '',
-        outfit: '',
-        status: '',
-        resources: '',
-      };
-      const next: ProtagonistState = {
-        ...prev,
-        ...patch,
-        identity: (patch.identity ?? prev.identity).trim(),
-        outfit: (patch.outfit ?? prev.outfit).trim(),
-        status: (patch.status ?? prev.status).trim(),
-        resources: (patch.resources ?? prev.resources).trim(),
-      };
-      return {
-        ...head,
-        snapshot: { ...head.snapshot, protagonist: next },
-      };
-    });
+    return this.mutateHeadRevision(chatId, (head) => applyManualProtagonistPatch(head, patch));
   }
 
   async updateContinuationPoints(chatId: string, points: string[]): Promise<Revision | null> {
@@ -2320,77 +2275,9 @@ export class WorldEngine {
   async upsertSnapshotRecord(
     chatId: string,
     kind: 'item' | 'skill' | 'clue',
-    record:
-      | (Partial<KeyItemRecord> & { name: string })
-      | (Partial<ProtagonistSkill> & { name: string })
-      | (Partial<ClueRecord> & { title: string; question: string }),
+    record: ManualSnapshotUpsertRecord,
   ): Promise<Revision | null> {
-    return this.mutateHeadRevision(chatId, (head) => {
-      const snap = { ...head.snapshot };
-      if (kind === 'item') {
-        const rec = record as Partial<KeyItemRecord> & { name: string };
-        const name = rec.name.trim();
-        if (!name) return null;
-        const itemId = rec.item_id || makeId('itm');
-        const nextItem: KeyItemRecord = {
-          item_id: itemId,
-          name,
-          aliases: (rec.aliases ?? []).map((a) => a.trim()).filter((a) => a && a !== name),
-          owner: (rec.owner ?? '主角').trim() || '主角',
-          location: (rec.location ?? '').trim(),
-          brief: (rec.brief ?? '').trim(),
-          ...(rec.detail?.trim() ? { detail: rec.detail.trim() } : {}),
-          ...(rec.status?.trim() ? { status: rec.status.trim() } : {}),
-          ...(rec.quantity !== undefined ? { quantity: Math.max(0, Math.round(rec.quantity)) } : {}),
-        };
-        const exists = (snap.items ?? []).some((x) => x.item_id === itemId);
-        snap.items = exists
-          ? (snap.items ?? []).map((x) => (x.item_id === itemId ? nextItem : x))
-          : [...(snap.items ?? []), nextItem];
-      } else if (kind === 'skill') {
-        const rec = record as Partial<ProtagonistSkill> & { name: string };
-        const name = rec.name.trim();
-        if (!name) return null;
-        const skillId = rec.skill_id || makeId('skl');
-        const nextSkill: ProtagonistSkill = {
-          skill_id: skillId,
-          name,
-          aliases: (rec.aliases ?? []).map((a) => a.trim()).filter((a) => a && a !== name),
-          ...(rec.kind?.trim() ? { kind: rec.kind.trim() } : {}),
-          ...(rec.level?.trim() ? { level: rec.level.trim() } : {}),
-          brief: (rec.brief ?? '').trim(),
-          ...(rec.effect?.trim() ? { effect: rec.effect.trim() } : {}),
-        };
-        const exists = (snap.skills ?? []).some((x) => x.skill_id === skillId);
-        snap.skills = exists
-          ? (snap.skills ?? []).map((x) => (x.skill_id === skillId ? nextSkill : x))
-          : [...(snap.skills ?? []), nextSkill];
-      } else {
-        const rec = record as Partial<ClueRecord> & { title: string; question: string };
-        const title = rec.title.trim();
-        const question = rec.question.trim();
-        if (!title || !question) return null;
-        const clueId = rec.clue_id || makeId('clu');
-        const nextClue: ClueRecord = {
-          clue_id: clueId,
-          title,
-          kind: rec.kind ?? 'clue',
-          visibility: rec.visibility ?? 'public',
-          question,
-          related_names: (rec.related_names ?? []).map((s) => s.trim()).filter(Boolean),
-          knowers: (rec.knowers ?? []).map((s) => s.trim()).filter(Boolean),
-          misinformed: (rec.misinformed ?? []).map((s) => s.trim()).filter(Boolean),
-          confirmed_facts: (rec.confirmed_facts ?? []).map((s) => s.trim()).filter(Boolean),
-          ...(rec.next_step?.trim() ? { next_step: rec.next_step.trim() } : {}),
-          updated_floor: head.floor,
-        };
-        const exists = (snap.clues ?? []).some((x) => x.clue_id === clueId);
-        snap.clues = exists
-          ? (snap.clues ?? []).map((x) => (x.clue_id === clueId ? nextClue : x))
-          : [...(snap.clues ?? []), nextClue];
-      }
-      return { ...head, snapshot: snap };
-    });
+    return this.mutateHeadRevision(chatId, (head) => applyManualSnapshotUpsert(head, kind, record));
   }
 
   /** 手动移除当前快照中的单条重要物品、主角技能或未解线索，并立即同步世界书 */
@@ -2429,32 +2316,9 @@ export class WorldEngine {
       >
     >,
   ): Promise<Revision | null> {
-    return this.mutateHeadRevision(chatId, (head) => ({
-      ...head,
-      snapshot: {
-        ...head.snapshot,
-        threads: head.snapshot.threads.map((t) => {
-          if (t.thread_id !== threadId) return t;
-          const nextStatus = patch.status ?? t.status;
-          const isEnded =
-            nextStatus === 'completed' || nextStatus === 'missed' || nextStatus === 'cancelled';
-          const next: ThreadRecord = {
-            ...t,
-            ...patch,
-          };
-          if (isEnded) {
-            next.ended_day = t.ended_day ?? head.story_day;
-            next.ended_floor = t.ended_floor ?? head.floor;
-            next.resolved_mode = 'manual';
-          } else if (patch.status !== undefined) {
-            delete next.ended_day;
-            delete next.ended_floor;
-            delete next.resolved_mode;
-          }
-          return next;
-        }),
-      },
-    }));
+    return this.mutateHeadRevision(chatId, (head) =>
+      applyManualThreadPatch(head, threadId, patch),
+    );
   }
 
   async deleteThread(chatId: string, threadId: string): Promise<Revision | null> {
@@ -2472,23 +2336,9 @@ export class WorldEngine {
     metricId: string,
     patch: Partial<Pick<WorldMetric, 'name' | 'value' | 'trend' | 'visibility' | 'rationale'>>,
   ): Promise<Revision | null> {
-    return this.mutateHeadRevision(chatId, (head) => ({
-      ...head,
-      snapshot: {
-        ...head.snapshot,
-        metrics: head.snapshot.metrics.map((m) =>
-          m.metric_id === metricId
-            ? {
-                ...m,
-                ...patch,
-                ...(patch.value !== undefined
-                  ? { value: Math.max(0, Math.min(100, Math.round(patch.value))) }
-                  : {}),
-              }
-            : m,
-        ),
-      },
-    }));
+    return this.mutateHeadRevision(chatId, (head) =>
+      applyManualMetricPatch(head, metricId, patch),
+    );
   }
 
   async deleteMetric(chatId: string, metricId: string): Promise<Revision | null> {
@@ -2506,15 +2356,7 @@ export class WorldEngine {
     rumorId: string,
     patch: Partial<Pick<RumorRecord, 'mutated_text' | 'core_fact' | 'status' | 'visibility'>>,
   ): Promise<Revision | null> {
-    return this.mutateHeadRevision(chatId, (head) => ({
-      ...head,
-      snapshot: {
-        ...head.snapshot,
-        rumors: head.snapshot.rumors.map((rm) =>
-          rm.rumor_id === rumorId ? { ...rm, ...patch } : rm,
-        ),
-      },
-    }));
+    return this.mutateHeadRevision(chatId, (head) => applyManualRumorPatch(head, rumorId, patch));
   }
 
   async deleteRumor(chatId: string, rumorId: string): Promise<Revision | null> {
@@ -2533,15 +2375,9 @@ export class WorldEngine {
     toId: string,
     patch: Partial<Pick<RelationEdge, 'relation_type' | 'summary'>>,
   ): Promise<Revision | null> {
-    return this.mutateHeadRevision(chatId, (head) => ({
-      ...head,
-      snapshot: {
-        ...head.snapshot,
-        relations: head.snapshot.relations.map((r) =>
-          r.from_id === fromId && r.to_id === toId ? { ...r, ...patch } : r,
-        ),
-      },
-    }));
+    return this.mutateHeadRevision(chatId, (head) =>
+      applyManualRelationPatch(head, fromId, toId, patch),
+    );
   }
 
   async deleteRelation(chatId: string, fromId: string, toId: string): Promise<Revision | null> {
@@ -2581,8 +2417,7 @@ export class WorldEngine {
     patch: Partial<Pick<MemoryRecord, 'pinned' | 'locked'>>,
   ): Promise<void> {
     return this.enqueueChatMutation(chatId, async () => {
-      const mems = await this.repo.listMemories(chatId);
-      const target = mems.find((m) => m.memory_id === memoryId);
+      const target = await this.repo.getMemory(chatId, memoryId);
       if (!target) return;
       await this.repo.upsertMemories([{ ...target, ...patch }]);
       await this.syncWorldbookForChat(chatId);
@@ -2609,9 +2444,10 @@ export class WorldEngine {
   ): Promise<void> {
     return this.enqueueChatMutation(chatId, async () => {
       const chat = await this.repo.getChat(chatId);
-      const head = chat?.head_rev_id ? await this.repo.getRevision(chat.head_rev_id) : null;
-      const mems = await this.repo.listMemories(chatId);
-      const target = mems.find((m) => m.memory_id === memoryId);
+      const [head, target] = await Promise.all([
+        chat?.head_rev_id ? this.repo.getRevision(chat.head_rev_id) : Promise.resolve(null),
+        this.repo.getMemory(chatId, memoryId),
+      ]);
       if (!target) return;
       const nextSummary = patch.summary !== undefined ? patch.summary.trim() : target.summary;
       if (!nextSummary) return;
@@ -2728,7 +2564,7 @@ export class WorldEngine {
         locked: false,
         reveal_order: head.story_order,
         created_rev_id: head.rev_id,
-        invalidated_rev_id: null,
+        invalidated_rev_ids: [],
         content_hash: hashText(`${summary}|${fullText ?? ''}|${keyDialogue ?? ''}`),
         story_time: draft.story_time?.trim() || head.story_time,
         story_day: head.story_day,

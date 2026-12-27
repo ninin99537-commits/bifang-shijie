@@ -9,14 +9,13 @@
 1. **最小「完美」实现（见 [AGENTS.md](../AGENTS.md)）**
    - 修根不打补丁、Zod 单一事实源（`src/storage/schema.ts`）、整包不可变快照替代局部回滚、深模块少文件、零死代码、开关即插槽。
 2. **后台演戏像活人，前台注入极克制**
-   - 后台允许幕后主脑进行多轮思考、检索旧账、掷阻力签、裁决冲突、演化暗线与（可选）隔离小剧场；
-   - 前台通过世界书或原生内存注入给主 AI 的内容严格防全知、防剧透，明细按名称/别名绿灯按需唤醒。
+   - 后台允许幕后主脑进行多轮思考、检索旧账、掷阻力签、裁决冲突与演化暗线；
+   - 前台通过世界书或原生内存注入给主 AI 的内容严格防全知、防剧透，明细按名称/别名绿灯按需唤醒，并剔除已在蓝灯概览出现的重复近况字段。
 3. **AI 演戏与报事实，代码管硬规则**
    - 模型只报客观事实与意图（立场/恋爱/生理均禁止模型输出数字）；
    - 代码统一接管：时间解析与跨日边界、立场/恋爱/生理数值与周期、阻力签与多方冲突掷骰、暗线过期 `[错过]` 扫除、天气与主角临时状态跨日自动清扫、消耗品终态词自动清理、传闻传播时滞、写入白名单、冻结承诺保护与防诈尸。
 4. **物理隔离防全知（不靠提示词赌自觉）**
    - **现场 vs 幕后隔离**：Stage 1（现场书记员）是唯一接收本轮正文与玩家输入的环节；Stage 2（幕后世界主脑）完全拿不到正文、玩家输入，也拿不到主角衣着/随身物品/技能/剧情续接点，彻底避免幕后推演围着主角转。
-   - **角色 vs 角色隔离（小剧场）**：参与者各自只带自己的档案、信念结晶与本人有来源记忆，绝不共享他人秘密与暗线。
 5. **逐级优雅降级，绝不断线**
    - Embedding 向量、Gemini Decisions 精排、独立幕后模型或跨端同步任意一环异常，均告警记入 `run_traces` 并回退到可用层级，绝不阻断主更新落盘。
 
@@ -67,7 +66,7 @@ flowchart LR
 
 - 首次初始化前读取角色卡设定、场景、开场白、主角 Persona 以及全部来源世界书（角色主书 / 附加书 / 聊天书 / 全局书），仅跳过插件自生成条目。
 - 支持一键调用 AI 智能筛选（仅发条目名、关键词与 ≤80 字去脚本线索）剔除文风、排版、MVU 变量更新脚本等杂音，按角色卡记忆勾选状态，**绝不修改酒馆原世界书**。
-- 建档时按**完整条目分批**送入模型（单批默认 10,000 字预算，单条超预算也整条送入，严禁拦腰截断），建立地区父子层级树、组织隶属树、人物驱动内核、初始关系边、初始暗线/日程/刻度/传闻，以及可选的主角动态/初始关键物品/初始未解线索/（开启时的）初始技能。
+- 建档时按**完整条目分批**送入模型（单批默认 60,000 字预算，单条超预算也整条送入，严禁拦腰截断），建立地区父子层级树、组织隶属树、人物驱动内核、初始关系边、初始暗线/日程/刻度/传闻，以及可选的主角动态/初始关键物品/初始未解线索/（开启时的）初始技能。
 - 未在开场白出场的人物标记 `status: 'unintroduced'`（待登场），不混入活跃人物也不参与幕后乱演，待正文出场或提及自动激活。
 
 ### 3.2 单轮双阶段管线（`src/engine/pipeline.ts`）
@@ -79,7 +78,6 @@ sequenceDiagram
     participant RULE as 代码规则引擎
     participant DB as IndexedDB(新 rev)
     participant S2 as Stage 2 幕后主脑(tools循环)
-    participant TH as 隔离小剧场(可选)
     participant WB as 世界书/内存注入
 
     ST->>S1: 去标签正文 + 玩家输入 + 前情摘要 + 上轮基准状态
@@ -90,14 +88,11 @@ sequenceDiagram
     Note over S2: 物理隔离：不传正文、玩家输入、主角衣着/物品/技能/续接点
     DB->>S2: Turn 0 固定缓存前缀 + LOD 焦点/外围 + 碰撞/拐点/危机雷达
     loop turn = 1 .. maxTurns (默认 8, 可配 2~12)
-        S2->>DB: query_memory / inspect_entity / roll_resistance / resolve_conflict
-        opt 小剧场开关开启且本轮未用过额度(硬限 1 场)
-            S2->>TH: run_backstage_scene(2~3 人)
-        end
+        S2->>DB: query_memory(L1+L2) / inspect_entity / roll_resistance / resolve_conflict
     end
-    S2->>RULE: commit_world_delta (撞上限 toolChoice='none' 强制收官)
-    RULE->>DB: 原子更新 rev + 写入 scenes / run_traces
-    DB->>WB: 双轨记忆召回 + 增量 Diff 投影至世界书或原生内存
+    S2->>RULE: commit_world_delta (末轮仅下发 commit 工具强制收官)
+    RULE->>DB: 原子事务 commitRound 落盘 rev / memories / scenes
+    DB->>WB: 发送前双轨记忆召回(L1+L2+L3) + 增量 Diff 投影至世界书或原生内存
 ```
 
 #### Stage 1 · 现场书记员（固定 1 步）
@@ -115,16 +110,15 @@ sequenceDiagram
 - **纯代码零 token 雷达**：时空与利益碰撞雷达（`detectCoLocationCollisions`）、高压刻度临界引爆令（`detectMetricCrises`）、信念拐点检测（`detectBeliefInflections`）、忽视度与自主关系动态雷达（`detectAutonomousRelationSignals`）。
 - **前缀缓存设计**：常驻世界观基线置顶并传 `cache_prefix_len`；循环内仅在消息数组尾部追加 `assistant(tool_calls)` 与 `tool` 响应，最大化命中 Anthropic / OpenAI / DeepSeek / Gemini 前缀缓存。
 
-#### Stage 2 正交工具集（核心 5 把；开小剧场时 6 把）
+#### Stage 2 正交工具集（固定 5 把）
 
 | 工具名 | 职责与代码护栏 |
 |---|---|
-| `query_memory` | 调三路记忆检索旧账，返回结果附带时间区间盲区雷达与降级状态 |
+| `query_memory` | 调 L1 + L2 混合检索旧账（不调 L3 精排，把 L3 留给主 AI 生成前），返回结果附带时间区间盲区雷达与降级状态 |
 | `inspect_entity` | 按需精读实体完整档案、关系、未了推进项与暗线，避免 Turn 0 过胖 |
 | `roll_resistance` | 代码随机掷阻力签（`顺利 / 磕绊但成 / 受阻 / 反噬暴露`），防幕后开挂 |
-| `resolve_conflict` | 多方冲突裁决（结合组织体量与筹码修正 + 随机骰），强制落实双方实质得失 |
-| `run_backstage_scene` | **仅 `backstage_theater` 开启时下发**，每轮硬限最多 1 场 2~3 人隔离视角实演，实录落 `scenes` |
-| `commit_world_delta` | 提交本轮幕后台账（`narrative_note`）、焦点头条、心声、实体/暗线/刻度/传闻/揭晓边/线索/记忆/反思/关系变更；撞 `maxTurns` 时强制收官 |
+| `resolve_conflict` | 多方冲突裁决（结合组织体量、是否有实质筹码与随机骰），强制落实双方实质得失 |
+| `commit_world_delta` | 提交本轮幕后台账（`narrative_note`）、焦点头条、心声、实体/暗线/刻度/传闻/揭晓边/线索/记忆/反思/关系变更；撞 `maxTurns` 时仅保留该工具强制收官 |
 
 ---
 
@@ -148,7 +142,6 @@ sequenceDiagram
   - `stance`（默认开）：非恋爱 NPC 立场单轴；
   - `romance_auto`（默认开）+ `romance_target_gender`（默认 `opposite`）：自然私聊/暧昧信号自主激活恋爱线，带依恋类型、底线、冷战/吃醋/独处缓冲、T+2 裂痕预警、主动破局离开与单人三态（`auto / on / blocked`）；
   - `faction_turn`（默认关）：每 3 剧情日或高压刻度 ≥75 触发组织级博弈回合；
-  - `backstage_theater`（默认关）：每轮最多自动实演 1 场隔离对手戏（关闭时工具不下发，且「此刻」页的手动展开入口一并隐藏，保持零存在感）；
   - `physiology`（默认关）：女性生理周期与孕期防全知追踪；
   - `skills`（默认关）：主角技能表（蓝灯简目 + 绿灯详情，关闭时零提示词与世界书开销）。
 
@@ -176,5 +169,5 @@ sequenceDiagram
 
 通过 `globalThis.ElsewhereWorld = { api, events }` 暴露只读边界（不向全局脚本暴露内部 `engine`）：
 
-- **`WorldReadAPI`**：`getCurrentRevision`、`getActiveEntities`、`getActiveThreads`、`getReachableRumors`、`getRelations`、`searchMemories`、`getRecentScenes`。
-- **`WorldEventBus` 只读订阅事件（通过 `readonlyView()` 暴露，禁止外部伪造 `emit`）**：`stage1:committed`、`round:committed`、`recall:updated`、`world:bootstrapped`、`thread:missed`、`secret:revealed`。
+- **`WorldReadAPI`**：`getCurrentRevision`、`getActiveEntities`、`getActiveThreads`、`getReachableRumors`、`getRelations`、`searchMemories`、`getRecentScenes`（均支持 `{ scope?: 'god' | 'public' }` 视角控制，默认 `'god'` 供导演插件读取全量，传 `'public'` 时自动剥离秘密实体/关系/暗线/记忆、信念结晶与未确认孕期）。
+- **`WorldEventBus` 只读订阅事件（通过 `readonlyView()` 暴露，禁止外部伪造 `emit`）**：`stage1:committed`、`round:committed`、`recall:updated`、`recall:progress`、`world:bootstrapped`、`thread:missed`、`secret:revealed`。

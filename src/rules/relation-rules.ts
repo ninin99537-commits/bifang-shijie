@@ -908,27 +908,7 @@ export function applyRomanceEvents(
           ? TITLE_EVENT_MAP[ev.type]
           : undefined;
         if (nextTitle) {
-          if (ev.type === '分手' || ev.type === '离婚') {
-            const prevTitle =
-              edge.formal_title && edge.formal_title !== '无' ? edge.formal_title : edge.affection_stage;
-            if (prevTitle) edge.former_title = prevTitle;
-            edge.emotion_state = 'ruptured';
-            edge.emotion_turns_left = 0;
-            edge.crisis_strikes = 0;
-            edge.trust_value = Math.min(edge.trust_value ?? 15, 12);
-            affDrop += 12;
-            affTouched = true;
-            rupturedThisRound = true;
-            hadNegativeThisRound = true;
-            ctx.milestoneDrafts?.push({
-              entityId: entity.entity_id,
-              entityName: entity.name,
-              summary: `与主角正式${ev.type}${prevTitle ? `（原为${prevTitle}）` : ''}：${ev.evidence.trim()}`,
-              pin: true,
-            });
-            edge.formal_title = nextTitle;
-            reasons.push(`名分→${nextTitle}`);
-          } else if (nextTitle === '恋人' || nextTitle === '订婚' || nextTitle === '夫妻') {
+          if (nextTitle === '恋人' || nextTitle === '订婚' || nextTitle === '夫妻') {
             if (isRupturedNow()) {
               notes.push(`${entity.name}破局冻结态拦截名分确立`);
               continue;
@@ -1192,14 +1172,6 @@ export function applySocialRelationOps(
       const cur = edge.trust_value ?? 50;
       edge.trust_value = clamp100(cur + Math.max(-25, Math.min(25, op.trust_delta)));
     }
-    if (
-      typeof op.respect_delta === 'number' &&
-      Number.isFinite(op.respect_delta) &&
-      op.respect_delta !== 0
-    ) {
-      const cur = edge.respect_fear_value ?? 40;
-      edge.respect_fear_value = clamp100(cur + Math.max(-25, Math.min(25, op.respect_delta)));
-    }
 
     if (op.add_modifier?.label.trim()) {
       const label = op.add_modifier.label.trim();
@@ -1266,6 +1238,46 @@ export function applySocialRelationOps(
           rev.summary = op.summary.trim();
           if (!ctx.isOffscreen) rev.visibility = 'public';
         }
+      }
+      // 双向关系同步镜像信任增量与心结/恩情印记，不再静默丢弃
+      if (typeof op.trust_delta === 'number' && Number.isFinite(op.trust_delta) && op.trust_delta !== 0) {
+        const curRev = rev.trust_value ?? 50;
+        rev.trust_value = clamp100(curRev + Math.max(-25, Math.min(25, op.trust_delta)));
+      }
+      if (op.add_modifier?.label.trim()) {
+        const label = op.add_modifier.label.trim();
+        const expiresDay =
+          op.add_modifier.ttl_days && ctx.storyDay !== null
+            ? ctx.storyDay + op.add_modifier.ttl_days
+            : null;
+        const existingRev = rev.modifiers.find((m) => m.label === label);
+        const modVis: 'public' | 'secret' = ctx.isOffscreen ? 'secret' : 'public';
+        if (existingRev) {
+          existingRev.polarity = op.add_modifier.polarity;
+          existingRev.intensity = op.add_modifier.intensity;
+          existingRev.source_story_time = ctx.storyTime;
+          existingRev.expires_day = expiresDay;
+          existingRev.unresolved = true;
+          if (!ctx.isOffscreen) existingRev.visibility = 'public';
+        } else {
+          rev.modifiers.push({
+            modifier_id: makeId('mod'),
+            label,
+            polarity: op.add_modifier.polarity,
+            intensity: op.add_modifier.intensity,
+            source_story_time: ctx.storyTime,
+            expires_day: expiresDay,
+            unresolved: true,
+            visibility: modVis,
+          });
+        }
+      }
+      if (op.resolve_modifier_label?.trim()) {
+        const targetLabel = op.resolve_modifier_label.trim();
+        const hitRev = rev.modifiers.find(
+          (m) => m.unresolved && (m.label === targetLabel || m.label.includes(targetLabel)),
+        );
+        if (hitRev) hitRev.unresolved = false;
       }
       if (!(ctx.isOffscreen && fromId === 'PLAYER')) {
         rev.last_interaction_day = ctx.storyDay ?? rev.last_interaction_day;
