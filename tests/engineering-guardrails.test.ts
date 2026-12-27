@@ -50,6 +50,7 @@ const LEGACY_LINE_RATCHET: Record<string, number> = {
 const BANNED_RESURRECTIONS: Array<{ label: string; pattern: RegExp }> = [
   { label: 'backstage_theater', pattern: /\bbackstage_theater\b/ },
   { label: 'on_demand_theater', pattern: /\bon_demand_theater\b/ },
+  { label: '小剧场', pattern: /小剧场/ },
   { label: 'use_host_llm', pattern: /\buse_host_llm\b/ },
   { label: 'canUseHostLlm', pattern: /\bcanUseHostLlm\b/ },
   { label: 'createHostLlmCaller', pattern: /\bcreateHostLlmCaller\b/ },

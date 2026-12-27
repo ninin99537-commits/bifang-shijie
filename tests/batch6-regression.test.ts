@@ -3,12 +3,14 @@ import { MemoryWorldRepository } from '@/storage/repository';
 import {
   createDefaultChatMeta,
   createEmptySnapshot,
+  LlmPresetSchema,
   makeId,
   type EntityRecord,
   type MemoryRecord,
   type Revision,
 } from '@/storage/schema';
 import { WorldEngine } from '@/engine/pipeline';
+import { runWorldBootstrap } from '@/engine/bootstrap';
 import { createOpenAiCaller, type LlmCaller } from '@/engine/llm-client';
 import { applyPhysiologyEvents } from '@/rules/physiology-rules';
 import { applyStage1Output, applyWorldDelta, clampStoryTime } from '@/rules/world-rules';
@@ -982,5 +984,31 @@ describe('Batch 3-6 核心回归测试', () => {
       allowTruncated: true,
     });
     expect(probe.reasoning_content).toBe('thinking...');
+  });
+
+  it('LLM 上限支持 65536 token / 600 秒超时，且冷启动超时不盲目重发白烧额度', async () => {
+    const parsed = LlmPresetSchema.parse({
+      baseUrl: 'https://example.invalid/v1',
+      apiKey: 'k',
+      model: 'gemini-3.8-flash',
+      maxTokens: 65536,
+      timeoutMs: 600_000,
+    });
+    expect(parsed.maxTokens).toBe(65536);
+    expect(parsed.timeoutMs).toBe(600_000);
+
+    const timeoutLlm = vi.fn(async () => {
+      throw new Error('请求超时（>120s），若使用思考模型请在「轨迹与设置」调大超时秒数');
+    });
+    await expect(
+      runWorldBootstrap(timeoutLlm, {
+        charName: '测试卡',
+        description: '测试描述',
+        scenario: '',
+        openingText: '开场白',
+        entries: [{ name: '条目1', content: '设定内容', keys: ['测试'], constant: false }],
+      }),
+    ).rejects.toThrow('请求超时');
+    expect(timeoutLlm).toHaveBeenCalledTimes(1);
   });
 });

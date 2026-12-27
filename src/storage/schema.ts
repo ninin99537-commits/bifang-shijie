@@ -580,8 +580,8 @@ export const LlmPresetSchema = z.object({
   apiKey: z.string().default(''),
   model: z.string().default(''),
   temperature: z.number().min(0).max(2).default(0.3),
-  maxTokens: z.number().int().min(256).max(32768).default(4096),
-  timeoutMs: z.number().int().min(5000).max(300000).optional(),
+  maxTokens: z.number().int().min(256).max(65536).default(4096),
+  timeoutMs: z.number().int().min(5000).max(600000).optional(),
 });
 
 export const EmbeddingConfigSchema = z.object({

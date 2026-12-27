@@ -430,7 +430,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
     for (let step = 0; step < 5; step++) {
       if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
       const ctrl = new AbortController();
-      const timeoutMs = config.timeoutMs ?? 120_000;
+      const timeoutMs = config.timeoutMs ?? 300_000;
       let timedOut = false;
       const timer = setTimeout(() => {
         timedOut = true;
@@ -539,7 +539,9 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         };
       } catch (err) {
         if (timedOut && !req.signal?.aborted) {
-          throw new Error(`请求超时（>${Math.round(timeoutMs / 1000)}s）`);
+          throw new Error(
+            `请求超时（>${Math.round(timeoutMs / 1000)}s），若使用思考模型请在「轨迹与设置」调大超时秒数`,
+          );
         }
         if (req.signal?.aborted) {
           throw new DOMException('已中断', 'AbortError');

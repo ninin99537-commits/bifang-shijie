@@ -1179,11 +1179,7 @@ export async function runWorldBootstrap(
     for (let attempt = 1; attempt <= 2; attempt++) {
       if (options?.signal?.aborted) throw new DOMException('已中断', 'AbortError');
       try {
-        if (attempt > 1) {
-          options?.onProgress?.(
-            `世界冷启动 · 第 ${i + 1}/${effectiveBatches.length} 批重试中…`,
-          );
-        }
+        if (attempt > 1) options?.onProgress?.(`世界冷启动 · 第 ${i + 1}/${effectiveBatches.length} 批重试中…`);
         const resp = await llm({
           messages,
           cacheKey: options?.cacheKey,
@@ -1206,6 +1202,7 @@ export async function runWorldBootstrap(
       } catch (err) {
         if (options?.signal?.aborted) throw err;
         lastBatchErr = err;
+        if (err instanceof Error && err.message.includes('请求超时')) break;
       }
     }
 

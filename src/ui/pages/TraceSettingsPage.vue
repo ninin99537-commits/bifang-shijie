@@ -97,9 +97,9 @@ const form = reactive<LlmConfig>({
   ...props.llmConfig,
   temperature: props.llmConfig.temperature ?? 0.3,
   maxTokens: props.llmConfig.maxTokens ?? 4096,
-  timeoutMs: props.llmConfig.timeoutMs ?? 120_000,
+  timeoutMs: props.llmConfig.timeoutMs ?? 300_000,
 });
-const timeoutSeconds = ref(Math.round((form.timeoutMs ?? 120_000) / 1000));
+const timeoutSeconds = ref(Math.round((form.timeoutMs ?? 300_000) / 1000));
 const showLlmKey = ref(false);
 const showBackstageKey = ref(false);
 const showEmbKey = ref(false);
@@ -116,9 +116,9 @@ const backstageForm = reactive<LlmConfig>({
   model: props.backstageLlmConfig?.model ?? '',
   temperature: props.backstageLlmConfig?.temperature ?? 0.45,
   maxTokens: props.backstageLlmConfig?.maxTokens ?? 4096,
-  timeoutMs: props.backstageLlmConfig?.timeoutMs ?? 120_000,
+  timeoutMs: props.backstageLlmConfig?.timeoutMs ?? 300_000,
 });
-const backstageTimeoutSec = ref(Math.round((backstageForm.timeoutMs ?? 120_000) / 1000));
+const backstageTimeoutSec = ref(Math.round((backstageForm.timeoutMs ?? 300_000) / 1000));
 
 const memForm = reactive({
   embBaseUrl: props.memoryConfig.embedding?.baseUrl ?? '',
@@ -237,9 +237,9 @@ watch(
       ...v,
       temperature: v.temperature ?? 0.3,
       maxTokens: v.maxTokens ?? 4096,
-      timeoutMs: v.timeoutMs ?? 120_000,
+      timeoutMs: v.timeoutMs ?? 300_000,
     });
-    timeoutSeconds.value = Math.round((v.timeoutMs ?? 120_000) / 1000);
+    timeoutSeconds.value = Math.round((v.timeoutMs ?? 300_000) / 1000);
   },
   { deep: true },
 );
@@ -254,9 +254,9 @@ watch(
         ...v,
         temperature: v.temperature ?? 0.45,
         maxTokens: v.maxTokens ?? 4096,
-        timeoutMs: v.timeoutMs ?? 120_000,
+        timeoutMs: v.timeoutMs ?? 300_000,
       });
-      backstageTimeoutSec.value = Math.round((v.timeoutMs ?? 120_000) / 1000);
+      backstageTimeoutSec.value = Math.round((v.timeoutMs ?? 300_000) / 1000);
     }
   },
   { deep: true },
@@ -278,25 +278,25 @@ watch(
 );
 
 function currentLlmPayload(): LlmConfig {
-  const sec = Math.max(5, Math.min(300, Math.round(Number(timeoutSeconds.value) || 120)));
+  const sec = Math.max(5, Math.min(600, Math.round(Number(timeoutSeconds.value) || 300)));
   return {
     baseUrl: form.baseUrl.trim(),
     apiKey: form.apiKey,
     model: form.model.trim(),
     temperature: Math.max(0, Math.min(2, Number(form.temperature ?? 0.3))),
-    maxTokens: Math.max(256, Math.min(32768, Math.round(Number(form.maxTokens ?? 4096)))),
+    maxTokens: Math.max(256, Math.min(65536, Math.round(Number(form.maxTokens ?? 4096)))),
     timeoutMs: sec * 1000,
   };
 }
 
 function currentBackstagePayload(): LlmConfig {
-  const sec = Math.max(5, Math.min(300, Math.round(Number(backstageTimeoutSec.value) || 120)));
+  const sec = Math.max(5, Math.min(600, Math.round(Number(backstageTimeoutSec.value) || 300)));
   return {
     baseUrl: backstageForm.baseUrl.trim(),
     apiKey: backstageForm.apiKey,
     model: backstageForm.model.trim(),
     temperature: Math.max(0, Math.min(2, Number(backstageForm.temperature ?? 0.45))),
-    maxTokens: Math.max(256, Math.min(32768, Math.round(Number(backstageForm.maxTokens ?? 4096)))),
+    maxTokens: Math.max(256, Math.min(65536, Math.round(Number(backstageForm.maxTokens ?? 4096)))),
     timeoutMs: sec * 1000,
   };
 }
@@ -328,9 +328,9 @@ function applyPresetToBackstage(name: string): void {
     ...preset,
     temperature: preset.temperature ?? 0.45,
     maxTokens: preset.maxTokens ?? 4096,
-    timeoutMs: preset.timeoutMs ?? 120_000,
+    timeoutMs: preset.timeoutMs ?? 300_000,
   });
-  backstageTimeoutSec.value = Math.round((preset.timeoutMs ?? 120_000) / 1000);
+  backstageTimeoutSec.value = Math.round((preset.timeoutMs ?? 300_000) / 1000);
   // 填入预设后同步保存，与主接口“加载预设”行为一致，避免用户误以为已生效
   saveBackstage();
 }
@@ -632,7 +632,7 @@ function stage2Class(t: RunTrace): string {
                 inputmode="numeric"
                 step="256"
                 min="256"
-                max="32768"
+                max="65536"
                 class="ew-input"
               />
             </div>
@@ -645,7 +645,7 @@ function stage2Class(t: RunTrace): string {
                 name="llm-timeout"
                 inputmode="numeric"
                 min="5"
-                max="300"
+                max="600"
                 class="ew-input"
               />
             </div>
@@ -662,7 +662,7 @@ function stage2Class(t: RunTrace): string {
 
       <section class="ew-set">
         <div class="ew-set-head">
-          <h2>幕后推演模型（Stage 2 &amp; 小剧场）</h2>
+          <h2>幕后推演模型（Stage 2）</h2>
           <p>可选单独指定更强推理/叙事模型做幕后推演；关闭时自动沿用主接口。</p>
         </div>
         <div class="ew-set-body">
@@ -796,7 +796,7 @@ function stage2Class(t: RunTrace): string {
                   type="number"
                   step="256"
                   min="256"
-                  max="32768"
+                  max="65536"
                   class="ew-input"
                 />
               </div>
@@ -807,7 +807,7 @@ function stage2Class(t: RunTrace): string {
                   v-model.number="backstageTimeoutSec"
                   type="number"
                   min="5"
-                  max="300"
+                  max="600"
                   class="ew-input"
                 />
               </div>
