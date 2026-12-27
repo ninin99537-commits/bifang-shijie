@@ -1207,8 +1207,9 @@ async function onTestLlm(cfg: LlmConfig): Promise<void> {
   try {
     const caller = createOpenAiCaller(cfg);
     await caller({
-      messages: [{ role: 'user', content: '回复OK' }],
-      maxTokens: 8,
+      messages: [{ role: 'user', content: '只回复OK' }],
+      maxTokens: Math.max(256, Math.min(cfg.maxTokens ?? 1024, 1024)),
+      allowTruncated: true,
     });
     setProgress('连接测试成功');
   } catch (err) {

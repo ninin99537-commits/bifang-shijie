@@ -122,7 +122,7 @@ export interface RunRoundResult {
 export interface WorldEngineOptions {
   repo: WorldRepository;
   llm: LlmCaller;
-  /** 可选独立幕后推演模型调用器（Stage 2 主脑与小剧场）；不传则与 Stage 1 共用 llm */
+  /** 可选独立幕后推演模型调用器（Stage 2 主脑）；不传则与 Stage 1 共用 llm */
   backstageLlm?: LlmCaller;
   modelName?: string;
   stage2ModelName?: string;

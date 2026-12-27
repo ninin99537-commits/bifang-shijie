@@ -9,7 +9,7 @@ import {
   type Revision,
 } from '@/storage/schema';
 import { WorldEngine } from '@/engine/pipeline';
-import type { LlmCaller } from '@/engine/llm-client';
+import { createOpenAiCaller, type LlmCaller } from '@/engine/llm-client';
 import { applyPhysiologyEvents } from '@/rules/physiology-rules';
 import { applyStage1Output, applyWorldDelta, clampStoryTime } from '@/rules/world-rules';
 import { applyManualEntityPatch } from '@/engine/manual-ops';
@@ -949,5 +949,38 @@ describe('Batch 3-6 核心回归测试', () => {
     expect(res.mode).toBe('degraded_no_l2');
     expect(res.hits).toHaveLength(1);
     delete g.__tavernDecisionSharedState_v1__;
+  });
+
+  it('连接测试允许思考模型在短回声上限触发 length 截断，正文推演仍严格拦截截断', async () => {
+    const truncatedFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: 'thinking...' } }],
+          usage: { prompt_tokens: 10, completion_tokens: 256 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const caller = createOpenAiCaller(
+      {
+        baseUrl: 'https://example.invalid/v1',
+        apiKey: 'test-key',
+        model: 'gemini-3.8-flash',
+        temperature: 0.3,
+        maxTokens: 32768,
+      },
+      truncatedFetch as unknown as typeof fetch,
+    );
+
+    await expect(
+      caller({ messages: [{ role: 'user', content: '提取JSON' }], maxTokens: 256 }),
+    ).rejects.toThrow('上限被截断');
+
+    const probe = await caller({
+      messages: [{ role: 'user', content: '只回复OK' }],
+      maxTokens: 1024,
+      allowTruncated: true,
+    });
+    expect(probe.reasoning_content).toBe('thinking...');
   });
 });

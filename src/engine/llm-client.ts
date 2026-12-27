@@ -37,6 +37,8 @@ export interface LlmRequest {
   maxTokens?: number;
   /** 会话粘性与前缀缓存键（按 chatId 稳定派生，帮助中转站粘性路由命中缓存） */
   cacheKey?: string;
+  /** 仅用于连接探测等短回声测试：允许思考模型在极短配额下触发 length 截断而不报错 */
+  allowTruncated?: boolean;
   signal?: AbortSignal;
 }
 
@@ -521,7 +523,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
             return true;
           }
         });
-        if (choice?.finish_reason === 'length' && (toolCalls.length === 0 || hasBrokenToolArgs)) {
+        if (!req.allowTruncated && choice?.finish_reason === 'length' && (toolCalls.length === 0 || hasBrokenToolArgs)) {
           throw new Error(
             `模型输出达到 max_tokens(${body.max_tokens}) 上限被截断，请在「轨迹与设置」调大最大输出 Token 后重试`,
           );
