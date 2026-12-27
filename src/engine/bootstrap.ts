@@ -272,7 +272,7 @@ function buildBootstrapMessages(input: {
     '   - 若某人物只在世界书介绍、未在开场白现场出现，appeared_in_opening 必须为 false；在开场白现场出场则为 true；',
     '   - 不要只写 10 字干简介！为人物提炼驱动内核：identity_anchor（独立身份+日常作息+一句性格惯性）、current_goal（这段时间真正在推进的目标）、inner_burden（卡在心里的刺/纠结/执念，可给主AI看）、secret_scheme（没说出口的私下盘算/秘密/隐藏能力，仅幕后可见）、resources（外人可见的筹码/渠道）、speech_habit（腔调口癖）、region_name（常驻地区）；',
     '5. 【别名与绿灯触发词（aliases）】：人物/组织/地区的 aliases 直接作为世界书绿灯触发关键词。务必结合自然语言习惯与原世界书关键词，把正文中会单独用来指代它的常用简称、单名/名字部分、小名、绰号、称号、尊称填进去（例如外文全名「名·姓」拆出常用名、长机构/地名拆出常用简称）；但严禁填入过于宽泛的普通名词（如「学校」「小姐」「大人」「老板」「成员」），若世界中有多名同姓人物（如父女/兄妹/同族），也不要把共用姓氏单独写入 aliases 防互相误触发；',
-    '6. 【开局活世界】：若本批设定中存在开局就正在酝酿/周期发生的公共日程、秘密活动或矛盾（如大型节庆/庆典、定期集会、赛事、势力暗流），请提取 1~3 条 initial_threads（可附 clock_steps=4~8 与 visibility）；initial_metrics 仅限真正牵动全图/大地区/核心阵营的宏观大盘刻度（如治安巡查强度、黑市流通、群体暴露风险，本批无新宏观维度可留空数组，严禁给单个普通人物建个人私事刻度——个人危机请放进 initial_threads 的 personal_plot）；',
+    '6. 【开局活世界与适度保密】：提取 1~3 条 initial_threads（可附 clock_steps=4~8）与宏观大盘刻度 initial_metrics（严禁给单个普通人物建个人私事刻度——个人危机放进 initial_threads 的 personal_plot）。切勿过度保密：社会暗面氛围（黑市/帮派传闻/阶层冲突）、公共日程、主角开局已察觉或拿到手的异常物品/悬念，一律标 visibility="public" 让主 AI 自然铺垫；仅把尚未出手的私密阴谋计划及设定明确要求对凡人绝密的隐秘结社/隐藏身份标 "secret"；',
     '7. world_baseline_fragment 用 100~260 字提炼本批设定中最核心的世界观、时代背景、权力格局与社会规则。',
   ].join('\n');
 
@@ -309,11 +309,11 @@ function buildBootstrapMessages(input: {
       '  "npcs": [{"name":"","aliases":["正文常用简称/名字部分/小名/外号/称号，禁填泛词或多人共用姓"],"gender":"female|male|other","age":"年龄或大致年纪如18岁/三十出头(选填)","birth_date":"YYYY-MM-DD或MM-DD(仅设定明确写时填，未提则省略，代码会按年龄自动推算)","attachment_style":"secure|anxious|avoidant|disorganized(选填)","core_boundary":"1句绝对底线(选填)","identity_anchor":"独立身份与日常作息","appearance":"固定外貌特征如发色瞳色体型印记(选填)","personality":"核心性格与处事风格(选填)","background":"公开身世来历1~2句(选填)","speech_habit":"腔调口癖","current_goal":"这段时间在推进的目标","inner_burden":"心里的刺/纠结/执念(公开可感知)","secret_scheme":"私下盘算/秘密/隐藏能力(仅幕后可见)","resources":"外人可见的资源/筹码","attire_items":"典型穿着或随身物","region_name":"常驻地区名","location_detail":"常去具体位置","appeared_in_opening":false}],',
       '  "initial_relations": [{"from_name":"人物或组织名","to_name":"人物或组织名","relation_type":"隶属/首领/闺蜜/死对头/利用等","summary":"一句话交代关系","bidirectional":false}],',
       '  "initial_threads": [{"kind":"world_plot|schedule|personal_plot","owner_name":"归属人物或组织名(公共可空)","title":"","content":"","visibility":"public|secret","catalyst":"引信/触发条件","due_label":"如9月下旬/每周三晚","external_sign":"保密暗线留下的纯表象反常征兆(选填)","clock_steps":6,"clock_progress":1}],',
-      '  "initial_metrics": [{"name":"","kind":"pressure|growth","value":45,"trend":"rising|stable|falling","visibility":"public|secret","rationale":""}],',
+      '  "initial_metrics": [{"name":"","kind":"pressure|growth","value":45,"trend":"rising|stable|falling","visibility":"public|secret(社会氛围/黑市/矛盾张力标public，仅真隐秘体系暴露风险标secret)","rationale":""}],',
       '  "initial_rumors": [{"core_fact":"","mutated_text":"","channels":[],"visibility":"public"}],',
       '  "protagonist": {"identity":"开局主角当前头衔/身份(仅设定明确写时填)","outfit":"开场衣着(仅开场白/设定明确写时填)","status":"开局伤病/异常状态(正常则省)","resources":"开局金钱/关键资源(未提则省)"},',
       '  "initial_items": [{"name":"仅设定或开场白明确提到的关键信物/钥匙/重要装备(禁收日用品)","aliases":[],"owner":"主角或角色名","location":"存放处","brief":"≤20字简介","detail":"详细来历/效果(选填)","status":"","quantity":1}],',
-      '  "initial_clues": [{"title":"仅开局已明确存在的未解谜团或信息差(无则空数组,禁编造)","kind":"clue|info_gap|foreshadow","visibility":"public|secret","question":"核心问题","related_names":[],"knowers":[],"misinformed":[],"confirmed_facts":[],"next_step":""}]' +
+      '  "initial_clues": [{"title":"仅开局已明确存在的未解谜团或信息差(无则空数组,禁编造)","kind":"clue|info_gap|foreshadow","visibility":"public|secret(主角已察觉或手头物品引发的悬念标public，仅幕后未暴露隐情标secret)","question":"核心问题","related_names":[],"knowers":[],"misinformed":[],"confirmed_facts":[],"next_step":""}]' +
         (input.skillsEnabled ? ',' : ''),
       ...(input.skillsEnabled
         ? [

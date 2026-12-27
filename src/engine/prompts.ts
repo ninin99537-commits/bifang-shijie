@@ -839,7 +839,7 @@ export function buildStage2Tools(options?: {
                 visibility: {
                   type: 'string',
                   enum: ['public', 'secret'],
-                  description: '默认 world_plot/schedule 为 public、personal_plot 为 secret；当暗线因走漏或摊牌公开败露时可改为 public 并在 content/external_sign 说明曝光经过',
+                  description: '默认 world_plot/schedule 为 public（含社会暗面与公开矛盾），仅尚未出手的私密阴谋或个人私密盘算填 secret；暗线走漏或摊牌曝光时改 public',
                 },
                 catalyst: { type: 'string' },
                 due_day: { type: 'number' },
@@ -870,7 +870,7 @@ export function buildStage2Tools(options?: {
                 visibility: {
                   type: 'string',
                   enum: ['public', 'secret'],
-                  description: '默认 world_plot/schedule 为 public、personal_plot 为 secret；当暗线因走漏或摊牌公开败露时可改为 public 并在 content/external_sign 说明曝光经过',
+                  description: '默认 public（含治安/黑市/帮派/阶层张力等社会氛围）；仅真隐秘体系暴露风险等幕后刻度填 secret',
                 },
                 rationale: { type: 'string' },
               },
@@ -892,7 +892,7 @@ export function buildStage2Tools(options?: {
                 visibility: {
                   type: 'string',
                   enum: ['public', 'secret'],
-                  description: '默认 world_plot/schedule 为 public、personal_plot 为 secret；当暗线因走漏或摊牌公开败露时可改为 public 并在 content/external_sign 说明曝光经过',
+                  description: '默认 public（街头风声/校园流言）；仅极小圈子私传、外人无从听闻的隐秘传闻填 secret',
                 },
                 origin_region_id: { type: 'string', description: '传闻发源地区名或 ID' },
                 spread_scope: {
@@ -1025,7 +1025,7 @@ export function buildStage2Tools(options?: {
           },
           clue_ops: {
             type: 'array',
-            description: '幕后新增/更新/结案未解线索与信息差（幕后新产生的秘密默认 visibility=secret 防剧透；角色得知真相时同步更新 knowers/misinformed）',
+            description: '幕后新增/更新/结案未解线索与信息差（主角已察觉或公开流言引发的悬念标 public，仅幕后尚未暴露的隐情标 secret；角色得知真相时同步更新 knowers/misinformed）',
             items: {
               type: 'object',
               properties: {
@@ -1036,7 +1036,7 @@ export function buildStage2Tools(options?: {
                 visibility: {
                   type: 'string',
                   enum: ['public', 'secret'],
-                  description: '默认 world_plot/schedule 为 public、personal_plot 为 secret；当暗线因走漏或摊牌公开败露时可改为 public 并在 content/external_sign 说明曝光经过',
+                  description: '主角已察觉或公开异常引发的悬念填 public；仅幕后未暴露的隐秘信息差填 secret；曝光时改 public',
                 },
                 question: { type: 'string' },
                 related_names: { type: 'array', items: { type: 'string' } },

@@ -1061,4 +1061,66 @@ describe('Batch 3-6 核心回归测试', () => {
     expect(resp.usage.prompt).toBe(120);
     expect(resp.usage.completion).toBe(45);
   });
+
+  it('世界书蓝灯概览按父子层级缩进排布地区与同地组织，不重复堆叠「属:/隶属:」', () => {
+    const snap = createEmptySnapshot();
+    const mkEntity = (
+      id: string,
+      kind: 'region' | 'faction',
+      name: string,
+      parent_id?: string,
+      extra: Partial<EntityRecord> = {},
+    ): EntityRecord => ({
+      entity_id: id,
+      kind,
+      name,
+      aliases: [],
+      parent_id: parent_id ?? null,
+      identity_anchor: `${name}概况`,
+      status: 'active',
+      visibility: 'public',
+      locked_fields: [],
+      last_mentioned_floor: 0,
+      last_mentioned_day: 1,
+      state: {
+        location_region_id: null,
+        location_detail: '',
+        doing: '',
+        mood_state: '',
+        next_intent: '',
+        core_stagnant_rounds: 0,
+        changed_fields: [],
+      },
+      ...extra,
+    });
+    snap.entities.push(
+      mkEntity('reg_school', 'region', '罗伯特·E·李高中'),
+      mkEntity('reg_admin', 'region', '行政中心', 'reg_school'),
+      mkEntity('reg_lib', 'region', '图书馆', 'reg_school'),
+      mkEntity('fac_cheer', 'faction', '逆者拉拉队', 'reg_school', { faction_goal: '掌控社交圈' }),
+      mkEntity('fac_foot', 'faction', '叛者橄榄球队', 'reg_school', { faction_goal: '称霸球场' }),
+      mkEntity('fac_sub', 'faction', '拉拉队核心组', 'fac_cheer', { faction_goal: '内部筛选' }),
+    );
+    const rev: Revision = {
+      rev_id: 'rev_tree',
+      chat_id: 'c_tree',
+      floor: 0,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '2018-09-03 上午',
+      story_day: 1,
+      story_order: 0,
+      floor_content_hash: 'h',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'skipped',
+      created_at: 1,
+      snapshot: snap,
+    };
+    const overview = projectWorldbookEntries(rev).find((e) => e.role === 'overview')?.content ?? '';
+    expect(overview).toContain('- 罗伯特·E·李高中：罗伯特·E·李高中概况\n  · 行政中心：行政中心概况\n  · 图书馆：图书馆概况');
+    expect(overview).not.toContain('属:罗伯特·E·李高中');
+    expect(overview).toContain('- [罗伯特·E·李高中]\n  · 逆者拉拉队：掌控社交圈\n    · 拉拉队核心组：内部筛选\n  · 叛者橄榄球队：称霸球场');
+    expect(overview).not.toContain('隶属:罗伯特·E·李高中');
+  });
 });
