@@ -36,6 +36,7 @@ function bootstrap(): void {
   const repo = new IndexedDbWorldRepository();
   let commitSeq = 0;
   let activeRecallCount = 0;
+  const pendingProjectionSyncChats = new Set<string>();
   /** 记录最近一次有效召回结果，防止后台推演结束时的非召回同步误清空刚找好的回忆 */
   let lastRecallCache: {
     chatId: string;
@@ -101,7 +102,10 @@ function bootstrap(): void {
         // 严格按需召回：非召回同步若正撞上在途召回则礼让，或保留当前聊天刚召回的记忆不误清零
         const shouldRecall = Boolean(options?.runRecall);
         if (!shouldRecall) {
-          if (activeRecallCount > 0) return;
+          if (activeRecallCount > 0) {
+            pendingProjectionSyncChats.add(chatId);
+            return;
+          }
           const allHeaders = await repo.listRevisionHeaders(chatId);
           const anc = collectAncestorRevIds(allHeaders, rev.rev_id);
           const allMems = await repo.listMemories(chatId, {
@@ -197,6 +201,12 @@ function bootstrap(): void {
           clearTimeout(recallTimer);
           activeRecallCount = Math.max(0, activeRecallCount - 1);
           engine.events.emit('recall:progress', { chatId, active: false });
+          if (activeRecallCount === 0 && pendingProjectionSyncChats.delete(chatId)) {
+            // 后台推演与本轮召回撞车时，召回结束后再按最新 head 重投影一次。
+            setTimeout(() => {
+              void engine.syncWorldbookForChat(chatId).catch(() => undefined);
+            }, 0);
+          }
         }
         // 异步召回完成后再次核对开关、当前聊天与单调序号，防止慢请求覆盖新聊天、关开关或新提交
         if (seq !== commitSeq || currentChatId() !== chatId || loadGlobalSettings().enabled === false) {

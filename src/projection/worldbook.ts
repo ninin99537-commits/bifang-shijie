@@ -1066,7 +1066,6 @@ export function projectWorldbookEntries(
       m.pinned &&
       m.kind !== 'reflection' &&
       m.visibility !== 'secret' &&
-      !(m.invalidated_rev_ids?.length) &&
       m.reveal_order <= rev.story_order,
   );
   const pinnedIdSet = new Set(pinnedRows.map((m) => m.memory_id));
@@ -1096,7 +1095,6 @@ export function projectWorldbookEntries(
       (m) =>
         m.kind === 'chronicle' &&
         m.visibility !== 'secret' &&
-        !(m.invalidated_rev_ids?.length) &&
         !pinnedIdSet.has(m.memory_id) &&
         m.reveal_order <= rev.story_order,
     )
@@ -1124,27 +1122,36 @@ export function projectWorldbookEntries(
     (m) =>
       m.kind !== 'reflection' &&
       m.visibility !== 'secret' &&
-      !(m.invalidated_rev_ids?.length) &&
       m.reveal_order <= rev.story_order &&
       !pinnedIdSet.has(m.memory_id),
   );
   if (recalled.length > 0) {
-    const memLines = recalled.map((m) => {
+    const isUncertain = (m: MemoryRecord) =>
+      m.kind === 'rumor' ||
+      m.source_type === 'rumor' ||
+      (m.source_type === 'system' && /公开日程/.test(m.source_detail));
+    const formatLine = (m: MemoryRecord) => {
       const timeTag = m.story_time ? `[${m.story_time}${m.location ? `｜${m.location}` : ''}] ` : '';
       const body = formatMemoryBody(m);
       const quoteTag = m.key_dialogue?.trim() ? `\n  重要原话：「${m.key_dialogue.trim()}」` : '';
       const srcTag = m.source_detail.trim() ? `（依据：${m.source_detail.trim()}）` : '';
       return `- ${timeTag}${body}${srcTag}${quoteTag}`;
-    });
+    };
+    const factLines = recalled.filter((m) => !isUncertain(m)).map(formatLine);
+    const uncertainLines = recalled.filter(isUncertain).map(formatLine);
     entries.push({
       id: 'recalled_memories',
       comment: `${WORLDBOOK_PREFIX}相关历史记忆回溯`,
       keys: [],
       constant: true,
       content: [
-        '以下为与当前语境相关的过往历史记忆与原话回溯（均为已发生事实，供衔接细节，切勿重演）：',
-        ...memLines,
-      ].join('\n'),
+        factLines.length > 0
+          ? ['以下为与当前语境相关的过往历史记忆与原话回溯（均为已发生事实，供衔接细节，切勿重演）：', ...factLines].join('\n')
+          : '',
+        uncertainLines.length > 0
+          ? ['以下为尚未证实、传闻或待发生的公开信息。只能按传闻或计划处理，不能当作已经发生：', ...uncertainLines].join('\n')
+          : '',
+      ].filter(Boolean).join('\n\n'),
       role: 'memory',
     });
   }

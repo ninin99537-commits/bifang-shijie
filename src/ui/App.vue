@@ -610,10 +610,7 @@ async function runUpdate(manual = true): Promise<void> {
     }
 
     // 当 update_every_n > 1 且存在多楼未处理时，把 baseFloor 之后所有楼层完整合批喂给 Stage 1，彻底防止跳楼丢剧情
-    const packFromFloor =
-      !manual && meta.switches.update_every_n > 1 && unprocessedAi.length > 1
-        ? baseFloor
-        : latestAi.floor - 1;
+    const packFromFloor = unprocessedAi.length > 1 ? baseFloor : latestAi.floor - 1;
     const floorPayload = buildFloorRangePayload(ctx.messages, packFromFloor, latestAi.floor);
     const needBootstrap = !meta.head_rev_id && !meta.bootstrapped_at;
 
@@ -1855,11 +1852,16 @@ onMounted(() => {
         const headFloor = headRev?.floor ?? -1;
         // lag_one_floor 下仅当最新楼尚未被手动推演过时才忽略其 swipe；若已推演到该楼则必须正常回退
         if (meta.switches.lag_one_floor && floor === latestAiFloor && headFloor < floor) return;
-        const res = await props.engine.switchSwipe(targetChatId, floor, swipeId);
+        const swipedMsg = ctx.messages.find((m) => m.floor === floor && !m.isUser);
+        const res = await props.engine.switchSwipe(
+          targetChatId,
+          floor,
+          swipeId,
+          swipedMsg ? hashText(swipedMsg.text) : undefined,
+        );
         if (mySwipeSeq !== swipeSeq || currentChatId() !== targetChatId) return;
         await refresh();
         if (mySwipeSeq !== swipeSeq || currentChatId() !== targetChatId || !pluginEnabled.value) return;
-        const swipedMsg = ctx.messages.find((m) => m.floor === floor && !m.isUser);
         if (!res.matched && swipedMsg && swipedMsg.text.trim() && meta.switches.auto_update) {
           scheduleAutoRun();
         }
@@ -2014,6 +2016,16 @@ onUnmounted(() => {
 
 <template>
   <div class="ew-theme-root" :data-theme="uiTheme">
+    <svg class="ew-symbols" aria-hidden="true" focusable="false">
+      <defs>
+        <symbol id="crest" viewBox="0 0 48 48">
+          <g fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round">
+            <path d="M6 32a20 20 0 1 1 36 0M5.5 31.5 17 18l9 11 6-7 10 10M11 30l7-7 4 5m-4.5 6h21M10 34h4m1 4h15m5 0h1m-16 4h6" />
+            <circle cx="29.7" cy="14" r="4" fill="currentColor" stroke="none" />
+          </g>
+        </symbol>
+      </defs>
+    </svg>
     <div v-if="!open && recallStatusText" class="ew-toast is-recall" :style="toastStyle" role="status" aria-live="polite">
       <span class="ew-toast-dot" aria-hidden="true" />
       <span class="ew-toast-body ew-recall-live">{{ recallStatusText }}</span>
@@ -2055,7 +2067,7 @@ onUnmounted(() => {
       @pointercancel="onOrbPointerUp"
       @click="onOrbClick"
     >
-      <span aria-hidden="true">彼</span>
+      <svg class="ew-crest" aria-hidden="true" viewBox="0 0 48 48"><use href="#crest" /></svg>
       <svg v-if="busy || Boolean(recallLive)" class="ew-orb-ring" viewBox="0 0 52 52" aria-hidden="true">
         <circle cx="26" cy="26" r="25" />
       </svg>
@@ -2073,7 +2085,7 @@ onUnmounted(() => {
       >
         <aside class="ew-side">
           <div class="ew-wordmark">
-            <div class="ew-brand-seal" aria-hidden="true">彼</div>
+            <div class="ew-brand-seal" aria-hidden="true"><svg class="ew-crest" viewBox="0 0 48 48"><use href="#crest" /></svg></div>
             <div class="ew-wordmark-text">
               <span class="ew-wordmark-title">
                 <span>彼方世界</span>
@@ -2128,7 +2140,7 @@ onUnmounted(() => {
 
         <header class="ew-top">
           <div class="ew-scope">
-            <div class="ew-brand-seal ew-scope-mobile-brand" aria-hidden="true">彼</div>
+            <div class="ew-brand-seal ew-scope-mobile-brand" aria-hidden="true"><svg class="ew-crest" viewBox="0 0 48 48"><use href="#crest" /></svg></div>
             <div class="ew-scope-text">
               <div class="ew-scope-name">
                 <span>{{ chat?.title || '彼方世界' }}</span>

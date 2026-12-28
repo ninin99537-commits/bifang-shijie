@@ -209,9 +209,7 @@ export function advanceBackstageClock(input: {
   const hasSpan =
     input.timeSpanHours !== null && Number.isFinite(input.timeSpanHours) && input.timeSpanHours >= 0;
   const effectiveDeltaHours = hasSpan
-    ? dayAdvanced > 0 && input.timeSpanHours! < dayAdvanced * 6
-      ? Math.max(input.timeSpanHours!, dayAdvanced * 12)
-      : input.timeSpanHours!
+    ? input.timeSpanHours!
     : dayAdvanced > 0 ? dayAdvanced * 12 : DEFAULT_UNKNOWN_SPAN_HOURS;
   const pendingHours = roundHours(prevPending + effectiveDeltaHours);
   const rhythmHours = roundHours(prevRhythm + effectiveDeltaHours);
@@ -222,11 +220,8 @@ export function advanceBackstageClock(input: {
 
   let rhythmSteps = 0;
   let rhythmAfter = rhythmHours;
-  if (rhythmHours >= BACKSTAGE_RHYTHM_STEP_HOURS || dayAdvanced > 0) {
-    const rawSteps = Math.max(
-      dayAdvanced > 0 ? 1 : 0,
-      Math.floor(rhythmHours / BACKSTAGE_RHYTHM_STEP_HOURS),
-    );
+  if (rhythmHours >= BACKSTAGE_RHYTHM_STEP_HOURS) {
+    const rawSteps = Math.floor(rhythmHours / BACKSTAGE_RHYTHM_STEP_HOURS);
     const cap = dayAdvanced > 0 ? 2 : 1;
     rhythmSteps = Math.min(cap, rawSteps);
     // 单次大时间跳跃触发封顶时清空余数，防止把多出的十几小时滚到下一楼连环扣分
@@ -1021,7 +1016,11 @@ export function reconcileIncomingMemories(
           old.entity_ids.some((id) => rec.entity_ids.includes(id));
         if (!shareEntity) return false;
         if (old.content_hash === rec.content_hash) return true;
-        if (old.kind === rec.kind && bigramJaccard(old.summary, rec.summary) >= 0.86) {
+        if (
+          old.kind === rec.kind &&
+          old.created_rev_id === rec.created_rev_id &&
+          bigramJaccard(old.summary, rec.summary) >= 0.86
+        ) {
           return true;
         }
         // 同楼 Stage 1 双写去重：仅比对 summary 相似度，且不误杀携带独立新伏笔(open_hooks)的局部细节记忆
@@ -2853,7 +2852,8 @@ export function applyStage1Output(
         memory_id: makeId('chr'),
         chat_id: ctx.chatId,
         kind: 'chronicle',
-        owner_ids: [...new Set([...onSceneIds, ...focalIds.filter((id) => id !== 'PLAYER')])],
+        // 只有本轮明确在场的人才是这段正面剧情的目击者。被谈论的焦点人物不自动获得知情权。
+        owner_ids: [...new Set(onSceneIds)],
         entity_ids: [...new Set([...onSceneIds, ...focalIds, ...entIds])],
         focal_entity_ids: focalIds.length > 0 ? focalIds : onSceneIds.slice(0, 3),
         concepts: ch.concepts ?? [],
@@ -2888,7 +2888,8 @@ export function applyStage1Output(
       continue;
     }
     const ownerRes = resolveEntityIdsStrict(snap.entities, m.owner_names, ctx.playerName);
-    const ownerIds = ownerRes.ids.filter((id) => id !== 'PLAYER');
+    // PLAYER 是真实的知情主体。保留这个标记，避免“主角独知”被空数组误判成公开事实。
+    const ownerIds = ownerRes.ids;
     // 若模型显式指定了知情人物但全为未建档幽灵名，拦截并不再静默降格成无归属全局公开事实
     if (m.owner_names.length > 0 && ownerRes.ids.length === 0) {
       notes.push(`幽灵实体拦截记忆归属:${ownerRes.ghosts.join('、') || m.owner_names.join('、')}`);
@@ -3479,6 +3480,9 @@ export function applyWorldDelta(
             t.status = 'converging';
             hadMajorWorldChange = true;
             notes.push(`时钟满格:${t.title}(${t.clock_progress}/${steps})`);
+          } else if (t.status === 'converging') {
+            t.status = 'active';
+            notes.push(`时钟回退:${t.title}(${t.clock_progress}/${steps})`);
           }
         }
         t.last_progress_time = ctx.storyTime;

@@ -86,7 +86,7 @@ export function filterVisibleMemories(
     if (m.reveal_order > maxOrder) return false;
     if (kinds?.length && !kinds.includes(m.kind)) return false;
     return true;
-  });
+  }).map((m) => ({ ...m, invalidated_rev_ids: [] }));
 }
 
 /** 中英文轻量分词（英文/数字按词、中文按 2-gram 滑动窗口，双侧去停用词且无 3~4 字长度偏置） */

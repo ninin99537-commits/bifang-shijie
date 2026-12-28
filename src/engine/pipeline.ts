@@ -790,6 +790,19 @@ export class WorldEngine {
             signal: options?.signal,
           });
           pickedOlder = picked.hits.map((h) => h.memory);
+          // 相关性检索只负责优先顺序，不能因为“本轮没有命中”而让时间线突然少掉两百条。
+          const pickedIds = new Set(pickedOlder.map((m) => m.memory_id));
+          const fill = olderPool
+            .filter((m) => !pickedIds.has(m.memory_id))
+            .sort(
+              (a, b) =>
+                (b.salience === 'milestone' ? 2 : b.salience === 'high' ? 1 : 0) -
+                  (a.salience === 'milestone' ? 2 : a.salience === 'high' ? 1 : 0) ||
+                b.reveal_order - a.reveal_order ||
+                b.created_at - a.created_at,
+            )
+            .slice(0, Math.max(0, olderBudget - pickedOlder.length));
+          pickedOlder = [...pickedOlder, ...fill];
         } else {
           pickedOlder = olderPool.slice(-olderBudget);
         }
@@ -978,11 +991,9 @@ export class WorldEngine {
     }
     return { ok: true };
   }
-
   async runRound(req: RunRoundRequest): Promise<RunRoundResult> {
     return this.enqueueChatRun(req.chatId, () => this.runRoundImpl(req));
   }
-
   private async runRoundImpl(req: RunRoundRequest): Promise<RunRoundResult> {
     const started = Date.now();
     const runEpoch = this.getChatEpoch(req.chatId);
@@ -992,7 +1003,6 @@ export class WorldEngine {
     let committedStage1MemoryIds: string[] = [];
     let chat = await this.ensureChat(req.chatId);
     try {
-
     // 若该聊天尚未建档且提供了角色卡/世界书源资料，自动先跑一次世界冷启动（不强演幕后）
     if (!chat.head_rev_id && !chat.bootstrapped_at && req.bootstrapSource) {
       const hasLore =
@@ -1508,6 +1518,7 @@ export class WorldEngine {
                     throw new Error('JSON 未包含任何有效的 WorldDelta 业务字段');
                   }
                   committedDelta = WorldDeltaSchema.parse(candidate);
+                  if (!committedDelta.narrative_note.trim()) throw new Error('幕后提交缺少 narrative_note');
                   committedDeltaRaw = resp.content;
                 } catch {
                   notes.push(`Stage 2 第 ${turn} 轮未提交结构化 delta`);
@@ -1747,6 +1758,7 @@ export class WorldEngine {
                       'autonomous_relation_ops 包含无效 action（仅限 cold_war|solitude|crisis_warning|rupture_leave|ease_mood）或空 entity_name，请修正后重新提交',
                     );
                   }
+                  if (!parsed.narrative_note.trim()) throw new Error('幕后提交缺少 narrative_note');
                   committedDelta = parsed;
                   committedDeltaRaw = rawArgs;
                   resultText = JSON.stringify({ ok: true });
@@ -2013,11 +2025,11 @@ export class WorldEngine {
       return target;
     });
   }
-
   async switchSwipe(
     chatId: string,
     floor: number,
     swipeId: number,
+    floorContentHash?: string,
   ): Promise<{ revision: Revision | null; matched: boolean }> {
     this.bumpChatEpoch(chatId);
     return this.enqueueChatMutation(chatId, async () => {
@@ -2031,15 +2043,20 @@ export class WorldEngine {
         ? collectAncestorRevIds(headers, headHeader.rev_id)
         : new Set<string>();
       const sameFloorSwipe = headers
-        .filter((r) => r.floor === floor && r.swipe_id === swipeId && r.stage1_ok)
+        .filter(
+          (r) =>
+            r.floor === floor &&
+            r.swipe_id === swipeId &&
+            r.stage1_ok &&
+            (!floorContentHash || r.floor_content_hash === floorContentHash),
+        )
         .sort((a, b) => b.created_at - a.created_at);
       // 同楼同 swipe 多分支并存时，按最新重算优先命中当前分支祖先链下的修订版
       const targetHeader =
         sameFloorSwipe.find(
           (r) => headChain.has(r.rev_id) || (r.parent_rev_id !== null && headChain.has(r.parent_rev_id)),
         ) ??
-        sameFloorSwipe[0] ??
-        null;
+        (floorContentHash ? sameFloorSwipe[0] : null);
       if (targetHeader) {
         const target = await this.repo.getRevision(targetHeader.rev_id);
         chat.head_rev_id = target?.rev_id ?? null;

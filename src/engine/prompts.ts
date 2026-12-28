@@ -485,6 +485,9 @@ export function buildStage2Turn0Messages(input: {
             input.snapshot.threads.some(
               (t) =>
                 t.owner_id === e.entity_id &&
+                t.status !== 'completed' &&
+                t.status !== 'cancelled' &&
+                t.status !== 'missed' &&
                 (t.status === 'converging' ||
                   (t.due_day !== null && input.storyDay !== null && t.due_day <= input.storyDay)),
             ),
