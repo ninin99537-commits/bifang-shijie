@@ -14,7 +14,7 @@ function tavern() {
     { mes: '到校', swipe_id: 1 }, { mes: '课后', swipe_id: 0 },
   ];
   const byFloor = new Map<number, unknown>();
-  const getVariables = vi.fn(({ message_id }: { message_id: number }): { display_data: unknown } => ({
+  const getVariables = vi.fn(({ message_id }: { message_id: number }): Record<string, unknown> => ({
     display_data: { 存量: byFloor.get(message_id), 无关字段: '不应进入快照' },
   }));
   vi.stubGlobal('SillyTavern', { getContext: () => ({ chatId, chat }) });
@@ -40,6 +40,22 @@ describe('读取本楼已经结算的 MVU 账目', () => {
     }
     getVariables.mockImplementationOnce(() => { throw Error('尚未加载'); });
     expect(read()).toEqual([]);
+  });
+
+  it('只在本回复缺少展示数据时读取状态数据，不从状态数据补齐被隐藏的项', () => {
+    const { chatId, getVariables } = tavern();
+    const stat_data = { 行囊: { 水: [0, '瓶'], 药: 2.5, 备注: '3' }, 其他: [null, 8] };
+    const read = (data: Record<string, unknown>) => {
+      getVariables.mockReturnValueOnce(data);
+      return readMessageResources(chatId, 2, 1, hashText('到校'));
+    };
+    const fields = [{ path: ['行囊', '水'], value: 0 }, { path: ['行囊', '药'], value: 2.5 }];
+    expect(read({ stat_data })).toEqual(fields);
+    expect(read({ stat_data, display_data: null })).toEqual(fields);
+    expect(read({ stat_data, display_data: { 行囊: { 水: 6 } } })).toEqual([{ path: ['行囊', '水'], value: 6 }]);
+    expect(read({ stat_data, display_data: {} })).toEqual([]);
+    expect(read({ stat_data, display_data: { 行囊: { 水: '未知' } } })).toEqual([]);
+    expect(getVariables).toHaveBeenCalledTimes(5);
   });
 
   it('没有变量或未选择时不查询宿主，继续记录原资源', async () => {
@@ -98,6 +114,10 @@ describe('读取本楼已经结算的 MVU 账目', () => {
     await generate();
     expect(injected.at(-1)).toContain('背包 / 余量 0，仓库 / 余量 9');
     expect(injected.at(-1)).not.toContain('货架');
+    getVariables.mockReturnValueOnce({ stat_data: { 背包: { 余量: [7] }, 货架: { 余量: 55 } } });
+    await generate();
+    expect(injected.at(-1)).toContain('背包 / 余量 7，仓库 / 余量 9');
+    expect(injected.at(-1)).not.toContain('货架');
     chat[2].swipe_id = 0;
     await generate();
     expect(injected.at(-1)).toContain('背包 / 余量 4，仓库 / 余量 9');
@@ -105,7 +125,7 @@ describe('读取本楼已经结算的 MVU 账目', () => {
     chat[2].mes = '已编辑';
     await generate();
     expect(injected.at(-1)).toContain('背包 / 余量 4，仓库 / 余量 9');
-    expect(getVariables).toHaveBeenCalledTimes(2);
+    expect(getVariables).toHaveBeenCalledTimes(3);
     expect((await repo.getRevision(rev.rev_id))!.snapshot.protagonist!.resource_fields).toEqual(fields);
   });
   it('正文后异步填值，合批只读末楼，独立变量补齐，原话、应收和旧快照互不改写', async () => {

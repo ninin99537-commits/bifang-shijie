@@ -169,7 +169,7 @@ interface SillyTavernGlobal {
 }
 
 interface TavernHelperGlobal {
-  getVariables?: (scope: { type: 'message'; message_id: number }) => { display_data?: unknown };
+  getVariables?: (scope: { type: 'message'; message_id: number }) => { display_data?: unknown; stat_data?: unknown };
   getCurrentCharPrimaryLorebook?: () => string | null;
   getCharWorldbookNames?: (charName: string) => { primary: string | null; additional: string[] };
   getChatWorldbookName?: (chatName: 'current') => string | null;
@@ -392,7 +392,7 @@ function getAllCharactersList(
   return Array.isArray(raw) ? raw : Object.values(raw);
 }
 
-/** 只取指定楼层当前回复的 MVU 展示数据，不解析或执行正文。 */
+/** 只读指定楼层的当前回复。展示数据存在时尊重其范围，不从状态数据补项。 */
 export function readMessageResources(chatId: string, floor: number, swipeId: number, hash: string): ResourceField[] {
   const ctx = getSt()?.getContext?.();
   const msg = ctx?.chat?.[floor];
@@ -407,7 +407,8 @@ export function readMessageResources(chatId: string, floor: number, swipeId: num
     }
   }
   try {
-    visit(getTh()?.getVariables?.({ type: 'message', message_id: floor })?.display_data, []);
+    const variables = getTh()?.getVariables?.({ type: 'message', message_id: floor });
+    visit(variables?.display_data ?? variables?.stat_data, []);
     return fields;
   } catch { return []; }
 }

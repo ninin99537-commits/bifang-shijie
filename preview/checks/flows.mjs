@@ -122,6 +122,15 @@ try {
   ok(linked.includes('行囊 / 银两') && !linked.includes('行囊 / 干粮'), '只展示所选变量，保留零值');
   await toggleField();
   ok(!(await saveProfile()).includes('行囊 / 银两'), '解除关联后去掉变量');
+  await page.eval(() => {
+    TavernHelper.getVariables = () => ({ stat_data: { 行囊: { 银两: [0], 干粮: 6 } } });
+  });
+  await click('.ew-main button', '改近况');
+  ok(await page.eval(sel => {
+    const fields = document.querySelectorAll(sel + ' input[type=checkbox]');
+    return fields.length === 2 && [...fields].every(field => !field.checked);
+  }, variables), '本楼只有状态数据时可以手选数值，默认不勾选');
+  await click('.ew-main button', '取消');
   await toggleField();
   await page.eval(() => {
     TavernHelper.getVariables = () => ({ display_data: { 行囊: { 银两: [84], 干粮: [50] } } });
