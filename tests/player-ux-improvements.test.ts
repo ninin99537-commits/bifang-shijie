@@ -603,8 +603,8 @@ describe('玩家体验核心修复回归验证', () => {
     expect(bundleNormal.scanText.length).toBeGreaterThan(5000);
     expect(bundleNormal.scanText).toContain('结尾标记A。');
     expect(bundleNormal.scanText).toContain('结尾标记B。');
-    expect(bundleNormal.fullContextQuery).toContain('【此前近期对话（仅作指代与语境）】');
-    expect(bundleNormal.fullContextQuery).toContain('【本轮最新消息（核心聚焦）】');
+    expect(bundleNormal.fullContextQuery).toContain('【近期承接剧情（含上一轮正文埋下的线头、日程与互动）】');
+    expect(bundleNormal.fullContextQuery).toContain('【本轮玩家行动与推进意图】');
     expect(bundleNormal.fullContextQuery).toContain('结尾标记A。');
     // L1/L2 聚焦最后 2 条完整消息（不夹带更早的 longBodyA）
     expect(bundleNormal.focusedQuery).toContain('结尾标记B。');

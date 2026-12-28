@@ -196,9 +196,9 @@ export function buildRecallQueriesFromMessages(
     clean.length === 1
       ? formatLabeled(latest)
       : [
-          '【此前近期对话（仅作指代与语境）】',
+          '【近期承接剧情（含上一轮正文埋下的线头、日程与互动）】',
           clean.slice(0, -1).map(formatLabeled).join('\n\n'),
-          '【本轮最新消息（核心聚焦）】',
+          '【本轮玩家行动与推进意图】',
           formatLabeled(latest),
         ].join('\n\n');
 
