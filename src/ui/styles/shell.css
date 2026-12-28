@@ -26,9 +26,11 @@
 /* 悬浮球：星月浑天珠（兼容外部收纳悬浮球 data-fd-docked） */
 #elsewhere-world-root .ew-orb {
   position: fixed;
-  right: 18px;
-  bottom: 92px;
-  z-index: 9990;
+  top: calc(100vh - 140px - env(safe-area-inset-bottom));
+  top: calc(100dvh - 140px - env(safe-area-inset-bottom));
+  right: max(18px, env(safe-area-inset-right));
+  bottom: auto;
+  z-index: 30030;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -130,29 +132,20 @@
   stroke-linecap: round;
   stroke-dasharray: 34 116;
 }
-@keyframes ew-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
+@keyframes ew-spin { to { transform: rotate(360deg); } }
 @keyframes ew-beacon {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.55;
-    transform: scale(0.88);
-  }
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.55; transform: scale(0.88); }
 }
 
 /* ── 聊天内非侵入轻提示 Toast ───────────────────────────────── */
 #elsewhere-world-root .ew-toast {
   position: fixed;
-  right: 18px;
-  bottom: 152px;
-  z-index: 9992;
+  top: calc(100vh - 208px - env(safe-area-inset-bottom));
+  top: calc(100dvh - 208px - env(safe-area-inset-bottom));
+  right: max(18px, env(safe-area-inset-right));
+  bottom: auto;
+  z-index: 30040;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -226,11 +219,14 @@
   color: var(--ew-text);
 }
 
-/* ── 对话框外壳：玄墨磨砂 T 形居中浮窗 ─────────────────────── */
+/* ── 对话框外壳：玄墨磨砂 T 形居中浮窗（显式视口尺寸，免疫酒馆移动端 html 塌陷 0px） ── */
 #elsewhere-world-root .ew-overlay {
   position: fixed;
-  inset: 0;
-  z-index: 9995;
+  inset: 0 auto auto 0;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  z-index: 30050;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -664,8 +660,18 @@
   }
 }
 
+@media (max-width: 1120px) and (min-width: 901px) {
+  #elsewhere-world-root .ew-overlay { padding: 12px; }
+}
+
 /* ── 平板与手机：侧栏收成底部图标导航栏 ───────────────────── */
 @media (max-width: 900px) {
+  #elsewhere-world-root .ew-toast {
+    top: calc(12px + env(safe-area-inset-top));
+    left: max(12px, env(safe-area-inset-left));
+    right: max(12px, env(safe-area-inset-right));
+    max-width: none;
+  }
   #elsewhere-world-root .ew-overlay {
     padding: 0;
   }
@@ -740,7 +746,7 @@
     flex-wrap: wrap;
     gap: 6px 10px;
     min-height: 54px;
-    padding: 6px max(12px, env(safe-area-inset-right)) 6px max(16px, env(safe-area-inset-left));
+    padding: calc(6px + env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 6px max(16px, env(safe-area-inset-left));
   }
   #elsewhere-world-root .ew-top-actions {
     flex-wrap: wrap;

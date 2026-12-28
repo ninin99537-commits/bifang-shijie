@@ -191,9 +191,10 @@ let orbDragState: {
   startY: number;
   origX: number;
   origY: number;
+  threshold: number;
   moved: boolean;
 } | null = null;
-let suppressNextOrbClick = false;
+let suppressOrbClickUntil = 0;
 
 const orbStyle = computed(() => {
   if (!orbPos.value) return {};
@@ -208,8 +209,10 @@ const orbStyle = computed(() => {
 function clampOrbPos(x: number, y: number): OrbPosition {
   const size = 48;
   const pad = 8;
-  const maxX = Math.max(pad, window.innerWidth - size - pad);
-  const maxY = Math.max(pad, window.innerHeight - size - pad);
+  const vw = window.visualViewport?.width ?? window.innerWidth;
+  const vh = window.visualViewport?.height ?? window.innerHeight;
+  const maxX = Math.max(pad, vw - size - pad);
+  const maxY = Math.max(pad, vh - size - pad);
   return {
     x: Math.max(pad, Math.min(maxX, x)),
     y: Math.max(pad, Math.min(maxY, y)),
@@ -225,7 +228,7 @@ function onWindowResize(): void {
 }
 
 function onOrbPointerDown(ev: PointerEvent): void {
-  if (ev.button !== 0 || !orbEl.value) return;
+  if (ev.button !== 0 || !orbEl.value || orbEl.value.hasAttribute('data-fd-docked')) return;
   const rect = orbEl.value.getBoundingClientRect();
   orbDragState = {
     pointerId: ev.pointerId,
@@ -233,17 +236,18 @@ function onOrbPointerDown(ev: PointerEvent): void {
     startY: ev.clientY,
     origX: rect.left,
     origY: rect.top,
+    threshold: ev.pointerType === 'touch' ? 12 : 6,
     moved: false,
   };
-  orbEl.value.setPointerCapture?.(ev.pointerId);
 }
 
 function onOrbPointerMove(ev: PointerEvent): void {
   if (!orbDragState || ev.pointerId !== orbDragState.pointerId) return;
   const dx = ev.clientX - orbDragState.startX;
   const dy = ev.clientY - orbDragState.startY;
-  if (!orbDragState.moved && Math.hypot(dx, dy) > 6) {
+  if (!orbDragState.moved && Math.hypot(dx, dy) > orbDragState.threshold) {
     orbDragState.moved = true;
+    try { orbEl.value?.setPointerCapture?.(ev.pointerId); } catch {}
   }
   if (orbDragState.moved) {
     orbPos.value = clampOrbPos(orbDragState.origX + dx, orbDragState.origY + dy);
@@ -254,15 +258,18 @@ function onOrbPointerUp(ev: PointerEvent): void {
   if (!orbDragState || ev.pointerId !== orbDragState.pointerId) return;
   const wasMoved = orbDragState.moved;
   orbDragState = null;
+  try {
+    if (orbEl.value?.hasPointerCapture?.(ev.pointerId)) orbEl.value.releasePointerCapture(ev.pointerId);
+  } catch {}
   if (wasMoved && orbPos.value) {
-    suppressNextOrbClick = true;
+    suppressOrbClickUntil = Date.now() + 350;
     saveOrbPosition(orbPos.value);
   }
 }
 
 function onOrbClick(): void {
-  if (suppressNextOrbClick) {
-    suppressNextOrbClick = false;
+  if (Date.now() < suppressOrbClickUntil) {
+    suppressOrbClickUntil = 0;
     return;
   }
   open.value = !open.value;
@@ -1759,6 +1766,8 @@ onMounted(() => {
   onWindowResize();
   window.addEventListener('keydown', onKeydown);
   window.addEventListener('resize', onWindowResize);
+  window.addEventListener('orientationchange', onWindowResize);
+  window.visualViewport?.addEventListener('resize', onWindowResize);
   disposeRecallEvent = props.engine.events.on('recall:updated', (payload) => {
     if (payload.chatId !== currentChatId()) return;
     if ('cleared' in payload) {
@@ -1954,6 +1963,8 @@ watch(open, (isOpen) => {
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown);
   window.removeEventListener('resize', onWindowResize);
+  window.removeEventListener('orientationchange', onWindowResize);
+  window.visualViewport?.removeEventListener('resize', onWindowResize);
   if (chatWatchTimer) clearInterval(chatWatchTimer);
   chatWatchTimer = null;
   if (bootRetryTimer) clearTimeout(bootRetryTimer);

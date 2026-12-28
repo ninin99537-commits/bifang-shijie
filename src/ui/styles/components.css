@@ -359,9 +359,11 @@
 }
 #elsewhere-world-root .ew-narrow {
   width: 180px;
+  max-width: 100%;
 }
 #elsewhere-world-root .ew-mid {
   width: 280px;
+  max-width: 100%;
 }
 
 /* 开关与复选框 */
@@ -492,6 +494,7 @@
 #elsewhere-world-root .ew-search {
   position: relative;
   width: 220px;
+  max-width: 100%;
   min-width: 0;
 }
 #elsewhere-world-root .ew-search .ew-input {
@@ -740,7 +743,14 @@
   }
 }
 
-/* 触屏：小控件热区撑到 44px 高 */
+@media (max-width: 520px) {
+  #elsewhere-world-root .ew-narrow,
+  #elsewhere-world-root .ew-mid {
+    width: 100%;
+  }
+}
+
+/* 触屏：小控件热区撑到 44px 高；窄屏表单 16px 防止 iOS 自动放大页面 */
 @media (pointer: coarse) {
   #elsewhere-world-root .ew-btn-sm,
   #elsewhere-world-root .ew-chip {
@@ -748,5 +758,12 @@
   }
   #elsewhere-world-root .ew-infield::after {
     inset: -8px;
+  }
+}
+@media (max-width: 900px) and (pointer: coarse) {
+  #elsewhere-world-root .ew-input,
+  #elsewhere-world-root .ew-select,
+  #elsewhere-world-root .ew-textarea {
+    font-size: 16px;
   }
 }

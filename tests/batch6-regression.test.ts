@@ -1165,4 +1165,22 @@ describe('Batch 3-6 核心回归测试', () => {
       else g.SillyTavern = prevSt;
     }
   });
+
+  it('移动端/平板兼容守卫：固定浮层显式视口高度且悬浮球拖拽绝不永久吞点击', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const shellCss = readFileSync(resolve(__dirname, '../src/ui/styles/shell.css'), 'utf8');
+    const appVue = readFileSync(resolve(__dirname, '../src/ui/App.vue'), 'utf8');
+
+    // 酒馆移动端 html 会塌陷为 0px 且带 transform，.ew-overlay 必须显式指定 100dvh 且层级高于 #extensionsMenu(29999)
+    expect(shellCss).toMatch(/\.ew-overlay\s*\{[^}]*height:\s*100dvh/s);
+    expect(shellCss).toMatch(/\.ew-overlay\s*\{[^}]*z-index:\s*30050/s);
+    // 悬浮球与提示条必须基于 top 计算，禁止单独依赖 bottom 导致在 0px html 上飞出屏幕外
+    expect(shellCss).toMatch(/\.ew-orb\s*\{[^}]*top:\s*calc\(100dvh/s);
+    expect(shellCss).toMatch(/\.ew-toast\s*\{[^}]*top:\s*calc\(100dvh/s);
+    // 顶部刘海安全区与外部收纳球防冲突
+    expect(shellCss).toContain('env(safe-area-inset-top)');
+    expect(appVue).toContain("hasAttribute('data-fd-docked')");
+    expect(appVue).toContain('suppressOrbClickUntil');
+  });
 });

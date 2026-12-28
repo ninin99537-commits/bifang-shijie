@@ -385,12 +385,10 @@ export function mountHostMenuEntry(onOpen: () => void): () => void {
     item.title = '打开彼方世界工作台';
     item.innerHTML =
       '<div class="fa-solid fa-globe extensionsMenuExtensionButton"></div><span>彼方世界</span>';
-    item.addEventListener('click', () => onOpen());
+    const triggerOpen = () => { menu.style.display = 'none'; onOpen(); };
+    item.addEventListener('click', triggerOpen);
     item.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter' || ev.key === ' ') {
-        ev.preventDefault();
-        onOpen();
-      }
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); triggerOpen(); }
     });
     menu.appendChild(item);
     mounted = item;
