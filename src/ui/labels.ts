@@ -194,8 +194,8 @@ export const STAGE2_STATUS_LABEL: Record<Revision['stage2_status'], string> = {
 
 export const MEMORY_MODE_LABEL: Record<RunTrace['memory_mode'], string> = {
   full: '三路满配',
-  degraded_no_l3: '缺精排',
-  degraded_no_l2: '缺向量',
+  degraded_no_l3: '本地+向量',
+  degraded_no_l2: '本地+精排',
   fallback_local: '仅本地召回',
 };
 

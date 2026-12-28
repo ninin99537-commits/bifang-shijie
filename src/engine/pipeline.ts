@@ -1632,7 +1632,8 @@ export class WorldEngine {
                   return `- [${h.memory.kind}/${h.memory.source_type}${h.memory.is_fallible ? '/主观可能失真' : ''}｜知情者:${owners}] (${h.memory.story_time}) ${h.memory.summary}`;
                 });
                 resultText = [...lines, res.radar].join('\n');
-                summary = `命中 ${res.hits.length} 条 (${res.mode})`;
+                const modeTag = res.mode === 'degraded_no_l3' ? '本地+向量' : res.mode === 'fallback_local' ? '仅本地' : res.mode;
+                summary = `命中 ${res.hits.length} 条 (${modeTag})`;
               } else if (fnName === 'inspect_entity') {
                 const ids = Array.isArray(parsedArgs.entity_ids)
                   ? (parsedArgs.entity_ids as string[])
