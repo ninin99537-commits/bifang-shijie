@@ -1,96 +1,214 @@
-/* ── 彼方世界 · 玄墨鎏金（Obsidian Ink & Astrolabe Brass）令牌系统 ──
-   深松烟墨分层（底层 → 侧栏 → 卡片 → 浮起面 → 悬停面）配合 1px 温润星铜细边；
-   鎏金古铜作为主交互与星象聚焦色，玉翠 / 琥珀 / 朱砂 / 星蓝严格区分语义；
-   所有文字与交互表面均按 WCAG AA (≥4.5:1) 校验对比度；
-   全部选择器限定在 #elsewhere-world-root 下，与 SillyTavern 宿主样式零串扰。 */
+/* ── 彼方世界 · 五主题手账令牌系统（自适应 / 宣纸 / 雾墨 / 奶油 / 柔夜） ──
+   全部选择器限定在 #elsewhere-world-root 下，与 SillyTavern 宿主零串扰；
+   所有前景文字与表面配色均按 WCAG AA (≥4.5:1) 校验对比度。 */
 
-:root {
-  /* 深松烟墨明度阶梯 */
-  --ew-ground: #0c0e13;
-  --ew-shell-bg: rgba(13, 15, 21, 0.94);
-  --ew-side-bg: #10131a;
-  --ew-surface: #151922;
-  --ew-raised: #1e2330;
-  --ew-hover: #282e3e;
-  --ew-input-bg: #0f1219;
+#elsewhere-world-root,
+#elsewhere-world-root .ew-theme-root {
+  color-scheme: light;
+  --ew-app: #f6f3ec;
+  --ew-surface: #ffffff;
+  --ew-soft: #f0ebe1;
+  --ew-elevated: rgba(255, 253, 249, 0.96);
+  --ew-nav-bg: rgba(252, 249, 243, 0.92);
+  --ew-pill-bg: #ede7db;
+  --ew-input-bg: #ffffff;
+  --ew-hero-bg: linear-gradient(135deg, #f3ece0 0%, #eae3d4 55%, #e3e9e0 100%);
 
-  /* 星铜微光细边与分隔线 */
-  --ew-rule: rgba(235, 222, 196, 0.08);
-  --ew-edge: rgba(235, 222, 196, 0.11);
-  --ew-edge-strong: rgba(223, 176, 96, 0.36);
-  --ew-edge-top: rgba(255, 246, 226, 0.13);
-  --ew-control: #5d6272;
+  /* 便签纸与手账画布专用色 */
+  --ew-note-bg: #fffbf0;
+  --ew-note-bg-2: #f4f8f3;
+  --ew-note-line: rgba(176, 131, 68, 0.14);
+  --ew-note-tape: rgba(176, 131, 68, 0.24);
+  --ew-note-tape-2: rgba(82, 115, 96, 0.22);
 
-  /* 温润宣白与石银文字阶梯 */
-  --ew-text: #f3efe7;
-  --ew-muted: #b5b3ad;
-  --ew-faint: #9b9a96;
+  /* 文字色阶 */
+  --ew-text: #2a2622;
+  --ew-muted: #5a534b;
+  --ew-faint: #6b6359;
 
-  /* 鎏金古铜主色与状态语义色 */
-  --ew-primary: #dfb060;
-  --ew-primary-hi: #eac176;
-  --ew-primary-lo: #cc9a46;
-  --ew-primary-ink: #0c0e13;
-  --ew-primary-hover: #f0cb85;
-  --ew-accent: #e6ba6c;
-  --ew-accent-soft: rgba(223, 176, 96, 0.13);
-  --ew-accent-glow: rgba(223, 176, 96, 0.22);
+  /* 语义主色与柔光底色 */
+  --ew-accent: #4c6c5a;
+  --ew-accent-hover: #3f5d4c;
+  --ew-accent-soft: rgba(76, 108, 90, 0.12);
+  --ew-accent-ink: #ffffff;
+  --ew-gold: #8c6329;
+  --ew-gold-soft: rgba(176, 131, 68, 0.14);
+  --ew-rose: #a84e53;
+  --ew-rose-soft: rgba(192, 104, 108, 0.14);
+  --ew-sky: #3d6685;
+  --ew-sky-soft: rgba(82, 123, 155, 0.13);
 
-  --ew-positive: #4cc98d;
-  --ew-negative: #f27c90;
-  --ew-warning: #e8b552;
-  --ew-info: #7ab8eb;
+  /* 边线、光影与遮罩 */
+  --ew-border: rgba(42, 38, 34, 0.09);
+  --ew-border-strong: rgba(42, 38, 34, 0.17);
+  --ew-shadow-card: 0 2px 10px rgba(42, 35, 24, 0.048), 0 1px 2px rgba(42, 35, 24, 0.03);
+  --ew-shadow-note: 0 6px 18px rgba(68, 52, 28, 0.08), 0 1px 2px rgba(68, 52, 28, 0.04);
+  --ew-shadow-float: 0 10px 28px rgba(36, 30, 22, 0.13);
+  --ew-dialog-shadow: 0 22px 64px rgba(24, 20, 14, 0.2), 0 0 0 1px var(--ew-border-strong);
+  --ew-scrim: rgba(26, 22, 18, 0.36);
 
-  /* 语义徽章深井底色 */
-  --ew-pill-positive-bg: #12281f;
-  --ew-pill-negative-bg: #2e161d;
-  --ew-pill-warning-bg: #2a2112;
-  --ew-pill-neutral-bg: #202533;
-
-  /* 遮罩、悬浮球与材质光影 */
-  --ew-scrim: rgba(6, 7, 11, 0.72);
-  --ew-orb-bg: rgba(18, 21, 30, 0.9);
-  --ew-orb-line: rgba(223, 176, 96, 0.38);
-  --ew-orb-line-hover: rgba(235, 193, 120, 0.76);
-  --ew-orb-shadow:
-    0 10px 28px rgba(0, 0, 0, 0.54),
-    inset 0 1px 0 rgba(255, 245, 224, 0.18),
-    0 0 0 1px var(--ew-orb-line);
-  --ew-orb-shadow-hover:
-    0 14px 34px rgba(0, 0, 0, 0.6),
-    0 0 22px var(--ew-accent-glow),
-    inset 0 1px 0 rgba(255, 245, 224, 0.28),
-    0 0 0 1px var(--ew-orb-line-hover);
-  --ew-danger-line: rgba(242, 124, 144, 0.48);
-  --ew-dialog-shadow:
-    0 28px 90px rgba(0, 0, 0, 0.68),
-    0 0 0 1px var(--ew-edge),
-    inset 0 1px 0 var(--ew-edge-top);
-  --ew-focus-ring: 0 0 0 3px rgba(223, 176, 96, 0.18);
-
-  /* 几何尺寸与圆角体系 */
-  --ew-r-shell: 18px;
-  --ew-r-card: 14px;
+  /* 圆角与字排 */
+  --ew-r-shell: 24px;
+  --ew-r-card: 16px;
+  --ew-r-soft: 13px;
   --ew-r-field: 10px;
   --ew-r-pill: 999px;
-  --ew-gap: 16px;
-  --ew-pad: 22px;
-  --ew-side-w: 224px;
-  --ew-top-h: 60px;
-  --ew-ctl-h: 36px;
-  --ew-field-h: 40px;
+  --ew-side-w: 214px;
+  --ew-top-h: 54px;
+  --ew-fs-body: 13px;
+  --ew-fs-small: 11.5px;
+  --ew-font: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei UI', 'Noto Sans SC', system-ui, sans-serif;
+  --ew-voice: 'Songti SC', 'Noto Serif SC', 'Source Han Serif SC', 'STSong', Georgia, serif;
+  --ew-mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace;
+}
 
-  /* 字号带 rem 下限：浏览器放大默认字号与 200% 缩放时自然重排 */
-  --ew-fs-title: max(20px, 1.25rem);
-  --ew-fs-section: max(16px, 1rem);
-  --ew-fs-kpi: max(24px, 1.5rem);
-  --ew-fs-body: max(14px, 0.875rem);
-  --ew-fs-small: max(12px, 0.75rem);
+#elsewhere-world-root .ew-theme-root[data-theme='mist'] {
+  color-scheme: light;
+  --ew-app: #eef3f8;
+  --ew-surface: #ffffff;
+  --ew-soft: #e3ecf4;
+  --ew-elevated: rgba(246, 250, 253, 0.96);
+  --ew-nav-bg: rgba(244, 249, 253, 0.9);
+  --ew-pill-bg: #e0eaf3;
+  --ew-input-bg: #ffffff;
+  --ew-hero-bg: linear-gradient(135deg, #e2edf7 0%, #dbe8f3 55%, #e5ebf7 100%);
+  --ew-note-bg: #f6faff;
+  --ew-note-bg-2: #f4f7fc;
+  --ew-note-line: rgba(66, 112, 146, 0.12);
+  --ew-note-tape: rgba(66, 112, 146, 0.22);
+  --ew-note-tape-2: rgba(140, 122, 82, 0.2);
+  --ew-text: #1f2b38;
+  --ew-muted: #4b5d70;
+  --ew-faint: #56687c;
+  --ew-accent: #3c6889;
+  --ew-accent-hover: #315673;
+  --ew-accent-soft: rgba(60, 104, 137, 0.13);
+  --ew-accent-ink: #ffffff;
+  --ew-gold: #786640;
+  --ew-gold-soft: rgba(140, 122, 82, 0.14);
+  --ew-rose: #a05062;
+  --ew-rose-soft: rgba(184, 106, 124, 0.14);
+  --ew-sky: #2f7091;
+  --ew-sky-soft: rgba(59, 130, 166, 0.13);
+  --ew-border: rgba(31, 43, 56, 0.09);
+  --ew-border-strong: rgba(66, 112, 146, 0.22);
+  --ew-shadow-card: 0 3px 14px rgba(31, 52, 74, 0.055);
+  --ew-shadow-note: 0 6px 18px rgba(31, 52, 74, 0.075);
+  --ew-shadow-float: 0 10px 28px rgba(24, 42, 62, 0.14);
+  --ew-scrim: rgba(18, 28, 38, 0.36);
+}
 
-  --ew-font: 'Noto Sans SC', 'Noto Sans', 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei',
-    system-ui, sans-serif;
-  --ew-voice: 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', 'STSong', SimSun, serif;
-  --ew-mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Consolas, 'Noto Sans Mono', monospace;
+#elsewhere-world-root .ew-theme-root[data-theme='cream'] {
+  color-scheme: light;
+  --ew-app: #fdf8f4;
+  --ew-surface: #ffffff;
+  --ew-soft: #f7eee6;
+  --ew-elevated: rgba(255, 252, 249, 0.96);
+  --ew-nav-bg: rgba(255, 251, 247, 0.92);
+  --ew-pill-bg: #f4eae2;
+  --ew-input-bg: #ffffff;
+  --ew-hero-bg: linear-gradient(135deg, #fbeee6 0%, #f7e6de 58%, #f4ede3 100%);
+  --ew-note-bg: #fffaf2;
+  --ew-note-bg-2: #fff6f5;
+  --ew-note-line: rgba(197, 115, 109, 0.12);
+  --ew-note-tape: rgba(197, 115, 109, 0.24);
+  --ew-note-tape-2: rgba(194, 142, 84, 0.24);
+  --ew-text: #352926;
+  --ew-muted: #66534d;
+  --ew-faint: #735f59;
+  --ew-accent: #ad5953;
+  --ew-accent-hover: #964a44;
+  --ew-accent-soft: rgba(173, 89, 83, 0.13);
+  --ew-accent-ink: #ffffff;
+  --ew-gold: #916532;
+  --ew-gold-soft: rgba(194, 142, 84, 0.15);
+  --ew-rose: #b04d60;
+  --ew-rose-soft: rgba(206, 106, 125, 0.15);
+  --ew-sky: #4c6d82;
+  --ew-sky-soft: rgba(110, 142, 162, 0.14);
+  --ew-border: rgba(84, 56, 46, 0.09);
+  --ew-border-strong: rgba(173, 89, 83, 0.24);
+  --ew-shadow-card: 0 3px 14px rgba(108, 72, 58, 0.055);
+  --ew-shadow-note: 0 6px 18px rgba(108, 72, 58, 0.08);
+  --ew-shadow-float: 0 10px 28px rgba(96, 62, 50, 0.14);
+  --ew-scrim: rgba(42, 28, 24, 0.34);
+}
+
+#elsewhere-world-root .ew-theme-root[data-theme='night'] {
+  color-scheme: dark;
+  --ew-app: #181a1e;
+  --ew-surface: #21242a;
+  --ew-soft: #282c34;
+  --ew-elevated: rgba(33, 36, 42, 0.97);
+  --ew-nav-bg: rgba(27, 30, 35, 0.92);
+  --ew-pill-bg: #2b2f37;
+  --ew-input-bg: #1c1f24;
+  --ew-hero-bg: linear-gradient(135deg, #24282f 0%, #1f232b 60%, #212927 100%);
+  --ew-note-bg: #262520;
+  --ew-note-bg-2: #212725;
+  --ew-note-line: rgba(207, 169, 116, 0.12);
+  --ew-note-tape: rgba(207, 169, 116, 0.25);
+  --ew-note-tape-2: rgba(136, 180, 153, 0.24);
+  --ew-text: #e6e3dc;
+  --ew-muted: #b0ada6;
+  --ew-faint: #98958f;
+  --ew-accent: #95c4a7;
+  --ew-accent-hover: #a6d1b6;
+  --ew-accent-soft: rgba(136, 180, 153, 0.16);
+  --ew-accent-ink: #141a16;
+  --ew-gold: #dbba88;
+  --ew-gold-soft: rgba(207, 169, 116, 0.16);
+  --ew-rose: #eca2a9;
+  --ew-rose-soft: rgba(217, 140, 147, 0.16);
+  --ew-sky: #9ac5e2;
+  --ew-sky-soft: rgba(136, 178, 207, 0.16);
+  --ew-border: rgba(235, 230, 220, 0.085);
+  --ew-border-strong: rgba(235, 230, 220, 0.16);
+  --ew-shadow-card: 0 2px 10px rgba(0, 0, 0, 0.26);
+  --ew-shadow-note: 0 6px 18px rgba(0, 0, 0, 0.34);
+  --ew-shadow-float: 0 10px 28px rgba(0, 0, 0, 0.48);
+  --ew-dialog-shadow: 0 26px 76px rgba(0, 0, 0, 0.56), 0 0 0 1px var(--ew-border-strong);
+  --ew-scrim: rgba(0, 0, 0, 0.56);
+}
+
+@media (prefers-color-scheme: dark) {
+  #elsewhere-world-root .ew-theme-root[data-theme='auto'] {
+    color-scheme: dark;
+    --ew-app: #181a1e;
+    --ew-surface: #21242a;
+    --ew-soft: #282c34;
+    --ew-elevated: rgba(33, 36, 42, 0.97);
+    --ew-nav-bg: rgba(27, 30, 35, 0.92);
+    --ew-pill-bg: #2b2f37;
+    --ew-input-bg: #1c1f24;
+    --ew-hero-bg: linear-gradient(135deg, #24282f 0%, #1f232b 60%, #212927 100%);
+    --ew-note-bg: #262520;
+    --ew-note-bg-2: #212725;
+    --ew-note-line: rgba(207, 169, 116, 0.12);
+    --ew-note-tape: rgba(207, 169, 116, 0.25);
+    --ew-note-tape-2: rgba(136, 180, 153, 0.24);
+    --ew-text: #e6e3dc;
+    --ew-muted: #b0ada6;
+    --ew-faint: #98958f;
+    --ew-accent: #95c4a7;
+    --ew-accent-hover: #a6d1b6;
+    --ew-accent-soft: rgba(136, 180, 153, 0.16);
+    --ew-accent-ink: #141a16;
+    --ew-gold: #dbba88;
+    --ew-gold-soft: rgba(207, 169, 116, 0.16);
+    --ew-rose: #eca2a9;
+    --ew-rose-soft: rgba(217, 140, 147, 0.16);
+    --ew-sky: #9ac5e2;
+    --ew-sky-soft: rgba(136, 178, 207, 0.16);
+    --ew-border: rgba(235, 230, 220, 0.085);
+    --ew-border-strong: rgba(235, 230, 220, 0.16);
+    --ew-shadow-card: 0 2px 10px rgba(0, 0, 0, 0.26);
+    --ew-shadow-note: 0 6px 18px rgba(0, 0, 0, 0.34);
+    --ew-shadow-float: 0 10px 28px rgba(0, 0, 0, 0.48);
+    --ew-dialog-shadow: 0 26px 76px rgba(0, 0, 0, 0.56), 0 0 0 1px var(--ew-border-strong);
+    --ew-scrim: rgba(0, 0, 0, 0.56);
+  }
 }
 
 #elsewhere-world-root,
@@ -100,8 +218,7 @@
   box-sizing: border-box;
 }
 
-#elsewhere-world-root {
-  color-scheme: dark;
+#elsewhere-world-root .ew-theme-root {
   font-family: var(--ew-font);
   font-size: var(--ew-fs-body);
   line-height: 1.5;
@@ -114,7 +231,6 @@
   -webkit-text-size-adjust: 100%;
 }
 
-/* 触屏去双击延迟与系统蓝色高亮 */
 #elsewhere-world-root button,
 #elsewhere-world-root label,
 #elsewhere-world-root summary {
@@ -122,60 +238,29 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-/* 浏览器原生表面统一纳入玄墨鎏金体系 */
 #elsewhere-world-root ::selection {
-  background: rgba(223, 176, 96, 0.28);
+  background: var(--ew-accent-soft);
   color: var(--ew-text);
 }
-#elsewhere-world-root .ew-input,
-#elsewhere-world-root .ew-textarea {
-  caret-color: var(--ew-accent);
-}
 
-/* 动态变化与对齐数字使用等宽字形 */
 #elsewhere-world-root .ew-meter-value,
-#elsewhere-world-root .ew-count,
 #elsewhere-world-root .ew-plot-y,
 #elsewhere-world-root .ew-plot-x,
-#elsewhere-world-root .ew-chart-head,
-#elsewhere-world-root .ew-mem-head,
-#elsewhere-world-root .ew-rev-meta,
-#elsewhere-world-root .ew-turn-log,
-#elsewhere-world-root .ew-trace > summary,
-#elsewhere-world-root .ew-preview > summary,
 #elsewhere-world-root .ew-stats-bar,
 #elsewhere-world-root .ew-lore-len {
   font-variant-numeric: tabular-nums;
 }
 
-/* 标题均分断行、段落避免单字成行 */
-#elsewhere-world-root .ew-head h1,
-#elsewhere-world-root .ew-lead,
-#elsewhere-world-root .ew-h,
-#elsewhere-world-root .ew-set-head h2,
-#elsewhere-world-root .ew-person-head h2,
-#elsewhere-world-root .ew-scene-head h3 {
-  text-wrap: balance;
+#elsewhere-world-root .ew-shell,
+#elsewhere-world-root .ew-shell * {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
-#elsewhere-world-root p,
-#elsewhere-world-root li {
-  text-wrap: pretty;
-}
-
-/* 自定义暗色细滚动条 */
-#elsewhere-world-root ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-#elsewhere-world-root ::-webkit-scrollbar-track {
-  background: transparent;
-}
-#elsewhere-world-root ::-webkit-scrollbar-thumb {
-  border-radius: var(--ew-r-pill);
-  background: rgba(181, 179, 173, 0.22);
-}
-#elsewhere-world-root ::-webkit-scrollbar-thumb:hover {
-  background: rgba(223, 176, 96, 0.42);
+#elsewhere-world-root .ew-shell::-webkit-scrollbar,
+#elsewhere-world-root .ew-shell *::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {

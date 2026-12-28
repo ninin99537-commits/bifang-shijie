@@ -638,27 +638,21 @@ export const BootstrapLoreCatalogSchema = z.object({
   entries: z.array(BootstrapLoreCandidateSchema).default([]),
 });
 
+export const UiThemeSchema = z.enum(['auto', 'paper', 'mist', 'cream', 'night']);
 export const GlobalSettingsSchema = z.object({
-  /** 全局总开关：关闭后完全停用扩展（零模型/向量/精排调用、清空内存注入并清理已写入世界书条目，历史数据完整保留） */
-  enabled: z.boolean().default(true),
+  enabled: z.boolean().default(true), // 全局总开关：关闭后停用一切调用并清理注入
+  ui_theme: UiThemeSchema.default('auto'), // 界面主题：自适应/宣纸/雾墨/奶油/柔夜
   llm: LlmPresetSchema.default(() => LlmPresetSchema.parse({})),
-  /** 可选独立幕后推演模型（Stage 2 主脑）；未配置时自动沿用主接口 llm */
-  backstage_llm: LlmPresetSchema.optional(),
+  backstage_llm: LlmPresetSchema.optional(), // 可选独立 Stage 2 幕后主脑模型
   presets: z.record(z.string(), LlmPresetSchema).default({}),
   worldbook_target: WorldbookTargetSchema.default('memory'),
-  /** 注入位置：默认 in_chat（插在最新消息附近，保护主 AI 长上下文 Prompt Cache 不被每轮更新击穿） */
-  injection_position: InjectionPositionSchema.default('in_chat'),
-  /** 注入深度（仅 in_chat 时生效，0=最底部，1=最新消息前 1 层） */
-  injection_depth: z.number().int().min(0).max(20).default(1),
-  /** 注入消息角色（memory 模式与世界书 at_depth 模式） */
+  injection_position: InjectionPositionSchema.default('in_chat'), // 默认聊天流内保护缓存
+  injection_depth: z.number().int().min(0).max(20).default(1), // 仅 in_chat 生效
   injection_role: InjectionRoleSchema.default('system'),
-  /** 冷启动按完整条目合批的单批最大字符预算（绝不截断单条，默认 60000 字） */
-  bootstrap_batch_chars: z.number().int().min(10_000).max(300_000).default(60_000),
-  /** 是否隐藏页面悬浮球（隐藏后仍可从酒馆扩展菜单打开工作台） */
+  bootstrap_batch_chars: z.number().int().min(10_000).max(300_000).default(60_000), // 冷启动单批预算
   hide_orb: z.boolean().default(false),
   memory: MemoryConfigSchema.default({}),
-  /** 按角色卡记忆的冷启动世界书勾选键（entry_key = book_name::uid），绝不修改酒馆原世界书 */
-  bootstrap_lore_selection: z.record(z.string(), z.array(z.string())).default({}),
+  bootstrap_lore_selection: z.record(z.string(), z.array(z.string())).default({}), // 按卡记忆勾选键
 });
 
 export const ChatBackupSchema = z
@@ -1904,6 +1898,7 @@ export type LlmConfig = z.infer<typeof LlmConfigSchema>;
 export type EmbeddingConfig = z.infer<typeof EmbeddingConfigSchema>;
 export type DecisionsConfig = z.infer<typeof DecisionsConfigSchema>;
 export type MemoryRuntimeConfig = z.infer<typeof MemoryConfigSchema>;
+export type UiTheme = z.infer<typeof UiThemeSchema>;
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 export type ChatBackup = z.infer<typeof ChatBackupSchema>;
 export type SyncManifest = z.infer<typeof SyncManifestSchema>;

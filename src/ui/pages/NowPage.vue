@@ -55,7 +55,16 @@ const emit = defineEmits<{
   (e: 'upsert-skill', skill: Partial<ProtagonistSkill> & { name: string }): void;
   (e: 'remove-skill', skillId: string): void;
   (e: 'go-settings'): void;
+  (e: 'go-characters', entityId?: string): void;
+  (e: 'toggle-immersive'): void;
 }>();
+
+type NowTab = 'todo' | 'me' | 'changes' | 'backstage';
+const activeNowTab = ref<NowTab>('todo');
+const meSubTab = ref<'profile' | 'items' | 'skills'>('profile');
+const lettersOpen = ref(false);
+const activeItemId = ref<string | null>(null);
+const activeSkillId = ref<string | null>(null);
 
 const loreSearch = ref('');
 const showDisabledLore = ref(false);
@@ -102,6 +111,106 @@ const skillDraft = ref<{
   effect: string;
 }>({ name: '', kind: '', level: '', brief: '', effect: '' });
 
+const highlights = computed(() => props.revision?.snapshot.last_round_highlights ?? []);
+const continuationPoints = computed(() => props.revision?.snapshot.continuation_points ?? []);
+const protagonist = computed(() => props.revision?.snapshot.protagonist ?? null);
+const protagonistItems = computed(() => props.revision?.snapshot.items ?? []);
+const protagonistSkills = computed(() =>
+  props.skillsEnabled ? (props.revision?.snapshot.skills ?? []) : [],
+);
+
+watch(
+  protagonistItems,
+  (list) => {
+    if (!list.length) activeItemId.value = null;
+    else if (!activeItemId.value || !list.some((x) => x.item_id === activeItemId.value)) {
+      activeItemId.value = list[0].item_id;
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  protagonistSkills,
+  (list) => {
+    if (!list.length) activeSkillId.value = null;
+    else if (!activeSkillId.value || !list.some((x) => x.skill_id === activeSkillId.value)) {
+      activeSkillId.value = list[0].skill_id;
+    }
+  },
+  { immediate: true },
+);
+
+const activeItem = computed(
+  () => protagonistItems.value.find((x) => x.item_id === activeItemId.value) ?? protagonistItems.value[0] ?? null,
+);
+const activeSkill = computed(
+  () => protagonistSkills.value.find((x) => x.skill_id === activeSkillId.value) ?? protagonistSkills.value[0] ?? null,
+);
+
+const activeNpcs = computed(() =>
+  (props.revision?.snapshot.entities ?? []).filter(
+    (e) =>
+      e.kind === 'npc' &&
+      e.status === 'active' &&
+      (!props.immersive || e.visibility !== 'secret'),
+  ),
+);
+
+watch(
+  () => props.revision?.chat_id,
+  () => {
+    editingProto.value = false;
+    editingCont.value = false;
+    editingItemId.value = null;
+    editingSkillId.value = null;
+    catchupOpen.value = false;
+    lettersOpen.value = false;
+  },
+);
+
+const proactiveList = computed(() =>
+  activeNpcs.value.filter(
+    (e): e is EntityRecord & { state: { proactive_reach: NonNullable<EntityRecord['state']['proactive_reach']> } } =>
+      Boolean(e.state.proactive_reach),
+  ),
+);
+
+const changedNpcs = computed(() =>
+  (props.revision?.snapshot.entities ?? []).filter((e) => {
+    if (e.kind !== 'npc' || e.state.changed_fields.length === 0) return false;
+    if (props.immersive) {
+      if (e.visibility === 'secret') return false;
+      return e.state.changed_fields.some((f) => f !== 'secret_scheme');
+    }
+    return true;
+  }),
+);
+
+const visibleScenes = computed(() =>
+  props.immersive ? props.scenes.filter((s) => s.visibility === 'public') : props.scenes,
+);
+
+const heroTitle = computed(() => props.revision?.story_time || '此刻');
+const heroSub = computed(() => {
+  const rev = props.revision;
+  if (!rev) return '尚未运行幕后推演 · 可先读世界书或直接推演';
+  const regionName = rev.player_region_id
+    ? rev.snapshot.entities.find((e) => e.entity_id === rev.player_region_id)?.name
+    : '';
+  const weather = rev.snapshot.weather?.trim();
+  const swipe = rev.swipe_id > 0 ? ` · 重 roll ${rev.swipe_id}` : '';
+  return [
+    regionName ? `📍 ${regionName}` : '',
+    weather ? `🍃 ${weather}` : '',
+    `第 ${rev.floor} 楼${swipe}`,
+  ].filter(Boolean).join(' · ');
+});
+
+function toneClass(idx: number): string {
+  return `is-t${(idx % 4) + 1}`;
+}
+
 function openProtoEdit(): void {
   const p = protagonist.value;
   protoDraft.value = {
@@ -133,6 +242,7 @@ function saveContEdit(): void {
 }
 
 function openItemEdit(it?: KeyItemRecord): void {
+  meSubTab.value = 'items';
   editingItemId.value = it ? it.item_id : '__new__';
   itemDraft.value = {
     item_id: it?.item_id,
@@ -155,6 +265,7 @@ function saveItemEdit(): void {
 }
 
 function openSkillEdit(sk?: ProtagonistSkill): void {
+  meSubTab.value = 'skills';
   editingSkillId.value = sk ? sk.skill_id : '__new__';
   skillDraft.value = {
     skill_id: sk?.skill_id,
@@ -190,7 +301,6 @@ function submitCatchup(): void {
 }
 
 const selectedLoreSet = computed(() => new Set(props.bootstrapSelectedKeys));
-
 const disabledLoreCount = computed(
   () => (props.bootstrapCatalog?.entries ?? []).filter((e) => !e.enabled).length,
 );
@@ -202,12 +312,8 @@ const visibleLoreEntries = computed(() => {
   const entries = props.bootstrapCatalog?.entries ?? [];
   const q = loreSearch.value.trim().toLowerCase();
   return entries.filter((e) => {
-    if (!showDisabledLore.value && !e.enabled && !selectedLoreSet.value.has(e.entry_key)) {
-      return false;
-    }
-    if (!showGlobalLore.value && e.source_kind === 'global' && !selectedLoreSet.value.has(e.entry_key)) {
-      return false;
-    }
+    if (!showDisabledLore.value && !e.enabled && !selectedLoreSet.value.has(e.entry_key)) return false;
+    if (!showGlobalLore.value && e.source_kind === 'global' && !selectedLoreSet.value.has(e.entry_key)) return false;
     if (!q) return true;
     return (
       e.name.toLowerCase().includes(q) ||
@@ -232,13 +338,7 @@ const groupedVisibleLore = computed(() => {
   for (const item of visibleLoreEntries.value) {
     let g = groups.get(item.book_name);
     if (!g) {
-      g = {
-        bookName: item.book_name,
-        sourceKind: item.source_kind,
-        items: [],
-        selectedCount: 0,
-        allSelected: true,
-      };
+      g = { bookName: item.book_name, sourceKind: item.source_kind, items: [], selectedCount: 0, allSelected: true };
       groups.set(item.book_name, g);
     }
     g.items.push(item);
@@ -264,13 +364,7 @@ const selectedLoreStats = computed(() => {
     cur += len;
   }
   if (cur > 0) batches++;
-  const estBatches = Math.max(1, batches);
-  return {
-    selectedCount: picked.length,
-    totalCount: entries.length,
-    totalChars,
-    estBatches,
-  };
+  return { selectedCount: picked.length, totalCount: entries.length, totalChars, estBatches: Math.max(1, batches) };
 });
 
 function sourceKindLabel(kind: BootstrapLoreCandidate['source_kind']): string {
@@ -315,66 +409,8 @@ function clearAllLore(): void {
 }
 
 function triggerAiFilter(): void {
-  const targetKeys = visibleLoreEntries.value.map((e) => e.entry_key);
-  emit('ai-filter-bootstrap', targetKeys);
+  emit('ai-filter-bootstrap', visibleLoreEntries.value.map((e) => e.entry_key));
 }
-
-const highlights = computed(() => props.revision?.snapshot.last_round_highlights ?? []);
-const continuationPoints = computed(() => props.revision?.snapshot.continuation_points ?? []);
-const protagonist = computed(() => props.revision?.snapshot.protagonist ?? null);
-const protagonistItems = computed(() => props.revision?.snapshot.items ?? []);
-const protagonistSkills = computed(() =>
-  props.skillsEnabled ? (props.revision?.snapshot.skills ?? []) : [],
-);
-const activeNpcs = computed(() =>
-  (props.revision?.snapshot.entities ?? []).filter(
-    (e) =>
-      e.kind === 'npc' &&
-      e.status === 'active' &&
-      (!props.immersive || e.visibility !== 'secret'),
-  ),
-);
-
-watch(
-  () => props.revision?.chat_id,
-  () => {
-    editingProto.value = false;
-    editingCont.value = false;
-    editingItemId.value = null;
-    editingSkillId.value = null;
-    catchupOpen.value = false;
-  },
-);
-
-const proactiveList = computed(() =>
-  activeNpcs.value.filter(
-    (e): e is EntityRecord & { state: { proactive_reach: NonNullable<EntityRecord['state']['proactive_reach']> } } =>
-      Boolean(e.state.proactive_reach),
-  ),
-);
-
-const changedNpcs = computed(() =>
-  (props.revision?.snapshot.entities ?? []).filter((e) => {
-    if (e.kind !== 'npc' || e.state.changed_fields.length === 0) return false;
-    if (props.immersive) {
-      if (e.visibility === 'secret') return false;
-      return e.state.changed_fields.some((f) => f !== 'secret_scheme');
-    }
-    return true;
-  }),
-);
-
-const visibleScenes = computed(() =>
-  props.immersive ? props.scenes.filter((s) => s.visibility === 'public') : props.scenes,
-);
-
-const storyLine = computed(() => {
-  const rev = props.revision;
-  if (!rev) return '尚未运行幕后推演';
-  const time = rev.story_time || '时刻未记';
-  const swipe = rev.swipe_id > 0 ? ` · 重 roll ${rev.swipe_id}` : '';
-  return `${time}　第 ${rev.floor} 楼${swipe}`;
-});
 
 function changedText(fields: string[]): string {
   return fields.map(stateFieldLabel).join('、');
@@ -383,63 +419,105 @@ function changedText(fields: string[]): string {
 
 <template>
   <div class="ew-page">
-    <header class="ew-head">
+    <!-- 顶部时间地点头卡 -->
+    <header class="ew-now-hero">
       <div>
-        <h1>此刻</h1>
-        <p class="ew-sub">{{ storyLine }}</p>
+        <h1 class="ew-now-day">{{ heroTitle }}</h1>
+        <div class="ew-now-loc">{{ heroSub }}</div>
       </div>
-      <div class="ew-row">
+      <div class="ew-now-btns">
+        <button
+          v-if="!revision && !bootstrapCatalog"
+          type="button"
+          class="ew-btn"
+          :disabled="busy || bootstrapAiBusy"
+          @click="emit('open-bootstrap-picker')"
+        >
+          📖 读世界书
+        </button>
         <button
           v-if="unprocessedAiFloors.length > 1"
           type="button"
-          class="ew-btn ew-btn-ghost"
+          class="ew-btn"
           :aria-expanded="catchupOpen"
           :disabled="busy || bootstrapAiBusy"
           @click="catchupOpen = !catchupOpen"
         >
-          补录历史（{{ unprocessedAiFloors.length }}楼）
+          补录（{{ unprocessedAiFloors.length }}楼）
         </button>
         <button v-if="busy || bootstrapAiBusy" type="button" class="ew-btn ew-btn-danger" @click="emit('abort')">
           中断
         </button>
         <button type="button" class="ew-btn ew-btn-primary" :disabled="busy || bootstrapAiBusy" @click="emit('run-update')">
-          {{ busy ? '推演中…' : '立即推演本楼' }}
+          {{ busy ? '⏳ 推演中…' : '✦ 推演' }}
         </button>
       </div>
     </header>
 
+    <!-- 彼方来信精致信笺条 -->
+    <template v-if="proactiveList.length > 0">
+      <button type="button" class="ew-letter-bar" :aria-expanded="lettersOpen" @click="lettersOpen = !lettersOpen">
+        <div class="ew-letter-bar-main">
+          <div class="ew-letter-bar-head">
+            <span>✉ 彼方来信</span>
+            <span class="ew-pill is-accent">{{ proactiveList.length }} 封未读</span>
+          </div>
+          <div class="ew-letter-bar-txt">
+            {{ proactiveList[0].name }}：{{ proactiveList[0].state.proactive_reach.message }}
+          </div>
+        </div>
+        <span class="ew-pill">{{ lettersOpen ? '收起' : '打开' }}</span>
+      </button>
+
+      <section v-if="lettersOpen" class="ew-card" aria-label="彼方来信详情">
+        <div class="ew-slide-head">
+          <h2 class="ew-slide-title">✉ 彼方来信 <span class="ew-pill is-accent">{{ proactiveList.length }}</span></h2>
+          <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="lettersOpen = false">收起</button>
+        </div>
+        <div class="ew-stack">
+          <article v-for="npc in proactiveList" :key="npc.entity_id" class="ew-soft-box">
+            <div class="ew-soft-label">
+              <b>{{ npc.name }} · {{ npc.state.proactive_reach.medium }}</b>
+              <span v-if="npc.state.proactive_reach.stage === REACH_ESCALATED" class="ew-pill is-warn">
+                {{ REACH_STAGE_LABEL[npc.state.proactive_reach.stage] }}
+              </span>
+            </div>
+            <p class="ew-voice">“{{ npc.state.proactive_reach.message }}”</p>
+            <div class="ew-row ew-form-block" style="margin-bottom:0">
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" @click="replyToReach(npc)">
+                写回信进输入框
+              </button>
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="emit('clear-reach', npc.entity_id)">
+                已阅清除
+              </button>
+            </div>
+          </article>
+        </div>
+      </section>
+    </template>
+
+    <!-- 冷启动断点恢复 -->
     <section v-if="bootstrapResumeInfo" class="ew-card ew-notice-card">
-      <div class="ew-head-row">
-        <h2 class="ew-h">
-          冷启动中断 · 已保留 {{ bootstrapResumeInfo.completed }} / {{ bootstrapResumeInfo.total }} 批
-        </h2>
-      </div>
+      <h2 class="ew-h">冷启动中断 · 已保留 {{ bootstrapResumeInfo.completed }} / {{ bootstrapResumeInfo.total }} 批</h2>
       <p class="ew-note">{{ bootstrapResumeInfo.error }}</p>
-      <div class="ew-row">
-        <button
-          type="button"
-          class="ew-btn ew-btn-primary"
-          :disabled="busy || bootstrapAiBusy"
-          @click="emit('resume-bootstrap')"
-        >
+      <div class="ew-row ew-form-block" style="margin-bottom:0">
+        <button type="button" class="ew-btn ew-btn-primary" :disabled="busy || bootstrapAiBusy" @click="emit('resume-bootstrap')">
           继续剩余批次
         </button>
-        <button
-          type="button"
-          class="ew-btn ew-btn-ghost"
-          :disabled="busy || bootstrapAiBusy"
-          @click="emit('discard-bootstrap-resume')"
-        >
+        <button type="button" class="ew-btn ew-btn-ghost" :disabled="busy || bootstrapAiBusy" @click="emit('discard-bootstrap-resume')">
           放弃断点
         </button>
       </div>
     </section>
 
+    <!-- 批量补录历史楼层 -->
     <section v-if="catchupOpen && unprocessedAiFloors.length > 0" class="ew-card" aria-label="批量补录历史楼层">
-      <h2 class="ew-h">批量补录历史楼层</h2>
+      <div class="ew-slide-head">
+        <h2 class="ew-slide-title">批量补录历史楼层</h2>
+        <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="catchupOpen = false">取消</button>
+      </div>
       <p class="ew-note">
-        检测到 {{ unprocessedAiFloors.length }} 条尚未推演的历史 AI 回复（第 {{ unprocessedAiFloors[0] }} 楼至第
-        {{ unprocessedAiFloors[unprocessedAiFloors.length - 1] }} 楼）。可逐楼或按每批多楼合并追平，随时可点「中断」保留已完成进度。
+        检测到 {{ unprocessedAiFloors.length }} 条未推演历史回复（第 {{ unprocessedAiFloors[0] }}–{{ unprocessedAiFloors[unprocessedAiFloors.length - 1] }} 楼）。
       </p>
       <div class="ew-fields ew-form-block">
         <div class="ew-field">
@@ -449,66 +527,52 @@ function changedText(fields: string[]): string {
           </select>
         </div>
         <div class="ew-field">
-          <label for="ew-catchup-batch">每批合并 AI 楼数</label>
+          <label for="ew-catchup-batch">每批合并楼数</label>
           <select id="ew-catchup-batch" v-model.number="catchupBatchSize" class="ew-select">
             <option :value="1">逐楼精细补录（每批 1 楼）</option>
             <option :value="2">每批 2 楼合并</option>
             <option :value="3">每批 3 楼合并</option>
-            <option :value="5">每批 5 楼合并（省流快速）</option>
+            <option :value="5">每批 5 楼合并（省流）</option>
           </select>
         </div>
       </div>
-      <div class="ew-row">
-        <button type="button" class="ew-btn ew-btn-primary" :disabled="busy" @click="submitCatchup">
-          开始补录
-        </button>
-        <button type="button" class="ew-btn ew-btn-ghost" @click="catchupOpen = false">取消</button>
-      </div>
+      <button type="button" class="ew-btn ew-btn-primary" :disabled="busy" @click="submitCatchup">开始补录</button>
     </section>
 
+    <!-- 首次运行引导 -->
     <section v-if="!revision && !bootstrapCatalog" class="ew-card ew-firstrun">
       <h2 class="ew-h">这个世界还没有被推演过</h2>
       <p class="ew-note">
-        首次初始化前可先预览全部世界书条目，支持调用 AI 一键剔除文风、格式、MVU 变量脚本等无关条目，由你确认后再无截断建档（按角色卡记忆，绝不修改酒馆原世界书）。
+        首次初始化前可先预览全部世界书条目，支持 AI 剔除文风/格式脚本杂音，由你确认后再无截断建档（绝不修改酒馆原世界书）。
       </p>
       <ol class="ew-steps">
-        <li>在「轨迹与设置」里填好主接口地址与模型名。</li>
-        <li>点下方「读取世界书初始化世界」挑选设定条目并建档，或直接点「立即推演本楼」自动筛选建档。</li>
+        <li>在「设置」页填好主接口地址与模型名。</li>
+        <li>点下方「读取世界书初始化世界」挑选设定建档，或点右上角「✦ 推演」直接开始。</li>
       </ol>
       <div class="ew-row">
-        <button
-          type="button"
-          class="ew-btn ew-btn-primary"
-          :disabled="busy || bootstrapAiBusy"
-          @click="emit('open-bootstrap-picker')"
-        >
-          {{ busy ? '初始化中…' : '读取世界书初始化世界' }}
+        <button type="button" class="ew-btn ew-btn-primary" :disabled="busy || bootstrapAiBusy" @click="emit('open-bootstrap-picker')">
+          {{ busy ? '初始化中…' : '📖 读取世界书初始化世界' }}
         </button>
         <button type="button" class="ew-btn" @click="emit('go-settings')">去配置接口</button>
       </div>
     </section>
 
+    <!-- 世界书冷启动预检清单 -->
     <section v-if="bootstrapCatalog" class="ew-card ew-lore-picker" aria-label="世界冷启动条目预检清单">
-      <div>
-        <div>
-          <h2 class="ew-h">
-            世界冷启动 · 设定条目预检
-            <span v-if="bootstrapHasSavedSelection" class="ew-pill is-accent">已加载本卡记忆</span>
-          </h2>
-          <p class="ew-note">
-            角色卡「{{ bootstrapCatalog.char_name || bootstrapCatalog.char_key }}」：设定
-            {{ bootstrapCatalog.description.length }} 字 · 场景 {{ bootstrapCatalog.scenario.length }} 字 ·
-            开场白 {{ bootstrapCatalog.opening_text.length }} 字
-          </p>
-          <p class="ew-note">
-            世界书已选 <strong>{{ selectedLoreStats.selectedCount }}</strong> / {{ selectedLoreStats.totalCount }} 条（共
-            {{ selectedLoreStats.totalChars }} 字，按单批 {{ Math.round(bootstrapBatchChars / 1000) }}k 字预计
-            {{ selectedLoreStats.estBatches }} 批，绝不截断任何单条；仅在插件内部生效，不改动酒馆原世界书）
-          </p>
-        </div>
+      <div class="ew-slide-head">
+        <h2 class="ew-slide-title">
+          📖 冷启动设定预检
+          <span v-if="bootstrapHasSavedSelection" class="ew-pill is-accent">已记本卡</span>
+        </h2>
+        <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy || bootstrapAiBusy" @click="emit('close-bootstrap-picker')">
+          收起
+        </button>
       </div>
-
-      <div class="ew-row ew-lore-budget">
+      <p class="ew-note">
+        角色卡「{{ bootstrapCatalog.char_name || bootstrapCatalog.char_key }}」：设定 {{ bootstrapCatalog.description.length }} 字 ·
+        已选 <b>{{ selectedLoreStats.selectedCount }}</b>/{{ selectedLoreStats.totalCount }} 条（共 {{ selectedLoreStats.totalChars }} 字，约 {{ selectedLoreStats.estBatches }} 批）
+      </p>
+      <div class="ew-row">
         <label for="ew-boot-budget" class="ew-muted">单批字数上限</label>
         <select
           id="ew-boot-budget"
@@ -521,66 +585,36 @@ function changedText(fields: string[]): string {
           <option :value="60000">6 万字 / 批（默认）</option>
           <option :value="100000">10 万字 / 批</option>
           <option :value="150000">15 万字 / 批</option>
-          <option :value="250000">25 万字 / 批（几乎单批扫完）</option>
+          <option :value="250000">25 万字 / 批</option>
         </select>
       </div>
-
       <div class="ew-lore-toolbar">
-        <button
-          type="button"
-          class="ew-btn ew-btn-primary"
-          :disabled="busy || bootstrapAiBusy || visibleLoreEntries.length === 0"
-          @click="triggerAiFilter"
-        >
-          {{ bootstrapAiBusy ? 'AI 筛选中…' : 'AI 智能剔除杂音' }}
+        <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy || bootstrapAiBusy || visibleLoreEntries.length === 0" @click="triggerAiFilter">
+          {{ bootstrapAiBusy ? 'AI 筛选中…' : 'AI 剔除杂音' }}
         </button>
-        <button type="button" class="ew-btn ew-btn-sm" :disabled="busy || bootstrapAiBusy" @click="selectAllVisibleLore">
-          全选可见
-        </button>
-        <button type="button" class="ew-btn ew-btn-sm" :disabled="busy || bootstrapAiBusy" @click="resetDefaultLore">
-          恢复默认
-        </button>
-        <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy || bootstrapAiBusy" @click="clearAllLore">
-          全不选
-        </button>
-        <input
-          v-model="loreSearch"
-          type="search"
-          class="ew-input ew-lore-search"
-          placeholder="搜索条目名 / 关键词 / 书名…"
-          aria-label="搜索世界书条目"
-        />
+        <button type="button" class="ew-btn ew-btn-sm" :disabled="busy || bootstrapAiBusy" @click="selectAllVisibleLore">全选可见</button>
+        <button type="button" class="ew-btn ew-btn-sm" :disabled="busy || bootstrapAiBusy" @click="resetDefaultLore">恢复默认</button>
+        <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy || bootstrapAiBusy" @click="clearAllLore">全不选</button>
+        <input v-model="loreSearch" type="search" class="ew-input ew-lore-search" placeholder="搜索条目名 / 书名…" aria-label="搜索世界书条目" />
       </div>
-
-      <div class="ew-lore-toggles">
+      <div class="ew-row">
         <label v-if="disabledLoreCount > 0" class="ew-check-inline">
           <input v-model="showDisabledLore" type="checkbox" />
-          <span>显示酒馆已停用条目（{{ disabledLoreCount }}）</span>
+          <span>显示已停用（{{ disabledLoreCount }}）</span>
         </label>
         <label v-if="globalLoreCount > 0" class="ew-check-inline">
           <input v-model="showGlobalLore" type="checkbox" />
-          <span>显示全局启用世界书（{{ globalLoreCount }}，通常为文风/常识）</span>
+          <span>显示全局书（{{ globalLoreCount }}）</span>
         </label>
       </div>
-
-      <p v-if="groupedVisibleLore.length === 0" class="ew-empty">
-        当前条件下无可显示的世界书条目（仍可直接基于角色卡设定与开场白建档）。
-      </p>
-
+      <p v-if="groupedVisibleLore.length === 0" class="ew-empty">当前条件下无可显示条目，仍可直接基于角色卡建档。</p>
       <div v-else class="ew-lore-list">
         <div v-for="group in groupedVisibleLore" :key="group.bookName" class="ew-lore-group">
           <div class="ew-lore-group-head">
             <span class="ew-lore-book">{{ group.bookName }}</span>
             <span class="ew-pill">{{ sourceKindLabel(group.sourceKind) }}</span>
-            <span class="ew-muted">
-              {{ group.selectedCount }} / {{ group.items.length }}
-            </span>
-            <button
-              type="button"
-              class="ew-btn ew-btn-sm ew-btn-ghost"
-              :disabled="busy || bootstrapAiBusy"
-              @click="toggleBookAll(group.items)"
-            >
+            <span class="ew-muted">{{ group.selectedCount }}/{{ group.items.length }}</span>
+            <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy || bootstrapAiBusy" @click="toggleBookAll(group.items)">
               {{ group.allSelected ? '取消本组' : '全选本组' }}
             </button>
           </div>
@@ -590,15 +624,10 @@ function changedText(fields: string[]): string {
             class="ew-lore-item"
             :class="{ 'is-unchecked': !selectedLoreSet.has(item.entry_key) }"
           >
-            <input
-              type="checkbox"
-              :checked="selectedLoreSet.has(item.entry_key)"
-              :disabled="busy || bootstrapAiBusy"
-              @change="toggleLoreEntry(item.entry_key)"
-            />
+            <input type="checkbox" :checked="selectedLoreSet.has(item.entry_key)" :disabled="busy || bootstrapAiBusy" @change="toggleLoreEntry(item.entry_key)" />
             <div class="ew-lore-item-body">
               <div class="ew-lore-item-top">
-                <strong class="ew-lore-name">{{ item.name }}</strong>
+                <strong>{{ item.name }}</strong>
                 <span v-if="item.constant" class="ew-pill">常驻</span>
                 <span v-if="item.has_script" class="ew-pill is-warn">含脚本</span>
                 <span v-if="!item.enabled" class="ew-pill">已停用</span>
@@ -612,27 +641,15 @@ function changedText(fields: string[]): string {
           </label>
         </div>
       </div>
-
-      <div class="ew-row ew-lore-foot">
-        <button
-          type="button"
-          class="ew-btn ew-btn-primary"
-          :disabled="busy || bootstrapAiBusy"
-          @click="emit('confirm-bootstrap')"
-        >
+      <div class="ew-row">
+        <button type="button" class="ew-btn ew-btn-primary" :disabled="busy || bootstrapAiBusy" @click="emit('confirm-bootstrap')">
           {{ busy ? '建档中…' : '确认勾选并建立世界' }}
         </button>
-        <button
-          type="button"
-          class="ew-btn ew-btn-ghost"
-          :disabled="busy || bootstrapAiBusy"
-          @click="emit('close-bootstrap-picker')"
-        >
-          取消
-        </button>
+        <button type="button" class="ew-btn ew-btn-ghost" :disabled="busy || bootstrapAiBusy" @click="emit('close-bootstrap-picker')">取消</button>
       </div>
     </section>
 
+    <!-- 本轮焦点句 -->
     <section v-if="highlights.length > 0" class="ew-focus">
       <p class="ew-lead">{{ highlights[0] }}</p>
       <ul v-if="highlights.length > 1" class="ew-list">
@@ -640,337 +657,296 @@ function changedText(fields: string[]): string {
       </ul>
     </section>
 
-    <section v-if="revision && (continuationPoints.length > 0 || editingCont)" class="ew-card">
-      <div class="ew-head-row">
-        <h2 class="ew-h">待接续<span class="ew-count">{{ continuationPoints.length }}</span></h2>
-        <button
-          type="button"
-          class="ew-btn ew-btn-sm ew-btn-ghost"
-          :disabled="busy"
-          @click="editingCont ? (editingCont = false) : openContEdit()"
-        >
-          {{ editingCont ? '取消' : '编辑' }}
+    <!-- 4 个可点入小标题标签（待接续 / 主角近况 / 人物变动 / 幕后纪要） -->
+    <template v-if="revision">
+      <div class="ew-now-tabs" role="tablist" aria-label="此刻分区">
+        <button type="button" role="tab" class="ew-now-tab" :class="{ 'is-active': activeNowTab === 'todo' }" :aria-selected="activeNowTab === 'todo'" @click="activeNowTab = 'todo'">
+          <span class="ew-tab-dot" aria-hidden="true" />待接续
+        </button>
+        <button type="button" role="tab" class="ew-now-tab" :class="{ 'is-active': activeNowTab === 'me' }" :aria-selected="activeNowTab === 'me'" @click="activeNowTab = 'me'">
+          <span class="ew-tab-dot" aria-hidden="true" />主角近况
+        </button>
+        <button type="button" role="tab" class="ew-now-tab" :class="{ 'is-active': activeNowTab === 'changes' }" :aria-selected="activeNowTab === 'changes'" @click="activeNowTab = 'changes'">
+          <span class="ew-tab-dot" aria-hidden="true" />人物变动
+        </button>
+        <button type="button" role="tab" class="ew-now-tab" :class="{ 'is-active': activeNowTab === 'backstage' }" :aria-selected="activeNowTab === 'backstage'" @click="activeNowTab = 'backstage'">
+          <span class="ew-tab-dot" aria-hidden="true" />幕后纪要
         </button>
       </div>
-      <div v-if="editingCont" class="ew-form-block">
-        <textarea
-          v-model="contDraftText"
-          class="ew-textarea"
-          rows="3"
-          placeholder="每行一条未回应的话茬或待接动作，清空保存即全部清除"
-          aria-label="编辑待接续条目"
-        />
-        <div class="ew-row">
-          <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveContEdit">
-            保存
+
+      <!-- 子页 0：待接续（宣纸便签风格） -->
+      <section v-if="activeNowTab === 'todo'">
+        <div class="ew-row" style="justify-content:space-between; margin-bottom:6px; padding:0 2px;">
+          <span class="ew-muted"><b>待接续</b> <span class="ew-pill is-accent">{{ continuationPoints.length }}</span></span>
+          <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="editingCont ? (editingCont = false) : openContEdit()">
+            {{ editingCont ? '取消' : '✎ 编辑 / 新增' }}
           </button>
         </div>
-      </div>
-      <ul v-else class="ew-list">
-        <li v-for="(pt, idx) in continuationPoints" :key="idx">{{ pt }}</li>
-      </ul>
-    </section>
 
-    <section v-if="revision" class="ew-card">
-      <div class="ew-head-row">
-        <h2 class="ew-h">主角近况与随身</h2>
-        <div class="ew-row">
+        <div v-if="editingCont" class="ew-edit-box ew-form-block">
+          <textarea
+            v-model="contDraftText"
+            class="ew-textarea"
+            rows="4"
+            placeholder="每行一条未回应的话茬或待接动作，清空保存即全部清除"
+            aria-label="编辑待接续条目"
+          />
+          <div class="ew-row">
+            <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveContEdit">保存便签</button>
+          </div>
+        </div>
+
+        <div v-else-if="continuationPoints.length > 0" class="ew-sticky-stack">
+          <article v-for="(pt, idx) in continuationPoints" :key="idx" class="ew-sticky-note">
+            <div class="ew-note-head">
+              <span class="ew-note-title">📌 待接续 #{{ idx + 1 }}</span>
+              <span class="ew-pill" :class="idx % 2 === 0 ? 'is-accent' : 'is-ok'">便签</span>
+            </div>
+            <p class="ew-note-body">{{ pt }}</p>
+          </article>
+        </div>
+        <div v-else class="ew-card">
+          <p class="ew-empty">暂无待接续事项，点右上角「✎ 编辑 / 新增」可手动贴一条便签。</p>
+        </div>
+      </section>
+
+      <!-- 子页 1：主角近况与随身（近况档案 / 重要物品 / 技能） -->
+      <section v-else-if="activeNowTab === 'me'" class="ew-card">
+        <div class="ew-slide-head">
+          <div class="ew-mode-pills">
+            <button type="button" class="ew-mode-btn" :class="{ 'is-active': meSubTab === 'profile' }" @click="meSubTab = 'profile'">
+              👤 近况档案
+            </button>
+            <button type="button" class="ew-mode-btn" :class="{ 'is-active': meSubTab === 'items' }" @click="meSubTab = 'items'">
+              🎒 重要物品 ({{ protagonistItems.length }})
+            </button>
+            <button v-if="skillsEnabled" type="button" class="ew-mode-btn" :class="{ 'is-active': meSubTab === 'skills' }" @click="meSubTab = 'skills'">
+              ✨ 技能 ({{ protagonistSkills.length }})
+            </button>
+          </div>
           <button
             type="button"
-            class="ew-btn ew-btn-sm ew-btn-ghost"
+            class="ew-btn ew-btn-sm"
             :disabled="busy"
-            @click="editingProto ? (editingProto = false) : openProtoEdit()"
+            @click="meSubTab === 'profile' ? (editingProto ? (editingProto = false) : openProtoEdit()) : meSubTab === 'items' ? openItemEdit() : openSkillEdit()"
           >
-            {{ editingProto ? '取消' : '改近况' }}
+            {{ meSubTab === 'profile' ? (editingProto ? '取消' : '改近况') : meSubTab === 'items' ? '+ 物品' : '+ 技能' }}
           </button>
-          <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="openItemEdit()">
-            + 物品
-          </button>
-          <button
-            v-if="skillsEnabled"
-            type="button"
-            class="ew-btn ew-btn-sm ew-btn-ghost"
-            :disabled="busy"
-            @click="openSkillEdit()"
+        </div>
+
+        <!-- 近况档案 -->
+        <template v-if="meSubTab === 'profile'">
+          <div v-if="editingProto" class="ew-edit-box">
+            <div class="ew-fields">
+              <div class="ew-field">
+                <label for="ew-proto-identity">当前身份</label>
+                <input id="ew-proto-identity" v-model="protoDraft.identity" class="ew-input" placeholder="如：游历账房" />
+              </div>
+              <div class="ew-field">
+                <label for="ew-proto-outfit">衣着</label>
+                <input id="ew-proto-outfit" v-model="protoDraft.outfit" class="ew-input" placeholder="如：青布长衫" />
+              </div>
+              <div class="ew-field">
+                <label for="ew-proto-status">身体/状态</label>
+                <input id="ew-proto-status" v-model="protoDraft.status" class="ew-input" placeholder="留空表示正常" />
+              </div>
+              <div class="ew-field">
+                <label for="ew-proto-resources">随身资源</label>
+                <input id="ew-proto-resources" v-model="protoDraft.resources" class="ew-input" placeholder="如：碎银三两" />
+              </div>
+            </div>
+            <div class="ew-row">
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveProtoEdit">保存主角近况</button>
+            </div>
+          </div>
+          <div
+            v-else-if="protagonist && (protagonist.identity || protagonist.outfit || protagonist.status || protagonist.resources)"
+            class="ew-kv-list"
           >
-            + 技能
-          </button>
-        </div>
-      </div>
-
-      <div v-if="editingProto" class="ew-form-block">
-        <div class="ew-fields">
-          <div class="ew-field">
-            <label for="ew-proto-identity">当前身份</label>
-            <input id="ew-proto-identity" v-model="protoDraft.identity" class="ew-input" placeholder="如：游历账房" />
+            <div v-if="protagonist.identity" class="ew-kv-row"><span class="ew-kv-k">身份</span><span class="ew-kv-v">{{ protagonist.identity }}</span></div>
+            <div v-if="protagonist.outfit" class="ew-kv-row"><span class="ew-kv-k">衣着</span><span class="ew-kv-v">{{ protagonist.outfit }}</span></div>
+            <div v-if="protagonist.status" class="ew-kv-row">
+              <span class="ew-kv-k">状态</span>
+              <span class="ew-kv-v">
+                {{ protagonist.status }}
+                <span v-if="protagonist.status_until_label" class="ew-muted">（预计 {{ protagonist.status_until_label }} 恢复）</span>
+              </span>
+            </div>
+            <div v-if="protagonist.resources" class="ew-kv-row"><span class="ew-kv-k">资源</span><span class="ew-kv-v">{{ protagonist.resources }}</span></div>
           </div>
-          <div class="ew-field">
-            <label for="ew-proto-outfit">衣着</label>
-            <input id="ew-proto-outfit" v-model="protoDraft.outfit" class="ew-input" placeholder="如：湿透的青布长衫" />
-          </div>
-          <div class="ew-field">
-            <label for="ew-proto-status">身体/状态</label>
-            <input id="ew-proto-status" v-model="protoDraft.status" class="ew-input" placeholder="留空表示正常" />
-          </div>
-          <div class="ew-field">
-            <label for="ew-proto-resources">随身资源</label>
-            <input id="ew-proto-resources" v-model="protoDraft.resources" class="ew-input" placeholder="如：碎银三两" />
-          </div>
-        </div>
-        <div class="ew-row">
-          <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveProtoEdit">
-            保存主角近况
-          </button>
-        </div>
-      </div>
-
-      <dl
-        v-else-if="
-          protagonist &&
-          (protagonist.identity || protagonist.outfit || protagonist.status || protagonist.resources)
-        "
-        class="ew-kv"
-      >
-        <template v-if="protagonist.identity">
-          <dt>身份</dt>
-          <dd>{{ protagonist.identity }}</dd>
+          <p v-else class="ew-empty">暂无主角近况记录，点右上角「改近况」可补充。</p>
         </template>
-        <template v-if="protagonist.outfit">
-          <dt>衣着</dt>
-          <dd>{{ protagonist.outfit }}</dd>
+
+        <!-- 重要物品（顶部静默横滑切换 + 原地展开卡） -->
+        <template v-else-if="meSubTab === 'items'">
+          <div v-if="editingItemId" class="ew-edit-box ew-form-block">
+            <h3 class="ew-block-title">{{ editingItemId === '__new__' ? '新增重要物品' : '编辑重要物品' }}</h3>
+            <div class="ew-fields">
+              <div class="ew-field"><label for="ew-item-name">物品名</label><input id="ew-item-name" v-model="itemDraft.name" class="ew-input" /></div>
+              <div class="ew-field"><label for="ew-item-owner">归属</label><input id="ew-item-owner" v-model="itemDraft.owner" class="ew-input" /></div>
+              <div class="ew-field"><label for="ew-item-loc">存放处</label><input id="ew-item-loc" v-model="itemDraft.location" class="ew-input" /></div>
+              <div class="ew-field"><label for="ew-item-status">状态</label><input id="ew-item-status" v-model="itemDraft.status" class="ew-input" /></div>
+              <div class="ew-field"><label for="ew-item-qty">数量</label><input id="ew-item-qty" v-model.number="itemDraft.quantity" type="number" min="0" class="ew-input" /></div>
+            </div>
+            <div class="ew-fields">
+              <div class="ew-field"><label for="ew-item-brief">一句话简介</label><input id="ew-item-brief" v-model="itemDraft.brief" class="ew-input" /></div>
+              <div class="ew-field"><label for="ew-item-detail">详情（选填）</label><input id="ew-item-detail" v-model="itemDraft.detail" class="ew-input" /></div>
+            </div>
+            <div class="ew-row">
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveItemEdit">保存物品</button>
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingItemId = null">取消</button>
+            </div>
+          </div>
+
+          <template v-if="protagonistItems.length > 0 && activeItem">
+            <div class="ew-seg-bar" style="margin-bottom:8px;">
+              <button
+                v-for="it in protagonistItems"
+                :key="it.item_id"
+                type="button"
+                class="ew-seg-pill"
+                :class="{ 'is-active': activeItem.item_id === it.item_id }"
+                @click="activeItemId = it.item_id"
+              >
+                {{ it.name }}<template v-if="it.quantity !== undefined && it.quantity !== 1">×{{ it.quantity }}</template>
+              </button>
+            </div>
+            <div class="ew-soft-box">
+              <div class="ew-row" style="justify-content:space-between; margin-bottom:7px;">
+                <b style="font-family:var(--ew-voice); font-size:15px;">
+                  {{ activeItem.name }}<template v-if="activeItem.quantity !== undefined && activeItem.quantity !== 1"> ×{{ activeItem.quantity }}</template>
+                </b>
+                <div class="ew-row">
+                  <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="openItemEdit(activeItem)">编辑</button>
+                  <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="emit('remove-item', activeItem.item_id)">移除</button>
+                </div>
+              </div>
+              <div class="ew-row" style="margin-bottom:8px;">
+                <span v-if="activeItem.owner" class="ew-pill">属：{{ activeItem.owner }}</span>
+                <span v-if="activeItem.location" class="ew-pill is-sky">📍 {{ activeItem.location }}</span>
+                <span v-if="activeItem.status" class="ew-pill is-accent">{{ activeItem.status }}</span>
+              </div>
+              <div v-if="activeItem.brief || activeItem.detail" class="ew-kv-row" style="display:block;">
+                <p v-if="activeItem.brief" style="margin:0;">{{ activeItem.brief }}</p>
+                <p v-if="activeItem.detail" class="ew-note" style="margin-top:4px;">{{ activeItem.detail }}</p>
+              </div>
+            </div>
+          </template>
+          <p v-else class="ew-empty">暂无重要物品，点右上角「+ 物品」可手动登记。</p>
         </template>
-        <template v-if="protagonist.status">
-          <dt>状态</dt>
-          <dd>
-            {{ protagonist.status }}
-            <span v-if="protagonist.status_until_label" class="ew-muted">
-              （预计 {{ protagonist.status_until_label }} 恢复）
+
+        <!-- 主角技能 -->
+        <template v-else-if="skillsEnabled">
+          <div v-if="editingSkillId" class="ew-edit-box ew-form-block">
+            <h3 class="ew-block-title">{{ editingSkillId === '__new__' ? '新增主角技能' : '编辑主角技能' }}</h3>
+            <div class="ew-fields">
+              <div class="ew-field"><label for="ew-skill-name">技能名</label><input id="ew-skill-name" v-model="skillDraft.name" class="ew-input" /></div>
+              <div class="ew-field"><label for="ew-skill-kind">类别</label><input id="ew-skill-kind" v-model="skillDraft.kind" class="ew-input" /></div>
+              <div class="ew-field"><label for="ew-skill-level">阶段/等级</label><input id="ew-skill-level" v-model="skillDraft.level" class="ew-input" /></div>
+            </div>
+            <div class="ew-fields">
+              <div class="ew-field"><label for="ew-skill-brief">简介</label><input id="ew-skill-brief" v-model="skillDraft.brief" class="ew-input" /></div>
+              <div class="ew-field"><label for="ew-skill-effect">详细效果</label><input id="ew-skill-effect" v-model="skillDraft.effect" class="ew-input" /></div>
+            </div>
+            <div class="ew-row">
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveSkillEdit">保存技能</button>
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingSkillId = null">取消</button>
+            </div>
+          </div>
+
+          <template v-if="protagonistSkills.length > 0 && activeSkill">
+            <div class="ew-seg-bar" style="margin-bottom:8px;">
+              <button
+                v-for="sk in protagonistSkills"
+                :key="sk.skill_id"
+                type="button"
+                class="ew-seg-pill"
+                :class="{ 'is-active': activeSkill.skill_id === sk.skill_id }"
+                @click="activeSkillId = sk.skill_id"
+              >
+                {{ sk.name }}
+              </button>
+            </div>
+            <div class="ew-soft-box">
+              <div class="ew-row" style="justify-content:space-between; margin-bottom:7px;">
+                <b style="font-family:var(--ew-voice); font-size:15px;">{{ activeSkill.name }}</b>
+                <div class="ew-row">
+                  <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="openSkillEdit(activeSkill)">编辑</button>
+                  <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="emit('remove-skill', activeSkill.skill_id)">移除</button>
+                </div>
+              </div>
+              <div class="ew-row" style="margin-bottom:8px;">
+                <span v-if="activeSkill.kind" class="ew-pill">{{ activeSkill.kind }}</span>
+                <span v-if="activeSkill.level" class="ew-pill is-accent">{{ activeSkill.level }}</span>
+              </div>
+              <p v-if="activeSkill.brief" class="ew-note">{{ activeSkill.brief }}</p>
+              <p v-if="activeSkill.effect" class="ew-prose">{{ activeSkill.effect }}</p>
+            </div>
+          </template>
+          <p v-else class="ew-empty">暂无主角技能，点右上角「+ 技能」可新增。</p>
+        </template>
+      </section>
+
+      <!-- 子页 2：本轮人物变动 -->
+      <section v-else-if="activeNowTab === 'changes'" class="ew-card">
+        <div class="ew-slide-head">
+          <h2 class="ew-slide-title">👥 本轮人物变动 <span class="ew-pill is-sky">{{ changedNpcs.length }}</span></h2>
+          <button type="button" class="ew-btn ew-btn-sm" @click="emit('go-characters')">立绘卡册 →</button>
+        </div>
+        <p v-if="changedNpcs.length === 0" class="ew-empty">本轮暂无人物状态变动。</p>
+        <div v-else class="ew-stack">
+          <div v-for="(npc, idx) in changedNpcs" :key="npc.entity_id" class="ew-soft-box ew-change-row">
+            <img v-if="npc.avatar_ref" :src="npc.avatar_ref" class="ew-avatar" width="32" height="32" :alt="npc.name" style="cursor:pointer;" @click="emit('go-characters', npc.entity_id)" />
+            <span v-else class="ew-avatar" :class="toneClass(idx)" style="cursor:pointer;" @click="emit('go-characters', npc.entity_id)">
+              {{ npc.name.slice(0, 1) }}
             </span>
-          </dd>
-        </template>
-        <template v-if="protagonist.resources">
-          <dt>资源</dt>
-          <dd>{{ protagonist.resources }}</dd>
-        </template>
-      </dl>
-
-      <div v-if="editingItemId" class="ew-form-block ew-edit-box">
-        <h3 class="ew-block-title">{{ editingItemId === '__new__' ? '新增重要物品' : '编辑重要物品' }}</h3>
-        <div class="ew-fields">
-          <div class="ew-field">
-            <label for="ew-item-name">物品名</label>
-            <input id="ew-item-name" v-model="itemDraft.name" class="ew-input" placeholder="如：青铜钥匙" />
-          </div>
-          <div class="ew-field">
-            <label for="ew-item-owner">归属</label>
-            <input id="ew-item-owner" v-model="itemDraft.owner" class="ew-input" placeholder="主角" />
-          </div>
-          <div class="ew-field">
-            <label for="ew-item-loc">存放处</label>
-            <input id="ew-item-loc" v-model="itemDraft.location" class="ew-input" placeholder="随身/行囊" />
-          </div>
-          <div class="ew-field">
-            <label for="ew-item-status">状态</label>
-            <input id="ew-item-status" v-model="itemDraft.status" class="ew-input" placeholder="如：已装备/破损" />
-          </div>
-          <div class="ew-field">
-            <label for="ew-item-qty">数量</label>
-            <input id="ew-item-qty" v-model.number="itemDraft.quantity" type="number" min="0" class="ew-input" />
-          </div>
-        </div>
-        <div class="ew-fields">
-          <div class="ew-field">
-            <label for="ew-item-brief">一句话简介（入蓝灯）</label>
-            <input id="ew-item-brief" v-model="itemDraft.brief" class="ew-input" />
-          </div>
-          <div class="ew-field">
-            <label for="ew-item-detail">详情（选填，入绿灯）</label>
-            <input id="ew-item-detail" v-model="itemDraft.detail" class="ew-input" />
-          </div>
-        </div>
-        <div class="ew-row">
-          <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveItemEdit">
-            保存物品
-          </button>
-          <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingItemId = null">取消</button>
-        </div>
-      </div>
-
-      <div v-if="protagonistItems.length > 0" class="ew-block">
-        <h3 class="ew-block-title">重要物品<span class="ew-count">{{ protagonistItems.length }}</span></h3>
-        <div v-for="it in protagonistItems" :key="it.item_id" class="ew-entry">
-          <div class="ew-row">
-            <strong>{{ it.name }}<template v-if="it.quantity !== undefined && it.quantity !== 1">×{{ it.quantity }}</template></strong>
-            <span v-if="it.owner" class="ew-pill">属：{{ it.owner }}</span>
-            <span v-if="it.location" class="ew-pill">{{ it.location }}</span>
-            <span v-if="it.status" class="ew-pill is-accent">{{ it.status }}</span>
-            <span class="ew-spacer"></span>
-            <button
-              type="button"
-              class="ew-btn ew-btn-sm ew-btn-ghost"
-              :disabled="busy"
-              @click="openItemEdit(it)"
-            >
-              编辑
-            </button>
-            <button
-              type="button"
-              class="ew-btn ew-btn-sm ew-btn-ghost"
-              :disabled="busy"
-              @click="emit('remove-item', it.item_id)"
-            >
-              移除
+            <div class="ew-change-info" style="cursor:pointer;" @click="emit('go-characters', npc.entity_id)">
+              <b>{{ npc.name }}</b>
+              <div class="ew-note">
+                {{
+                  changedText(
+                    immersive
+                      ? npc.state.changed_fields.filter((f) => f !== 'secret_scheme')
+                      : npc.state.changed_fields,
+                  ) || '状态变动'
+                }}
+              </div>
+            </div>
+            <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="emit('undo-entity', npc.entity_id)">
+              撤销此人
             </button>
           </div>
-          <p v-if="it.brief">{{ it.brief }}</p>
-          <p v-if="it.detail" class="ew-note">{{ it.detail }}</p>
         </div>
-      </div>
+      </section>
 
-      <div v-if="skillsEnabled && editingSkillId" class="ew-form-block ew-edit-box">
-        <h3 class="ew-block-title">{{ editingSkillId === '__new__' ? '新增主角技能' : '编辑主角技能' }}</h3>
-        <div class="ew-fields">
-          <div class="ew-field">
-            <label for="ew-skill-name">技能名</label>
-            <input id="ew-skill-name" v-model="skillDraft.name" class="ew-input" />
-          </div>
-          <div class="ew-field">
-            <label for="ew-skill-kind">类别</label>
-            <input id="ew-skill-kind" v-model="skillDraft.kind" class="ew-input" placeholder="主动/被动" />
-          </div>
-          <div class="ew-field">
-            <label for="ew-skill-level">阶段/等级</label>
-            <input id="ew-skill-level" v-model="skillDraft.level" class="ew-input" />
-          </div>
+      <!-- 子页 3：幕后纪要 -->
+      <section v-else class="ew-card">
+        <div class="ew-slide-head">
+          <h2 class="ew-slide-title">🌙 本轮幕后纪要</h2>
+          <span class="ew-pill is-bad">防剧透联动</span>
         </div>
-        <div class="ew-fields">
-          <div class="ew-field">
-            <label for="ew-skill-brief">简介（入蓝灯）</label>
-            <input id="ew-skill-brief" v-model="skillDraft.brief" class="ew-input" />
-          </div>
-          <div class="ew-field">
-            <label for="ew-skill-effect">详细效果（选填，入绿灯）</label>
-            <input id="ew-skill-effect" v-model="skillDraft.effect" class="ew-input" />
-          </div>
+        <div v-if="visibleScenes.length === 0 && immersive && scenes.length > 0" class="ew-soft-box ew-backstage-hint">
+          <div class="ew-backstage-icon" aria-hidden="true">🌫️</div>
+          <p class="ew-note" style="margin-bottom:10px;">
+            沉浸见闻下已隐藏幕后完整台账（防剧透），镜头外的变化将通过「彼方来信」与「世界」自然渗入；切至「上帝视角」可查阅全部幕后纪要。
+          </p>
+          <button type="button" class="ew-btn ew-btn-sm" @click="emit('toggle-immersive')">✦ 切至上帝视角查阅</button>
         </div>
-        <div class="ew-row">
-          <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveSkillEdit">
-            保存技能
-          </button>
-          <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingSkillId = null">取消</button>
+        <p v-else-if="visibleScenes.length === 0" class="ew-empty">
+          暂无幕后纪要。完成一轮推演后，这里会简明记录镜头之外发生了什么。
+        </p>
+        <div v-else class="ew-stack">
+          <article v-for="sc in visibleScenes" :key="sc.scene_id" class="ew-soft-box" :class="{ 'is-secret': sc.visibility === 'secret' }">
+            <div class="ew-soft-label">
+              <b>{{ sc.title }}</b>
+              <span class="ew-pill" :class="sc.visibility === 'secret' ? 'is-bad' : 'is-ok'">
+                {{ sc.visibility === 'secret' ? '幕后' : SCENE_KIND_LABEL[sc.kind] }}
+              </span>
+            </div>
+            <p class="ew-prose">{{ sc.narrative_markdown }}</p>
+          </article>
         </div>
-      </div>
-
-      <div v-if="protagonistSkills.length > 0" class="ew-block">
-        <h3 class="ew-block-title">主角技能<span class="ew-count">{{ protagonistSkills.length }}</span></h3>
-        <div v-for="sk in protagonistSkills" :key="sk.skill_id" class="ew-entry">
-          <div class="ew-row">
-            <strong>{{ sk.name }}</strong>
-            <span v-if="sk.kind" class="ew-pill">{{ sk.kind }}</span>
-            <span v-if="sk.level" class="ew-pill is-accent">{{ sk.level }}</span>
-            <span class="ew-spacer"></span>
-            <button
-              type="button"
-              class="ew-btn ew-btn-sm ew-btn-ghost"
-              :disabled="busy"
-              @click="openSkillEdit(sk)"
-            >
-              编辑
-            </button>
-            <button
-              type="button"
-              class="ew-btn ew-btn-sm ew-btn-ghost"
-              :disabled="busy"
-              @click="emit('remove-skill', sk.skill_id)"
-            >
-              移除
-            </button>
-          </div>
-          <p v-if="sk.brief">{{ sk.brief }}</p>
-          <p v-if="sk.effect" class="ew-note">{{ sk.effect }}</p>
-        </div>
-      </div>
-    </section>
-
-    <section v-if="proactiveList.length > 0" class="ew-card">
-      <h2 class="ew-h">彼方来信<span class="ew-count">{{ proactiveList.length }}</span></h2>
-      <div class="ew-stack">
-        <article v-for="npc in proactiveList" :key="npc.entity_id" class="ew-letter">
-          <div class="ew-letter-head">
-            <strong>{{ npc.name }}</strong>
-            <span class="ew-pill">{{ npc.state.proactive_reach.medium }}</span>
-            <span
-              v-if="npc.state.proactive_reach.stage === REACH_ESCALATED"
-              class="ew-pill is-warn"
-            >
-              {{ REACH_STAGE_LABEL[npc.state.proactive_reach.stage] }}
-            </span>
-            <span class="ew-spacer"></span>
-            <button
-              type="button"
-              class="ew-btn ew-btn-sm"
-              @click="replyToReach(npc)"
-            >
-              写回信进输入框
-            </button>
-            <button
-              type="button"
-              class="ew-btn ew-btn-sm ew-btn-ghost"
-              :disabled="busy"
-              @click="emit('clear-reach', npc.entity_id)"
-            >
-              已阅清除
-            </button>
-          </div>
-          <p class="ew-letter-body">“{{ npc.state.proactive_reach.message }}”</p>
-        </article>
-      </div>
-    </section>
-
-    <section v-if="changedNpcs.length > 0" class="ew-card">
-      <h2 class="ew-h">本轮人物变动</h2>
-      <div v-for="npc in changedNpcs" :key="npc.entity_id" class="ew-change">
-        <div>
-          <strong>{{ npc.name }}</strong>
-          <span class="ew-muted">
-            　{{
-              changedText(
-                immersive
-                  ? npc.state.changed_fields.filter((f) => f !== 'secret_scheme')
-                  : npc.state.changed_fields,
-              ) || '状态变动'
-            }}
-          </span>
-        </div>
-        <button
-          type="button"
-          class="ew-btn ew-btn-sm"
-          :disabled="busy"
-          @click="emit('undo-entity', npc.entity_id)"
-        >
-          撤销此人
-        </button>
-      </div>
-    </section>
-
-    <section class="ew-card">
-      <h2 class="ew-h">幕后纪要</h2>
-      <p v-if="visibleScenes.length === 0" class="ew-empty">
-        {{
-          immersive && scenes.length > 0
-            ? '沉浸见闻下已隐藏幕后完整台账（防剧透），镜头外的变化将通过「彼方来信」与「世界」自然渗入；切至顶栏「上帝视角」可查阅全部幕后纪要。'
-            : '暂无幕后纪要。完成一轮推演后，这里会简明记录镜头之外发生了什么。'
-        }}
-      </p>
-      <div v-else class="ew-stack">
-        <article v-for="sc in visibleScenes" :key="sc.scene_id" class="ew-scene">
-          <div class="ew-scene-head">
-            <h3>{{ sc.title }}</h3>
-            <span class="ew-pill">{{ SCENE_KIND_LABEL[sc.kind] }}</span>
-          </div>
-          <p class="ew-prose">{{ sc.narrative_markdown }}</p>
-        </article>
-      </div>
-    </section>
+      </section>
+    </template>
   </div>
 </template>

@@ -465,24 +465,23 @@ function stage2Class(t: RunTrace): string {
 
 <template>
   <div class="ew-page">
-    <header class="ew-head">
-      <div>
-        <h1>轨迹与设置</h1>
-        <p class="ew-sub">接口、规则、快照与每一轮推演的运行轨迹。</p>
-      </div>
-      <div class="ew-areas" role="group" aria-label="设置分区">
+    <h1 class="ew-sr-only">轨迹与设置</h1>
+    <div class="ew-page-strip">
+      <div class="ew-seg-bar" role="tablist" aria-label="设置分区">
         <button
           v-for="area in AREAS"
           :key="area.id"
           type="button"
-          class="ew-seg-btn"
-          :aria-pressed="activeArea === area.id"
+          role="tab"
+          class="ew-seg-pill"
+          :class="{ 'is-active': activeArea === area.id }"
+          :aria-selected="activeArea === area.id"
           @click="activeArea = area.id"
         >
           {{ area.label }}
         </button>
       </div>
-    </header>
+    </div>
 
     <!-- 接口 -->
     <template v-if="activeArea === 'api'">
@@ -1555,7 +1554,7 @@ function stage2Class(t: RunTrace): string {
                       本轮无关键词补亮 {{ lastRecall.semanticGreenlightHits.length }} 条
                     </span>
                   </div>
-                  <p class="ew-recall-text">
+                  <p class="ew-note" style="color:var(--ew-text); margin-top:4px;">
                     {{
                       lastRecall.semanticGreenlightHits
                         .map((h) => `${h.comment}（${h.score}分）`)
@@ -1576,10 +1575,10 @@ function stage2Class(t: RunTrace): string {
                     <span v-if="m.location" class="ew-muted">{{ m.location }}</span>
                     <span v-if="m.source_detail" class="ew-muted">（{{ m.source_detail }}）</span>
                   </div>
-                  <p class="ew-recall-text">
+                  <p class="ew-note" style="color:var(--ew-text); margin-top:4px;">
                     {{ m.full_text?.trim() ? `${m.summary} — ${m.full_text.trim()}` : m.summary }}
                   </p>
-                  <p v-if="m.key_dialogue?.trim()" class="ew-recall-quote">
+                  <p v-if="m.key_dialogue?.trim()" class="ew-voice">
                     重要原话：「{{ m.key_dialogue.trim() }}」
                   </p>
                 </div>

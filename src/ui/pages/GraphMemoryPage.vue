@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import type { EntityRecord, MemoryKind, MemoryRecord, RelationEdge, Revision } from '@/storage/schema';
 import {
-  ENTITY_STATUS_CLASS,
   ENTITY_STATUS_LABEL,
   MEMORY_KIND_LABEL,
   MEMORY_SOURCE_LABEL,
@@ -22,25 +21,14 @@ const emit = defineEmits<{
   (
     e: 'update-memory',
     memoryId: string,
-    patch: Partial<
-      Pick<
-        MemoryRecord,
-        'summary' | 'full_text' | 'key_dialogue' | 'location' | 'story_time' | 'kind' | 'owner_ids'
-      >
-    >,
+    patch: Partial<Pick<MemoryRecord, 'summary' | 'full_text' | 'key_dialogue' | 'location' | 'story_time' | 'kind' | 'owner_ids'>>,
   ): void;
   (e: 'delete-memory', memoryId: string): void;
   (
     e: 'add-memory',
     draft: {
-      summary: string;
-      full_text?: string;
-      key_dialogue?: string;
-      location?: string;
-      story_time?: string;
-      kind?: MemoryKind;
-      pinned?: boolean;
-      owner_ids?: string[];
+      summary: string; full_text?: string; key_dialogue?: string; location?: string;
+      story_time?: string; kind?: MemoryKind; pinned?: boolean; owner_ids?: string[];
     },
   ): void;
   (e: 'update-relation', fromId: string, toId: string, patch: { relation_type?: string; summary?: string }): void;
@@ -49,92 +37,25 @@ const emit = defineEmits<{
   (e: 'toggle-disclosure-lock', edgeId: string): void;
 }>();
 
+type GraphTab = 'network' | 'know' | 'memories';
+const activeTab = ref<GraphTab>('network');
+const relMode = ref<'full' | 'bi'>('full');
+const centerId = ref<string>('PLAYER');
+const selectedPairKey = ref<string | null>(null);
+const zoomOpen = ref(false);
+const zScale = ref(1.05);
+const zX = ref(0);
+const zY = ref(0);
+
 const editingMemId = ref<string | null>(null);
 const showInvalidated = ref(false);
 const memDraft = ref<{
-  summary: string;
-  full_text: string;
-  key_dialogue: string;
-  location: string;
-  story_time: string;
-  kind: MemoryKind;
-  pinned: boolean;
-  owner_ids: string[];
-}>({
-  summary: '',
-  full_text: '',
-  key_dialogue: '',
-  location: '',
-  story_time: '',
-  kind: 'chronicle',
-  pinned: false,
-  owner_ids: [],
-});
-
-function openMemEdit(m?: MemoryRecord): void {
-  editingMemId.value = m ? m.memory_id : '__new__';
-  memDraft.value = {
-    summary: m?.summary ?? '',
-    full_text: m?.full_text ?? '',
-    key_dialogue: m?.key_dialogue ?? '',
-    location: m?.location ?? '',
-    story_time: m?.story_time ?? props.revision?.story_time ?? '',
-    kind: m?.kind ?? 'chronicle',
-    pinned: m?.pinned ?? false,
-    owner_ids: [...(m?.owner_ids ?? [])],
-  };
-}
-
-function toggleDraftOwner(entityId: string): void {
-  if (memDraft.value.owner_ids.includes(entityId)) {
-    memDraft.value.owner_ids = memDraft.value.owner_ids.filter((id) => id !== entityId);
-  } else {
-    memDraft.value.owner_ids = [...memDraft.value.owner_ids, entityId];
-  }
-}
-
-function saveMemEdit(): void {
-  if (!memDraft.value.summary.trim()) return;
-  if (editingMemId.value === '__new__') {
-    emit('add-memory', {
-      summary: memDraft.value.summary.trim(),
-      full_text: memDraft.value.full_text.trim() || undefined,
-      key_dialogue: memDraft.value.key_dialogue.trim() || undefined,
-      location: memDraft.value.location.trim() || undefined,
-      story_time: memDraft.value.story_time.trim() || undefined,
-      kind: memDraft.value.kind,
-      pinned: memDraft.value.pinned,
-      owner_ids: memDraft.value.owner_ids.length > 0 ? [...memDraft.value.owner_ids] : undefined,
-    });
-  } else if (editingMemId.value) {
-    emit('update-memory', editingMemId.value, {
-      summary: memDraft.value.summary.trim(),
-      full_text: memDraft.value.full_text.trim(),
-      key_dialogue: memDraft.value.key_dialogue.trim(),
-      location: memDraft.value.location.trim(),
-      story_time: memDraft.value.story_time.trim(),
-      kind: memDraft.value.kind,
-      owner_ids: [...memDraft.value.owner_ids],
-    });
-  }
-  editingMemId.value = null;
-}
+  summary: string; full_text: string; key_dialogue: string; location: string;
+  story_time: string; kind: MemoryKind; pinned: boolean; owner_ids: string[];
+}>({ summary: '', full_text: '', key_dialogue: '', location: '', story_time: '', kind: 'chronicle', pinned: false, owner_ids: [] });
 
 const editingRelKey = ref<string | null>(null);
 const relDraft = ref({ fromId: '', toId: '', relation_type: '', summary: '' });
-
-function openRelEdit(fromId: string, toId: string, relationType: string, summary: string): void {
-  editingRelKey.value = `${fromId}->${toId}`;
-  relDraft.value = { fromId, toId, relation_type: relationType, summary };
-}
-
-function saveRelEdit(): void {
-  emit('update-relation', relDraft.value.fromId, relDraft.value.toId, {
-    relation_type: relDraft.value.relation_type.trim() || undefined,
-    summary: relDraft.value.summary.trim(),
-  });
-  editingRelKey.value = null;
-}
 
 const query = ref('');
 const debouncedQuery = ref('');
@@ -153,22 +74,20 @@ onUnmounted(() => {
 });
 
 const kindFilter = ref<'all' | MemoryKind>('all');
-watch(kindFilter, () => {
-  memoryPageLimit.value = MEMORY_PAGE_SIZE;
-});
+watch(kindFilter, () => { memoryPageLimit.value = MEMORY_PAGE_SIZE; });
 const selectedMemoryId = ref<string | null>(null);
-const knowCardEl = ref<HTMLElement | null>(null);
-const panelEl = ref<HTMLElement | null>(null);
+const showAllRows = ref(false);
 
-// 沉浸见闻下看不到「信念结晶」和已失效旧账：切视角时归位筛选
 watch(
   () => props.revision?.chat_id,
   () => {
     editingMemId.value = null;
     editingRelKey.value = null;
+    selectedPairKey.value = null;
+    centerId.value = 'PLAYER';
+    resetNodePositions();
   },
 );
-
 watch(
   () => props.immersive,
   (on) => {
@@ -177,73 +96,305 @@ watch(
   },
 );
 
-/** 结果都出现在页面上方的卡片里：点选后把结果滚进视野，免得手机上点了没反应 */
-function reveal(el: HTMLElement | null): void {
-  if (!el) return;
-  const reduced =
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  el.scrollIntoView({
-    block: 'nearest',
-    behavior: reduced ? 'auto' : 'smooth',
-  });
-}
-
-watch(selectedMemoryId, async () => {
-  await nextTick();
-  reveal(knowCardEl.value);
-});
-
 const npcs = computed(() =>
   (props.revision?.snapshot.entities ?? []).filter(
-    (e): e is EntityRecord =>
-      e.kind === 'npc' && e.status !== 'archived' && (!props.immersive || e.visibility !== 'secret'),
+    (e): e is EntityRecord => e.kind === 'npc' && e.status !== 'archived' && (!props.immersive || e.visibility !== 'secret'),
   ),
 );
-/** 关系网节点同时包含人物与活跃组织（沉浸见闻下屏蔽保密人物与保密组织），形成真正的全实体社交/阵营网络 */
 const graphEntities = computed(() =>
   (props.revision?.snapshot.entities ?? []).filter(
     (e): e is EntityRecord =>
-      ((e.kind === 'npc' && e.status !== 'archived') ||
-        (e.kind === 'faction' && e.status === 'active')) &&
+      ((e.kind === 'npc' && e.status !== 'archived') || (e.kind === 'faction' && e.status === 'active')) &&
       (!props.immersive || e.visibility !== 'secret'),
   ),
 );
-const entityById = computed(
-  () => new Map((props.revision?.snapshot.entities ?? []).map((e) => [e.entity_id, e])),
-);
-const graphEntityById = computed(
-  () => new Map(graphEntities.value.map((e) => [e.entity_id, e])),
-);
+const entityById = computed(() => new Map((props.revision?.snapshot.entities ?? []).map((e) => [e.entity_id, e])));
+const graphEntityById = computed(() => new Map(graphEntities.value.map((e) => [e.entity_id, e])));
 const relations = computed(() =>
-  (props.revision?.snapshot.relations ?? []).filter(
-    (r) => !props.immersive || r.visibility !== 'secret',
-  ),
+  (props.revision?.snapshot.relations ?? []).filter((r) => !props.immersive || r.visibility !== 'secret'),
 );
 
-/** 与主角的那条关系：关系网的排序、连线与人物面板都用它 */
-function relToPlayer(npc: EntityRecord): RelationEdge | undefined {
-  return relations.value.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
-}
-
-function isInvalidatedMem(m: MemoryRecord): boolean {
-  return (m.invalidated_rev_ids?.length ?? 0) > 0;
-}
-
-const invalidatedCount = computed(() =>
-  props.memories.filter((m) => isInvalidatedMem(m)).length,
-);
-
-/** 沉浸见闻下屏蔽信念结晶、保密记忆与已推翻失效旧账；上帝视角可按需开关查看已失效旧账 */
-function playerCanSee(m: MemoryRecord, allowInvalidated = false): boolean {
-  if (isInvalidatedMem(m)) {
-    return !props.immersive && allowInvalidated;
+watch(graphEntities, (list) => {
+  if (centerId.value !== 'PLAYER' && !list.some((e) => e.entity_id === centerId.value)) {
+    centerId.value = 'PLAYER';
   }
+});
+
+interface NetNode {
+  id: string;
+  name: string;
+  entity: EntityRecord | null;
+  tone: 'accent' | 'gold' | 'rose' | 'sky';
+}
+const TONES: Array<'accent' | 'gold' | 'rose' | 'sky'> = ['accent', 'sky', 'gold', 'rose'];
+
+function nodeOf(id: string): NetNode | null {
+  if (id === 'PLAYER') return { id, name: '你', entity: null, tone: 'rose' };
+  const e = graphEntityById.value.get(id);
+  if (!e) return null;
+  const idx = graphEntities.value.findIndex((x) => x.entity_id === id);
+  return { id, name: e.name, entity: e, tone: TONES[Math.max(0, idx) % TONES.length] };
+}
+function nameOf(id: string): string {
+  if (id === 'PLAYER') return '你';
+  return entityById.value.get(id)?.name ?? id;
+}
+
+const centerNode = computed<NetNode>(() => nodeOf(centerId.value) ?? { id: 'PLAYER', name: '你', entity: null, tone: 'rose' });
+const focused = computed(() =>
+  centerId.value === 'PLAYER' ? null : (graphEntities.value.find((e) => e.entity_id === centerId.value) ?? null),
+);
+
+const neighbors = computed<NetNode[]>(() => {
+  const id = centerId.value;
+  const best = new Map<string, number>();
+  for (const r of relations.value) {
+    const other = r.from_id === id ? r.to_id : r.to_id === id ? r.from_id : null;
+    if (!other || other === id || !nodeOf(other)) continue;
+    const v = r.affection_value ?? r.stance_value ?? r.trust_value ?? -1;
+    best.set(other, Math.max(best.get(other) ?? -1, v));
+  }
+  return [...best.keys()]
+    .map((k) => nodeOf(k)!)
+    .sort((a, b) => (best.get(b.id) ?? -1) - (best.get(a.id) ?? -1) || a.name.localeCompare(b.name, 'zh-Hans-CN'));
+});
+
+const hubs = computed(() => {
+  const degree = new Map<string, number>();
+  for (const r of relations.value) {
+    if (!nodeOf(r.from_id) || !nodeOf(r.to_id)) continue;
+    degree.set(r.from_id, (degree.get(r.from_id) ?? 0) + 1);
+    degree.set(r.to_id, (degree.get(r.to_id) ?? 0) + 1);
+  }
+  return [...degree.entries()]
+    .filter(([id]) => id !== 'PLAYER')
+    .sort((a, b) => b[1] - a[1] || nameOf(a[0]).localeCompare(nameOf(b[0]), 'zh-Hans-CN'))
+    .slice(0, 6)
+    .flatMap(([id, deg]) => {
+      const n = nodeOf(id);
+      return n ? [{ ...n, degree: deg }] : [];
+    });
+});
+
+/* 手账全景 & 双向箭头自定义可拖动坐标（viewBox 380x310） */
+const customPos = reactive<Record<string, { x: number; y: number }>>({});
+function resetNodePositions(): void {
+  for (const k of Object.keys(customPos)) delete customPos[k];
+}
+
+const canvasNodes = computed<NetNode[]>(() => [centerNode.value, ...neighbors.value.slice(0, 8)]);
+
+const nodePositions = computed(() => {
+  const map = new Map<string, { x: number; y: number }>();
+  const list = canvasNodes.value;
+  const cx = 190;
+  const cy = 155;
+  const slotsBi = [
+    { x: 64, y: 60 }, { x: 316, y: 60 }, { x: 64, y: 248 }, { x: 316, y: 248 },
+    { x: 190, y: 38 }, { x: 190, y: 272 }, { x: 46, y: 154 }, { x: 334, y: 154 },
+  ];
+  const fullRing = relMode.value === 'full' && list.length <= 5;
+  list.forEach((n, i) => {
+    const key = `${relMode.value}:${centerId.value}:${n.id}`;
+    if (customPos[key]) {
+      map.set(n.id, customPos[key]);
+      return;
+    }
+    if (fullRing) {
+      const angle = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, list.length);
+      map.set(n.id, { x: Math.round(cx + 126 * Math.cos(angle)), y: Math.round(154 + 104 * Math.sin(angle)) });
+    } else if (i === 0) {
+      map.set(n.id, { x: cx, y: cy });
+    } else if (relMode.value === 'bi' && slotsBi[i - 1]) {
+      map.set(n.id, { ...slotsBi[i - 1] });
+    } else {
+      const count = list.length - 1;
+      const angle = -Math.PI / 2 + (2 * Math.PI * (i - 1)) / Math.max(1, count);
+      map.set(n.id, { x: Math.round(cx + 136 * Math.cos(angle)), y: Math.round(cy + 108 * Math.sin(angle)) });
+    }
+  });
+  return map;
+});
+
+function edgeTone(r: RelationEdge): 'rose' | 'accent' | 'sky' | 'gold' {
+  if (r.emotion_state === 'crisis' || r.emotion_state === 'cold_war' || r.visibility === 'secret') return 'gold';
+  if ((r.affection_value ?? 0) >= 40 || /恋|爱|羁绊|挚/.test(r.relation_type ?? '')) return 'rose';
+  if ((r.stance_value ?? 50) >= 60 || (r.trust_value ?? 50) >= 65) return 'accent';
+  return 'sky';
+}
+function toneVar(t: 'rose' | 'accent' | 'sky' | 'gold'): string {
+  return `var(--ew-${t})`;
+}
+function shortEdgeText(r: RelationEdge | undefined): string {
+  if (!r) return '往来';
+  const s = r.relation_type?.trim() || r.affection_stage?.trim() || r.stance_stage?.trim() || r.summary?.trim() || '往来';
+  return s.length > 7 ? `${s.slice(0, 6)}…` : s;
+}
+
+interface PairLink {
+  key: string;
+  aId: string;
+  bId: string;
+  aToB?: RelationEdge;
+  bToA?: RelationEdge;
+  tone: 'rose' | 'accent' | 'sky' | 'gold';
+  dashed: boolean;
+  label: string;
+  active: boolean;
+}
+
+const canvasPairs = computed<PairLink[]>(() => {
+  const pos = nodePositions.value;
+  const pairMap = new Map<string, PairLink>();
+  for (const r of relations.value) {
+    if (!pos.has(r.from_id) || !pos.has(r.to_id)) continue;
+    const [u, v] = r.from_id < r.to_id ? [r.from_id, r.to_id] : [r.to_id, r.from_id];
+    const key = `${u}<->${v}`;
+    let p = pairMap.get(key);
+    if (!p) {
+      p = {
+        key, aId: u, bId: v, tone: edgeTone(r),
+        dashed: r.visibility === 'secret' || r.emotion_state === 'cold_war' || r.emotion_state === 'crisis',
+        label: shortEdgeText(r),
+        active: u === centerId.value || v === centerId.value,
+      };
+      pairMap.set(key, p);
+    }
+    if (r.from_id === u) p.aToB = r;
+    else p.bToA = r;
+    if (r.from_id === centerId.value || r.to_id === centerId.value) p.label = shortEdgeText(r);
+  }
+  const all = [...pairMap.values()];
+  return relMode.value === 'bi' ? all.filter((p) => p.active) : all;
+});
+
+function biGeometry(p: PairLink) {
+  const otherId = p.aId === centerId.value ? p.bId : p.aId;
+  const cp = nodePositions.value.get(centerId.value) ?? { x: 190, y: 154 };
+  const op = nodePositions.value.get(otherId) ?? { x: 64, y: 60 };
+  const dx = op.x - cp.x;
+  const dy = op.y - cp.y;
+  const dist = Math.hypot(dx, dy) || 1;
+  const ux = dx / dist;
+  const uy = dy / dist;
+  const nx = -uy;
+  const ny = ux;
+  const off = 6.5;
+  const outRel = p.aId === centerId.value ? p.aToB : p.bToA;
+  const inRel = p.aId === centerId.value ? p.bToA : p.aToB;
+  return {
+    x1a: cp.x + ux * 26 + nx * off, y1a: cp.y + uy * 26 + ny * off,
+    x2a: op.x - ux * 24 + nx * off, y2a: op.y - uy * 24 + ny * off,
+    x1b: op.x - ux * 24 - nx * off, y1b: op.y - uy * 24 - ny * off,
+    x2b: cp.x + ux * 26 - nx * off, y2b: cp.y + uy * 26 - ny * off,
+    mx: (cp.x + op.x) / 2, my: (cp.y + op.y) / 2,
+    outText: shortEdgeText(outRel), inText: shortEdgeText(inRel),
+  };
+}
+
+/* SVG 节点拖动与轻点切中心 */
+let dragState: { id: string; moved: boolean; sx: number; sy: number; ox: number; oy: number; svg: SVGSVGElement } | null = null;
+function clientToSvg(svg: SVGSVGElement, cx: number, cy: number) {
+  const pt = svg.createSVGPoint();
+  pt.x = cx; pt.y = cy;
+  const ctm = svg.getScreenCTM();
+  return ctm ? pt.matrixTransform(ctm.inverse()) : { x: 0, y: 0 };
+}
+function onNodeDown(id: string, ev: PointerEvent): void {
+  const svg = (ev.currentTarget as Element | null)?.closest('svg') as SVGSVGElement | null;
+  if (!svg) return;
+  ev.stopPropagation();
+  const cur = nodePositions.value.get(id);
+  if (!cur) return;
+  dragState = { id, moved: false, sx: ev.clientX, sy: ev.clientY, ox: cur.x, oy: cur.y, svg };
+  try { svg.setPointerCapture(ev.pointerId); } catch {}
+}
+function onSvgMove(ev: PointerEvent): void {
+  if (!dragState) return;
+  if (Math.hypot(ev.clientX - dragState.sx, ev.clientY - dragState.sy) > 4) dragState.moved = true;
+  if (!dragState.moved) return;
+  const p0 = clientToSvg(dragState.svg, dragState.sx, dragState.sy);
+  const p1 = clientToSvg(dragState.svg, ev.clientX, ev.clientY);
+  const key = `${relMode.value}:${centerId.value}:${dragState.id}`;
+  customPos[key] = {
+    x: Math.max(28, Math.min(352, Math.round(dragState.ox + (p1.x - p0.x)))),
+    y: Math.max(28, Math.min(282, Math.round(dragState.oy + (p1.y - p0.y)))),
+  };
+}
+function onSvgUp(): void {
+  if (!dragState) return;
+  const clicked = dragState.id;
+  const wasMoved = dragState.moved;
+  dragState = null;
+  if (!wasMoved) focusOn(clicked);
+}
+
+/* 全屏画布拖拽缩放 */
+let panDrag: { sx: number; sy: number; ox: number; oy: number } | null = null;
+function onZoomStageDown(ev: PointerEvent): void {
+  if ((ev.target as HTMLElement | null)?.closest('.ew-rel-node')) return;
+  panDrag = { sx: ev.clientX, sy: ev.clientY, ox: zX.value, oy: zY.value };
+}
+function onZoomStageMove(ev: PointerEvent): void {
+  if (!panDrag) return;
+  zX.value = panDrag.ox + (ev.clientX - panDrag.sx);
+  zY.value = panDrag.oy + (ev.clientY - panDrag.sy);
+}
+function onZoomStageUp(): void { panDrag = null; }
+function adjustZoom(d: number): void { zScale.value = Math.max(0.7, Math.min(2.4, +(zScale.value + d).toFixed(2))); }
+function resetZoom(): void { zScale.value = 1; zX.value = 0; zY.value = 0; }
+
+function focusOn(id: string): void {
+  centerId.value = id;
+  selectedPairKey.value = null;
+  showAllRows.value = false;
+  editingRelKey.value = null;
+}
+
+/* 中心节点的往来配对列表（双向汇总，方便 2 列卡片渲染） */
+const centerPairCards = computed(() => {
+  const id = centerId.value;
+  const map = new Map<string, { otherId: string; otherName: string; outRel?: RelationEdge; inRel?: RelationEdge; tone: 'rose' | 'accent' | 'sky' | 'gold' }>();
+  for (const r of relations.value) {
+    if (r.from_id !== id && r.to_id !== id) continue;
+    const otherId = r.from_id === id ? r.to_id : r.from_id;
+    if (!nodeOf(otherId)) continue;
+    let entry = map.get(otherId);
+    if (!entry) {
+      entry = { otherId, otherName: nameOf(otherId), tone: edgeTone(r) };
+      map.set(otherId, entry);
+    }
+    if (r.from_id === id) entry.outRel = r;
+    else entry.inRel = r;
+  }
+  return [...map.values()];
+});
+
+const selectedPairDetail = computed(() => {
+  if (!selectedPairKey.value) return null;
+  return centerPairCards.value.find((p) => p.otherId === selectedPairKey.value) ?? null;
+});
+
+function openRelEdit(fromId: string, toId: string, relationType: string, summary: string): void {
+  editingRelKey.value = `${fromId}->${toId}`;
+  relDraft.value = { fromId, toId, relation_type: relationType, summary };
+}
+function saveRelEdit(): void {
+  emit('update-relation', relDraft.value.fromId, relDraft.value.toId, {
+    relation_type: relDraft.value.relation_type.trim() || undefined,
+    summary: relDraft.value.summary.trim(),
+  });
+  editingRelKey.value = null;
+}
+
+/* 记忆与知情链 */
+function isInvalidatedMem(m: MemoryRecord): boolean { return (m.invalidated_rev_ids?.length ?? 0) > 0; }
+const invalidatedCount = computed(() => props.memories.filter((m) => isInvalidatedMem(m)).length);
+function playerCanSee(m: MemoryRecord, allowInvalidated = false): boolean {
+  if (isInvalidatedMem(m)) return !props.immersive && allowInvalidated;
   if (!props.immersive) return true;
   return m.kind !== 'reflection' && m.visibility !== 'secret';
 }
-
 const visibleMemories = computed(() => {
   const q = debouncedQuery.value.trim().toLowerCase();
   return props.memories
@@ -263,33 +414,13 @@ const visibleMemories = computed(() => {
     .reverse();
 });
 const pagedMemories = computed(() => visibleMemories.value.slice(0, memoryPageLimit.value));
-const remainingMemoryCount = computed(() =>
-  Math.max(0, visibleMemories.value.length - pagedMemories.value.length),
-);
+const remainingMemoryCount = computed(() => Math.max(0, visibleMemories.value.length - pagedMemories.value.length));
+const activeMemory = computed(() => visibleMemories.value.find((m) => m.memory_id === selectedMemoryId.value) ?? visibleMemories.value[0] ?? null);
 
-/** 当前这条记忆：点过的那条；没点过就是最新的一条，页面一进来就有内容可看 */
-const activeMemory = computed(
-  () =>
-    visibleMemories.value.find((m) => m.memory_id === selectedMemoryId.value) ??
-    visibleMemories.value[0] ??
-    null,
-);
-
-// ── 知情：四档泳道 ────────────────────────────────────────────
 type Know = 'owner' | 'fallible' | 'mentioned' | 'none';
-
-const KNOW_LABEL: Record<Know, string> = {
-  owner: '亲历或知情',
-  fallible: '可能误会',
-  mentioned: '被提及',
-  none: '蒙在鼓里',
-};
+const KNOW_LABEL: Record<Know, string> = { owner: '亲历或知情', fallible: '可能误会', mentioned: '被提及', none: '蒙在鼓里' };
 const KNOW_ORDER: Know[] = ['owner', 'fallible', 'mentioned', 'none'];
-
-function entityIdSet(e: EntityRecord): Set<string> {
-  return new Set([e.entity_id, ...(e.merged_from_ids ?? [])]);
-}
-
+function entityIdSet(e: EntityRecord): Set<string> { return new Set([e.entity_id, ...(e.merged_from_ids ?? [])]); }
 function knowOf(npc: EntityRecord, mem: MemoryRecord | null): Know {
   if (!mem) return 'none';
   const ids = entityIdSet(npc);
@@ -297,1030 +428,587 @@ function knowOf(npc: EntityRecord, mem: MemoryRecord | null): Know {
   if (mem.entity_ids.some((id) => ids.has(id))) return 'mentioned';
   return 'none';
 }
-
 const lanes = computed(() =>
-  KNOW_ORDER.map((key) => ({
-    key,
-    label: KNOW_LABEL[key],
-    people: npcs.value.filter((n) => knowOf(n, activeMemory.value) === key),
-  })),
+  KNOW_ORDER.map((key) => ({ key, label: KNOW_LABEL[key], people: npcs.value.filter((n) => knowOf(n, activeMemory.value) === key) })),
 );
-
-// ── 关系网：以当前这个人为中心，只画他这一圈往来 ────────────────
-const NODE_W = 72; // 人物按钮宽（头像加名字）
-const NODE_H = 61; // 人物按钮高
-const CHORD = Math.ceil(Math.hypot(NODE_W, NODE_H)) + 2; // 相邻圆心距下限：大于按钮对角线，头像框才不会互相压住
-const NODE_BOX = 96; // 画布四周留的余量
-const MAX_NEIGHBORS_WIDE = 14; // 宽屏一圈最多放 14 个
-const MAX_NEIGHBORS_NARROW = 7; // 窄屏画布放不下 14 个，只画最亲近的 7 个
-const ROWS_PREVIEW = 12; // 面板里往来一览默认显示的条数
-const FOCUSED_MEM_PREVIEW = 10; // 人物面板里「他知道的事 / 被提到」默认显示条数
-
-/** 窄屏少画几个，画布才不用横向滚动；切窗口宽度时跟着变 */
-const narrowMq =
-  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-    ? window.matchMedia('(max-width: 900px)')
-    : null;
-const isNarrow = ref(narrowMq?.matches ?? false);
-const onNarrow = (e: MediaQueryListEvent) => {
-  isNarrow.value = e.matches;
-};
-narrowMq?.addEventListener('change', onNarrow);
-onUnmounted(() => narrowMq?.removeEventListener('change', onNarrow));
-
-const maxNeighbors = computed(() => (isNarrow.value ? MAX_NEIGHBORS_NARROW : MAX_NEIGHBORS_WIDE));
-
-/** 默认以你为中心；点你圈子里的人或组织，就换成它以它为中心 */
-const centerId = ref<string>('PLAYER');
-const showAllRows = ref(false);
-const showAllOwned = ref(false);
-const showAllMentioned = ref(false);
-
-interface NetNode {
-  id: string;
-  name: string;
-  entity: EntityRecord | null; // null 表示「你」
-}
-
-function nodeOf(id: string): NetNode | null {
-  if (id === 'PLAYER') return { id, name: '你', entity: null };
-  const e = graphEntityById.value.get(id);
-  return e ? { id, name: e.name, entity: e } : null;
-}
-
-/** 与中心有往来的全部节点：按关系值从近到远，没有关系值的排后面，再按名字 */
-const neighbors = computed<NetNode[]>(() => {
-  const id = centerId.value;
-  const best = new Map<string, number>();
-  for (const r of relations.value) {
-    const other = r.from_id === id ? r.to_id : r.to_id === id ? r.from_id : null;
-    if (!other || other === id || !nodeOf(other)) continue;
-    const v = r.affection_value ?? r.stance_value ?? r.trust_value ?? -1;
-    best.set(other, Math.max(best.get(other) ?? -1, v));
-  }
-  return [...best.keys()]
-    .map((k) => nodeOf(k) as NetNode)
-    .sort(
-      (a, b) =>
-        (best.get(b.id) ?? -1) - (best.get(a.id) ?? -1) ||
-        a.name.localeCompare(b.name, 'zh-Hans-CN'),
-    );
-});
-
-const shownNeighbors = computed(() => neighbors.value.slice(0, maxNeighbors.value));
-const hiddenCount = computed(() => Math.max(0, neighbors.value.length - maxNeighbors.value));
-const centerNode = computed<NetNode>(
-  () => nodeOf(centerId.value) ?? { id: 'PLAYER', name: '你', entity: null },
-);
-
-/** 「你」没有任何直接往来时，给几个往来最多的人/组织当入口；点它就以它为中心 */
-const hubs = computed(() => {
-  const degree = new Map<string, number>();
-  for (const r of relations.value) {
-    if (!nodeOf(r.from_id) || !nodeOf(r.to_id)) continue;
-    degree.set(r.from_id, (degree.get(r.from_id) ?? 0) + 1);
-    degree.set(r.to_id, (degree.get(r.to_id) ?? 0) + 1);
-  }
-  return [...degree.entries()]
-    .filter(([id]) => id !== 'PLAYER')
-    .sort((a, b) => b[1] - a[1] || nameOf(a[0]).localeCompare(nameOf(b[0]), 'zh-Hans-CN'))
-    .slice(0, 6)
-    .flatMap(([id, n]) => {
-      const node = nodeOf(id);
-      return node ? [{ ...node, degree: n }] : [];
-    });
-});
-
-/** 以你为中心、但你一个直接往来都没有：图区域换成空状态与入口 */
-const centerIsEmptyPlayer = computed(
-  () => centerId.value === 'PLAYER' && shownNeighbors.value.length === 0,
-);
-
-/** 半径按「相邻圆心距 ≥ CHORD」反推；圆心与环上的人也不能压住，所以再兜一个下限 */
-const radius = computed(() => {
-  const n = shownNeighbors.value.length;
-  if (n <= 1) return CHORD;
-  return Math.max(CHORD, CHORD / (2 * Math.sin(Math.PI / n)));
-});
-const side = computed(() => Math.round(radius.value * 2 + NODE_BOX));
-const center = computed(() => side.value / 2);
-
-const nodes = computed(() =>
-  shownNeighbors.value.map((node, i) => {
-    const angle = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, shownNeighbors.value.length);
-    return {
-      ...node,
-      x: center.value + radius.value * Math.cos(angle),
-      y: center.value + radius.value * Math.sin(angle),
-    };
-  }),
-);
-
-const nodePosMap = computed(() => {
-  const map = new Map<string, { x: number; y: number }>();
-  map.set(centerId.value, { x: center.value, y: center.value });
-  for (const n of nodes.value) {
-    map.set(n.id, { x: n.x, y: n.y });
-  }
-  return map;
-});
-
-function posOf(id: string): { x: number; y: number } | null {
-  return nodePosMap.value.get(id) ?? null;
-}
-
-interface NetEdge {
-  key: string;
-  a: string;
-  b: string;
-  label: string;
-  d: string;
-  hot: boolean; // 牵着中心的那几条
-}
-
-/** 连线两端各缩进一个头像半径，不压在头像上；轻微弧线比直线柔和；箭头指向关系里的 to 方 */
-const edges = computed<NetEdge[]>(() => {
-  const out: NetEdge[] = [];
-  const pad = 26;
-  const link = (
-    ax: number,
-    ay: number,
-    bx: number,
-    by: number,
-    a: string,
-    b: string,
-    label: string,
-    hot: boolean,
-  ) => {
-    const dx = bx - ax;
-    const dy = by - ay;
-    const len = Math.hypot(dx, dy);
-    if (len <= pad * 2) return;
-    const ux = dx / len;
-    const uy = dy / len;
-    const x1 = ax + ux * pad;
-    const y1 = ay + uy * pad;
-    const x2 = bx - ux * pad;
-    const y2 = by - uy * pad;
-    const bow = Math.min(18, len * 0.12);
-    const cx = (x1 + x2) / 2 - uy * bow;
-    const cy = (y1 + y2) / 2 + ux * bow;
-    out.push({
-      key: `${a}->${b}#${out.length}`,
-      a,
-      b,
-      label,
-      hot,
-      d: `M${x1.toFixed(1)} ${y1.toFixed(1)} Q${cx.toFixed(1)} ${cy.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`,
-    });
-  };
-  for (const rel of relations.value) {
-    const from = posOf(rel.from_id);
-    const to = posOf(rel.to_id);
-    if (!from || !to) continue;
-    const label = [rel.relation_type ? `[${rel.relation_type}]` : '', rel.summary]
-      .filter(Boolean)
-      .join(' ');
-    const hot = rel.from_id === centerId.value || rel.to_id === centerId.value;
-    link(from.x, from.y, to.x, to.y, rel.from_id, rel.to_id, label, hot);
-  }
-  return out;
-});
-
-function nameOf(id: string): string {
-  if (id === 'PLAYER') return '你';
-  return entityById.value.get(id)?.name ?? id;
-}
-
-/** 面板里那份往来一览：中心这个人的全部往来（图上只画了最亲近的一圈） */
-const relationRows = computed(() => {
-  const id = centerId.value;
-  return relations.value
-    .filter((r) => {
-      if (r.from_id !== id && r.to_id !== id) return false;
-      const otherId = r.from_id === id ? r.to_id : r.from_id;
-      return Boolean(nodeOf(otherId));
-    })
-    .map((r, i) => {
-      const outgoing = r.from_id === id;
-      const otherId = outgoing ? r.to_id : r.from_id;
-      return {
-        key: `${r.from_id}->${r.to_id}#${i}`,
-        fromId: r.from_id,
-        toId: r.to_id,
-        direction: `${outgoing ? '→' : '←'} ${nameOf(otherId)}`,
-        relationType: r.relation_type ?? '',
-        summary: r.summary,
-        trust: !props.immersive && r.trust_value !== undefined ? r.trust_value : null,
-      };
-    });
-});
-
-const visibleRows = computed(() =>
-  showAllRows.value ? relationRows.value : relationRows.value.slice(0, ROWS_PREVIEW),
-);
-
-const visiblePeers = computed(() =>
-  showAllRows.value ? focusedPeers.value : focusedPeers.value.slice(0, ROWS_PREVIEW),
-);
-
-/** 面板主角：中心不是「你」时，就是那个人 */
-const focused = computed(() =>
-  centerId.value === 'PLAYER'
-    ? null
-    : (graphEntities.value.find((n) => n.entity_id === centerId.value) ?? null),
-);
-
-// 中心那个人被删档或归档后，回到「你」，不留一个空图
-watch(graphEntities, (list) => {
-  if (centerId.value !== 'PLAYER' && !list.some((e) => e.entity_id === centerId.value)) {
-    centerId.value = 'PLAYER';
-  }
-});
-
-function focusOn(id: string): void {
-  centerId.value = id;
-  showAllRows.value = false;
-  showAllOwned.value = false;
-  showAllMentioned.value = false;
-  editingRelKey.value = null;
-}
-
-// centerId 声明在下面，watch 必须放在它之后，否则 setup 阶段就踩进暂时性死区
-watch(centerId, async () => {
-  await nextTick();
-  reveal(panelEl.value);
-});
-
-// ── 人物面板 ──────────────────────────────────────────────────
-const focusedPlayerRel = computed(() => (focused.value ? relToPlayer(focused.value) : undefined));
-const focusedLabel = computed(() =>
-  focused.value ? relationLabel(focusedPlayerRel.value, isEntityRomanceActive(focused.value), props.immersive) : '',
-);
-const focusedPlayerSummary = computed(() => {
-  const rel = focusedPlayerRel.value;
-  if (rel?.summary?.trim()) return rel.summary.trim();
-  const latestPt = [...(rel?.history_points ?? [])].reverse().find((p) => p.reason?.trim());
-  if (latestPt) return `第 ${latestPt.floor} 楼（${latestPt.stage_label}）：${latestPt.reason}`;
-  return focusedLabel.value || '暂无往来记录';
-});
-
-const focusedPeers = computed(() => {
-  const me = focused.value;
-  if (!me) return [];
-  return relations.value
-    .filter((r) => {
-      const match = (r.from_id === me.entity_id && r.to_id !== 'PLAYER') || (r.to_id === me.entity_id && r.from_id !== 'PLAYER');
-      if (!match || (props.immersive && r.visibility === 'secret')) return false;
-      return Boolean(nodeOf(r.from_id === me.entity_id ? r.to_id : r.from_id));
-    })
-    .map((r) => {
-      const outgoing = r.from_id === me.entity_id;
-      const otherId = outgoing ? r.to_id : r.from_id;
-      const mods = (r.modifiers ?? []).filter((m) => m.unresolved && (!props.immersive || m.visibility !== 'secret'));
-      return {
-        key: `${r.from_id}->${r.to_id}`, fromId: r.from_id, toId: r.to_id,
-        direction: outgoing ? `→ ${nameOf(otherId)}` : `← ${nameOf(otherId)}`,
-        relationType: r.relation_type ?? '', summary: r.summary,
-        trust: !props.immersive && r.trust_value !== undefined ? r.trust_value : null, modifiers: mods,
-      };
-    });
-});
-const focusedPlayerModifiers = computed(() =>
-  (focusedPlayerRel.value?.modifiers ?? []).filter((m) => m.unresolved && (!props.immersive || m.visibility !== 'secret')),
-);
-
 const visiblePropagationPath = computed(() => {
   const hops = activeMemory.value?.propagation_path ?? [];
   if (!props.immersive) return hops;
-  // 沉浸见闻下仅展示涉及主角本人的已知传讯跳，屏蔽纯 NPC 间幕后传话链路
-  return hops.filter(
-    (h) =>
-      (h.from_id === 'PLAYER' || h.to_id === 'PLAYER') &&
-      (h.from_id === 'PLAYER' || Boolean(nodeOf(h.from_id))) &&
-      (h.to_id === 'PLAYER' || Boolean(nodeOf(h.to_id))),
-  );
+  return hops.filter((h) => (h.from_id === 'PLAYER' || h.to_id === 'PLAYER') && (h.from_id === 'PLAYER' || Boolean(nodeOf(h.from_id))) && (h.to_id === 'PLAYER' || Boolean(nodeOf(h.to_id))));
+});
+const disclosures = computed(() => {
+  const order = props.revision?.story_order ?? 0;
+  return (props.revision?.snapshot.disclosure_edges ?? []).filter((d) => !props.immersive || d.reveal_order <= order);
 });
 
 const focusedOwned = computed(() => {
   const me = focused.value;
   if (!me) return [];
   const ids = entityIdSet(me);
-  return props.memories
-    .filter((m) => playerCanSee(m) && m.owner_ids.some((id) => ids.has(id)))
-    .slice()
-    .reverse();
+  return props.memories.filter((m) => playerCanSee(m) && m.owner_ids.some((id) => ids.has(id))).slice().reverse().slice(0, 8);
 });
-const visibleFocusedOwned = computed(() =>
-  showAllOwned.value ? focusedOwned.value : focusedOwned.value.slice(0, FOCUSED_MEM_PREVIEW),
-);
-
 const focusedMentioned = computed(() => {
   const me = focused.value;
   if (!me) return [];
   const ids = entityIdSet(me);
   return props.memories
-    .filter(
-      (m) =>
-        playerCanSee(m) &&
-        !m.owner_ids.some((id) => ids.has(id)) &&
-        m.entity_ids.some((id) => ids.has(id)),
-    )
+    .filter((m) => playerCanSee(m) && !m.owner_ids.some((id) => ids.has(id)) && m.entity_ids.some((id) => ids.has(id)))
     .slice()
-    .reverse();
+    .reverse()
+    .slice(0, 8);
 });
-const visibleFocusedMentioned = computed(() =>
-  showAllMentioned.value
-    ? focusedMentioned.value
-    : focusedMentioned.value.slice(0, FOCUSED_MEM_PREVIEW),
+const focusedPlayerRel = computed(() =>
+  focused.value ? relations.value.find((r) => r.from_id === focused.value!.entity_id && r.to_id === 'PLAYER') : undefined,
+);
+const focusedLabel = computed(() =>
+  focused.value ? relationLabel(focusedPlayerRel.value, isEntityRomanceActive(focused.value), props.immersive) : '',
 );
 
-const disclosures = computed(() => {
-  const order = props.revision?.story_order ?? 0;
-  return (props.revision?.snapshot.disclosure_edges ?? []).filter(
-    (d) => !props.immersive || d.reveal_order <= order,
-  );
-});
-
-/** 来源里若已经带着时刻，就不重复显示一遍 */
+function openMemEdit(m?: MemoryRecord): void {
+  activeTab.value = 'memories';
+  editingMemId.value = m ? m.memory_id : '__new__';
+  memDraft.value = {
+    summary: m?.summary ?? '', full_text: m?.full_text ?? '', key_dialogue: m?.key_dialogue ?? '',
+    location: m?.location ?? '', story_time: m?.story_time ?? props.revision?.story_time ?? '',
+    kind: m?.kind ?? 'chronicle', pinned: m?.pinned ?? false, owner_ids: [...(m?.owner_ids ?? [])],
+  };
+}
+function toggleDraftOwner(entityId: string): void {
+  memDraft.value.owner_ids = memDraft.value.owner_ids.includes(entityId)
+    ? memDraft.value.owner_ids.filter((id) => id !== entityId)
+    : [...memDraft.value.owner_ids, entityId];
+}
+function saveMemEdit(): void {
+  if (!memDraft.value.summary.trim()) return;
+  if (editingMemId.value === '__new__') {
+    emit('add-memory', {
+      summary: memDraft.value.summary.trim(),
+      full_text: memDraft.value.full_text.trim() || undefined,
+      key_dialogue: memDraft.value.key_dialogue.trim() || undefined,
+      location: memDraft.value.location.trim() || undefined,
+      story_time: memDraft.value.story_time.trim() || undefined,
+      kind: memDraft.value.kind, pinned: memDraft.value.pinned,
+      owner_ids: memDraft.value.owner_ids.length ? [...memDraft.value.owner_ids] : undefined,
+    });
+  } else if (editingMemId.value) {
+    emit('update-memory', editingMemId.value, {
+      summary: memDraft.value.summary.trim(), full_text: memDraft.value.full_text.trim(),
+      key_dialogue: memDraft.value.key_dialogue.trim(), location: memDraft.value.location.trim(),
+      story_time: memDraft.value.story_time.trim(), kind: memDraft.value.kind, owner_ids: [...memDraft.value.owner_ids],
+    });
+  }
+  editingMemId.value = null;
+}
 function sourceText(m: MemoryRecord): string {
   const detail = m.source_detail.trim();
   const time = m.story_time.trim();
   if (!detail) return '';
   return time && detail.startsWith(time) ? detail.slice(time.length).trim() : detail;
 }
+function inspectMemoryInKnow(id: string): void {
+  selectedMemoryId.value = id;
+  activeTab.value = 'know';
+}
 </script>
 
 <template>
   <div class="ew-page">
-    <header class="ew-head">
-      <div>
-        <h1>关系与记忆</h1>
-        <p class="ew-sub">以你为中心，只画你这一圈的往来；点你圈子里的人或组织，就换成它当中心。</p>
+    <h1 class="ew-sr-only">关系与记忆</h1>
+    <div class="ew-page-strip">
+      <div class="ew-seg-bar" role="tablist" aria-label="关系与记忆分栏">
+        <button type="button" role="tab" class="ew-seg-pill" :class="{ 'is-active': activeTab === 'network' }" :aria-selected="activeTab === 'network'" @click="activeTab = 'network'">关系网</button>
+        <button type="button" role="tab" class="ew-seg-pill" :class="{ 'is-active': activeTab === 'know' }" :aria-selected="activeTab === 'know'" @click="activeTab = 'know'">知情链</button>
+        <button type="button" role="tab" class="ew-seg-pill" :class="{ 'is-active': activeTab === 'memories' }" :aria-selected="activeTab === 'memories'" @click="activeTab = 'memories'">统一记忆库 ({{ visibleMemories.length }})</button>
       </div>
-    </header>
+    </div>
 
-    <!-- 关系网 -->
-    <section class="ew-card">
-      <div class="ew-head-row">
-        <h2 class="ew-h">关系网</h2>
-        <button
-          v-if="centerId !== 'PLAYER'"
-          type="button"
-          class="ew-btn ew-btn-sm"
-          @click="focusOn('PLAYER')"
-        >
-          回到你
-        </button>
+    <!-- 0. 手账关系图（全景 / 双向箭头 + 全屏缩放 + 2列往来卡） -->
+    <section v-if="activeTab === 'network'" class="ew-card">
+      <div class="ew-rel-mode-bar">
+        <div class="ew-mode-pills">
+          <button type="button" class="ew-mode-btn" :class="{ 'is-active': relMode === 'full' }" @click="relMode = 'full'">手账全景</button>
+          <button type="button" class="ew-mode-btn" :class="{ 'is-active': relMode === 'bi' }" @click="relMode = 'bi'">双向箭头</button>
+        </div>
+        <div class="ew-row">
+          <button v-if="centerId !== 'PLAYER'" type="button" class="ew-pill ew-pill-btn is-ok" @click="focusOn('PLAYER')">回「你」</button>
+          <button type="button" class="ew-pill ew-pill-btn" @click="resetNodePositions()">↺ 复位</button>
+          <button type="button" class="ew-pill ew-pill-btn" @click="zoomOpen = true; resetZoom()">⤢ 全屏</button>
+        </div>
       </div>
-      <p v-if="graphEntities.length === 0" class="ew-empty">
-        暂无人物。跑一轮推演后，这里会出现人物与他们的往来。
-      </p>
-      <div v-else class="ew-net-wrap">
-        <div class="ew-net">
-          <div v-if="centerIsEmptyPlayer" class="ew-net-empty">
-            <p class="ew-empty">你还没有与任何人或组织建立直接往来。</p>
-            <template v-if="hubs.length > 0">
-              <p class="ew-note">先从往来最多的人或组织看起——点一个就换它当中心：</p>
-              <div class="ew-row">
-                <button
-                  v-for="h in hubs"
-                  :key="h.id"
-                  type="button"
-                  class="ew-chip-person"
-                  @click="focusOn(h.id)"
-                >
-                  <img
-                    v-if="h.entity?.avatar_ref"
-                    :src="h.entity.avatar_ref"
-                    class="ew-avatar ew-avatar-sm"
-                    width="28"
-                    height="28"
-                    alt=""
-                  />
-                  <span v-else class="ew-avatar ew-avatar-sm ew-avatar-fallback" aria-hidden="true">
-                    {{ h.name.slice(0, 1) }}
-                  </span>
-                  <span>{{ h.name }}</span>
-                  <span class="ew-muted">{{ h.degree }} 条往来</span>
-                </button>
-              </div>
-            </template>
-          </div>
-          <div v-else class="ew-net-canvas" :style="{ width: `${side}px`, height: `${side}px` }">
-            <svg :viewBox="`0 0 ${side} ${side}`" aria-hidden="true">
-              <defs>
-                <marker
-                  id="ew-net-arrow"
-                  viewBox="0 0 8 8"
-                  refX="7"
-                  refY="4"
-                  markerWidth="6"
-                  markerHeight="6"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M0 0.5 7 4 0 7.5z" />
-                </marker>
-              </defs>
-              <circle class="ew-net-ring" :cx="center" :cy="center" :r="radius" />
-              <circle class="ew-net-ring-inner" :cx="center" :cy="center" :r="Math.round(radius * 0.56)" />
-              <path
-                v-for="e in edges"
-                :key="e.key"
-                class="ew-net-edge"
-                :class="{ 'is-hot': e.hot, 'is-dim': !e.hot }"
-                :d="e.d"
-                marker-end="url(#ew-net-arrow)"
-              >
-                <title>{{ e.label || '关系' }}</title>
-              </path>
-            </svg>
 
-            <div
-              class="ew-net-node is-center"
-              :class="{ 'is-me': centerNode.entity === null }"
-              :style="{ left: `${center}px`, top: `${center}px` }"
-            >
-              <img
-                v-if="centerNode.entity?.avatar_ref"
-                :src="centerNode.entity.avatar_ref"
-                class="ew-avatar"
-                width="40"
-                height="40"
-                alt=""
-              />
-              <span v-else class="ew-avatar ew-avatar-fallback" aria-hidden="true">
-                {{ centerNode.name.slice(0, 1) }}
-              </span>
-              <span class="ew-net-name">{{ centerNode.name }}</span>
-            </div>
+      <p v-if="graphEntities.length === 0" class="ew-empty">暂无人物或组织。跑一轮推演后，这里会出现手账关系图。</p>
 
-            <button
-              v-for="n in nodes"
-              :key="n.id"
-              type="button"
-              class="ew-net-node"
-              :class="{ 'is-away': n.entity !== null && n.entity.status !== 'active' }"
-              :style="{ left: `${n.x}px`, top: `${n.y}px` }"
-              :title="`${n.name}：看他的往来`"
-              @click="focusOn(n.id)"
-            >
-              <img
-                v-if="n.entity?.avatar_ref"
-                :src="n.entity.avatar_ref"
-                class="ew-avatar"
-                width="40"
-                height="40"
-                alt=""
-              />
-              <span v-else class="ew-avatar ew-avatar-fallback" aria-hidden="true">
-                {{ n.name.slice(0, 1) }}
-              </span>
-              <span class="ew-net-name">{{ n.name }}</span>
+      <template v-else>
+        <!-- 若中心是「你」且暂无直接往来，给出枢纽人物入口 -->
+        <div v-if="centerId === 'PLAYER' && neighbors.length === 0" class="ew-soft-box">
+          <p class="ew-note" style="margin-bottom:8px;">你还没有与任何人或组织建立直接往来。点下方往来最多的人物以 TA 为中心查看：</p>
+          <div class="ew-row">
+            <button v-for="h in hubs" :key="h.id" type="button" class="ew-rail-item" @click="focusOn(h.id)">
+              <span>{{ h.name }}</span>
+              <span class="ew-muted">({{ h.degree }})</span>
             </button>
           </div>
         </div>
 
-        <aside
-          ref="panelEl"
-          class="ew-net-panel"
-          :aria-label="focused ? `${focused.name} 的关系与知情` : '人物详情'"
-        >
-          <template v-if="focused">
-            <div class="ew-person-head">
-              <img
-                v-if="focused.avatar_ref"
-                :src="focused.avatar_ref"
-                class="ew-avatar ew-avatar-lg"
-                width="56"
-                height="56"
-                alt=""
-              />
-              <span v-else class="ew-avatar ew-avatar-lg ew-avatar-fallback" aria-hidden="true">
-                {{ focused.name.slice(0, 1) }}
+        <div v-else class="ew-rel-canvas-card">
+          <div class="ew-soft-label" style="padding:0 4px;">
+            <span>聚焦「{{ centerNode.name }}」· 拖动头像可自由挪位</span>
+            <span>实线=明面 · 虚线=暗涌</span>
+          </div>
+          <div class="ew-rel-graph-wrap">
+            <svg class="ew-rel-svg" viewBox="0 0 380 310" @pointermove="onSvgMove" @pointerup="onSvgUp" @pointercancel="onSvgUp">
+              <defs>
+                <marker v-for="t in (['accent', 'rose', 'sky', 'gold'] as const)" :key="t" :id="`ew-m-${t}`" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M0 1 L7 4 L0 7 Z" :fill="toneVar(t)" />
+                </marker>
+                <clipPath v-for="n in canvasNodes" :key="`cp-${n.id}`" :id="`ew-cp-${n.id}`">
+                  <circle :cx="nodePositions.get(n.id)?.x ?? 0" :cy="nodePositions.get(n.id)?.y ?? 0" :r="n.id === centerId ? 22 : 19" />
+                </clipPath>
+              </defs>
+
+              <!-- 模式 A：手账全景 -->
+              <template v-if="relMode === 'full'">
+                <g v-for="p in canvasPairs" :key="p.key">
+                  <line
+                    :x1="nodePositions.get(p.aId)?.x" :y1="nodePositions.get(p.aId)?.y"
+                    :x2="nodePositions.get(p.bId)?.x" :y2="nodePositions.get(p.bId)?.y"
+                    :stroke="toneVar(p.tone)" :stroke-width="p.active ? 2 : 1.2"
+                    :stroke-dasharray="p.dashed ? '5 4' : undefined" :opacity="p.active ? 0.9 : 0.28"
+                  />
+                  <g
+                    v-if="p.active"
+                    style="cursor:pointer;"
+                    @click="selectedPairKey = p.aId === centerId ? p.bId : p.aId"
+                  >
+                    <rect
+                      :x="((nodePositions.get(p.aId)!.x + nodePositions.get(p.bId)!.x) / 2) - Math.max(26, p.label.length * 5.2 + 8)"
+                      :y="((nodePositions.get(p.aId)!.y + nodePositions.get(p.bId)!.y) / 2) - 9"
+                      :width="Math.max(52, p.label.length * 10.4 + 16)" height="18" rx="9"
+                      fill="var(--ew-surface)" :stroke="toneVar(p.tone)" stroke-width="1.2"
+                    />
+                    <text
+                      :x="(nodePositions.get(p.aId)!.x + nodePositions.get(p.bId)!.x) / 2"
+                      :y="(nodePositions.get(p.aId)!.y + nodePositions.get(p.bId)!.y) / 2 + 0.5"
+                      text-anchor="middle" dominant-baseline="middle" font-size="9.5" font-weight="600" :fill="toneVar(p.tone)"
+                    >{{ p.label }}</text>
+                  </g>
+                </g>
+              </template>
+
+              <!-- 模式 B：双向箭头 -->
+              <template v-else>
+                <g v-for="p in canvasPairs" :key="`bi-${p.key}`">
+                  <line
+                    :x1="biGeometry(p).x1a" :y1="biGeometry(p).y1a" :x2="biGeometry(p).x2a" :y2="biGeometry(p).y2a"
+                    :stroke="toneVar(p.tone)" stroke-width="1.6" :stroke-dasharray="p.dashed ? '4 3' : undefined" :marker-end="`url(#ew-m-${p.tone})`"
+                  />
+                  <line
+                    :x1="biGeometry(p).x1b" :y1="biGeometry(p).y1b" :x2="biGeometry(p).x2b" :y2="biGeometry(p).y2b"
+                    :stroke="toneVar(p.tone)" stroke-width="1.25" opacity="0.7" :marker-end="`url(#ew-m-${p.tone})`"
+                  />
+                  <g style="cursor:pointer;" @click="selectedPairKey = p.aId === centerId ? p.bId : p.aId">
+                    <rect :x="biGeometry(p).mx - 34" :y="biGeometry(p).my - 16" width="68" height="14" rx="7" fill="var(--ew-surface)" :stroke="toneVar(p.tone)" stroke-width="1" />
+                    <text :x="biGeometry(p).mx" :y="biGeometry(p).my - 8.5" text-anchor="middle" dominant-baseline="middle" font-size="8.5" font-weight="600" :fill="toneVar(p.tone)">→ {{ biGeometry(p).outText }}</text>
+                    <rect :x="biGeometry(p).mx - 34" :y="biGeometry(p).my + 2" width="68" height="14" rx="7" fill="var(--ew-surface)" stroke="var(--ew-border-strong)" stroke-width="1" />
+                    <text :x="biGeometry(p).mx" :y="biGeometry(p).my + 9.5" text-anchor="middle" dominant-baseline="middle" font-size="8.5" fill="var(--ew-muted)">← {{ biGeometry(p).inText }}</text>
+                  </g>
+                </g>
+              </template>
+
+              <!-- 头像节点 -->
+              <g
+                v-for="n in canvasNodes"
+                :key="n.id"
+                class="ew-rel-node"
+                @pointerdown="onNodeDown(n.id, $event)"
+              >
+                <circle v-if="n.id === centerId" :cx="nodePositions.get(n.id)?.x" :cy="nodePositions.get(n.id)?.y" r="29" :fill="toneVar(n.tone)" opacity="0.18" />
+                <circle :cx="nodePositions.get(n.id)?.x" :cy="nodePositions.get(n.id)?.y" :r="n.id === centerId ? 24 : 21" fill="var(--ew-surface)" :stroke="toneVar(n.tone)" :stroke-width="n.id === centerId ? 2.5 : 1.8" />
+                <image
+                  v-if="n.entity?.avatar_ref"
+                  :href="n.entity.avatar_ref"
+                  :x="(nodePositions.get(n.id)?.x ?? 0) - (n.id === centerId ? 22 : 19)"
+                  :y="(nodePositions.get(n.id)?.y ?? 0) - (n.id === centerId ? 22 : 19)"
+                  :width="n.id === centerId ? 44 : 38"
+                  :height="n.id === centerId ? 44 : 38"
+                  preserveAspectRatio="xMidYMin slice"
+                  :clip-path="`url(#ew-cp-${n.id})`"
+                />
+                <text
+                  v-else
+                  :x="nodePositions.get(n.id)?.x" :y="(nodePositions.get(n.id)?.y ?? 0) + 1"
+                  text-anchor="middle" dominant-baseline="middle" font-family="var(--ew-voice)" font-weight="700"
+                  :font-size="n.id === centerId ? 16 : 14" :fill="toneVar(n.tone)"
+                >{{ n.name.slice(0, 1) }}</text>
+                <rect
+                  :x="(nodePositions.get(n.id)?.x ?? 0) - 28" :y="(nodePositions.get(n.id)?.y ?? 0) + (n.id === centerId ? 22 : 19)"
+                  width="56" height="16" rx="8" fill="var(--ew-surface)" stroke="var(--ew-border)" stroke-width="1"
+                />
+                <text
+                  :x="nodePositions.get(n.id)?.x" :y="(nodePositions.get(n.id)?.y ?? 0) + (n.id === centerId ? 30.5 : 27.5)"
+                  text-anchor="middle" dominant-baseline="middle" font-size="9.5" font-weight="600" fill="var(--ew-text)"
+                >{{ n.name.slice(0, 4) }}</text>
+              </g>
+            </svg>
+          </div>
+          <div class="ew-rel-legend">
+            <span><i style="background:var(--ew-rose)" />羁绊/恋爱</span>
+            <span><i style="background:var(--ew-accent)" />信赖/盟友</span>
+            <span><i style="background:var(--ew-sky)" />合作/往来</span>
+            <span><i style="background:var(--ew-gold)" />试探/暗流</span>
+          </div>
+        </div>
+
+        <!-- 中心人物的 2 列往来卡片 -->
+        <div class="ew-soft-label" style="margin:2px 2px 6px;">
+          <span>{{ centerNode.name }}的往来 ({{ centerPairCards.length }})</span>
+          <span>点卡片看双向态度与编辑</span>
+        </div>
+        <div class="ew-rel-pair-grid">
+          <button
+            v-for="pc in (showAllRows ? centerPairCards : centerPairCards.slice(0, 12))"
+            :key="pc.otherId"
+            type="button"
+            class="ew-rel-pair-card"
+            @click="selectedPairKey = selectedPairKey === pc.otherId ? null : pc.otherId"
+          >
+            <div class="ew-rel-pair-top">
+              <span>{{ pc.otherName }}</span>
+              <span class="ew-pill" :class="pc.tone === 'rose' ? 'is-bad' : pc.tone === 'accent' ? 'is-ok' : pc.tone === 'sky' ? 'is-sky' : 'is-accent'">
+                {{ shortEdgeText(pc.outRel || pc.inRel) }}
               </span>
-              <div>
-                <h3 class="ew-net-title">{{ focused.name }}</h3>
-                <p class="ew-note">{{ focused.identity_anchor || '暂无身份锚点' }}</p>
-                <div class="ew-row">
-                  <span class="ew-pill" :class="ENTITY_STATUS_CLASS[focused.status]">
-                    {{ ENTITY_STATUS_LABEL[focused.status] }}
-                  </span>
-                  <span v-if="focusedLabel" class="ew-pill is-accent">{{ focusedLabel }}</span>
-                </div>
+            </div>
+            <div class="ew-rel-pair-arrows">
+              <template v-if="pc.outRel && pc.inRel">→ {{ shortEdgeText(pc.outRel) }} ｜ ← {{ shortEdgeText(pc.inRel) }}</template>
+              <template v-else-if="pc.outRel">→ {{ pc.outRel.summary || shortEdgeText(pc.outRel) }}</template>
+              <template v-else-if="pc.inRel">← {{ pc.inRel.summary || shortEdgeText(pc.inRel) }}</template>
+            </div>
+          </button>
+        </div>
+        <button v-if="centerPairCards.length > 12" type="button" class="ew-btn ew-btn-sm ew-btn-ghost" style="margin-top:6px;" @click="showAllRows = !showAllRows">
+          {{ showAllRows ? '收起' : `展开全部 ${centerPairCards.length} 条` }}
+        </button>
+
+        <!-- 选中一对关系的双向详情与编辑 -->
+        <div v-if="selectedPairDetail" class="ew-edit-box ew-form-block" style="margin-top:10px;">
+          <div class="ew-row" style="justify-content:space-between;">
+            <b style="font-family:var(--ew-voice); font-size:15px;">{{ centerNode.name }} ⇄ {{ selectedPairDetail.otherName }}</b>
+            <div class="ew-row">
+              <button type="button" class="ew-btn ew-btn-sm" @click="focusOn(selectedPairDetail.otherId)">以 {{ selectedPairDetail.otherName }} 为中心</button>
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="selectedPairKey = null">收起</button>
+            </div>
+          </div>
+          <div v-for="edge in [selectedPairDetail.outRel, selectedPairDetail.inRel].filter((x): x is RelationEdge => Boolean(x))" :key="`${edge.from_id}->${edge.to_id}`" class="ew-soft-box" style="background:var(--ew-surface);">
+            <div v-if="editingRelKey === `${edge.from_id}->${edge.to_id}`">
+              <div class="ew-fields">
+                <div class="ew-field"><label>关系定位<input v-model="relDraft.relation_type" class="ew-input" /></label></div>
+                <div class="ew-field"><label>摘要<input v-model="relDraft.summary" class="ew-input" /></label></div>
+              </div>
+              <div class="ew-row ew-form-block" style="margin-bottom:0;">
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveRelEdit">保存</button>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingRelKey = null">取消</button>
               </div>
             </div>
-
-            <dl class="ew-kv">
-              <dt>与你</dt>
-              <dd>{{ focusedPlayerSummary }}</dd>
-            </dl>
-            <div v-if="focusedPlayerModifiers.length > 0" class="ew-row">
-              <span
-                v-for="mod in focusedPlayerModifiers"
-                :key="mod.modifier_id"
-                class="ew-pill"
-                :class="mod.polarity === 'negative' ? 'is-warn' : mod.polarity === 'positive' ? 'is-ok' : ''"
-              >
-                {{ mod.label }}
-                <button
-                  type="button"
-                  class="ew-pill-x"
-                  :disabled="busy"
-                  :aria-label="`移除印记 ${mod.label}`"
-                  @click="emit('remove-relation-modifier', focused.entity_id, 'PLAYER', mod.modifier_id)"
+            <template v-else>
+              <div class="ew-row">
+                <b>{{ nameOf(edge.from_id) }} → {{ nameOf(edge.to_id) }}</b>
+                <span v-if="edge.relation_type" class="ew-pill is-accent">{{ edge.relation_type }}</span>
+                <span v-if="!immersive && edge.trust_value !== undefined" class="ew-muted">信任 {{ edge.trust_value }}</span>
+                <span class="ew-spacer" />
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="openRelEdit(edge.from_id, edge.to_id, edge.relation_type ?? '', edge.summary)">改</button>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="emit('delete-relation', edge.from_id, edge.to_id)">删</button>
+              </div>
+              <p class="ew-note" style="margin-top:4px;">{{ edge.summary || '暂无详细说明' }}</p>
+              <div v-if="(edge.modifiers ?? []).some((m) => m.unresolved && (!immersive || m.visibility !== 'secret'))" class="ew-row" style="margin-top:6px;">
+                <span
+                  v-for="mod in (edge.modifiers ?? []).filter((m) => m.unresolved && (!immersive || m.visibility !== 'secret'))"
+                  :key="mod.modifier_id"
+                  class="ew-pill"
+                  :class="mod.polarity === 'negative' ? 'is-warn' : mod.polarity === 'positive' ? 'is-ok' : ''"
                 >
-                  ×
-                </button>
-              </span>
-            </div>
-
-            <div v-if="focusedPeers.length > 0">
-              <h4 class="ew-block-title">
-                非对称人际与阵营网<span class="ew-count">{{ focusedPeers.length }}</span>
-              </h4>
-              <div v-for="p in visiblePeers" :key="p.key" class="ew-thread">
-                <div v-if="editingRelKey === `${p.fromId}->${p.toId}`" class="ew-edit-box ew-form-block">
-                  <div class="ew-fields">
-                    <div class="ew-field">
-                      <label for="ew-rel-type">关系定位</label>
-                      <input id="ew-rel-type" v-model="relDraft.relation_type" class="ew-input" placeholder="如：闺蜜/死对头" />
-                    </div>
-                    <div class="ew-field">
-                      <label for="ew-rel-summary">摘要</label>
-                      <input id="ew-rel-summary" v-model="relDraft.summary" class="ew-input" />
-                    </div>
-                  </div>
-                  <div class="ew-row">
-                    <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveRelEdit">
-                      保存
-                    </button>
-                    <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingRelKey = null">
-                      取消
-                    </button>
-                  </div>
-                </div>
-                <template v-else>
-                  <div class="ew-row">
-                    <b>{{ p.direction }}</b>
-                    <span v-if="p.relationType" class="ew-pill">{{ p.relationType }}</span>
-                    <span v-if="p.trust !== null" class="ew-muted">信任 {{ p.trust }}</span>
-                    <span class="ew-spacer"></span>
-                    <button
-                      type="button"
-                      class="ew-btn ew-btn-sm ew-btn-ghost"
-                      :disabled="busy"
-                      @click="openRelEdit(p.fromId, p.toId, p.relationType, p.summary)"
-                    >
-                      改
-                    </button>
-                    <button
-                      type="button"
-                      class="ew-btn ew-btn-sm ew-btn-ghost"
-                      :disabled="busy"
-                      @click="emit('delete-relation', p.fromId, p.toId)"
-                    >
-                      删
-                    </button>
-                  </div>
-                  <p>{{ p.summary || '—' }}</p>
-                  <div v-if="p.modifiers.length > 0" class="ew-row">
-                    <span
-                      v-for="mod in p.modifiers"
-                      :key="mod.modifier_id"
-                      class="ew-pill"
-                      :class="mod.polarity === 'negative' ? 'is-warn' : mod.polarity === 'positive' ? 'is-ok' : ''"
-                    >
-                      {{ mod.label }}
-                      <button
-                        type="button"
-                        class="ew-pill-x"
-                        :disabled="busy"
-                        :aria-label="`移除印记 ${mod.label}`"
-                        @click="emit('remove-relation-modifier', p.fromId, p.toId, mod.modifier_id)"
-                      >
-                        ×
-                      </button>
-                    </span>
-                  </div>
-                </template>
+                  {{ mod.label }}
+                  <button type="button" class="ew-pill-x" :disabled="busy" aria-label="移除印记" @click="emit('remove-relation-modifier', edge.from_id, edge.to_id, mod.modifier_id)">×</button>
+                </span>
               </div>
-              <button
-                v-if="focusedPeers.length > ROWS_PREVIEW"
-                type="button"
-                class="ew-btn ew-btn-sm ew-btn-ghost"
-                @click="showAllRows = !showAllRows"
-              >
-                {{ showAllRows ? '收起' : `展开全部 ${focusedPeers.length} 条` }}
-              </button>
-            </div>
+            </template>
+          </div>
+        </div>
 
-            <div v-if="focusedOwned.length > 0">
-              <h4 class="ew-block-title">他知道的事<span class="ew-count">{{ focusedOwned.length }}</span></h4>
-              <button
-                v-for="m in visibleFocusedOwned"
-                :key="m.memory_id"
-                type="button"
-                class="ew-net-mem"
-                :aria-current="activeMemory?.memory_id === m.memory_id ? 'true' : undefined"
-                @click="selectedMemoryId = m.memory_id"
-              >
-                {{ m.summary }}
-                <span class="ew-mem-source">{{ MEMORY_KIND_LABEL[m.kind] }} · {{ m.story_time }}</span>
-              </button>
-              <button
-                v-if="focusedOwned.length > FOCUSED_MEM_PREVIEW"
-                type="button"
-                class="ew-btn ew-btn-sm ew-btn-ghost"
-                @click="showAllOwned = !showAllOwned"
-              >
-                {{ showAllOwned ? '收起' : `展开全部 ${focusedOwned.length} 条` }}
+        <!-- 聚焦人物简介与他知道的事 -->
+        <div v-if="focused" class="ew-soft-box" style="margin-top:10px;">
+          <div class="ew-soft-label">
+            <b>{{ focused.name }} · {{ ENTITY_STATUS_LABEL[focused.status] }}</b>
+            <span v-if="focusedLabel" class="ew-pill is-accent">{{ focusedLabel }}</span>
+          </div>
+          <p class="ew-note">{{ focused.identity_anchor || '暂无身份锚点' }}</p>
+          <div v-if="focusedOwned.length > 0" style="margin-top:8px;">
+            <div class="ew-block-title">他知道的事 ({{ focusedOwned.length }})</div>
+            <div class="ew-row">
+              <button v-for="m in focusedOwned" :key="m.memory_id" type="button" class="ew-pill ew-pill-btn" @click="inspectMemoryInKnow(m.memory_id)">
+                {{ m.summary.slice(0, 18) }}{{ m.summary.length > 18 ? '…' : '' }}
               </button>
             </div>
-
-            <div v-if="focusedMentioned.length > 0">
-              <h4 class="ew-block-title">
-                只是被提到<span class="ew-count">{{ focusedMentioned.length }}</span>
-              </h4>
-              <button
-                v-for="m in visibleFocusedMentioned"
-                :key="m.memory_id"
-                type="button"
-                class="ew-net-mem"
-                :aria-current="activeMemory?.memory_id === m.memory_id ? 'true' : undefined"
-                @click="selectedMemoryId = m.memory_id"
-              >
-                {{ m.summary }}
-                <span class="ew-mem-source">{{ MEMORY_KIND_LABEL[m.kind] }} · {{ m.story_time }}</span>
-              </button>
-              <button
-                v-if="focusedMentioned.length > FOCUSED_MEM_PREVIEW"
-                type="button"
-                class="ew-btn ew-btn-sm ew-btn-ghost"
-                @click="showAllMentioned = !showAllMentioned"
-              >
-                {{ showAllMentioned ? '收起' : `展开全部 ${focusedMentioned.length} 条` }}
+          </div>
+          <div v-if="focusedMentioned.length > 0" style="margin-top:8px;">
+            <div class="ew-block-title">只是被提到 ({{ focusedMentioned.length }})</div>
+            <div class="ew-row">
+              <button v-for="m in focusedMentioned" :key="m.memory_id" type="button" class="ew-pill ew-pill-btn" @click="inspectMemoryInKnow(m.memory_id)">
+                {{ m.summary.slice(0, 18) }}{{ m.summary.length > 18 ? '…' : '' }}
               </button>
             </div>
-
-            <p v-if="focusedOwned.length === 0 && focusedMentioned.length === 0" class="ew-note">
-              他还没被任何记忆提到。
-            </p>
-          </template>
-          <template v-else>
-            <div>
-              <h3 class="ew-block-title">你的往来<span class="ew-count">{{ relationRows.length }}</span></h3>
-              <p v-if="relationRows.length === 0" class="ew-note">还没有与「你」直接相连的往来。</p>
-              <div v-for="r in visibleRows" :key="r.key" class="ew-thread">
-                <div class="ew-row">
-                  <b>{{ r.direction }}</b>
-                  <span v-if="r.relationType" class="ew-pill">{{ r.relationType }}</span>
-                  <span v-if="r.trust !== null" class="ew-muted">信任 {{ r.trust }}</span>
-                </div>
-                <p>{{ r.summary || '—' }}</p>
-              </div>
-              <button
-                v-if="relationRows.length > ROWS_PREVIEW"
-                type="button"
-                class="ew-btn ew-btn-sm ew-btn-ghost"
-                @click="showAllRows = !showAllRows"
-              >
-                {{ showAllRows ? '收起' : `展开全部 ${relationRows.length} 条` }}
-              </button>
-            </div>
-            <p v-if="!centerIsEmptyPlayer" class="ew-note">
-              点图上任意一个人，就以他为中心看他那一圈往来、他知道什么。
-            </p>
-          </template>
-        </aside>
-      </div>
-      <p v-if="hiddenCount > 0" class="ew-note">
-        图上只画了最亲近的 {{ maxNeighbors }} 个；这个人一共和 {{ neighbors.length }} 个有往来，其余在右侧列表里。
-      </p>
+          </div>
+        </div>
+      </template>
     </section>
 
-    <!-- 知情 -->
-    <section ref="knowCardEl" class="ew-card">
-      <h2 class="ew-h">谁知道这条记忆</h2>
-      <template v-if="activeMemory">
-        <p class="ew-lead">{{ activeMemory.summary }}</p>
-        <p v-if="activeMemory.full_text" class="ew-note">{{ activeMemory.full_text }}</p>
-        <p v-if="activeMemory.key_dialogue" class="ew-voice">原话：“{{ activeMemory.key_dialogue }}”</p>
-        <div class="ew-row ew-net-meta">
-          <span class="ew-pill" :class="activeMemory.pinned ? 'is-accent' : ''">
-            {{ MEMORY_KIND_LABEL[activeMemory.kind] }}
-          </span>
-          <span class="ew-pill">{{ MEMORY_SOURCE_LABEL[activeMemory.source_type] }}</span>
-          <span v-if="activeMemory.location" class="ew-pill">{{ activeMemory.location }}</span>
-          <span v-if="!immersive && activeMemory.is_fallible" class="ew-pill is-warn">可能带偏见</span>
-          <span class="ew-muted">{{ activeMemory.story_time }}</span>
-          <span v-if="sourceText(activeMemory)" class="ew-muted">{{ sourceText(activeMemory) }}</span>
+    <!-- 1. 知情链（谁知道这条记忆 + 延迟揭晓边） -->
+    <section v-else-if="activeTab === 'know'" class="ew-card">
+      <div class="ew-slide-head">
+        <h2 class="ew-slide-title">👁 谁知道这条记忆</h2>
+        <span class="ew-pill is-sky">信息差视图</span>
+      </div>
+
+      <p v-if="!activeMemory" class="ew-empty">暂无可查看的记忆。完成一轮推演后，这里会呈现每条记忆的知情范围与传播链路。</p>
+      <template v-else>
+        <div class="ew-seg-bar" style="margin-bottom:9px;">
+          <button
+            v-for="m in visibleMemories.slice(0, 12)"
+            :key="m.memory_id"
+            type="button"
+            class="ew-seg-pill"
+            :class="{ 'is-active': activeMemory.memory_id === m.memory_id }"
+            @click="selectedMemoryId = m.memory_id"
+          >
+            {{ m.summary.slice(0, 12) }}{{ m.summary.length > 12 ? '…' : '' }}
+          </button>
         </div>
-        <div v-if="visiblePropagationPath.length" class="ew-thread">
-          <b>知情传播链</b>
-          <p v-for="(hop, idx) in visiblePropagationPath" :key="idx">
-            {{ nameOf(hop.from_id) }} —[{{ hop.medium }}]→ {{ nameOf(hop.to_id)
-            }}{{ !immersive && hop.distorted ? '（已走样）' : '' }}{{ hop.story_time ? ` · ${hop.story_time}` : '' }}
+
+        <div class="ew-soft-box">
+          <div class="ew-soft-label">
+            <b>{{ activeMemory.summary }}</b>
+            <span class="ew-pill is-ok">{{ MEMORY_KIND_LABEL[activeMemory.kind] }}</span>
+          </div>
+          <p v-if="activeMemory.full_text" class="ew-note">{{ activeMemory.full_text }}</p>
+          <p v-if="activeMemory.key_dialogue" class="ew-voice">“{{ activeMemory.key_dialogue }}”</p>
+          <div class="ew-row" style="margin-top:7px;">
+            <span class="ew-pill">{{ MEMORY_SOURCE_LABEL[activeMemory.source_type] }}</span>
+            <span v-if="activeMemory.location" class="ew-pill is-sky">{{ activeMemory.location }}</span>
+            <span v-if="!immersive && activeMemory.is_fallible" class="ew-pill is-warn">可能带偏见</span>
+            <span class="ew-muted">{{ activeMemory.story_time }}</span>
+          </div>
+        </div>
+
+        <div v-if="visiblePropagationPath.length > 0" class="ew-soft-box">
+          <div class="ew-soft-label"><b>知情传播链</b></div>
+          <p v-for="(hop, idx) in visiblePropagationPath" :key="idx" class="ew-note">
+            {{ nameOf(hop.from_id) }} —[{{ hop.medium }}]→ {{ nameOf(hop.to_id) }}{{ !immersive && hop.distorted ? '（已走样）' : '' }}{{ hop.story_time ? ` · ${hop.story_time}` : '' }}
           </p>
         </div>
-        <div v-if="!immersive" class="ew-lanes">
-          <div v-for="lane in lanes" :key="lane.key" class="ew-lane" :class="`is-${lane.key}`">
-            <div class="ew-lane-head">
-              <span class="ew-lane-dot" aria-hidden="true" />
-              <span class="ew-lane-label">{{ lane.label }}</span>
-              <span class="ew-count">{{ lane.people.length }}</span>
+
+        <template v-if="!immersive">
+          <div v-for="lane in lanes" :key="lane.key" class="ew-soft-box">
+            <div class="ew-soft-label">
+              <span class="ew-row"><span class="ew-lane-dot" :class="`is-${lane.key}`" /><b>{{ lane.label }}</b></span>
+              <span>{{ lane.people.length }}</span>
             </div>
-            <div class="ew-lane-body" role="group" :aria-label="lane.label">
+            <div class="ew-row">
               <button
                 v-for="p in lane.people"
                 :key="p.entity_id"
                 type="button"
-                class="ew-chip-person"
-                :class="{ 'is-away': p.status !== 'active' }"
-                :aria-current="centerId === p.entity_id ? 'true' : undefined"
-                @click="focusOn(p.entity_id)"
+                class="ew-rail-item"
+                @click="focusOn(p.entity_id); activeTab = 'network'"
               >
-                <img
-                  v-if="p.avatar_ref"
-                  :src="p.avatar_ref"
-                  class="ew-avatar ew-avatar-sm"
-                  width="28"
-                  height="28"
-                  alt=""
-                />
-                <span v-else class="ew-avatar ew-avatar-sm ew-avatar-fallback" aria-hidden="true">
-                  {{ p.name.slice(0, 1) }}
-                </span>
+                <img v-if="p.avatar_ref" :src="p.avatar_ref" class="ew-avatar ew-avatar-sm" width="20" height="20" :alt="p.name" style="width:20px;height:20px;" />
+                <span v-else class="ew-avatar ew-avatar-sm" style="width:20px;height:20px;font-size:10px;">{{ p.name.slice(0, 1) }}</span>
                 <span>{{ p.name }}</span>
               </button>
               <span v-if="lane.people.length === 0" class="ew-muted">—</span>
             </div>
           </div>
+        </template>
+        <div v-else class="ew-soft-box is-secret">
+          <p class="ew-note">沉浸见闻下已隐藏上帝视角的全员知情矩阵（防剧透），切至顶栏「✦ 上帝」可查看四档知情分组。</p>
         </div>
       </template>
-      <p v-else class="ew-empty">
-        {{
-          memories.length === 0
-            ? '还没有记忆。跑一轮推演后，这里会分出谁亲历、谁误会、谁只是被提到、谁还蒙在鼓里。'
-            : '当前筛选下没有可看的记忆，换个搜索词或类型试试。'
-        }}
-      </p>
-    </section>
 
-    <section v-if="disclosures.length > 0" class="ew-card">
-      <h2 class="ew-h">延迟揭晓边</h2>
-      <p class="ew-note">到达揭晓序之前，关联的两端互不串名。</p>
-      <div v-for="d in disclosures" :key="d.edge_id" class="ew-change">
-        <div class="ew-row">
-          <strong>{{ nameOf(d.subject_id) }}</strong>
-          <span class="ew-pill is-accent">{{ d.relation }}</span>
-          <strong>{{ nameOf(d.object_id) }}</strong>
-          <span class="ew-muted">揭晓序 ≥ {{ d.reveal_order }}</span>
-        </div>
-        <button
-          type="button"
-          class="ew-btn ew-btn-sm"
-          :disabled="busy"
-          :aria-pressed="d.locked"
-          @click="emit('toggle-disclosure-lock', d.edge_id)"
-        >
-          {{ d.locked ? '已锁' : '锁定' }}
-        </button>
-      </div>
-    </section>
-
-    <section class="ew-card">
-      <div class="ew-head-row">
-        <h2 class="ew-h">统一记忆库<span class="ew-count">{{ visibleMemories.length }}</span></h2>
-        <div class="ew-toolbar">
-          <button
-            v-if="revision"
-            type="button"
-            class="ew-btn ew-btn-sm"
-            :disabled="busy"
-            @click="openMemEdit()"
-          >
-            + 补录记忆
-          </button>
-          <div class="ew-search">
-            <input
-              v-model="query"
-              class="ew-input"
-              type="search"
-              name="memory-query"
-              autocomplete="off"
-              aria-label="搜索记忆"
-              placeholder="搜索概要、详情、原话或概念"
-            />
-            <button
-              type="button"
-              class="ew-clear ew-infield"
-              :class="{ 'is-on': query }"
-              :tabindex="query ? 0 : -1"
-              aria-label="清空搜索"
-              @click="query = ''"
-            >
-              <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true">
-                <path d="M5 5l6 6M11 5l-6 6" />
-              </svg>
-            </button>
+      <div v-if="disclosures.length > 0" class="ew-block">
+        <div class="ew-block-title">延迟揭晓边（到达揭晓序前互不串名）</div>
+        <div v-for="d in disclosures" :key="d.edge_id" class="ew-soft-box ew-row" style="justify-content:space-between;">
+          <div class="ew-row">
+            <b>{{ nameOf(d.subject_id) }}</b>
+            <span class="ew-pill is-accent">{{ d.relation }}</span>
+            <b>{{ nameOf(d.object_id) }}</b>
+            <span class="ew-muted">序 ≥ {{ d.reveal_order }}</span>
           </div>
-          <label v-if="!immersive && invalidatedCount > 0" class="ew-check-inline">
-            <input v-model="showInvalidated" type="checkbox" />
-            <span>含已失效旧账（{{ invalidatedCount }}）</span>
-          </label>
-          <select v-model="kindFilter" class="ew-select" aria-label="按类型筛选">
-            <option value="all">全部类型</option>
-            <option
-              v-for="(label, kind) in MEMORY_KIND_LABEL"
-              :key="kind"
-              :value="kind"
-              :disabled="immersive && kind === 'reflection'"
-            >
-              {{ label }}
-            </option>
-          </select>
+          <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" :aria-pressed="d.locked" @click="emit('toggle-disclosure-lock', d.edge_id)">
+            {{ d.locked ? '已锁' : '锁定' }}
+          </button>
         </div>
       </div>
+    </section>
 
+    <!-- 2. 统一记忆库 -->
+    <section v-else class="ew-card">
+      <div class="ew-slide-head">
+        <h2 class="ew-slide-title">📚 统一记忆库 <span class="ew-pill">{{ visibleMemories.length }}</span></h2>
+        <button v-if="revision" type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="openMemEdit()">+ 补录</button>
+      </div>
+
+      <div class="ew-mem-toolbar">
+        <div class="ew-search">
+          <input v-model="query" class="ew-input" type="search" autocomplete="off" aria-label="搜索记忆" placeholder="搜索记忆内容、原话或概念…" />
+          <button type="button" class="ew-clear ew-infield" :class="{ 'is-on': query }" :tabindex="query ? 0 : -1" aria-label="清空搜索" @click="query = ''">
+            <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 5l6 6M11 5l-6 6" /></svg>
+          </button>
+        </div>
+        <select v-model="kindFilter" class="ew-select" aria-label="按类型筛选">
+          <option value="all">全部类型</option>
+          <option v-for="(label, kind) in MEMORY_KIND_LABEL" :key="kind" :value="kind" :disabled="immersive && kind === 'reflection'">{{ label }}</option>
+        </select>
+        <label v-if="!immersive && invalidatedCount > 0" class="ew-check-inline">
+          <input v-model="showInvalidated" type="checkbox" />
+          <span>含失效旧账({{ invalidatedCount }})</span>
+        </label>
+      </div>
+
+      <!-- 补录 / 编辑记忆盒 -->
       <div v-if="editingMemId === '__new__'" class="ew-edit-box ew-form-block">
         <h3 class="ew-block-title">手动补录记忆</h3>
         <div class="ew-fields">
           <div class="ew-field">
-            <label for="ew-new-mem-kind">类型</label>
-            <select id="ew-new-mem-kind" v-model="memDraft.kind" class="ew-select">
-              <option value="chronicle">剧情纪要</option>
-              <option value="episodic">亲历</option>
-              <option value="pinned">铭刻</option>
-              <option value="rumor">传闻</option>
-            </select>
+            <label>类型
+              <select v-model="memDraft.kind" class="ew-select">
+                <option value="chronicle">剧情纪要</option>
+                <option value="episodic">亲历</option>
+                <option value="pinned">铭刻</option>
+                <option value="rumor">传闻</option>
+              </select>
+            </label>
           </div>
-          <div class="ew-field">
-            <label for="ew-new-mem-time">时刻</label>
-            <input id="ew-new-mem-time" v-model="memDraft.story_time" class="ew-input" />
-          </div>
-          <div class="ew-field">
-            <label for="ew-new-mem-loc">地点</label>
-            <input id="ew-new-mem-loc" v-model="memDraft.location" class="ew-input" />
-          </div>
+          <div class="ew-field"><label>时刻<input v-model="memDraft.story_time" class="ew-input" /></label></div>
+          <div class="ew-field"><label>地点<input v-model="memDraft.location" class="ew-input" /></label></div>
         </div>
-        <div class="ew-field">
-          <label for="ew-new-mem-summary">概要</label>
-          <input id="ew-new-mem-summary" v-model="memDraft.summary" class="ew-input" placeholder="一句话概括发生了什么" />
-        </div>
-        <div class="ew-field">
-          <label for="ew-new-mem-full">完整经过（选填）</label>
-          <textarea id="ew-new-mem-full" v-model="memDraft.full_text" class="ew-textarea" rows="2" />
-        </div>
-        <div class="ew-field">
-          <label for="ew-new-mem-quote">重要原话（选填）</label>
-          <input id="ew-new-mem-quote" v-model="memDraft.key_dialogue" class="ew-input" />
-        </div>
+        <div class="ew-field"><label>概要<input v-model="memDraft.summary" class="ew-input" placeholder="一句话概括发生了什么" /></label></div>
+        <div class="ew-field"><label>完整经过（选填）<textarea v-model="memDraft.full_text" class="ew-textarea" rows="2" /></label></div>
+        <div class="ew-field"><label>重要原话（选填）<input v-model="memDraft.key_dialogue" class="ew-input" /></label></div>
         <div v-if="npcs.length > 0" class="ew-field">
-          <span>知情人物（选填，不选则按文本自动识别）</span>
+          <span>知情人物</span>
           <div class="ew-row">
-            <button
-              v-for="npc in npcs"
-              :key="npc.entity_id"
-              type="button"
-              class="ew-btn ew-btn-sm ew-chip"
-              :aria-pressed="memDraft.owner_ids.includes(npc.entity_id)"
-              @click="toggleDraftOwner(npc.entity_id)"
-            >
+            <button v-for="npc in npcs" :key="npc.entity_id" type="button" class="ew-btn ew-btn-sm ew-chip" :aria-pressed="memDraft.owner_ids.includes(npc.entity_id)" @click="toggleDraftOwner(npc.entity_id)">
               {{ npc.name }}
             </button>
           </div>
         </div>
         <div class="ew-row">
-          <label class="ew-check-inline">
-            <input v-model="memDraft.pinned" type="checkbox" />
-            <span>直接铭刻</span>
-          </label>
-          <span class="ew-spacer"></span>
-          <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveMemEdit">
-            保存补录
-          </button>
+          <label class="ew-check-inline"><input v-model="memDraft.pinned" type="checkbox" /><span>直接铭刻</span></label>
+          <span class="ew-spacer" />
+          <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveMemEdit">保存补录</button>
           <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingMemId = null">取消</button>
         </div>
       </div>
 
-      <p v-if="visibleMemories.length === 0" class="ew-empty">暂无匹配记忆</p>
+      <p v-if="visibleMemories.length === 0" class="ew-empty">暂无匹配记忆。</p>
       <div v-else class="ew-stack">
-        <article
-          v-for="m in pagedMemories"
-          :key="m.memory_id"
-          class="ew-mem"
-          :class="{ 'is-active': activeMemory?.memory_id === m.memory_id }"
-        >
+        <article v-for="m in pagedMemories" :key="m.memory_id" class="ew-mem-card" :class="{ 'is-active': activeMemory?.memory_id === m.memory_id }">
           <div class="ew-mem-head">
-            <span class="ew-pill" :class="m.pinned ? 'is-accent' : ''">{{ MEMORY_KIND_LABEL[m.kind] }}</span>
-            <span class="ew-pill">{{ MEMORY_SOURCE_LABEL[m.source_type] }}</span>
-            <span v-if="isInvalidatedMem(m)" class="ew-pill is-warn">已失效</span>
-            <span v-if="!immersive && m.is_fallible" class="ew-pill is-warn">可能带偏见</span>
-            <span class="ew-muted">{{ m.story_time }}</span>
-            <span class="ew-mem-actions">
-              <button
-                type="button"
-                class="ew-btn ew-btn-sm"
-                :disabled="busy"
-                :aria-pressed="m.pinned"
-                @click="emit('toggle-memory', m.memory_id, { pinned: !m.pinned })"
-              >
-                {{ m.pinned ? '已铭刻' : '铭刻' }}
-              </button>
-              <button
-                type="button"
-                class="ew-btn ew-btn-sm"
-                :disabled="busy"
-                :aria-pressed="m.locked"
-                @click="emit('toggle-memory', m.memory_id, { locked: !m.locked })"
-              >
-                {{ m.locked ? '已锁' : '锁定' }}
-              </button>
-              <button
-                type="button"
-                class="ew-btn ew-btn-sm ew-btn-ghost"
-                :disabled="busy"
-                @click="openMemEdit(m)"
-              >
-                编辑
-              </button>
-              <button
-                type="button"
-                class="ew-btn ew-btn-sm ew-btn-ghost"
-                :disabled="busy"
-                @click="emit('delete-memory', m.memory_id)"
-              >
-                删除
-              </button>
-            </span>
-          </div>
-          <div v-if="editingMemId === m.memory_id" class="ew-edit-box ew-form-block">
-            <div class="ew-fields">
-              <div class="ew-field">
-                <label for="ew-edit-mem-time">时刻</label>
-                <input id="ew-edit-mem-time" v-model="memDraft.story_time" class="ew-input" />
-              </div>
-              <div class="ew-field">
-                <label for="ew-edit-mem-loc">地点</label>
-                <input id="ew-edit-mem-loc" v-model="memDraft.location" class="ew-input" />
-              </div>
-            </div>
-            <div class="ew-field">
-              <label for="ew-edit-mem-summary">概要</label>
-              <input id="ew-edit-mem-summary" v-model="memDraft.summary" class="ew-input" />
-            </div>
-            <div class="ew-field">
-              <label for="ew-edit-mem-full">完整经过</label>
-              <textarea id="ew-edit-mem-full" v-model="memDraft.full_text" class="ew-textarea" rows="2" />
-            </div>
-            <div class="ew-field">
-              <label for="ew-edit-mem-quote">重要原话</label>
-              <input id="ew-edit-mem-quote" v-model="memDraft.key_dialogue" class="ew-input" />
-            </div>
-            <div v-if="npcs.length > 0" class="ew-field">
-              <span>知情人物</span>
-              <div class="ew-row">
-                <button
-                  v-for="npc in npcs"
-                  :key="npc.entity_id"
-                  type="button"
-                  class="ew-btn ew-btn-sm ew-chip"
-                  :aria-pressed="memDraft.owner_ids.includes(npc.entity_id)"
-                  @click="toggleDraftOwner(npc.entity_id)"
-                >
-                  {{ npc.name }}
-                </button>
-              </div>
+            <div class="ew-row">
+              <span class="ew-pill" :class="m.pinned ? 'is-accent' : 'is-ok'">{{ MEMORY_KIND_LABEL[m.kind] }}</span>
+              <span class="ew-pill">{{ MEMORY_SOURCE_LABEL[m.source_type] }}</span>
+              <span v-if="isInvalidatedMem(m)" class="ew-pill is-warn">已失效</span>
+              <span v-if="!immersive && m.is_fallible" class="ew-pill is-warn">偏见</span>
+              <span class="ew-muted">{{ m.story_time }}</span>
             </div>
             <div class="ew-row">
-              <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveMemEdit">
-                保存
+              <button type="button" class="ew-mem-act-btn" :class="{ 'is-on': m.pinned }" :disabled="busy" @click="emit('toggle-memory', m.memory_id, { pinned: !m.pinned })">
+                {{ m.pinned ? '★ 铭刻' : '铭刻' }}
               </button>
+              <button type="button" class="ew-mem-act-btn" :class="{ 'is-on': m.locked }" :disabled="busy" @click="emit('toggle-memory', m.memory_id, { locked: !m.locked })">
+                {{ m.locked ? '🔒' : '锁' }}
+              </button>
+              <button type="button" class="ew-mem-act-btn" :disabled="busy" @click="openMemEdit(m)">改</button>
+              <button type="button" class="ew-mem-act-btn is-danger" :disabled="busy" @click="emit('delete-memory', m.memory_id)">删</button>
+            </div>
+          </div>
+
+          <div v-if="editingMemId === m.memory_id" class="ew-edit-box ew-form-block">
+            <div class="ew-fields">
+              <div class="ew-field"><label>时刻<input v-model="memDraft.story_time" class="ew-input" /></label></div>
+              <div class="ew-field"><label>地点<input v-model="memDraft.location" class="ew-input" /></label></div>
+            </div>
+            <div class="ew-field"><label>概要<input v-model="memDraft.summary" class="ew-input" /></label></div>
+            <div class="ew-field"><label>完整经过<textarea v-model="memDraft.full_text" class="ew-textarea" rows="2" /></label></div>
+            <div class="ew-field"><label>重要原话<input v-model="memDraft.key_dialogue" class="ew-input" /></label></div>
+            <div class="ew-row">
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveMemEdit">保存</button>
               <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingMemId = null">取消</button>
             </div>
           </div>
-          <button
-            v-else
-            type="button"
-            class="ew-mem-toggle"
-            :aria-current="activeMemory?.memory_id === m.memory_id ? 'true' : undefined"
-            @click="selectedMemoryId = m.memory_id"
-          >
-            {{ m.summary }}
-            <span v-if="m.key_dialogue" class="ew-mem-source">原话：“{{ m.key_dialogue }}”</span>
-            <span v-if="sourceText(m)" class="ew-mem-source">来源：{{ sourceText(m) }}</span>
-          </button>
+          <template v-else>
+            <button type="button" class="ew-mem-toggle" @click="inspectMemoryInKnow(m.memory_id)">
+              {{ m.summary }}
+            </button>
+            <p v-if="m.key_dialogue" class="ew-voice">“{{ m.key_dialogue }}”</p>
+            <div v-if="sourceText(m)" class="ew-mem-source">来源：{{ sourceText(m) }}</div>
+          </template>
         </article>
-        <button
-          v-if="remainingMemoryCount > 0"
-          type="button"
-          class="ew-btn ew-btn-sm"
-          @click="memoryPageLimit += MEMORY_PAGE_SIZE"
-        >
+        <button v-if="remainingMemoryCount > 0" type="button" class="ew-btn ew-btn-sm" @click="memoryPageLimit += MEMORY_PAGE_SIZE">
           加载更多记忆（剩余 {{ remainingMemoryCount }} 条）
         </button>
       </div>
     </section>
+
+    <!-- 全屏关系图缩放弹窗 -->
+    <div v-if="zoomOpen" class="ew-zoom-modal" role="dialog" aria-modal="true" aria-label="全屏关系图">
+      <div class="ew-zoom-head">
+        <b style="font-family:var(--ew-voice); font-size:15px;">🕸 全屏关系图（可拖拽缩放）</b>
+        <button type="button" class="ew-pill ew-pill-btn" @click="zoomOpen = false">收起 ×</button>
+      </div>
+      <div class="ew-zoom-stage" @pointerdown="onZoomStageDown" @pointermove="onZoomStageMove" @pointerup="onZoomStageUp" @pointercancel="onZoomStageUp">
+        <div class="ew-zoom-inner" :style="{ transform: `translate(${zX}px, ${zY}px) scale(${zScale})` }">
+          <svg class="ew-rel-svg" viewBox="0 0 380 310" @pointermove="onSvgMove" @pointerup="onSvgUp" @pointercancel="onSvgUp">
+            <defs>
+              <marker v-for="t in (['accent', 'rose', 'sky', 'gold'] as const)" :key="`zm-${t}`" :id="`ew-zm-${t}`" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M0 1 L7 4 L0 7 Z" :fill="toneVar(t)" />
+              </marker>
+              <clipPath v-for="n in canvasNodes" :key="`zcp-${n.id}`" :id="`ew-zcp-${n.id}`">
+                <circle :cx="nodePositions.get(n.id)?.x ?? 0" :cy="nodePositions.get(n.id)?.y ?? 0" :r="n.id === centerId ? 22 : 19" />
+              </clipPath>
+            </defs>
+            <template v-if="relMode === 'full'">
+              <g v-for="p in canvasPairs" :key="`z-${p.key}`">
+                <line :x1="nodePositions.get(p.aId)?.x" :y1="nodePositions.get(p.aId)?.y" :x2="nodePositions.get(p.bId)?.x" :y2="nodePositions.get(p.bId)?.y" :stroke="toneVar(p.tone)" :stroke-width="p.active ? 2 : 1.2" :stroke-dasharray="p.dashed ? '5 4' : undefined" :opacity="p.active ? 0.9 : 0.28" />
+                <rect v-if="p.active" :x="((nodePositions.get(p.aId)!.x + nodePositions.get(p.bId)!.x) / 2) - 32" :y="((nodePositions.get(p.aId)!.y + nodePositions.get(p.bId)!.y) / 2) - 9" width="64" height="18" rx="9" fill="var(--ew-surface)" :stroke="toneVar(p.tone)" stroke-width="1.2" />
+                <text v-if="p.active" :x="(nodePositions.get(p.aId)!.x + nodePositions.get(p.bId)!.x) / 2" :y="(nodePositions.get(p.aId)!.y + nodePositions.get(p.bId)!.y) / 2 + 0.5" text-anchor="middle" dominant-baseline="middle" font-size="9.5" font-weight="600" :fill="toneVar(p.tone)">{{ p.label }}</text>
+              </g>
+            </template>
+            <template v-else>
+              <g v-for="p in canvasPairs" :key="`zbi-${p.key}`">
+                <line :x1="biGeometry(p).x1a" :y1="biGeometry(p).y1a" :x2="biGeometry(p).x2a" :y2="biGeometry(p).y2a" :stroke="toneVar(p.tone)" stroke-width="1.6" :stroke-dasharray="p.dashed ? '4 3' : undefined" :marker-end="`url(#ew-zm-${p.tone})`" />
+                <line :x1="biGeometry(p).x1b" :y1="biGeometry(p).y1b" :x2="biGeometry(p).x2b" :y2="biGeometry(p).y2b" :stroke="toneVar(p.tone)" stroke-width="1.25" opacity="0.7" :marker-end="`url(#ew-zm-${p.tone})`" />
+                <rect :x="biGeometry(p).mx - 34" :y="biGeometry(p).my - 16" width="68" height="14" rx="7" fill="var(--ew-surface)" :stroke="toneVar(p.tone)" stroke-width="1" />
+                <text :x="biGeometry(p).mx" :y="biGeometry(p).my - 8.5" text-anchor="middle" dominant-baseline="middle" font-size="8.5" font-weight="600" :fill="toneVar(p.tone)">→ {{ biGeometry(p).outText }}</text>
+                <rect :x="biGeometry(p).mx - 34" :y="biGeometry(p).my + 2" width="68" height="14" rx="7" fill="var(--ew-surface)" stroke="var(--ew-border-strong)" stroke-width="1" />
+                <text :x="biGeometry(p).mx" :y="biGeometry(p).my + 9.5" text-anchor="middle" dominant-baseline="middle" font-size="8.5" fill="var(--ew-muted)">← {{ biGeometry(p).inText }}</text>
+              </g>
+            </template>
+            <g v-for="n in canvasNodes" :key="`zn-${n.id}`" class="ew-rel-node" @pointerdown="onNodeDown(n.id, $event)">
+              <circle :cx="nodePositions.get(n.id)?.x" :cy="nodePositions.get(n.id)?.y" :r="n.id === centerId ? 24 : 21" fill="var(--ew-surface)" :stroke="toneVar(n.tone)" stroke-width="2" />
+              <image v-if="n.entity?.avatar_ref" :href="n.entity.avatar_ref" :x="(nodePositions.get(n.id)?.x ?? 0) - (n.id === centerId ? 22 : 19)" :y="(nodePositions.get(n.id)?.y ?? 0) - (n.id === centerId ? 22 : 19)" :width="n.id === centerId ? 44 : 38" :height="n.id === centerId ? 44 : 38" preserveAspectRatio="xMidYMin slice" :clip-path="`url(#ew-zcp-${n.id})`" />
+              <text v-else :x="nodePositions.get(n.id)?.x" :y="(nodePositions.get(n.id)?.y ?? 0) + 1" text-anchor="middle" dominant-baseline="middle" font-family="var(--ew-voice)" font-weight="700" font-size="14" :fill="toneVar(n.tone)">{{ n.name.slice(0, 1) }}</text>
+              <text :x="nodePositions.get(n.id)?.x" :y="(nodePositions.get(n.id)?.y ?? 0) + 30" text-anchor="middle" font-size="10" font-weight="600" fill="var(--ew-text)">{{ n.name.slice(0, 5) }}</text>
+            </g>
+          </svg>
+        </div>
+      </div>
+      <div class="ew-zoom-foot">
+        <div class="ew-row">
+          <button type="button" class="ew-btn ew-btn-sm" @click="adjustZoom(-0.2)">－ 缩小</button>
+          <button type="button" class="ew-btn ew-btn-sm" @click="resetZoom()">100%</button>
+          <button type="button" class="ew-btn ew-btn-sm" @click="adjustZoom(0.2)">＋ 放大</button>
+        </div>
+        <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" @click="zoomOpen = false">完成</button>
+      </div>
+    </div>
   </div>
 </template>

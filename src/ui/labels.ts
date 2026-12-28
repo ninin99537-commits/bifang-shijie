@@ -31,6 +31,7 @@ import type {
   SimTier,
   ThreadKind,
   ThreadStatus,
+  UiTheme,
   WorldMetric,
   WorldbookTarget,
 } from '@/storage/schema';
@@ -292,6 +293,27 @@ const STATE_FIELD_LABEL: Record<string, string> = {
   age: '年纪',
   birth_date: '生日',
   gender: '性别',
+};
+
+export const UI_THEME_OPTIONS: ReadonlyArray<{
+  id: UiTheme;
+  name: string;
+  desc: string;
+  swatch: string;
+}> = [
+  { id: 'auto', name: '自适应', desc: '跟随系统浅/深色', swatch: 'linear-gradient(135deg,#f6f3ec 50%,#181a1e 50%)' },
+  { id: 'paper', name: '宣纸手账', desc: '米白暖底 · 墨绿', swatch: 'linear-gradient(135deg,#f6f3ec,#527360)' },
+  { id: 'mist', name: '雾墨青蓝', desc: '清透灰蓝 · 琉璃', swatch: 'linear-gradient(135deg,#eef3f8,#427092)' },
+  { id: 'cream', name: '奶油柔杏', desc: '奶白浅杏 · 杂志', swatch: 'linear-gradient(135deg,#fdf8f4,#c5736d)' },
+  { id: 'night', name: '柔夜护眼', desc: '暖灰低对比护眼', swatch: 'linear-gradient(135deg,#181a1e,#88b499)' },
+];
+
+export const UI_THEME_LABEL: Record<UiTheme, string> = {
+  auto: '自适应',
+  paper: '宣纸手账',
+  mist: '雾墨青蓝',
+  cream: '奶油柔杏',
+  night: '柔夜护眼',
 };
 
 /** 本轮变动字段名 → 人话；未登记的按原样显示 */

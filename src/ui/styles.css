@@ -1,4 +1,4 @@
-/* ── 彼方世界 · 工作台样式总入口（玄墨鎏金主题） ───────────── */
+/* ── 彼方世界 · 精致手账版样式总入口（5主题 + 自适应） ───────── */
 @import './styles/tokens.css';
 @import './styles/shell.css';
 @import './styles/components.css';

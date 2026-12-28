@@ -384,12 +384,12 @@ const api = {
       await tick();
       return hit;
     }
-    // 旧版抬头里是一个「当前模式」标签的单按钮
     const toggle = [...shell.querySelectorAll<HTMLElement>('button')].find((b) =>
-      /沉浸见闻|上帝视角/.test(b.textContent ?? ''),
+      /见闻|上帝/.test(b.textContent ?? ''),
     );
     if (!toggle) return false;
-    if (toggle.textContent?.includes(want)) return true;
+    const isCurrentlyGod = /上帝/.test(toggle.textContent ?? '');
+    if (on === !isCurrentlyGod) return true;
     toggle.click();
     await tick();
     return true;

@@ -33,6 +33,7 @@ import {
   type RunTrace,
   type SceneRecord,
   type ThreadRecord,
+  type UiTheme,
   type WorldMetric,
   type WorldbookTarget,
 } from '@/storage/schema';
@@ -58,7 +59,7 @@ import CharactersPage from './pages/CharactersPage.vue';
 import WorldPage from './pages/WorldPage.vue';
 import GraphMemoryPage from './pages/GraphMemoryPage.vue';
 import TraceSettingsPage from './pages/TraceSettingsPage.vue';
-import { WORLDBOOK_TARGET_LABEL } from './labels';
+import { UI_THEME_LABEL, UI_THEME_OPTIONS, WORLDBOOK_TARGET_LABEL } from './labels';
 
 const props = defineProps<{ engine: WorldEngine }>();
 
@@ -77,12 +78,15 @@ const shellEl = ref<HTMLElement | null>(null);
 const mainEl = ref<HTMLElement | null>(null);
 const ready = ref(false);
 const activeTab = ref<TabId>('now');
+const focusCharacterId = ref<string | null>(null);
+const themeSheetOpen = ref(false);
 const immersive = ref(true);
 const busy = ref(false);
 const progressText = ref('');
 const progressIsError = ref(false);
 const testingLlm = ref(false);
 const globalSettings = ref<GlobalSettings>(loadGlobalSettings());
+const uiTheme = computed<UiTheme>(() => globalSettings.value.ui_theme ?? 'auto');
 const pluginEnabled = computed(() => globalSettings.value.enabled !== false);
 const llmConfig = computed<LlmConfig>(() => globalSettings.value.llm);
 const backstageLlmConfig = computed<LlmConfig | undefined>(() => globalSettings.value.backstage_llm);
@@ -319,13 +323,24 @@ const hasUnreadReach = computed(() =>
 );
 
 const sideSummary = computed(() => {
-  if (!pluginEnabled.value) return '已暂停运行';
-  if (!revision.value) return '幕后世界工作台';
-  const activeCount = revision.value.snapshot.entities.filter(
-    (e) => e.kind === 'npc' && e.status === 'active',
-  ).length;
-  return `第 ${revision.value.floor} 楼 · ${activeCount} 位活跃`;
+  if (!pluginEnabled.value) return '已全局暂停 · 零模型调用';
+  const floorText = revision.value ? `第 ${revision.value.floor} 楼` : '待推演';
+  const targetShort = (WORLDBOOK_TARGET_LABEL[globalSettings.value.worldbook_target] || '原生内存').replace(/注入$/, '');
+  return `${floorText} · ${targetShort} · ${immersive.value ? '沉浸见闻' : '上帝视角'}`;
 });
+
+function onSaveUiTheme(theme: UiTheme): void {
+  themeSheetOpen.value = false;
+  persistSettings(
+    { ...globalSettings.value, ui_theme: theme },
+    `界面主题已切至：${UI_THEME_LABEL[theme]}`,
+  );
+}
+
+function openCharacterCard(entityId?: string): void {
+  focusCharacterId.value = entityId ?? null;
+  activeTab.value = 'characters';
+}
 
 const worldbookPreview = computed(() =>
   open.value &&
@@ -1684,6 +1699,10 @@ function tabbable(root: HTMLElement): HTMLElement[] {
 function onKeydown(ev: KeyboardEvent): void {
   if (!open.value) return;
   if (ev.key === 'Escape') {
+    if (themeSheetOpen.value) {
+      themeSheetOpen.value = false;
+      return;
+    }
     // 优先收起已展开的子面板（如冷启动预检），再关闭整个工作台
     if (bootstrapCatalog.value && !bootstrapAiBusy.value && !busy.value) {
       bootstrapCatalog.value = null;
@@ -1744,9 +1763,20 @@ function resetChatScopedUiState(clearData = false): void {
   }
 }
 
+function onHorizontalWheel(ev: WheelEvent): void {
+  const target = ev.target as HTMLElement | null;
+  const bar = target?.closest<HTMLElement>('.ew-seg-bar, .ew-avatar-rail');
+  if (!bar) return;
+  if (bar.scrollWidth > bar.clientWidth && Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
+    bar.scrollLeft += ev.deltaY;
+    ev.preventDefault();
+  }
+}
+
 onMounted(() => {
   onWindowResize();
   window.addEventListener('keydown', onKeydown);
+  window.addEventListener('wheel', onHorizontalWheel, { passive: false });
   window.addEventListener('resize', onWindowResize);
   window.addEventListener('orientationchange', onWindowResize);
   window.visualViewport?.addEventListener('resize', onWindowResize);
@@ -1952,6 +1982,7 @@ watch(open, (isOpen) => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown);
+  window.removeEventListener('wheel', onHorizontalWheel);
   window.removeEventListener('resize', onWindowResize);
   window.removeEventListener('orientationchange', onWindowResize);
   window.visualViewport?.removeEventListener('resize', onWindowResize);
@@ -1977,329 +2008,292 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="!open && recallStatusText" class="ew-toast is-recall" :style="toastStyle" role="status" aria-live="polite">
-    <span class="ew-toast-dot" aria-hidden="true" />
-    <span class="ew-toast-body ew-recall-live">{{ recallStatusText }}</span>
-  </div>
-  <div v-else-if="!open && toast" class="ew-toast" :class="`is-${toast.tone}`" :style="toastStyle" role="status" aria-live="polite">
-    <span class="ew-toast-dot" aria-hidden="true" />
-    <button type="button" class="ew-toast-body" @click="openFromToast">
-      {{ toast.text }}
-    </button>
-    <button type="button" class="ew-toast-x" aria-label="关闭提示" @click="dismissToast">
-      ×
-    </button>
-  </div>
+  <div class="ew-theme-root" :data-theme="uiTheme">
+    <div v-if="!open && recallStatusText" class="ew-toast is-recall" :style="toastStyle" role="status" aria-live="polite">
+      <span class="ew-toast-dot" aria-hidden="true" />
+      <span class="ew-toast-body ew-recall-live">{{ recallStatusText }}</span>
+    </div>
+    <div v-else-if="!open && toast" class="ew-toast" :class="`is-${toast.tone}`" :style="toastStyle" role="status" aria-live="polite">
+      <span class="ew-toast-dot" aria-hidden="true" />
+      <button type="button" class="ew-toast-body" @click="openFromToast">
+        {{ toast.text }}
+      </button>
+      <button type="button" class="ew-toast-x" aria-label="关闭提示" @click="dismissToast">
+        ×
+      </button>
+    </div>
 
-  <button
-    v-if="!globalSettings.hide_orb"
-    ref="orbEl"
-    type="button"
-    class="ew-orb"
-    :class="{
-      'is-paused': !pluginEnabled,
-      'is-busy': busy || Boolean(recallLive),
-      'is-alert': pluginEnabled && (hasUnreadReach || remoteUpdateAvailable),
-      'is-open': open,
-    }"
-    :style="orbStyle"
-    :aria-expanded="open"
-    :aria-label="
-      !pluginEnabled
-        ? '彼方世界工作台（已全局关闭）'
-        : hasUnreadReach
-          ? '彼方世界工作台（有未读来信）'
-          : '彼方世界工作台（可拖拽移动）'
-    "
-    :title="pluginEnabled ? '彼方世界（点击打开，按住可拖拽）' : '彼方世界（已关闭）'"
-    @pointerdown="onOrbPointerDown"
-    @pointermove="onOrbPointerMove"
-    @pointerup="onOrbPointerUp"
-    @pointercancel="onOrbPointerUp"
-    @click="onOrbClick"
-  >
-    <svg class="ew-mark" viewBox="0 0 24 24" aria-hidden="true">
-      <circle class="ew-mark-orbit" cx="12" cy="12" r="10" />
-      <circle cx="12" cy="12" r="7.2" />
-      <path class="ew-mark-lit" d="M12 4.8a7.2 7.2 0 0 0 0 14.4 4.1 7.2 0 0 1 0-14.4z" />
-      <circle class="ew-mark-star" cx="16.2" cy="8.4" r="1.15" />
-    </svg>
-    <svg v-if="busy || Boolean(recallLive)" class="ew-orb-ring" viewBox="0 0 52 52" aria-hidden="true">
-      <circle cx="26" cy="26" r="25" />
-    </svg>
-    <span v-if="pluginEnabled && (hasUnreadReach || remoteUpdateAvailable)" class="ew-orb-dot" aria-hidden="true" />
-  </button>
-
-  <div v-if="open" class="ew-overlay" @click.self="open = false">
-    <section
-      ref="shellEl"
-      class="ew-shell"
-      role="dialog"
-      aria-modal="true"
-      aria-label="彼方世界工作台"
-      tabindex="-1"
+    <button
+      v-if="!globalSettings.hide_orb"
+      ref="orbEl"
+      type="button"
+      class="ew-orb"
+      :class="{
+        'is-paused': !pluginEnabled,
+        'is-busy': busy || Boolean(recallLive),
+        'is-alert': pluginEnabled && (hasUnreadReach || remoteUpdateAvailable),
+        'is-open': open,
+      }"
+      :style="orbStyle"
+      :aria-expanded="open"
+      :aria-label="
+        !pluginEnabled
+          ? '彼方世界工作台（已全局关闭）'
+          : hasUnreadReach
+            ? '彼方世界工作台（有未读来信）'
+            : '彼方世界工作台（可拖拽移动）'
+      "
+      :title="pluginEnabled ? '彼方世界（点击打开，按住可拖拽）' : '彼方世界（已关闭）'"
+      @pointerdown="onOrbPointerDown"
+      @pointermove="onOrbPointerMove"
+      @pointerup="onOrbPointerUp"
+      @pointercancel="onOrbPointerUp"
+      @click="onOrbClick"
     >
-      <aside class="ew-side">
-        <div class="ew-wordmark">
-          <svg class="ew-mark" viewBox="0 0 24 24" aria-hidden="true">
-            <circle class="ew-mark-orbit" cx="12" cy="12" r="10" />
-            <circle cx="12" cy="12" r="7.2" />
-            <path class="ew-mark-lit" d="M12 4.8a7.2 7.2 0 0 0 0 14.4 4.1 7.2 0 0 1 0-14.4z" />
-            <circle class="ew-mark-star" cx="16.2" cy="8.4" r="1.15" />
-          </svg>
-          <div class="ew-wordmark-text">
-            <span class="ew-wordmark-title">彼方世界</span>
-            <span class="ew-wordmark-sub">{{ sideSummary }}</span>
-          </div>
-        </div>
-        <nav class="ew-nav" aria-label="主导航">
-          <button
-            v-for="tab in TABS"
-            :key="tab.id"
-            type="button"
-            class="ew-nav-btn"
-            :class="{ 'is-active': activeTab === tab.id }"
-            :aria-current="activeTab === tab.id ? 'page' : undefined"
-            :aria-label="
-              tab.id === 'now' && hasUnreadReach ? `${tab.label}（有未读来信）` : tab.label
-            "
-            @click="activeTab = tab.id"
-          >
-            <svg class="ew-nav-ico" viewBox="0 0 20 20" aria-hidden="true">
-              <template v-if="tab.id === 'now'">
-                <circle cx="10" cy="10" r="7.2" />
-                <path d="M10 6v4.2l2.8 1.6" />
-              </template>
-              <template v-else-if="tab.id === 'characters'">
-                <circle cx="8" cy="7" r="3" />
-                <path d="M2.8 16.2c.6-2.6 2.6-4.1 5.2-4.1s4.6 1.5 5.2 4.1" />
-                <circle cx="14.2" cy="7.6" r="2.1" />
-                <path d="M14.2 12c1.7.1 3.1 1.2 3.5 3.2" />
-              </template>
-              <template v-else-if="tab.id === 'world'">
-                <circle cx="10" cy="10" r="7.2" />
-                <ellipse cx="10" cy="10" rx="3.4" ry="7.2" />
-                <path d="M3.2 10h13.6" />
-              </template>
-              <template v-else-if="tab.id === 'graph'">
-                <circle cx="10" cy="10" r="2.2" />
-                <circle cx="4.5" cy="5.2" r="1.7" />
-                <circle cx="15.8" cy="6" r="1.7" />
-                <circle cx="14.8" cy="15.2" r="1.7" />
-                <circle cx="4.8" cy="14.8" r="1.7" />
-                <path d="M8.3 8.5 5.8 6.4M11.8 8.7l2.6-1.8M11.6 11.7l2.1 2.2M8.2 11.5l-2.2 2.1" />
-              </template>
-              <template v-else>
-                <path d="M3.5 6h13M3.5 10h13M3.5 14h13" />
-                <circle cx="7.2" cy="6" r="1.6" fill="currentColor" />
-                <circle cx="13.2" cy="10" r="1.6" fill="currentColor" />
-                <circle cx="8.8" cy="14" r="1.6" fill="currentColor" />
-              </template>
-            </svg>
-            <span class="ew-nav-full" aria-hidden="true">{{ tab.label }}</span>
-            <span class="ew-nav-short" aria-hidden="true">{{ tab.short }}</span>
-            <span v-if="tab.id === 'now' && hasUnreadReach" class="ew-nav-dot" aria-hidden="true" />
-          </button>
-        </nav>
-      </aside>
+      <span aria-hidden="true">彼</span>
+      <svg v-if="busy || Boolean(recallLive)" class="ew-orb-ring" viewBox="0 0 52 52" aria-hidden="true">
+        <circle cx="26" cy="26" r="25" />
+      </svg>
+      <span v-if="pluginEnabled && (hasUnreadReach || remoteUpdateAvailable)" class="ew-orb-dot" aria-hidden="true" />
+    </button>
 
-      <header class="ew-top">
-        <div class="ew-scope">
-          <svg class="ew-mark ew-scope-mark" viewBox="0 0 24 24" aria-hidden="true">
-            <circle class="ew-mark-orbit" cx="12" cy="12" r="10" />
-            <circle cx="12" cy="12" r="7.2" />
-            <path class="ew-mark-lit" d="M12 4.8a7.2 7.2 0 0 0 0 14.4 4.1 7.2 0 0 1 0-14.4z" />
-            <circle class="ew-mark-star" cx="16.2" cy="8.4" r="1.15" />
-          </svg>
-          <span class="ew-scope-name">{{ chat?.title || '尚未进入聊天' }}</span>
-        </div>
-        <div class="ew-top-actions">
-          <button
-            type="button"
-            class="ew-power-btn"
-            :class="{ 'is-off': !pluginEnabled }"
-            :aria-pressed="pluginEnabled"
-            :title="pluginEnabled ? '点击全局关闭彼方世界（停推演并清理已写入世界书）' : '点击重新开启彼方世界'"
-            @click="onToggleEnabled(!pluginEnabled)"
-          >
-            <span class="ew-power-dot" aria-hidden="true" />
-            <span>{{ pluginEnabled ? '运行中' : '已关闭' }}</span>
-          </button>
-          <div class="ew-seg" role="group" aria-label="视角">
-            <button type="button" class="ew-seg-btn" :aria-pressed="immersive" @click="immersive = true">
-              沉浸见闻
+    <div v-if="open" class="ew-overlay" @click.self="open = false">
+      <section
+        ref="shellEl"
+        class="ew-shell"
+        role="dialog"
+        aria-modal="true"
+        aria-label="彼方世界工作台"
+        tabindex="-1"
+      >
+        <aside class="ew-side">
+          <div class="ew-wordmark">
+            <div class="ew-brand-seal" aria-hidden="true">彼</div>
+            <div class="ew-wordmark-text">
+              <span class="ew-wordmark-title">
+                <span>彼方世界</span>
+                <span class="ew-status-dot" :class="{ 'is-off': !pluginEnabled }" aria-hidden="true" />
+              </span>
+              <span class="ew-wordmark-sub">{{ sideSummary }}</span>
+            </div>
+          </div>
+          <nav class="ew-nav" aria-label="主导航">
+            <button
+              v-for="tab in TABS"
+              :key="tab.id"
+              type="button"
+              class="ew-nav-btn"
+              :class="{ 'is-active': activeTab === tab.id }"
+              :aria-current="activeTab === tab.id ? 'page' : undefined"
+              :aria-label="
+                tab.id === 'now' && hasUnreadReach ? `${tab.label}（有未读来信）` : tab.label
+              "
+              @click="activeTab = tab.id"
+            >
+              <svg class="ew-nav-ico" viewBox="0 0 24 24" aria-hidden="true">
+                <template v-if="tab.id === 'now'">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M12 7v5l3 2" />
+                </template>
+                <template v-else-if="tab.id === 'characters'">
+                  <circle cx="9" cy="8" r="3.5" />
+                  <path d="M3 19c0-3 2.7-5 6-5s6 2 6 5" />
+                  <circle cx="17" cy="9" r="2.5" />
+                  <path d="M17 14c2.2 0 4 1.4 4 4" />
+                </template>
+                <template v-else-if="tab.id === 'world'">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M3.6 9h16.8M3.6 15h16.8M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18" />
+                </template>
+                <template v-else-if="tab.id === 'graph'">
+                  <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+                  <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+                </template>
+                <template v-else>
+                  <circle cx="12" cy="12" r="3" />
+                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                </template>
+              </svg>
+              <span class="ew-nav-full" aria-hidden="true">{{ tab.label }}</span>
+              <span class="ew-nav-short" aria-hidden="true">{{ tab.short }}</span>
+              <span v-if="tab.id === 'now' && hasUnreadReach" class="ew-nav-dot" aria-hidden="true" />
             </button>
-            <button type="button" class="ew-seg-btn" :aria-pressed="!immersive" @click="immersive = false">
-              上帝视角
+          </nav>
+        </aside>
+
+        <header class="ew-top">
+          <div class="ew-scope">
+            <div class="ew-brand-seal ew-scope-mobile-brand" aria-hidden="true">彼</div>
+            <div class="ew-scope-text">
+              <div class="ew-scope-name">
+                <span>{{ chat?.title || '彼方世界' }}</span>
+                <span class="ew-status-dot" :class="{ 'is-off': !pluginEnabled }" aria-hidden="true" />
+              </div>
+              <div class="ew-scope-sub">{{ sideSummary }}</div>
+            </div>
+          </div>
+          <div class="ew-top-actions">
+            <button
+              type="button"
+              class="ew-icon-pill"
+              :class="{ 'is-off': !pluginEnabled }"
+              :aria-pressed="pluginEnabled"
+              :title="pluginEnabled ? '点击全局关闭彼方世界' : '点击重新开启彼方世界'"
+              @click="onToggleEnabled(!pluginEnabled)"
+            >
+              <span class="ew-status-dot" :class="{ 'is-off': !pluginEnabled }" aria-hidden="true" />
+              <span>{{ pluginEnabled ? '运行' : '暂停' }}</span>
+            </button>
+            <button
+              type="button"
+              class="ew-icon-pill"
+              :class="{ 'is-god': !immersive }"
+              :aria-pressed="!immersive"
+              :title="immersive ? '当前沉浸见闻，点击切至上帝视角' : '当前上帝视角，点击切回沉浸见闻'"
+              @click="immersive = !immersive"
+            >
+              {{ immersive ? '👁 见闻' : '✦ 上帝' }}
+            </button>
+            <button
+              type="button"
+              class="ew-icon-pill"
+              :aria-expanded="themeSheetOpen"
+              @click="themeSheetOpen = !themeSheetOpen"
+            >
+              🎨 主题
+            </button>
+            <button type="button" class="ew-icon-btn" aria-label="收起工作台" title="收起" @click="open = false">
+              <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M4 4l8 8M12 4l-8 8" />
+              </svg>
             </button>
           </div>
-          <button type="button" class="ew-icon-btn" aria-label="收起工作台" title="收起" @click="open = false">
-            <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M4 4l8 8M12 4l-8 8" />
-            </svg>
-          </button>
-        </div>
-      </header>
+        </header>
 
-      <div class="ew-body">
-        <div
-          v-if="recallStatusText || progressText"
-          class="ew-status"
-          :class="{ 'is-busy': busy || Boolean(recallLive), 'is-error': !recallStatusText && progressIsError }"
-        >
-          <p class="ew-status-text" role="status" aria-live="polite">{{ recallStatusText || progressText }}</p>
-          <button
-            v-if="!busy && !recallLive"
-            type="button"
-            class="ew-status-x"
-            aria-label="关闭提示"
-            @click="setProgress('')"
+        <div class="ew-body">
+          <div
+            v-if="recallStatusText || progressText"
+            class="ew-status"
+            :class="{ 'is-busy': busy || Boolean(recallLive), 'is-error': !recallStatusText && progressIsError }"
           >
-            <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M5 5l6 6M11 5l-6 6" />
-            </svg>
-          </button>
+            <p class="ew-status-text" role="status" aria-live="polite">{{ recallStatusText || progressText }}</p>
+            <button
+              v-if="!busy && !recallLive"
+              type="button"
+              class="ew-status-x"
+              aria-label="关闭提示"
+              @click="setProgress('')"
+            >
+              <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M5 5l6 6M11 5l-6 6" />
+              </svg>
+            </button>
+          </div>
+          <main ref="mainEl" class="ew-main">
+            <p v-if="!ready" class="ew-empty">正在读取世界数据…</p>
+            <NowPage
+              v-else-if="activeTab === 'now'"
+              :revision="revision" :scenes="scenes" :immersive="immersive" :busy="busy"
+              :skills-enabled="Boolean(chat?.switches.skills)"
+              :bootstrap-catalog="bootstrapCatalog" :bootstrap-selected-keys="bootstrapSelectedKeys"
+              :bootstrap-excluded-reasons="bootstrapExcludedReasons" :bootstrap-ai-busy="bootstrapAiBusy"
+              :bootstrap-has-saved-selection="bootstrapHasSavedSelection"
+              :bootstrap-batch-chars="globalSettings.bootstrap_batch_chars ?? 60000"
+              :bootstrap-resume-info="bootstrapResumeInfo" :unprocessed-ai-floors="unprocessedAiFloors"
+              @run-update="runUpdate(true)" @open-bootstrap-picker="onOpenBootstrapPicker"
+              @close-bootstrap-picker="onCloseBootstrapPicker" @update-bootstrap-selection="onUpdateBootstrapSelection"
+              @update-bootstrap-batch-chars="onSaveBootstrapBatchChars" @ai-filter-bootstrap="onAiFilterBootstrap"
+              @confirm-bootstrap="onConfirmBootstrap" @resume-bootstrap="onResumeBootstrap"
+              @discard-bootstrap-resume="onDiscardBootstrapResume" @batch-catchup="onBatchCatchup"
+              @abort="abortCtrl?.abort()" @fill-input="onFillInput" @clear-reach="onClearReach"
+              @undo-entity="onUndoEntity" @update-protagonist="onUpdateProtagonist"
+              @update-continuations="onUpdateContinuations"
+              @upsert-item="(item) => onUpsertSnapshotRecord('item', item)"
+              @remove-item="(id) => onRemoveSnapshotRecord('item', id)"
+              @upsert-skill="onUpsertSnapshotRecord('skill', $event)"
+              @remove-skill="onRemoveSnapshotRecord('skill', $event)"
+              @go-settings="activeTab = 'trace'" @go-characters="openCharacterCard($event)"
+              @toggle-immersive="immersive = !immersive"
+            />
+            <CharactersPage
+              v-else-if="activeTab === 'characters'"
+              :revision="revision" :memories="memories" :immersive="immersive"
+              :physiology-enabled="Boolean(chat?.switches.physiology)" :busy="busy" :focus-entity-id="focusCharacterId"
+              @update-entity="onUpdateEntity" @merge-entities="onMergeEntities" @delete-entity="onDeleteEntity"
+              @update-thread="onUpdateThread" @delete-thread="onDeleteThread"
+            />
+            <WorldPage
+              v-else-if="activeTab === 'world'"
+              :revision="revision" :immersive="immersive" :comm-speed="chat?.comm_speed"
+              :world-baseline="chat?.world_baseline ?? ''" :busy="busy"
+              @save-world-baseline="onSaveWorldBaseline" @update-entity="onUpdateEntity" @delete-entity="onDeleteEntity"
+              @update-metric="onUpdateMetric" @delete-metric="onDeleteMetric" @update-rumor="onUpdateRumor"
+              @delete-rumor="onDeleteRumor" @upsert-clue="onUpsertSnapshotRecord('clue', $event)"
+              @remove-clue="onRemoveSnapshotRecord('clue', $event)" @update-thread="onUpdateThread"
+              @delete-thread="onDeleteThread" @delete-relation="onDeleteRelation"
+              @go-character="openCharacterCard($event)"
+            />
+            <GraphMemoryPage
+              v-else-if="activeTab === 'graph'"
+              :revision="revision" :memories="memories" :immersive="immersive" :busy="busy"
+              @toggle-memory="onToggleMemory" @update-memory="onUpdateMemory" @delete-memory="onDeleteMemory"
+              @add-memory="onAddMemory" @update-relation="onUpdateRelation" @delete-relation="onDeleteRelation"
+              @remove-relation-modifier="onRemoveRelationModifier" @toggle-disclosure-lock="onToggleDisclosureLock"
+            />
+            <TraceSettingsPage
+              v-else
+              :chat="chat" :revisions="revisions" :traces="traces" :global-settings="globalSettings"
+              :plugin-enabled="pluginEnabled" :llm-config="llmConfig" :backstage-llm-config="backstageLlmConfig"
+              :memory-config="memoryConfig" :worldbook-preview="worldbookPreview" :last-recall="lastRecall"
+              :recall-refreshing="recallRefreshing" :last-skip="lastSkip" :model-candidates="modelCandidates"
+              :backstage-model-candidates="backstageModelCandidates" :fetching-models="fetchingModels"
+              :fetching-backstage-models="fetchingBackstageModels" :sync-status-text="syncStatusText"
+              :sync-conflict="syncConflict" :remote-update-available="remoteUpdateAvailable" :busy="busy"
+              @toggle-enabled="onToggleEnabled" @save-injection-placement="onSaveInjectionPlacement"
+              @save-bootstrap-batch-chars="onSaveBootstrapBatchChars" @toggle-hide-orb="onToggleHideOrb"
+              @reset-orb-pos="onResetOrbPos" @export-settings="onExportSettings" @import-settings="onImportSettings"
+              @refresh-recall="onRefreshRecall" @save-llm="onSaveLlm" @save-backstage-llm="onSaveBackstageLlm"
+              @save-memory-cfg="onSaveMemoryCfg" @save-worldbook-target="onSaveWorldbookTarget"
+              @save-preset="onSavePreset" @load-preset="onLoadPreset" @delete-preset="onDeletePreset"
+              @fetch-models="onFetchModels" @fetch-backstage-models="onFetchBackstageModels"
+              @save-switches="onSaveSwitches" @checkout-rev="onCheckoutRev" @gc-orphans="onGcOrphans"
+              @export-chat="onExportChat" @import-chat="onImportChat" @clear-chat="onClearChat"
+              @clear-traces="onClearTraces" @copy-report="onCopyReport" @sync-pull="onSyncPull"
+              @sync-push="onSyncPush" @test-llm="onTestLlm"
+            />
+          </main>
         </div>
-        <main ref="mainEl" class="ew-main">
-        <p v-if="!ready" class="ew-empty">正在读取世界数据…</p>
-        <NowPage
-          v-else-if="activeTab === 'now'"
-          :revision="revision"
-          :scenes="scenes"
-          :immersive="immersive"
-          :busy="busy"
-          :skills-enabled="Boolean(chat?.switches.skills)"
-          :bootstrap-catalog="bootstrapCatalog"
-          :bootstrap-selected-keys="bootstrapSelectedKeys"
-          :bootstrap-excluded-reasons="bootstrapExcludedReasons"
-          :bootstrap-ai-busy="bootstrapAiBusy"
-          :bootstrap-has-saved-selection="bootstrapHasSavedSelection"
-          :bootstrap-batch-chars="globalSettings.bootstrap_batch_chars ?? 60000"
-          :bootstrap-resume-info="bootstrapResumeInfo"
-          :unprocessed-ai-floors="unprocessedAiFloors"
-          @run-update="runUpdate(true)"
-          @open-bootstrap-picker="onOpenBootstrapPicker"
-          @close-bootstrap-picker="onCloseBootstrapPicker"
-          @update-bootstrap-selection="onUpdateBootstrapSelection"
-          @update-bootstrap-batch-chars="onSaveBootstrapBatchChars"
-          @ai-filter-bootstrap="onAiFilterBootstrap"
-          @confirm-bootstrap="onConfirmBootstrap"
-          @resume-bootstrap="onResumeBootstrap"
-          @discard-bootstrap-resume="onDiscardBootstrapResume"
-          @batch-catchup="onBatchCatchup"
-          @abort="abortCtrl?.abort()"
-          @fill-input="onFillInput"
-          @clear-reach="onClearReach"
-          @undo-entity="onUndoEntity"
-          @update-protagonist="onUpdateProtagonist"
-          @update-continuations="onUpdateContinuations"
-          @upsert-item="(item) => onUpsertSnapshotRecord('item', item)"
-          @remove-item="(id) => onRemoveSnapshotRecord('item', id)"
-          @upsert-skill="onUpsertSnapshotRecord('skill', $event)"
-          @remove-skill="onRemoveSnapshotRecord('skill', $event)"
-          @go-settings="activeTab = 'trace'"
-        />
-        <CharactersPage
-          v-else-if="activeTab === 'characters'"
-          :revision="revision"
-          :memories="memories"
-          :immersive="immersive"
-          :physiology-enabled="Boolean(chat?.switches.physiology)"
-          :busy="busy"
-          @update-entity="onUpdateEntity"
-          @merge-entities="onMergeEntities"
-          @delete-entity="onDeleteEntity"
-          @update-thread="onUpdateThread"
-          @delete-thread="onDeleteThread"
-        />
-        <WorldPage
-          v-else-if="activeTab === 'world'"
-          :revision="revision"
-          :immersive="immersive"
-          :comm-speed="chat?.comm_speed"
-          :world-baseline="chat?.world_baseline ?? ''"
-          :busy="busy"
-          @save-world-baseline="onSaveWorldBaseline"
-          @update-entity="onUpdateEntity"
-          @delete-entity="onDeleteEntity"
-          @update-metric="onUpdateMetric"
-          @delete-metric="onDeleteMetric"
-          @update-rumor="onUpdateRumor"
-          @delete-rumor="onDeleteRumor"
-          @upsert-clue="onUpsertSnapshotRecord('clue', $event)"
-          @remove-clue="onRemoveSnapshotRecord('clue', $event)"
-          @update-thread="onUpdateThread"
-          @delete-thread="onDeleteThread"
-          @delete-relation="onDeleteRelation"
-        />
-        <GraphMemoryPage
-          v-else-if="activeTab === 'graph'"
-          :revision="revision"
-          :memories="memories"
-          :immersive="immersive"
-          :busy="busy"
-          @toggle-memory="onToggleMemory"
-          @update-memory="onUpdateMemory"
-          @delete-memory="onDeleteMemory"
-          @add-memory="onAddMemory"
-          @update-relation="onUpdateRelation"
-          @delete-relation="onDeleteRelation"
-          @remove-relation-modifier="onRemoveRelationModifier"
-          @toggle-disclosure-lock="onToggleDisclosureLock"
-        />
-        <TraceSettingsPage
-          v-else
-          :chat="chat"
-          :revisions="revisions"
-          :traces="traces"
-          :global-settings="globalSettings"
-          :plugin-enabled="pluginEnabled"
-          :llm-config="llmConfig"
-          :backstage-llm-config="backstageLlmConfig"
-          :memory-config="memoryConfig"
-          :worldbook-preview="worldbookPreview"
-          :last-recall="lastRecall"
-          :recall-refreshing="recallRefreshing"
-          :last-skip="lastSkip"
-          :model-candidates="modelCandidates"
-          :backstage-model-candidates="backstageModelCandidates"
-          :fetching-models="fetchingModels"
-          :fetching-backstage-models="fetchingBackstageModels"
-          :sync-status-text="syncStatusText"
-          :sync-conflict="syncConflict"
-          :remote-update-available="remoteUpdateAvailable"
-          :busy="busy"
-          @toggle-enabled="onToggleEnabled"
-          @save-injection-placement="onSaveInjectionPlacement"
-          @save-bootstrap-batch-chars="onSaveBootstrapBatchChars"
-          @toggle-hide-orb="onToggleHideOrb"
-          @reset-orb-pos="onResetOrbPos"
-          @export-settings="onExportSettings"
-          @import-settings="onImportSettings"
-          @refresh-recall="onRefreshRecall"
-          @save-llm="onSaveLlm"
-          @save-backstage-llm="onSaveBackstageLlm"
-          @save-memory-cfg="onSaveMemoryCfg"
-          @save-worldbook-target="onSaveWorldbookTarget"
-          @save-preset="onSavePreset"
-          @load-preset="onLoadPreset"
-          @delete-preset="onDeletePreset"
-          @fetch-models="onFetchModels"
-          @fetch-backstage-models="onFetchBackstageModels"
-          @save-switches="onSaveSwitches"
-          @checkout-rev="onCheckoutRev"
-          @gc-orphans="onGcOrphans"
-          @export-chat="onExportChat"
-          @import-chat="onImportChat"
-          @clear-chat="onClearChat"
-          @clear-traces="onClearTraces"
-          @copy-report="onCopyReport"
-          @sync-pull="onSyncPull"
-          @sync-push="onSyncPush"
-          @test-llm="onTestLlm"
-        />
-        </main>
-      </div>
-    </section>
+
+        <template v-if="themeSheetOpen">
+          <div class="ew-sheet-scrim" @click="themeSheetOpen = false" />
+          <div class="ew-sheet" role="dialog" aria-modal="false" aria-label="选择界面主题">
+            <div class="ew-sheet-handle" aria-hidden="true" @click="themeSheetOpen = false" />
+            <div class="ew-sheet-body">
+              <div class="ew-sheet-head">
+                <h2 class="ew-sheet-title">选择界面主题</h2>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="themeSheetOpen = false">收起</button>
+              </div>
+              <div class="ew-theme-grid">
+                <button
+                  v-for="opt in UI_THEME_OPTIONS"
+                  :key="opt.id"
+                  type="button"
+                  class="ew-theme-opt"
+                  :class="{ 'is-active': uiTheme === opt.id }"
+                  :aria-pressed="uiTheme === opt.id"
+                  @click="onSaveUiTheme(opt.id)"
+                >
+                  <span class="ew-swatch" :style="{ background: opt.swatch }" aria-hidden="true" />
+                  <div>
+                    <div class="ew-theme-name">{{ opt.name }}</div>
+                    <div class="ew-theme-desc">{{ opt.desc }}</div>
+                  </div>
+                </button>
+              </div>
+            </div>
+          </div>
+        </template>
+      </section>
+    </div>
   </div>
 </template>
