@@ -33,6 +33,8 @@ import {
 } from '@/storage/schema';
 import { WorldEventBus } from '@/storage/events';
 import {
+  BACKSTAGE_MACRO_ONLY_TRIGGER_HOURS,
+  BACKSTAGE_MIN_TRIGGER_HOURS,
   advanceBackstageClock,
   applyStage1Output,
   applyWorldDelta,
@@ -1220,32 +1222,27 @@ export class WorldEngine {
         }
         return true;
       });
-      const metricCrises = detectMetricCrises(
-        s1Applied.snapshot.metrics,
-        storyDay,
-        chat.switches.autonomy,
-      );
+      const metricCrises = detectMetricCrises(s1Applied.snapshot.metrics, storyDay, chat.switches.autonomy);
       const hasUrgentThread = activeNonPromiseThreads.some(
-        (t) =>
-          t.status === 'converging' ||
-          (t.due_day !== null && storyDay !== null && t.due_day <= storyDay),
+        (t) => t.status === 'converging' || (t.due_day !== null && storyDay !== null && t.due_day <= storyDay),
       );
-      const hasFactionWork = chat.switches.faction_turn && lod.peripheralFactionIds.length > 0;
-      const hasMacroWork = hasFactionWork || activeNonPromiseThreads.length > 0;
+      const hasMacroWork =
+        (chat.switches.faction_turn && lod.peripheralFactionIds.length > 0) ||
+        activeNonPromiseThreads.length > 0;
       const isOpeningFloor = req.floor <= 0;
       const hasBackstageTargets = !isOpeningFloor && (offscreenIds.length > 0 || hasMacroWork);
-
+      const stage2MinTriggerHours =
+        offscreenIds.length > 0 ? BACKSTAGE_MIN_TRIGGER_HOURS : BACKSTAGE_MACRO_ONLY_TRIGGER_HOURS;
       const clockStep = advanceBackstageClock({
         prevClock: s1Applied.snapshot.backstage_clock,
         timeSpanHours,
         prevStoryDay: parentRev?.story_day ?? null,
         storyDay,
         hasUrgentEvent: metricCrises.length > 0 || hasUrgentThread,
+        minTriggerHours: stage2MinTriggerHours,
       });
-      // 有幕后对象时暂存跳过态累加时钟；无幕后对象或开场白时归零，防止空舞台时期积累十几个小时突然压到后来刚离场的新人头上
-      s1Applied.snapshot.backstage_clock = hasBackstageTargets
-        ? clockStep.clockIfSkipped
-        : { pending_hours: 0, rhythm_hours: 0 };
+      // 有幕后对象时暂存跳过态累加时钟；无幕后对象或开场白时归零，防止空舞台积累压到后来离场的新人头上
+      s1Applied.snapshot.backstage_clock = hasBackstageTargets ? clockStep.clockIfSkipped : { pending_hours: 0, rhythm_hours: 0 };
 
       // 将老档快照里残留的 Base64 头像一次性迁出到 chat.entity_avatars，避免新楼层重复拷贝大图片
       const migratedAvatars: Record<string, string> = {};
@@ -1324,8 +1321,11 @@ export class WorldEngine {
       } else if (offscreenIds.length === 0 && !hasMacroWork) {
         notes.push('无纯幕后活跃角色或活跃暗线，跳过 Stage 2');
       } else if (!clockStep.shouldRunStage2) {
+        const elapsedMin = Math.round(clockStep.pendingHours * 60);
         notes.push(
-          `幕后累计仅流逝 ${Math.round(clockStep.pendingHours * 60)} 分钟（未满 30 分钟且无急件），已暂存时间并跳过 Stage 2`,
+          offscreenIds.length === 0
+            ? `无离场活跃人物，宏观暗线累计仅流逝 ${elapsedMin} 分钟（纯宏观满 ${stage2MinTriggerHours} 小时或跨日才推演），已暂存时间并跳过 Stage 2`
+            : `幕后累计仅流逝 ${elapsedMin} 分钟（未满 30 分钟且无急件），已暂存时间并跳过 Stage 2`,
         );
       } else {
         try {

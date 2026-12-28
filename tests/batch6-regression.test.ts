@@ -1183,4 +1183,91 @@ describe('Batch 3-6 核心回归测试', () => {
     expect(appVue).toContain("hasAttribute('data-fd-docked')");
     expect(appVue).toContain('suppressOrbClickUntil');
   });
+
+  it('档案保真与纯宏观时钟门槛：增量补全不抹除原有核心身世，无离场人物时短时间不空跑 Stage 2', async () => {
+    const {
+      BACKSTAGE_MACRO_ONLY_TRIGGER_HOURS,
+      advanceBackstageClock,
+      applyStage1Output,
+    } = await import('@/rules/world-rules');
+
+    const snap = createEmptySnapshot();
+    snap.entities.push(
+      makeNpc('npc_cassie', '卡西·霍华德', {
+        background: '父亲格斯因工伤药物成瘾，开学前夜爆发争吵后离家出走。',
+        appearance: '金发蓝眼，身材丰满',
+      }),
+    );
+    const res = applyStage1Output(
+      snap,
+      {
+        story_time: '2018-09-03 07:42',
+        time_span_hours: 0.03,
+        player_location: '李高中 / 英语教室',
+        continuation_points: [],
+        item_ops: [],
+        clue_ops: [],
+        skill_ops: [],
+        presence_map: [{ name: '卡西·霍华德', mode: 'on_scene', interaction_kind: 'private' }],
+        new_entities: [],
+        entity_renames: [],
+        on_scene_updates: [
+          {
+            name: '卡西·霍华德',
+            background: '两周前刚从邻镇搬到斯特林镇这片学区。',
+            appearance: '眼角微红',
+          },
+        ],
+        new_promises: [],
+        resolved_promise_ids: [],
+        stance_events: [],
+        romance_events: [],
+        physiology_events: [],
+        social_relation_ops: [],
+        knowledge_propagations: [],
+        memory_events: [],
+        world_ripples: [],
+        deceased_reports: [],
+      },
+      {
+        chatId: 'c_bio',
+        revId: 'rev_2',
+        floor: 2,
+        storyTime: '2018-09-03 07:42',
+        storyDay: 17777,
+        storyOrder: 2,
+        stanceEnabled: true,
+        romanceAuto: false,
+        physiologyEnabled: false,
+        skillsEnabled: false,
+      },
+    );
+    const cassie = res.snapshot.entities.find((e) => e.entity_id === 'npc_cassie');
+    expect(cassie?.background).toContain('父亲格斯因工伤药物成瘾');
+    expect(cassie?.background).toContain('两周前刚从邻镇搬到斯特林镇这片学区');
+    expect(cassie?.appearance).toContain('金发蓝眼');
+    expect(cassie?.appearance).toContain('眼角微红');
+
+    // 无离场人物仅剩宏观暗线时：46 分钟应跳过并暂存；攒满 4 小时或跨日才触发
+    const shortMacro = advanceBackstageClock({
+      prevClock: { pending_hours: 0.1, rhythm_hours: 0.1 },
+      timeSpanHours: 0.77,
+      prevStoryDay: 17777,
+      storyDay: 17777,
+      hasUrgentEvent: false,
+      minTriggerHours: BACKSTAGE_MACRO_ONLY_TRIGGER_HOURS,
+    });
+    expect(shortMacro.shouldRunStage2).toBe(false);
+    expect(shortMacro.clockIfSkipped.pending_hours).toBeCloseTo(0.87, 2);
+
+    const longMacro = advanceBackstageClock({
+      prevClock: shortMacro.clockIfSkipped,
+      timeSpanHours: 3.2,
+      prevStoryDay: 17777,
+      storyDay: 17777,
+      hasUrgentEvent: false,
+      minTriggerHours: BACKSTAGE_MACRO_ONLY_TRIGGER_HOURS,
+    });
+    expect(longMacro.shouldRunStage2).toBe(true);
+  });
 });

@@ -54,15 +54,11 @@ export function isPlaceholderText(text: string | undefined | null): boolean {
  * 实质文本变化判据（移植老彼方 2026-12-19 实测判据）：
  * 仅忽略空白与标点差异，避免“加个句号就当成新进展”的假变化，也绝不把“点头答应→摇头拒绝”误判为未变。
  */
-export function isSubstantiveTextChange(
-  prev: string | undefined | null,
-  next: string | undefined | null,
-): boolean {
-  const norm = (v: string | undefined | null) =>
-    String(v ?? '')
-      .trim()
-      .replace(/[\s\p{P}\p{S}]+/gu, '');
-  return norm(prev) !== norm(next);
+function normalizeCompareText(v: string | undefined | null): string {
+  return String(v ?? '').trim().replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+export function isSubstantiveTextChange(prev: string | undefined | null, next: string | undefined | null): boolean {
+  return normalizeCompareText(prev) !== normalizeCompareText(next);
 }
 
 /** 推断当前世界的传讯速度（古代/近代/现代），供冷启动与传播时滞开箱即用 */
@@ -168,6 +164,8 @@ export function clampStoryTime(candidate: string, previous: string): { storyTime
 
 // ── 幕后时间累加时钟（碎片时间攒满再演 + 节奏步按小时折算且单跳封顶） ──
 export const BACKSTAGE_MIN_TRIGGER_HOURS = 0.5;
+/** 无任何离场活跃人物、仅剩组织/宏观暗线时的最小触发跨度（避免几十分钟空转交白卷） */
+export const BACKSTAGE_MACRO_ONLY_TRIGGER_HOURS = 4;
 export const BACKSTAGE_RHYTHM_STEP_HOURS = 2;
 export const DEFAULT_UNKNOWN_SPAN_HOURS = 0.5;
 
@@ -199,6 +197,7 @@ export function advanceBackstageClock(input: {
   prevStoryDay: number | null;
   storyDay: number | null;
   hasUrgentEvent: boolean;
+  minTriggerHours?: number;
 }): BackstageClockStep {
   const prevPending = Math.max(0, Number(input.prevClock?.pending_hours ?? 0) || 0);
   const prevRhythm = Math.max(0, Number(input.prevClock?.rhythm_hours ?? 0) || 0);
@@ -207,24 +206,19 @@ export function advanceBackstageClock(input: {
       ? input.storyDay - input.prevStoryDay
       : 0;
 
-  let effectiveDeltaHours: number;
-  if (
-    input.timeSpanHours !== null &&
-    Number.isFinite(input.timeSpanHours) &&
-    input.timeSpanHours >= 0
-  ) {
-    effectiveDeltaHours =
-      dayAdvanced > 0 && input.timeSpanHours < dayAdvanced * 6
-        ? Math.max(input.timeSpanHours, dayAdvanced * 12)
-        : input.timeSpanHours;
-  } else {
-    effectiveDeltaHours = dayAdvanced > 0 ? dayAdvanced * 12 : DEFAULT_UNKNOWN_SPAN_HOURS;
-  }
-
+  const hasSpan =
+    input.timeSpanHours !== null && Number.isFinite(input.timeSpanHours) && input.timeSpanHours >= 0;
+  const effectiveDeltaHours = hasSpan
+    ? dayAdvanced > 0 && input.timeSpanHours! < dayAdvanced * 6
+      ? Math.max(input.timeSpanHours!, dayAdvanced * 12)
+      : input.timeSpanHours!
+    : dayAdvanced > 0 ? dayAdvanced * 12 : DEFAULT_UNKNOWN_SPAN_HOURS;
   const pendingHours = roundHours(prevPending + effectiveDeltaHours);
   const rhythmHours = roundHours(prevRhythm + effectiveDeltaHours);
   const shouldRunStage2 =
-    pendingHours >= BACKSTAGE_MIN_TRIGGER_HOURS || input.hasUrgentEvent || dayAdvanced > 0;
+    pendingHours >= (input.minTriggerHours ?? BACKSTAGE_MIN_TRIGGER_HOURS) ||
+    input.hasUrgentEvent ||
+    dayAdvanced > 0;
 
   let rhythmSteps = 0;
   let rhythmAfter = rhythmHours;
@@ -2629,24 +2623,31 @@ export function applyStage1Output(
     setField('injury_stamina', u.injury_stamina);
     setField('afterglow_note', u.afterglow_note);
 
-    // 增量静态档案补全（正文随游玩逐步揭晓年纪/生日/外貌/性格/来历/地区局势/组织负责人时补入，尊重 locked_fields）
+    // 增量静态档案补全（核心外貌/性格/身世采用追加合并，绝不用单轮零碎细节抹除原设定；尊重 locked_fields）
     const setProfile = <K extends keyof EntityRecord>(
       key: K,
       val: EntityRecord[K] | undefined,
-      onlyWhenEmpty = false,
+      mode: 'replace' | 'onlyWhenEmpty' | 'append' = 'replace',
     ) => {
-      if (val === undefined || e.locked_fields.includes(key)) return;
-      if (onlyWhenEmpty && e[key]) return;
+      if (val === undefined || e.locked_fields.includes(key) || (mode === 'onlyWhenEmpty' && e[key])) return;
       if (typeof val === 'string') {
         const trimmed = val.trim();
         if (!trimmed || isPlaceholderText(trimmed)) return;
-        if (!isSubstantiveTextChange(e[key] as string | undefined, trimmed)) return;
-        e[key] = trimmed as EntityRecord[K];
-      } else if (e[key] === val) {
-        return;
-      } else {
-        e[key] = val;
-      }
+        const prev = typeof e[key] === 'string' ? (e[key] as string).trim() : '';
+        if (mode === 'append' && prev) {
+          const prevNorm = normalizeCompareText(prev);
+          const nextNorm = normalizeCompareText(trimmed);
+          if (!nextNorm || prevNorm.includes(nextNorm)) return;
+          const coversPrev = nextNorm.includes(prevNorm);
+          const merged = coversPrev ? trimmed : `${prev.replace(/[。；;]+$/, '')}；${trimmed}`;
+          if (merged === prev || (!coversPrev && merged.length > 320)) return;
+          e[key] = merged as EntityRecord[K];
+        } else {
+          if (!isSubstantiveTextChange(prev, trimmed)) return;
+          e[key] = trimmed as EntityRecord[K];
+        }
+      } else if (e[key] === val) return;
+      else e[key] = val;
       changed.push(key);
     };
     if (u.aliases?.length && !e.locked_fields.includes('aliases')) {
@@ -2676,12 +2677,12 @@ export function applyStage1Output(
         changed.push('gender');
       }
       setProfile('age', u.age);
-      setProfile('appearance', u.appearance);
-      setProfile('personality', u.personality);
-      setProfile('background', u.background);
-      setProfile('speech_habit', u.speech_habit, true);
-      setProfile('core_boundary', u.core_boundary, true);
-      setProfile('attachment_style', u.attachment_style, true);
+      setProfile('appearance', u.appearance, 'append');
+      setProfile('personality', u.personality, 'append');
+      setProfile('background', u.background, 'append');
+      setProfile('speech_habit', u.speech_habit, 'onlyWhenEmpty');
+      setProfile('core_boundary', u.core_boundary, 'onlyWhenEmpty');
+      setProfile('attachment_style', u.attachment_style, 'onlyWhenEmpty');
       if (u.add_scar && appendEntityScar(e, u.add_scar)) {
         changed.push('scars');
       }
@@ -2703,8 +2704,8 @@ export function applyStage1Output(
         }
       }
     } else if (e.kind === 'region') {
-      setProfile('appearance', u.appearance);
-      setProfile('background', u.background);
+      setProfile('appearance', u.appearance, 'append');
+      setProfile('background', u.background, 'append');
       setProfile('situation', u.situation);
       setProfile('controller', u.controller);
       if (u.controller && !isPlaceholderText(u.controller) && !e.locked_fields.includes('controller')) {
@@ -2717,8 +2718,8 @@ export function applyStage1Output(
       setProfile('external_relations', u.external_relations);
       if (u.adjacent_names?.length) linkRegionAdjacents(e, u.adjacent_names);
     } else if (e.kind === 'faction') {
-      setProfile('appearance', u.appearance);
-      setProfile('background', u.background);
+      setProfile('appearance', u.appearance, 'append');
+      setProfile('background', u.background, 'append');
       setProfile('faction_goal', u.faction_goal);
       setProfile('doctrine', u.doctrine);
       setProfile('leverage', u.leverage);
