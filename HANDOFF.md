@@ -2,46 +2,37 @@
 
 ## 1. 当前总目标与验收标准
 
-修复 [项目检查报告](docs/PROJECT_REVIEW_5378b72.md) 中全部 10 组问题，验证存档不会被旧进度覆盖、分支和约定时间准确、保密内容不外露、提示词及时更新，并通过项目三项检查和浏览器流程。本地验收已完成。工作基于 `5378b72`，尚未提交或发布。
+跨不同角色卡和世界观，保证剧情记忆按知情范围回流、约定与目标按依据推进、组织行动有明确授权、可选资源数值随当前回复正确显示。验收要求为本地三项工程检查、浏览器预览、GitHub 主分支核对，以及用户自行更新后的真实环境只读核对。
+
+本轮用户明确要求上传 GitHub、写交接，由用户自己在酒馆更新。程序提交为 `923b14fd40`，基于 `4a1bee2`，含正式产物与前三批修改。本文件随后的文档提交只更新交接。不要把仓库更新当成用户已完成安装。用户明确要求不让代码根据词句猜测剧情，不对单张卡或题材定制，也不要求所有卡使用 MVU。
 
 ## 2. 已完成改动清单
 
-| 文件 | 关键改动 |
-| --- | --- |
-| `src/storage/sync.ts` | 第 1、2 项。用 `currentBranch` 从同一份快照准备上传，`syncChatPush` 只更新同步标记。`syncChatPull` 和 `checkPart` 在写入前核对进度、版本文件、聊天资料和记忆。`memoryPart` 按完整记录比对记忆，覆盖关联人物、公开时机、重要程度和失真标记。 |
-| `src/storage/repository.ts`、`src/storage/indexeddb.ts` | `syncStamp`、`saveSyncCursor`、`commitSyncPull` 在内存和浏览器两种存储中保持一致。浏览器写入在同一事务内比对存档，发现冲突不落盘。 |
-| `src/storage/schema.ts`、`src/ui/pages/TraceSettingsPage.vue` | `SyncManifestSchema` 增加聊天资料指纹，冲突提示同时适用于上传和下载。 |
-| `src/engine/pipeline.ts` | 第 3 项。推演和 `switchSwipe` 复用上一楼寻址规则，只复用前情一致的回复。主模型两条检索路径都提前排除保密纪要。 |
-| `src/engine/manual-ops.ts` | 第 4 项。`applyManualSnapshotUpsert` 对旧条目合并用户提交的字段，保留保密标记、相关人物、物品和技能别名。 |
-| `src/ui/App.vue`、`src/ui/pages/CharactersPage.vue` | 第 5 项。人物页按当前聊天的传讯速度应用 `publicKnowledge`，目录和搜索使用同一份公开内容。切换视角关闭编辑框，保存时跳过未改动的状态。 |
-| `src/director-bridge/api.ts` | 第 6 项。`getReachableRumors` 支持公开视角，与快照共用 `publicRumor`。 |
-| `src/rules/story-time.ts` | 第 7 项。`promiseDeadline` 继承晚间时段，识别跨天的结束日期。 |
-| `src/index.ts` | 第 8、9 项。`onWorldCommitted` 不再因其他聊天的查找任务延迟当前刷新。只缓存记忆编号，刷新时重读有效内容，重新计算可见的传闻与日程。 |
-| `preview/checks/flows.mjs`、`preview/main.ts` | 第 10 项。浏览器检查按新版地区目录、关系图、记忆库、设置、推演及手机导航操作。翻转开关后恢复原状态，模拟远端按实际文件名制造冲突。 |
-| `tests/sync-protocol.test.ts`、`tests/repair-regressions.test.ts`、`tests/player-ux-improvements.test.ts`、`tests/rules.test.ts` | 增加并扩展同步中断和并发修改、提示词刷新、跨分支同文回复、保密编辑、公开查询和约定期限测试。 |
-| `dist/index.js` | 正式构建已更新，`dist/style.css` 经构建内容未变。 |
-| `docs/PROJECT_REVIEW_5378b72.md`、`docs/DATABASE_SCHEMA.md`、`HANDOFF.md` | 保留修复前复现步骤，补充完整记忆核对规则、升级行为和当前验收结果。 |
+- `src/storage/schema.ts` 统一单项知情、转述来源、更正编号、约定进展和截止时间、个人目标、组织代表与可选资源。`resourceFieldKey` 按完整路径区分同名项，`formatResources` 只展示已选数值或原备注中的一种。
+- `src/rules/world-rules.ts` 的 `applyStage1Output`、`applyWorldDelta`、`reconcileIncomingMemories`、`applyKnowledgePropagations` 区分整楼纪要和单项认知，按知情人与来源编号传播、更正，未收到更正的人保留旧认知。`settleGoalProgress`、`settleContinuations`、`moveEntity` 分别处理有依据的目标变化、接续项编号和位置迁移。`selectResourceFields` 按路径逐项取数，零值有效，已选项缺失时沿用原值。
+- `src/rules/story-time.ts`、`src/engine/manual-ops.ts`、`src/engine/bootstrap.ts` 处理明确的日期、时间、通信条件和刻度归属。约定可只报部分交付，保留原约、期限和进展。未兑现的约定不计入资源。
+- `src/rules/relation-rules.ts`、`src/rules/social-contact.ts`、`src/rules/plugins.ts` 与 `src/engine/prompts.ts` 只允许现场授予或撤销委托。`factionRepresentatives` 为提示和结算提供同一份离场代表名单。委托原话随组织提供，普通关系超过 16 条也不会挤掉授权范围。组织回合关闭或冷却时不下发决策字段。
+- `src/memory/retrieval.ts`、`src/memory/hybrid-retriever.ts`、`src/projection/worldbook.ts` 与 `src/engine/pipeline.ts` 中的 `buildRecallQueriesFromMessages`、`buildSnapshotRecallCandidates` 让最新完整消息与近期上下文分工，保留约定与原话候选，区分未证实消息。超限且无匹配时仅保留近期保底。
+- `src/host/st-host.ts` 的 `readMessageResources` 核对聊天、楼层、当前回复和原文指纹。`src/index.ts` 接入读取函数。`src/engine/pipeline.ts` 的 `runRoundImpl` 在现场提取后读目标楼，合批只读末楼。`syncWorldbookForChat` 在生成前补读迟到的变量，更新本次发送的副本，不回写历史。`updateProtagonist` 在保存时重核快照与变量，拒绝失效的新选项。
+- `src/ui/App.vue`、`src/ui/pages/NowPage.vue` 只在上帝视角编辑近况时提供关联选择，切换回复期间阻止旧表单保存。`src/ui/pages/WorldPage.vue` 支持公历或剧情日截止时间，清除日期后保留原话。`src/ui/pages/CharactersPage.vue`、`src/ui/pages/GraphMemoryPage.vue` 同步约定进展、知情范围和未证实标记。
+- `preview/main.ts`、`preview/checks/flows.mjs` 提供本地虚构数据和真实点击验证。`tests/message-resources.test.ts`、`tests/explicit-outcomes.test.ts` 已加入版本管理。其余回归用例见 `tests/repair-regressions.test.ts` 等。`docs/ARCHITECTURE.md`、`dist/index.js` 已同步，样式构建结果无内容变化。可运行 `git diff --name-only 4a1bee2 923b14fd40` 查看完整 38 个文件。
 
 ## 3. 已运行验证与真实结果
 
-- `pnpm typecheck` 通过。`pnpm test` 共 19 个文件、196 项全部通过，含五层依赖和工程规范检查。修复前有 185 项，上次交接时为 193 项。
-- 本轮在 `tests/sync-protocol.test.ts` 增加 3 项。修复前只改关联人物会出现 `expected 'noop' to be 'synced'`，改动公开时机的错配文件也能写入。修复后重跑均通过。用 `5378b72` 生成的临时存档验证了首次拉取、再次拉取，以及本机改过正文或关联人物时的冲突保护。
-- `pnpm build` 通过。仍有浏览器兼容数据较旧、依赖注释被忽略、打包脚本超过 500 kB 的提醒，均未阻止构建。`git diff --check` 通过。
-- 用 Vite 在内存中构建预览并在本机 Chrome 运行 `preview/checks/audit.mjs`、`contrast.mjs`、`flows.mjs`。结构、键盘、点击区域、对比度、截断、缩放和完整交互流程均通过。此前旧版脚本报错 `Cannot read properties of null (reading 'click')`，已修复。
-- 上轮 Chrome 额外实测保密线索编辑、切换视角、人物详情，3 项通过。本轮用两份独立浏览器存档和本机模拟文件服务验证上传期间新增楼层、断网、拒绝混合批次、保留记忆、并发编辑、关联人物变更、公开时机、重传和确认拉取，20 个检查点通过，浏览器错误 0 个。
-- 当前没有尚未解决的测试失败。测试使用临时数据和模拟服务，未读写真实聊天、远端存档或调用真实模型。额外浏览器场景不计入 196 项。
+- 修复前 `pnpm exec vitest run tests/message-resources.test.ts tests/explicit-outcomes.test.ts` 复现 2 项失败。虚构背包余额已由 4 变为 0，生成前仍收到 4。关系较多时缺少受托人的原话。另用本地浏览器复现编辑框沿用打开时的数值、切换回复后提示已保存。上述场景修复后均通过。
+- `pnpm typecheck` 通过。`pnpm test` 21 个文件 220 项全部通过，包括分层和工程约束。`pnpm build` 138 个模块通过。`pnpm preview:build` 140 个模块通过。构建有依赖注释、浏览器数据版本、脚本体积提示，没有降低限制。
+- 本地预览使用独立浏览器和虚构数据，运行 `node preview/checks/audit.mjs`、`node preview/checks/contrast.mjs` 和 `node preview/checks/flows.mjs`，均退出 0，交互流程包含 124 个检查点。另核对了数值迟到、同楼切换回复、正文变更和切换前一楼时立即保存。`git diff --cached --check` 通过。
+- 上传前只读核对了用户已打开的工作台，约定编辑仍显示旧版字段。已取消、返回设置页并收起工作台。酒馆助手公开实现按指定楼层和该楼当前回复取变量。未安装、刷新酒馆、发送消息、重推、改档、代选变量或调用付费模型。真实环境的变量到达顺序、原有账目差异原因、真实模型表现仍未验证。
 
 ## 4. 未完成事项与下一步第一条指令
 
-报告的 10 组修复已完成，本地版本可用。没有待补的业务修改。如需继续到真实环境验收或发布，按以下顺序进行。
-
-1. 先读本文件并运行 `git status --short`，核对上述未提交改动，保留用户后来增加的变更。不要重复实施已完成的修复。
-2. 若用户安排真实环境验收，用独立测试聊天和测试设备验证酒馆文件服务上的同步与断网恢复。避免覆盖正式存档。
-3. 仅在用户要求提交或发布时按要求处理。当前没有推送。
+1. 用户新会话发送「阅读 HANDOFF.md 继续执行」后，先读 `AGENTS.md` 和本文件，运行 `git status --short --branch`、`git log -2 --oneline`，确认程序提交及工作区状态。已完成的修改无需重新开发或重复发布。
+2. 等用户自行更新后，在已授权且仍打开的目标聊天只读核对版本。可通过「世界 → 暗线与约定 → 编辑」查看「期限原话」「进展或结果（选填）」，随后取消。再到「上帝视角 → 此刻 → 主角近况 → 改近况」查看是否有「关联楼层变量」。只有匹配该快照的回复存在可用数值时才显示，不要擅自勾选或保存，结束时恢复视角并收起。
+3. 若用户已自行关联且自然产生新回复，核对该回复对应的数值、下一次生成前的注入与分支隔离。只有用户提供适合的组织回合时再查模型是否按委托范围报告行动。缺少新版、新楼层或明确授权时如实说明未验证项，不自行制造聊天事件。
 
 ## 5. 关键约束与已排雷结论
 
-- 遵守 `AGENTS.md`。本次没有 `.codegraph/`。未增加数据库表或常驻开关。改动源码后须重新运行三项检查，同步更新发布文件。
-- 同步仍用固定文件名。中断时遇到旧清单与新内容不符会拒绝拉取，需要从原设备成功重传。已有真实存档曾经丢失的内容无法靠本次修复自动找回。
-- 以前的同步记录没覆盖记忆的所有内容。升级后第一次拉取会逐条核对，双方已有记忆不同时会要求选择保留哪份。两端一致时自动完成核对。新上传的记忆文件和同步标记用 `full:` 区分完整比对格式。
-- 同楼层文字相同也要核对父版本。编辑公开副本时不能把隐藏值当作用户主动清空。预览首页标题是故事时间，测试应恢复全局开关，模拟远端使用平铺文件名。
+- 事件含义、消息真伪、知情范围、动机、进展、履约、相对时间和具体授权范围由模型结合原文判断。代码核验编号、权限、结构、数值、状态和分支。缺依据保持原状态。禁止用自然语言关键词、正则或相似阈值代替语义判断。
+- 可选资源只读消息 `display_data` 的数值或数组首位数值，不运行正文命令，不自动选字段。不关联的卡照常使用原资源备注。迟到数值的生成前补读不会改写已保存的历史值。旧回复、同名路径和其他聊天的数据不能混用。
+- 严守分层、原话完整性、分支回滚、可选功能关闭时隔离和文件行数限制。仓库没有 `.codegraph/` 时不建索引。改动代码后重跑三项检查并更新 `dist/`。
+- 公开仓库、测试、日志和交接文件禁止记录私人对话、真实变量表、凭据和个人信息。现有上传授权仅限本次已验证内容。后续不要自行安装、发言、触发模型、重算或改动用户存档。
