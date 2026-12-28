@@ -591,6 +591,8 @@ export const EmbeddingConfigSchema = z.object({
   timeoutMs: z.number().int().min(2000).max(120000).optional(),
 });
 
+export const DEFAULT_DECISIONS_MIN_SCORE = 1.4;
+
 export const DecisionsConfigSchema = z.object({
   baseUrl: z.string(),
   keysRaw: z.string(),

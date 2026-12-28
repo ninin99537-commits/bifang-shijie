@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryWorldRepository } from '@/storage/repository';
 import {
+  DEFAULT_DECISIONS_MIN_SCORE,
   createDefaultChatMeta,
   createEmptySnapshot,
   hashText,
@@ -11,6 +12,7 @@ import {
 import {
   clearDecisionScoreCache,
   DecisionKeyPool,
+  FINE_BATCH_SIZE,
   FULL_COARSE_LIMIT,
   parseDecisionKeys,
   searchMemoriesHybrid,
@@ -579,5 +581,67 @@ describe('三路满配记忆引擎与逐级降级', () => {
     expect(boostedPrompt).toContain('人物明细·苏璃');
     expect(boostedPrompt).toContain('重要物品·银月徽记');
     expect(boostedPrompt).not.toContain('人物明细·周远');
+  });
+
+  it('L3 细评按 FINE_BATCH_SIZE=8 拆批且默认门槛 DEFAULT_DECISIONS_MIN_SCORE=1.4 可区分 0.9 噪声与 1.6 相关记忆', async () => {
+    clearDecisionScoreCache();
+    expect(FINE_BATCH_SIZE).toBe(8);
+    expect(DEFAULT_DECISIONS_MIN_SCORE).toBe(1.4);
+
+    const repo = new MemoryWorldRepository();
+    const mems: MemoryRecord[] = [];
+    for (let i = 0; i < 18; i++) {
+      mems.push(
+        mkMem(
+          `m_b_${i}`,
+          i < 3 ? `试训白鞋关键约定编号${i}` : `无关课堂日常编号${i}`,
+        ),
+      );
+    }
+
+    const batchSizes: number[] = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        input: string;
+        questions: Record<string, unknown>;
+      };
+      const qKeys = Object.keys(body.questions);
+      batchSizes.push(qKeys.length);
+      const lines = body.input.split('\n');
+      const answers: Record<string, { score: number; confidence: number }> = {};
+      qKeys.forEach((k, idx) => {
+        const line = lines.find((l) => l.startsWith(`#${idx}｜`)) ?? '';
+        answers[k] = line.includes('试训白鞋')
+          ? { score: 1.63, confidence: 0.72 }
+          : { score: 0.94, confidence: 0.85 };
+      });
+      return new Response(JSON.stringify({ answers }), { status: 200 });
+    };
+
+    const res = await searchMemoriesHybrid({
+      chatId: 'c_batch8',
+      repo,
+      allMemories: mems,
+      disclosureEdges: [],
+      request: {
+        query: '在鞋店买周五试训用的白色运动鞋',
+        limit: 10,
+        max_order: 5,
+        ancestor_rev_ids: new Set(['r1']),
+      },
+      config: {
+        decisions: {
+          baseUrl: 'https://dec.local',
+          keysRaw: 'k1',
+          model: 'gemini-decision-1',
+        },
+      },
+      minDecisionScore: DEFAULT_DECISIONS_MIN_SCORE,
+      fetchFn: mockFetch,
+      keyPool: new DecisionKeyPool(),
+    });
+
+    expect(batchSizes.sort((a, b) => b - a)).toEqual([8, 8, 2]);
+    expect(res.hits.map((h) => h.memory.memory_id).sort()).toEqual(['m_b_0', 'm_b_1', 'm_b_2']);
   });
 });

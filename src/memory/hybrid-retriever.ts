@@ -1,4 +1,5 @@
 import {
+  DEFAULT_DECISIONS_MIN_SCORE,
   hashText,
   type DecisionsConfig,
   type DisclosureEdge,
@@ -204,7 +205,7 @@ const GREENLIGHT_SCORE_CRITERIA = [
 export const DIRECT_FINE_LIMIT = 40;
 export const FULL_COARSE_LIMIT = 240;
 const COARSE_BATCH_SIZE = 30;
-const FINE_BATCH_SIZE = 15;
+export const FINE_BATCH_SIZE = 8;
 const COARSE_PASS_THRESHOLD = 0.5;
 const GREENLIGHT_DEFAULT_MAX_HITS = 2;
 const GREENLIGHT_HARD_MAX_HITS = 3;
@@ -705,7 +706,8 @@ export async function selectSemanticGreenlightEntries(opts: {
     Math.min(opts.maxHits ?? GREENLIGHT_DEFAULT_MAX_HITS, GREENLIGHT_HARD_MAX_HITS),
   );
   const effectiveMin =
-    opts.minScore ?? Math.min(2.8, Math.max(2.4, (cfg.minScore ?? 1.8) + 0.5));
+    opts.minScore ??
+    Math.min(2.8, Math.max(2.4, (cfg.minScore ?? DEFAULT_DECISIONS_MIN_SCORE) + 0.5));
   const batchConcurrency = Math.min(
     DECISION_MAX_CONCURRENCY,
     Math.max(DECISION_BASE_CONCURRENCY, keys.length),
@@ -894,7 +896,7 @@ export interface HybridSearchOptions {
   l2TimeoutMs?: number;
   /** 可选 L3 Decisions 单次请求超时覆盖（不覆盖用户显式配置的 decisions.timeoutMs） */
   l3TimeoutMs?: number;
-  /** 可选 L3 最低入选分（主 AI 记忆回流时可设为 1.8，零命中合法不硬塞；默认 0 仅排序） */
+  /** 可选 L3 最低入选分（主 AI 记忆回流时默认 1.4，零命中合法不硬塞；默认 0 仅排序） */
   minDecisionScore?: number;
   /** 为 true 时跳过 L3 精排（用于 >250 纪要目录挑选或幕后检索） */
   skipL3?: boolean;

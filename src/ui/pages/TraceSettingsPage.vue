@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
+import { DEFAULT_DECISIONS_MIN_SCORE } from '@/storage/schema';
 import type {
   AutonomyMode,
   ChatMeta,
@@ -127,7 +128,7 @@ const memForm = reactive({
   decBaseUrl: props.memoryConfig.decisions?.baseUrl ?? '',
   decKeysRaw: props.memoryConfig.decisions?.keysRaw ?? '',
   decModel: props.memoryConfig.decisions?.model ?? '',
-  decMinScore: props.memoryConfig.decisions?.minScore ?? 1.8,
+  decMinScore: props.memoryConfig.decisions?.minScore ?? DEFAULT_DECISIONS_MIN_SCORE,
   decSemanticGreenlight: Boolean(props.memoryConfig.decisions?.semanticGreenlight),
   detailLimit: props.memoryConfig.detailLimit ?? 20,
 });
@@ -272,7 +273,7 @@ watch(
     memForm.decBaseUrl = v.decisions?.baseUrl ?? '';
     memForm.decKeysRaw = v.decisions?.keysRaw ?? '';
     memForm.decModel = v.decisions?.model ?? '';
-    memForm.decMinScore = v.decisions?.minScore ?? 1.8;
+    memForm.decMinScore = v.decisions?.minScore ?? DEFAULT_DECISIONS_MIN_SCORE;
     memForm.decSemanticGreenlight = Boolean(v.decisions?.semanticGreenlight);
     memForm.detailLimit = v.detailLimit ?? 20;
   },
@@ -360,7 +361,7 @@ function saveMem(): void {
   const decBaseUrl = memForm.decBaseUrl.trim();
   const decModel = memForm.decModel.trim();
   const minScoreRaw = Number(memForm.decMinScore);
-  const minScore = Number.isFinite(minScoreRaw) ? Math.max(0, Math.min(3, Math.round(minScoreRaw * 10) / 10)) : 1.8;
+  const minScore = Number.isFinite(minScoreRaw) ? Math.max(0, Math.min(3, Math.round(minScoreRaw * 10) / 10)) : DEFAULT_DECISIONS_MIN_SCORE;
   const detailRaw = Number(memForm.detailLimit);
   const detailLimit = Number.isFinite(detailRaw) ? Math.max(1, Math.min(50, Math.round(detailRaw))) : 20;
   emit('save-memory-cfg', {
@@ -925,7 +926,7 @@ function stage2Class(t: RunTrace): string {
               />
             </div>
             <div class="ew-field">
-              <label for="ew-dec-min-score">最低入选分（0–3，默认 1.8）</label>
+              <label for="ew-dec-min-score">最低入选分（0–3，默认 {{ DEFAULT_DECISIONS_MIN_SCORE }}）</label>
               <input id="ew-dec-min-score" v-model.number="memForm.decMinScore" type="number" step="0.1" min="0" max="3" class="ew-input" />
             </div>
             <div class="ew-field">

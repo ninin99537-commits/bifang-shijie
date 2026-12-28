@@ -7,6 +7,7 @@ import {
   type WorldRepository,
 } from '@/storage/repository';
 import {
+  DEFAULT_DECISIONS_MIN_SCORE,
   Stage1OutputSchema,
   WorldDeltaSchema,
   createDefaultChatMeta,
@@ -817,7 +818,7 @@ export class WorldEngine {
             l3Query: l3Query || undefined,
             l2TimeoutMs: options?.l2TimeoutMs,
             l3TimeoutMs: options?.l3TimeoutMs,
-            minDecisionScore: this.memoryConfig?.decisions?.minScore ?? 1.8,
+            minDecisionScore: this.memoryConfig?.decisions?.minScore ?? DEFAULT_DECISIONS_MIN_SCORE,
             onProgress: options?.onProgress,
             fetchFn: this.fetchFn,
             signal: options?.signal,
