@@ -1196,14 +1196,15 @@ export function subscribeHostEvents(handlers: HostEvents): () => void {
     }
     if (handlers.onMessageEdited) {
       bind(types.MESSAGE_EDITED, (floor) => {
-        const c = readCurrentChatContext();
         const idx = Number(floor ?? 0);
-        const msg = c?.messages.find((m) => m.floor === idx);
+        const msg = readCurrentChatContext()?.messages.find((m) => m.floor === idx);
         if (msg) handlers.onMessageEdited?.(idx, msg.text);
       });
     }
     if (handlers.onBeforeGenerate) {
-      bind(types.GENERATION_AFTER_COMMANDS, async () => {
+      bind(types.GENERATION_AFTER_COMMANDS, async (type, option, dryRun) => {
+        const opt = option && typeof option === 'object' ? (option as Record<string, unknown>) : null;
+        if (dryRun || String(type ?? '').toLowerCase() === 'quiet' || Boolean(opt?.quiet_prompt)) return;
         await handlers.onBeforeGenerate?.();
       });
     }

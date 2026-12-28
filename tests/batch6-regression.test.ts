@@ -18,7 +18,7 @@ import { applyManualEntityPatch } from '@/engine/manual-ops';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 import { createWorldReadAPI } from '@/director-bridge/api';
 import { clearRetrieverCaches, DecisionKeyPool, searchMemoriesHybrid } from '@/memory/hybrid-retriever';
-import { planWorldbookDiff } from '@/host/st-host';
+import { planWorldbookDiff, subscribeHostEvents } from '@/host/st-host';
 
 function makeNpc(id: string, name: string, extra: Partial<EntityRecord> = {}): EntityRecord {
   return {
@@ -1122,5 +1122,47 @@ describe('Batch 3-6 核心回归测试', () => {
     expect(overview).not.toContain('属:罗伯特·E·李高中');
     expect(overview).toContain('- [罗伯特·E·李高中]\n  · 逆者拉拉队：掌控社交圈\n    · 拉拉队核心组：内部筛选\n  · 叛者橄榄球队：称霸球场');
     expect(overview).not.toContain('隶属:罗伯特·E·李高中');
+
+    // 当主角当前所在地就是父地区时，其子地区同样自动同父归组，不每行重复「属:父地区」
+    const overviewAtParent = projectWorldbookEntries({ ...rev, player_region_id: 'reg_school' }).find((e) => e.role === 'overview')?.content ?? '';
+    expect(overviewAtParent).toContain('【已知地区】\n- [罗伯特·E·李高中]\n  · 行政中心：行政中心概况\n  · 图书馆：图书馆概况');
+    expect(overviewAtParent).not.toContain('属:罗伯特·E·李高中');
+  });
+
+  it('宿主事件守门：进聊天/算字数的 dryRun 或静默 quiet 请求绝不误触发记忆召回', async () => {
+    const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
+    const g = globalThis as unknown as Record<string, unknown>;
+    const prevSt = g.SillyTavern;
+    g.SillyTavern = {
+      getContext: () => ({
+        eventSource: {
+          on: (ev: string, fn: (...args: unknown[]) => unknown) => {
+            const list = listeners.get(ev) ?? [];
+            list.push(fn);
+            listeners.set(ev, list);
+          },
+          removeListener: () => {},
+        },
+        event_types: { GENERATION_AFTER_COMMANDS: 'GEN_AFTER', CHAT_CHANGED: 'CHAT_CHANGED' },
+      }),
+    };
+    try {
+      const onBeforeGenerate = vi.fn();
+      const unbind = subscribeHostEvents({ onBeforeGenerate });
+      const emit = async (...args: unknown[]) => {
+        for (const fn of listeners.get('GEN_AFTER') ?? []) await fn(...args);
+      };
+      await emit('normal', {}, true); // 进聊天 / 算 token 的 dryRun
+      await emit('quiet', { quiet_prompt: 'bg' }, false); // 其它插件静默后台请求
+      await emit('', { quiet_prompt: 'bg' }, false);
+      expect(onBeforeGenerate).not.toHaveBeenCalled();
+
+      await emit('normal', {}, false); // 用户真正点击发送
+      expect(onBeforeGenerate).toHaveBeenCalledTimes(1);
+      unbind();
+    } finally {
+      if (prevSt === undefined) delete g.SillyTavern;
+      else g.SillyTavern = prevSt;
+    }
   });
 });

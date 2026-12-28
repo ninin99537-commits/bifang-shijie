@@ -617,7 +617,13 @@ export function projectWorldbookEntries(
     overviewLines.push('【近期公开日程与事态】\n' + upcomingPublicThreads.map((t) => `- ${t.title}${t.due_label ? `（${t.due_label}）` : ''}：${t.content}`).join('\n'));
   }
 
-  const groupTree = (items: EntityRecord[]) => {
+  const emitGroupedTree = (
+    title: string,
+    items: EntityRecord[],
+    formatLine: (item: EntityRecord, pTag: string) => string,
+  ) => {
+    if (items.length === 0) return;
+    overviewLines.push(title);
     const ids = new Set(items.map((x) => x.entity_id));
     const children = new Map<string, EntityRecord[]>();
     const roots: EntityRecord[] = [];
@@ -628,62 +634,52 @@ export function projectWorldbookEntries(
         else children.set(item.parent_id, [item]);
       } else roots.push(item);
     }
-    return { roots, children };
-  };
-
-  // 全部公开地区名录（按父子层级缩进排布，免去每行重复写「属:父地区」；除已在上方展开的当前所在地）
-  if (otherPublicRegions.length > 0) {
-    overviewLines.push('【已知地区】');
-    const { roots, children } = groupTree(otherPublicRegions);
+    const extParentCount = new Map<string, number>();
+    for (const r of roots) {
+      if (r.parent_id && isEntityPublicVisible(r.parent_id)) {
+        extParentCount.set(r.parent_id, (extParentCount.get(r.parent_id) ?? 0) + 1);
+      }
+    }
     const seen = new Set<string>();
-    const pushRegion = (reg: EntityRecord, depth: number) => {
-      if (seen.has(reg.entity_id)) return;
-      seen.add(reg.entity_id);
-      const ctrl = isSafePublicName(reg.controller) && (!reg.ruler_faction_id || isEntityPublicVisible(reg.ruler_faction_id)) ? reg.controller! : '';
-      const pTag = depth === 0 && reg.parent_id && isEntityPublicVisible(reg.parent_id) ? `属:${nameOf(reg.parent_id)}` : '';
-      const meta = [pTag, ctrl ? `主事:${ctrl}` : ''].filter(Boolean).join('｜');
-      const head = meta ? `${reg.name}（${meta}）` : reg.name;
+    const pushNode = (item: EntityRecord, depth: number, omitParent: boolean) => {
+      if (seen.has(item.entity_id)) return;
+      seen.add(item.entity_id);
+      const pTag = !omitParent && item.parent_id && isEntityPublicVisible(item.parent_id) ? `属:${nameOf(item.parent_id)}` : '';
       const prefix = depth === 0 ? '- ' : `${'  '.repeat(depth)}· `;
-      overviewLines.push(reg.identity_anchor ? `${prefix}${head}${recentRevealTag(reg)}：${reg.identity_anchor}` : `${prefix}${head}${recentRevealTag(reg)}`);
-      for (const ch of children.get(reg.entity_id) ?? []) pushRegion(ch, depth + 1);
-    };
-    for (const r of roots) pushRegion(r, 0);
-    for (const r of otherPublicRegions) pushRegion(r, 0);
-  }
-
-  // 全部公开组织名录（同属一地的多个组织归组缩进，子派系挂母组织下，免重复写「隶属:xxx」；保密组织严禁泄出）
-  if (publicFactions.length > 0) {
-    overviewLines.push('【已知组织】');
-    const { roots: topFactions, children: subFactions } = groupTree(publicFactions);
-    const regCount = new Map<string, number>();
-    for (const f of topFactions) if (f.parent_id && isEntityPublicVisible(f.parent_id)) regCount.set(f.parent_id, (regCount.get(f.parent_id) ?? 0) + 1);
-    const seen = new Set<string>();
-    const pushFaction = (fac: EntityRecord, depth: number, omitParent: boolean) => {
-      if (seen.has(fac.entity_id)) return;
-      seen.add(fac.entity_id);
-      const leader = cleanLeaderName(fac.leader_name, isSafePublicName);
-      const pTag = !omitParent && fac.parent_id && isEntityPublicVisible(fac.parent_id) ? `属:${nameOf(fac.parent_id)}` : '';
-      const meta = [pTag, leader, fac.territory || ''].filter(Boolean).join('｜');
-      const head = meta ? `${fac.name}（${meta}）` : fac.name;
-      const tail = fac.state.doing || fac.faction_goal || fac.identity_anchor;
-      const rep = groupReputationOf(fac.entity_id);
-      const repPart = rep ? `｜对你的风评:${rep}` : '';
-      const prefix = depth === 0 ? '- ' : `${'  '.repeat(depth)}· `;
-      overviewLines.push(tail ? `${prefix}${head}${recentRevealTag(fac)}：${tail}${repPart}` : `${prefix}${head}${recentRevealTag(fac)}${repPart}`);
-      for (const ch of subFactions.get(fac.entity_id) ?? []) pushFaction(ch, depth + 1, true);
+      overviewLines.push(`${prefix}${formatLine(item, pTag)}`);
+      for (const ch of children.get(item.entity_id) ?? []) pushNode(ch, depth + 1, true);
     };
     const grouped = new Set<string>();
-    for (const f of topFactions) {
-      const pid = f.parent_id;
-      if (pid && (regCount.get(pid) ?? 0) >= 2) {
+    for (const r of roots) {
+      const pid = r.parent_id;
+      if (pid && (extParentCount.get(pid) ?? 0) >= 2) {
         if (grouped.has(pid)) continue;
         grouped.add(pid);
         overviewLines.push(`- [${nameOf(pid)}]`);
-        for (const gf of topFactions) if (gf.parent_id === pid) pushFaction(gf, 1, true);
-      } else pushFaction(f, 0, false);
+        for (const gr of roots) if (gr.parent_id === pid) pushNode(gr, 1, true);
+      } else pushNode(r, 0, false);
     }
-    for (const f of publicFactions) pushFaction(f, 0, false);
-  }
+    for (const item of items) pushNode(item, 0, false);
+  };
+
+  // 全部公开地区名录（父子缩进 + 同父归组，免去每行重复写「属:父地区」；除已在上方展开的当前所在地）
+  emitGroupedTree('【已知地区】', otherPublicRegions, (reg, pTag) => {
+    const ctrl = isSafePublicName(reg.controller) && (!reg.ruler_faction_id || isEntityPublicVisible(reg.ruler_faction_id)) ? reg.controller! : '';
+    const meta = [pTag, ctrl ? `主事:${ctrl}` : ''].filter(Boolean).join('｜');
+    const head = meta ? `${reg.name}（${meta}）` : reg.name;
+    return reg.identity_anchor ? `${head}${recentRevealTag(reg)}：${reg.identity_anchor}` : `${head}${recentRevealTag(reg)}`;
+  });
+
+  // 全部公开组织名录（同属一地归组缩进 + 子派系挂母组织下；保密组织严禁泄出）
+  emitGroupedTree('【已知组织】', publicFactions, (fac, pTag) => {
+    const leader = cleanLeaderName(fac.leader_name, isSafePublicName);
+    const meta = [pTag, leader, fac.territory || ''].filter(Boolean).join('｜');
+    const head = meta ? `${fac.name}（${meta}）` : fac.name;
+    const tail = fac.state.doing || fac.faction_goal || fac.identity_anchor;
+    const rep = groupReputationOf(fac.entity_id);
+    const repPart = rep ? `｜对你的风评:${rep}` : '';
+    return tail ? `${head}${recentRevealTag(fac)}：${tail}${repPart}` : `${head}${recentRevealTag(fac)}${repPart}`;
+  });
 
   if (activeNpcs.length > 0) {
     overviewLines.push('【活跃众人近况】');
