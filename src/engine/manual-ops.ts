@@ -12,6 +12,7 @@ import {
   type WorldMetric,
 } from '@/storage/schema';
 import { migrateMergedEntityRefs } from '@/rules/world-rules';
+import { promiseDeadline } from '@/rules/story-time';
 
 export type ManualEntityPatch = Partial<
   Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
@@ -299,6 +300,10 @@ export function applyManualThreadPatch(
         const isEnded =
           nextStatus === 'completed' || nextStatus === 'missed' || nextStatus === 'cancelled';
         const next: ThreadRecord = { ...t, ...patch };
+        if (t.kind === 'promise' && next.due_label !== t.due_label) {
+          Object.assign(next, promiseDeadline(next.due_label, head.story_day, head.story_time));
+          next.last_progress_time = head.story_time;
+        }
         if (isEnded) {
           next.ended_day = t.ended_day ?? head.story_day;
           next.ended_floor = t.ended_floor ?? head.floor;

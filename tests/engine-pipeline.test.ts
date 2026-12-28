@@ -11,11 +11,375 @@ import {
   type LlmRequest,
   type LlmResponse,
 } from '@/engine/llm-client';
-import { buildStage2Tools } from '@/engine/prompts';
+import { buildStage2Tools, buildStage2Turn0Messages } from '@/engine/prompts';
 import { applyWorldInjection, syncWorldbookEntries } from '@/host/st-host';
-import { GlobalSettingsSchema, createEmptySnapshot } from '@/storage/schema';
+import { GlobalSettingsSchema, MemoryRecordSchema, RevisionSchema, createDefaultChatMeta, createEmptySnapshot, hashText } from '@/storage/schema';
+
+describe('约定在正文与幕后之间的衔接', () => {
+  const name = '刘老师';
+  const usage = { prompt: 1, completion: 1, cached: 0 };
+  const meeting = {
+    new_entities: [{ name, kind: 'npc', identity_anchor: '班主任' }],
+    presence_map: [{ name, mode: 'on_scene' }],
+    new_promises: [{ title: '面谈', content: '到办公室面谈', owner_name: name, due_label: '明天下午四点' }],
+  };
+
+  it('手改期限同步改判定与人物档案，次日再保存相同的原话不会滚动顺延，清空后不残留', async () => {
+    const chatId = 'edit';
+    const requests: string[] = [];
+    const engine = new WorldEngine({
+      repo: new MemoryWorldRepository(),
+      llm: async (req) => {
+        requests.push(JSON.stringify(req.messages));
+        const facts = requests.length === 1 ? { ...meeting, story_time: '2018-09-03 10:00' }
+          : { story_time: '2018-09-04 16:30', presence_map: meeting.presence_map };
+        return { content: JSON.stringify(facts), tool_calls: [], usage };
+      },
+    });
+    await engine.runRound({ chatId, floor: 1, swipeId: 0, latestReply: '约好面谈' });
+    const patch = { due_label: '明天下午五点半' };
+    const moved = await engine.updateThread(chatId, 'T1', patch);
+    expect(moved!.snapshot.threads[0].due_minute).toBe(1050);
+    const text = projectWorldbookEntries(moved!).map((e) => e.content).join('\n');
+    expect(text).toContain('2018-09-04 17:30');
+    await engine.runRound({ chatId, floor: 2, swipeId: 0, latestReply: '课间碰面' });
+    expect(requests[1]).toContain('2018-09-04 17:30');
+    const saved = await engine.updateThread(chatId, 'T1', { ...patch, title: '办公室面谈' });
+    expect(saved!.snapshot.threads[0]).toMatchObject({ status: 'active', due_day: moved!.snapshot.threads[0].due_day });
+    const cleared = await engine.updateThread(chatId, 'T1', { due_label: undefined });
+    expect(cleared!.snapshot.threads[0]).toMatchObject({ due_day: null, due_minute: null });
+  });
+
+  it('仅刚错过的离场当事人触发一次回应，回到约定前可以走已履约分支', async () => {
+    const chatId = 'meeting';
+    const repo = new MemoryWorldRepository();
+    const backstage: string[] = [];
+    const events: string[] = [];
+    let facts: object;
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => ({ content: JSON.stringify(facts), tool_calls: [], usage }),
+      backstageLlm: async (req) => {
+        backstage.push(JSON.stringify(req.messages));
+        return { tool_calls: [], usage, content: JSON.stringify({
+          narrative_note: '刘老师发来短信询问是否方便赴约。',
+          entity_updates: [{ name, proactive_reach: { medium: '短信', message: '我还在办公室，你方便过来吗？' } }],
+          thread_ops: [{ op: 'complete', thread_id: 'T1', result: '代主角赴约' }],
+        }) };
+      },
+    });
+    engine.events.on('thread:missed', (ev) => events.push(ev.threadId));
+    const run = async (floor: number, at: string, extra: object = {}) => {
+      facts = { story_time: '2018-09-04 ' + at, time_span_hours: 0.05, ...extra };
+      return (await engine.runRound({ chatId, floor, swipeId: 0, latestReply: '现场私密对白' })).revision;
+    };
+    await run(1, '15:52', { ...meeting, new_promises: [{ ...meeting.new_promises[0], due_label: '今天下午四点' }] });
+    const before = await run(2, '15:55');
+    expect(before.stage2_status).toBe('skipped');
+    const missed = await run(3, '16:02');
+    expect(missed.stage2_status).toBe('ok');
+    expect(backstage[0]).toContain('【本轮错过的约定');
+    expect(backstage[0]).toContain('刘老师');
+    expect(backstage[0]).toContain('2018-09-04 16:00');
+    expect(backstage[0]).not.toContain('现场私密对白');
+    expect(missed.snapshot.entities[0].state.proactive_reach?.message).toContain('还在办公室');
+    expect(missed.snapshot.threads[0].status).toBe('missed');
+    const read = createWorldReadAPI(repo);
+    const memories = async () => (await read.searchMemories(chatId, { query: '面谈' })).hits.map((h) => h.memory.summary).join('\n');
+    expect(await memories()).toContain('[错过]');
+    expect((await run(4, '16:05')).stage2_status).toBe('skipped');
+    const restored = await engine.checkoutRevision(chatId, before.rev_id);
+    expect(restored!.snapshot.threads[0].status).toBe('active');
+    expect(restored!.snapshot.entities[0].state.proactive_reach).toBeFalsy();
+    const done = await run(3, '16:02', {
+      resolved_promise_ids: [{ thread_id: 'T1', status: 'completed', result: '按时到场' }],
+    });
+    expect(done.snapshot.threads[0].status).toBe('completed');
+    expect(await memories()).toContain('[履约]');
+    expect(await memories()).not.toContain('[错过]');
+    expect(events).toEqual(['T1']);
+    expect(backstage).toHaveLength(1);
+    expect((await repo.getRevision(missed.rev_id))!.snapshot.threads[0].status).toBe('missed');
+  });
+
+  it.each(['on_scene', 'remote'])('当事人正在 %s 互动时，错过的约定不会叫醒无关的离场人物', async (mode) => {
+    const chatId = 'in-scene';
+    let facts: object = {
+      ...meeting, story_time: '2018-09-03 15:59', time_span_hours: 0,
+      new_entities: [...meeting.new_entities, { name: '王教练', kind: 'npc', identity_anchor: '校队教练' }],
+      new_promises: [{ ...meeting.new_promises[0], due_label: '今天16:00' }],
+    };
+    const engine = new WorldEngine({
+      repo: new MemoryWorldRepository(),
+      llm: async () => ({ content: JSON.stringify(facts), tool_calls: [], usage }),
+      backstageLlm: async () => { throw new Error('不应触发幕后'); },
+    });
+    await engine.runRound({ chatId, floor: 1, swipeId: 0, latestReply: '立约' });
+    facts = { story_time: '2018-09-03 16:01', time_span_hours: 0.03, presence_map: [{ name, mode }] };
+    const res = await engine.runRound({ chatId, floor: 2, swipeId: 0, latestReply: '另谈他事' });
+    expect(res.revision.snapshot.threads[0].status).toBe('missed');
+    expect(res.revision.stage2_status).toBe('skipped');
+  });
+});
 
 describe('双阶段缓存 Agent 管线与防全知投影', () => {
+  it('第 72 楼的焦点不会跟到跳过幕后的第 74、76 楼，空焦点和失败也不沿用，回退可恢复', async () => {
+    const chatId = 'round-focus';
+    const repo = new MemoryWorldRepository();
+    const usage = { prompt: 1, completion: 1, cached: 0 };
+    const focus = '林淼把密信锁进抽屉';
+    const announced: string[][] = [];
+    let facts: object;
+    let outcome: 'focus' | 'empty' | 'error' | 'quiet' | 'invalid' = 'focus';
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => ({ usage, tool_calls: [], content: JSON.stringify(facts) }),
+      backstageLlm: async () => {
+        if (outcome === 'error') throw new Error('模拟幕后超时');
+        return { usage, tool_calls: [], content: JSON.stringify({
+          narrative_note: { focus, empty: '林淼去了教室', quiet: '无实质变动', invalid: '' }[outcome],
+          focal_highlights: outcome === 'empty' ? [] : ['  ', focus + '（npc_lin）'],
+        }) };
+      },
+    });
+    engine.events.on('round:committed', ({ highlights }) => announced.push(highlights));
+    const run = async (floor: number, at: string, hours: number, extra: object = {}) => {
+      facts = { story_time: '2018-09-04 ' + at, time_span_hours: hours, ...extra };
+      return (await engine.runRound({ chatId, floor, swipeId: 0, latestReply: at })).revision;
+    };
+    const first = await run(72, '07:45', 1, {
+      new_entities: [{ name: '林淼', kind: 'npc', identity_anchor: '同桌' }],
+    });
+    expect(first.snapshot.last_round_highlights).toEqual([focus]);
+    const [scene] = await repo.listScenes(chatId, first.rev_id);
+    expect(scene.focal_highlights).toEqual([focus]);
+    const read = createWorldReadAPI(repo);
+    expect.soft((await read.getCurrentRevision(chatId, { scope: 'public' }))?.snapshot.last_round_highlights).toEqual([]);
+    await repo.saveScene({ ...scene, visibility: 'public' });
+    expect.soft(await read.getRecentScenes(chatId, 10, { scope: 'public' })).toEqual([]);
+    expect((await read.getRecentScenes(chatId))[0].focal_highlights).toEqual([focus]);
+    for (const next of [await run(74, '07:50', 5 / 60), await run(76, '07:55', 5 / 60)]) {
+      expect(next.stage2_status).toBe('skipped');
+      expect.soft(next.snapshot.last_round_highlights).toEqual([]);
+    }
+    for (const result of ['empty', 'error', 'quiet', 'invalid'] as const) {
+      const restored = await engine.checkoutRevision(chatId, first.rev_id);
+      expect(restored?.snapshot.last_round_highlights).toEqual([focus]);
+      outcome = result;
+      const next = await run(74, '08:45', 1);
+      expect.soft(next.stage2_status).toBe(result === 'empty' || result === 'quiet' ? 'ok' : 'degraded');
+      expect.soft(next.snapshot.last_round_highlights).toEqual([]);
+      if (result !== 'empty') expect.soft(await repo.listScenes(chatId, next.rev_id)).toHaveLength(0);
+    }
+    expect(announced).toEqual([[focus], [], [], [], [], [], []]);
+  });
+
+  it('同城不同校区按邻区计算传播时滞，渠道不改发源地，物证不随风声传走', () => {
+    const chat = createDefaultChatMeta('school');
+    chat.comm_speed = 'ancient';
+    const rumor = { status: 'ripe', origin_region_id: 'n', spread_scope: 'regional', created_day: 1,
+      earliest_reveal_day: 1, channels: ['s'], core_fact: '档案遗失', mutated_text: '北门临时关闭' };
+    const rev = RevisionSchema.parse({
+      rev_id: 'week', chat_id: 'school', floor: 3, player_region_id: 's', created_at: 1,
+      snapshot: {
+        entities: [
+          { entity_id: 'city', kind: 'region', name: '新城' },
+          { entity_id: 'n', kind: 'region', parent_id: 'city', name: '北校区' },
+          { entity_id: 's', kind: 'region', parent_id: 'city', name: '南校区' },
+          { entity_id: 'a', kind: 'npc', name: '林淼', state: { location_region_id: 's' } },
+        ],
+        rumors: [
+          { ...rumor, rumor_id: 'adj', external_sign: '门口有封条' },
+          { ...rumor, rumor_id: 'local', spread_scope: 'local', mutated_text: '校内临时换课' },
+          { ...rumor, rumor_id: 'unknown', origin_region_id: null, channels: [], mutated_text: '不知发生在哪里' },
+        ],
+      },
+    });
+    for (const storyDay of [4, 5]) {
+      const backstage = buildStage2Turn0Messages({ chat, snapshot: rev.snapshot, storyDay, storyOrder: 3,
+        storyTime: `第${storyDay}天`, timeSpanHours: 2, focusNpcIds: ['a'], hotMemories: [] });
+      const worldbook = projectWorldbookEntries({ ...rev, story_day: storyDay }, { commSpeed: chat.comm_speed });
+      for (const text of [worldbook[0].content, String(backstage[1].content)]) {
+        expect(text.includes('北门临时关闭')).toBe(storyDay === 5);
+        expect(text).not.toMatch(/校内临时换课|门口有封条|档案遗失|不知发生在哪里/);
+      }
+    }
+  });
+
+  it('校园巡查次日只给当地学生风声和表象，私下托付随本人，过期与回退不串线', async () => {
+    const chatId = 'patrol';
+    const repo = new MemoryWorldRepository();
+    const usage = { prompt: 1, completion: 1, cached: 0 };
+    const news = '听说北校门要查学生证';
+    const sign = '门卫室外多了两道隔离栏';
+    const secret = '校长在找失踪的钥匙';
+    const hook = '替同桌取回寄存的书包';
+    const action = '出门前把学生证装进口袋';
+    let day = 2;
+    let prompt = '';
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => ({ usage, tool_calls: [], content: JSON.stringify({
+        story_time: `第${day}天 08:00`, time_span_hours: 12, player_location: '南校区',
+        presence_map: [{ name: '沈芸', mode: 'on_scene' }],
+      }) }),
+      backstageLlm: async ({ messages }) => {
+        prompt = String(messages[1].content);
+        const heard = prompt.split('\n').some((line) => line.includes(news) && line.includes('林淼'));
+        return { usage, tool_calls: [], content: JSON.stringify({
+          narrative_note: heard ? '林淼带上了学生证。' : '',
+          entity_updates: heard ? [{ name: '林淼', doing: action }] : [],
+        }) };
+      },
+    });
+    const chat = await engine.ensureChat(chatId);
+    chat.comm_speed = 'modern';
+    await repo.saveChat(chat);
+    const rumor = { status: 'latent', origin_region_id: 'north', spread_scope: 'local', created_day: 1,
+      earliest_reveal_day: 2, ttl_days: 2, core_fact: secret, mutated_text: news };
+    const before = RevisionSchema.parse({
+      rev_id: 'eve', chat_id: chatId, floor: 1, story_order: 1, story_time: '第1天 20:00', story_day: 1, created_at: 1,
+      snapshot: {
+        entities: [
+          { entity_id: 'city', kind: 'region', name: '新城' },
+          { entity_id: 'north', kind: 'region', parent_id: 'city', name: '北校区' },
+          { entity_id: 'south', kind: 'region', parent_id: 'city', name: '南校区' },
+          { entity_id: 'a', kind: 'npc', name: '林淼', state: { location_region_id: 'north' } },
+          { entity_id: 'b', kind: 'npc', name: '程杰', state: { location_region_id: 'south' } },
+          { entity_id: 'c', kind: 'npc', name: '沈芸', state: { location_region_id: 'north' } },
+        ],
+        rumors: [
+          { ...rumor, rumor_id: 'patrol' },
+          { ...rumor, rumor_id: 'key', visibility: 'secret', mutated_text: secret, external_sign: sign },
+          { ...rumor, rumor_id: 'later', earliest_reveal_day: 7, mutated_text: '周末临时封校' },
+        ],
+      },
+    });
+    const memory = (id: string, owner: string, summary: string) => MemoryRecordSchema.parse({
+      memory_id: id, chat_id: chatId, owner_ids: [owner], entity_ids: [owner], summary, content_hash: hashText(summary),
+      open_hooks: [hook], story_day: 1, source_type: 'told', visibility: 'secret', reveal_order: 1,
+      created_rev_id: before.rev_id, created_at: 1,
+    });
+    await repo.commitRound({ revision: before, memories: [
+      memory('bag', 'b', '程杰答应帮同桌跑腿'), memory('private', 'c', '沈芸的私人谈话'),
+    ] });
+    const run = async (floor: number, swipeId = 0) => (await engine.runRound({
+      chatId, floor, swipeId, latestReply: `第${day}天，主角到南校区上课。`,
+    })).revision;
+    const morning = await run(2);
+    expect(morning.stage2_status).toBe('ok');
+    const read = createWorldReadAPI(repo);
+    expect.soft((await read.getCurrentRevision(chatId, { scope: 'public' }))?.snapshot.rumors).toEqual([]);
+    const overview = (rev: typeof morning, region: string) =>
+      projectWorldbookEntries({ ...rev, player_region_id: region }, { commSpeed: 'modern' })[0].content;
+    const local = overview(morning, 'north');
+    expect(local).toContain(news);
+    expect(local).toContain(sign);
+    expect(local).not.toContain(secret);
+    for (const text of [news, sign]) {
+      expect.soft(overview(morning, 'south')).not.toContain(text);
+      const lines = prompt.split('\n').filter((line) => line.includes(text));
+      expect.soft(lines).toHaveLength(1);
+      expect.soft(lines.join()).toContain('林淼');
+      expect.soft(lines.join()).not.toMatch(/程杰|沈芸/);
+    }
+    expect.soft(prompt.match(/校长在找失踪的钥匙|周末临时封校|沈芸的私人谈话/g)).toBeNull();
+    expect.soft(prompt.split('\n').filter((line) => line.includes(hook))).toEqual([expect.stringContaining('知情者:程杰')]);
+    expect.soft(morning.snapshot.entities.find((e) => e.entity_id === 'a')!.state.doing).toBe(action);
+    day = 5;
+    const late = await run(3);
+    expect(late.snapshot.rumors[0].status).toBe('dead');
+    expect.soft(prompt.match(/北校门要查学生证|两道隔离栏|周末临时封校/g)).toBeNull();
+    expect(overview(late, 'north')).not.toMatch(/北校门要查学生证|两道隔离栏/);
+    const restored = await engine.checkoutRevision(chatId, morning.rev_id);
+    expect(overview(restored!, 'north')).toContain(sign);
+    await engine.checkoutRevision(chatId, before.rev_id);
+    const alternate = await run(2, 1);
+    expect(alternate.snapshot.entities.find((e) => e.entity_id === 'a')!.state.doing).toBe('');
+    expect((await repo.getRevision(before.rev_id))!.snapshot.rumors[0].status).toBe('latent');
+  });
+
+  it('异地搭档可按知情来源私下协调换班，查旧账、公开视角和回滚都守住知情范围', async () => {
+    const chatId = 'shift';
+    const repo = new MemoryWorldRepository();
+    const usage = { prompt: 1, completion: 1, cached: 0 };
+    const news = '周杭申请的替班已获批准';
+    const privateNote = '周杭的替班申请附有主角的私人电话';
+    let opening = '';
+    let lookup = '';
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => ({ usage, tool_calls: [], content: JSON.stringify({
+        story_time: '第1天 11:00', time_span_hours: 2, presence_map: [{ name: '赵琪', mode: 'on_scene' }],
+      }) }),
+      backstageLlm: async ({ messages }) => {
+        const result = messages.find((m) => m.role === 'tool');
+        if (!result) {
+          opening = messages.map((m) => m.content).join('\n');
+          return { usage, content: '', tool_calls: [{
+            id: 'lookup', type: 'function', function: { name: 'query_memory', arguments: '{"query":"周杭 替班"}' },
+          }] };
+        }
+        lookup = String(result.content);
+        const opportunities = opening.split('【时空碰撞雷达')[1]?.split('【')[0] ?? '';
+        const pair = opportunities.split('\n').some((line) => line.includes('林婉') && line.includes('周杭'));
+        const source = opening.split('\n').find((line) => line.includes(news))?.match(/mem_notice/)?.[0];
+        return { usage, tool_calls: [], content: JSON.stringify(pair && source ? {
+          narrative_note: '林婉向周杭发短信确认换班，周杭更信任林婉。',
+          knowledge_propagations: [{ memory_hint: source, from_name: '林婉', to_name: '周杭', medium: '短信' }],
+          social_relation_ops: [{ from_name: '周杭', to_name: '林婉', trust_delta: 5 }],
+        } : { narrative_note: '无实质变动' }) };
+      },
+    });
+    const chat = await engine.ensureChat(chatId);
+    chat.switches.autonomy = 'living';
+    chat.switches.faction_turn = false;
+    await repo.saveChat(chat);
+    const revision = RevisionSchema.parse({
+      rev_id: 'before', chat_id: chatId, floor: 1, story_order: 1, story_time: '第1天 09:00', story_day: 1, created_at: 1,
+      snapshot: {
+        entities: [
+          { entity_id: 'a', kind: 'npc', name: '林婉', state: { location_detail: '办公室', current_goal: '落实替班安排' } },
+          { entity_id: 'b', kind: 'npc', name: '周杭', state: { location_detail: '体育馆', current_goal: '确认替班结果' } },
+          { entity_id: 'c', kind: 'npc', name: '赵琪' },
+          { entity_id: 'f', kind: 'faction', name: '校庆筹委会', state: { location_detail: '办公室' } },
+        ],
+        relations: [{ from_id: 'b', to_id: 'a', relation_type: '值班搭档', trust_value: 65 }],
+      },
+    });
+    const memory = (id: string, owner: string, summary: string) => MemoryRecordSchema.parse({
+      memory_id: id, chat_id: chatId, owner_ids: [owner], entity_ids: [owner, 'b'], summary, content_hash: hashText(summary),
+      source_type: 'witnessed', visibility: 'secret', reveal_order: 1, created_rev_id: revision.rev_id, created_at: 1,
+    });
+    await repo.commitRound({ revision, memories: [
+      memory('mem_notice', 'a', news), memory('mem_private', 'PLAYER', privateNote),
+      memory('mem_scene', 'c', '赵琪打算替班时悄悄辞职'),
+    ] });
+
+    const { revision: after } = await engine.runRound({ chatId, floor: 2, swipeId: 0, latestReply: '与赵琪聊天' });
+    expect(after.stage2_status).toBe('ok');
+    expect(opening).toContain('【时空碰撞雷达');
+    expect(opening).not.toContain('校庆筹委会');
+    for (const text of [opening, lookup]) {
+      expect(text).toContain('mem_notice');
+      expect(text).toContain(news);
+      expect(text).not.toContain(privateNote);
+      expect(text).not.toContain('悄悄辞职');
+    }
+    expect(after.snapshot.relations).toMatchObject([{ from_id: 'b', to_id: 'a', trust_value: 70 }]);
+    const read = createWorldReadAPI(repo);
+    const messages = async (scope: 'public' | 'god') =>
+      (await read.searchMemories(chatId, { query: '替班', scope })).hits.map((h) => h.memory).filter((m) => m.summary === news);
+    expect(await messages('god')).toContainEqual(expect.objectContaining({
+      owner_ids: ['b'], visibility: 'secret', created_rev_id: after.rev_id,
+      propagation_path: [expect.objectContaining({ from_id: 'a', to_id: 'b', medium: '短信', distorted: false })],
+    }));
+    expect(await messages('public')).toEqual([]);
+    const restored = await engine.checkoutRevision(chatId, revision.rev_id);
+    expect(restored!.snapshot.relations[0].trust_value).toBe(65);
+    expect(await messages('god')).toMatchObject([{ memory_id: 'mem_notice', owner_ids: ['a'], propagation_path: [] }]);
+  });
+
   it('验证物理隔离、前缀缓存一致、tool_calls 循环、cached_tokens 统计与世界书防剧透', async () => {
     const repo = new MemoryWorldRepository();
     const capturedRequests: LlmRequest[] = [];

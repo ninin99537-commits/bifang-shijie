@@ -1,10 +1,12 @@
 import { collectAncestorRevIds, type WorldRepository } from '@/storage/repository';
+import { publicKnowledge } from '@/storage/visibility';
 import { WorldEventBus, type WorldEventMap, type WorldEventSubscriber } from '@/storage/events';
 import { searchMemoriesL1, type MemorySearchResult } from '@/memory/retrieval';
 import {
   buildEntityCanonicalMap,
   canonicalizeEntityId,
   collectReachablePublicRumors as collectReachableRumorsSSOT,
+  type CommSpeed,
   type EntityKind,
   type EntityRecord,
   type MemoryKind,
@@ -51,9 +53,6 @@ export interface WorldReadAPI {
 }
 
 function sanitizeEntityForPublic(e: EntityRecord): EntityRecord {
-  const nextState = { ...e.state };
-  delete nextState.secret_scheme;
-  delete nextState.last_voice_snippet;
   let nextPhysio = e.physiology;
   if (nextPhysio && nextPhysio.conception_day != null && nextPhysio.awareness !== '已确认') {
     nextPhysio = {
@@ -64,7 +63,6 @@ function sanitizeEntityForPublic(e: EntityRecord): EntityRecord {
   }
   const next: EntityRecord = {
     ...e,
-    state: nextState,
     ...(nextPhysio !== undefined ? { physiology: nextPhysio } : {}),
   };
   delete next.doctrine;
@@ -72,7 +70,8 @@ function sanitizeEntityForPublic(e: EntityRecord): EntityRecord {
   return next;
 }
 
-function sanitizeRevisionForPublic(rev: Revision): Revision {
+function sanitizeRevisionForPublic(rev: Revision, commSpeed?: CommSpeed): Revision {
+  const { entities, reachable } = publicKnowledge(rev, commSpeed);
   const secretIds = new Set(
     rev.snapshot.entities.filter((e) => e.visibility === 'secret').map((e) => e.entity_id),
   );
@@ -80,9 +79,11 @@ function sanitizeRevisionForPublic(rev: Revision): Revision {
     ...rev,
     snapshot: {
       ...rev.snapshot,
-      entities: rev.snapshot.entities
-        .filter((e) => e.visibility !== 'secret')
-        .map(sanitizeEntityForPublic),
+      last_round_highlights: [],
+      entities: entities.map(sanitizeEntityForPublic),
+      rumors: reachable.map(({ rumor, relation }) => ({
+        ...rumor, core_fact: '', external_sign: relation === 'local' ? rumor.external_sign : undefined,
+      })),
       relations: rev.snapshot.relations
         .filter(
           (r) =>
@@ -107,48 +108,30 @@ function sanitizeRevisionForPublic(rev: Revision): Revision {
 }
 
 export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
-  async function getHead(chatId: string): Promise<Revision | null> {
+  async function getHead(chatId: string, scope?: WorldReadScope): Promise<Revision | null> {
     const chat = await repo.getChat(chatId);
     if (!chat?.head_rev_id) return null;
-    return repo.getRevision(chat.head_rev_id);
+    const head = await repo.getRevision(chat.head_rev_id);
+    return head && scope === 'public' ? sanitizeRevisionForPublic(head, chat.comm_speed) : head;
   }
 
   return {
-    async getCurrentRevision(chatId, opts) {
-      const head = await getHead(chatId);
-      if (!head) return null;
-      return opts?.scope === 'public' ? sanitizeRevisionForPublic(head) : head;
+    getCurrentRevision(chatId, opts) {
+      return getHead(chatId, opts?.scope);
     },
 
     async getActiveEntities(chatId, kind, opts) {
-      const head = await getHead(chatId);
-      if (!head) return [];
-      const isPublic = opts?.scope === 'public';
-      return head.snapshot.entities
-        .filter(
-          (e) =>
-            e.status === 'active' &&
-            (kind === undefined || e.kind === kind) &&
-            (!isPublic || e.visibility !== 'secret'),
-        )
-        .map((e) => (isPublic ? sanitizeEntityForPublic(e) : e));
+      const head = await getHead(chatId, opts?.scope);
+      return head?.snapshot.entities.filter(
+        (e) => e.status === 'active' && (kind === undefined || e.kind === kind),
+      ) ?? [];
     },
 
     async getActiveThreads(chatId, opts) {
-      const head = await getHead(chatId);
-      if (!head) return [];
-      const isPublic = opts?.scope === 'public';
-      const secretIds = isPublic
-        ? new Set(
-            head.snapshot.entities.filter((e) => e.visibility === 'secret').map((e) => e.entity_id),
-          )
-        : null;
-      return head.snapshot.threads.filter(
-        (t) =>
-          (t.status === 'active' || t.status === 'incubating' || t.status === 'converging') &&
-          (!isPublic ||
-            (t.visibility !== 'secret' && (!t.owner_id || !secretIds!.has(t.owner_id)))),
-      );
+      const head = await getHead(chatId, opts?.scope);
+      return head?.snapshot.threads.filter(
+        (t) => t.status === 'active' || t.status === 'incubating' || t.status === 'converging',
+      ) ?? [];
     },
 
     async getReachableRumors(chatId, regionId) {
@@ -167,28 +150,9 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
     },
 
     async getRelations(chatId, entityId, opts) {
-      const head = await getHead(chatId);
+      const head = await getHead(chatId, opts?.scope);
       if (!head) return [];
-      const isPublic = opts?.scope === 'public';
-      const secretIds = isPublic
-        ? new Set(
-            head.snapshot.entities.filter((e) => e.visibility === 'secret').map((e) => e.entity_id),
-          )
-        : null;
-      let list = head.snapshot.relations;
-      if (isPublic) {
-        list = list
-          .filter(
-            (r) =>
-              r.visibility !== 'secret' &&
-              !secretIds!.has(r.from_id) &&
-              !secretIds!.has(r.to_id),
-          )
-          .map((r) => ({
-            ...r,
-            modifiers: (r.modifiers ?? []).filter((m) => m.visibility !== 'secret'),
-          }));
-      }
+      const list = head.snapshot.relations;
       if (!entityId) return list;
       const canonMap = buildEntityCanonicalMap(head.snapshot.entities);
       const target = canonicalizeEntityId(entityId, canonMap);
@@ -242,19 +206,14 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
     },
 
     async getRecentScenes(chatId, limit = 10, opts) {
+      // 纪要只有幕后原文，旧记录的公开标记也不能证明玩家已知。
+      if (opts?.scope === 'public') return [];
       const chat = await repo.getChat(chatId);
       if (!chat?.head_rev_id) return [];
       const headers = await repo.listRevisionHeaders(chatId);
       if (!headers.some((r) => r.rev_id === chat.head_rev_id)) return [];
       const ancestorIds = collectAncestorRevIds(headers, chat.head_rev_id);
-      const scenes = await repo.listScenes(
-        chatId,
-        undefined,
-        opts?.scope === 'public' ? undefined : limit,
-        ancestorIds,
-      );
-      if (opts?.scope !== 'public') return scenes;
-      return scenes.filter((s) => s.visibility === 'public').slice(0, limit);
+      return repo.listScenes(chatId, undefined, limit, ancestorIds);
     },
   };
 }

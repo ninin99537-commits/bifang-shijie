@@ -15,6 +15,8 @@ import {
   type WorldSnapshot,
 } from '@/storage/schema';
 
+import { isBackstageEntity } from './social-contact';
+
 // ── 立场单轴（非恋爱 NPC 对主角的距离） ────────────────────
 const STANCE_STAGES = [
   { name: '对立', min: 0 },
@@ -1115,9 +1117,7 @@ export function applySocialRelationOps(
     if (!ctx.isOffscreen || id === 'PLAYER') return false;
     const ent = entityById.get(id);
     if (!ent) return true;
-    if (ent.kind === 'faction' && ctx.factionTurnEnabled === false) return true;
-    if (ctx.allowedOffscreenIds && ent.kind === 'npc' && !ctx.allowedOffscreenIds.has(id)) return true;
-    return false;
+    return !isBackstageEntity(ent, ctx);
   };
 
   for (const op of ops) {

@@ -10,6 +10,7 @@ import {
   type WorldSnapshot,
 } from '@/storage/schema';
 import { clampStoryTime, isPlaceholderText, parseStoryDay } from '@/rules/world-rules';
+import { promiseDeadline } from '@/rules/story-time';
 import { extractJsonObject, type LlmCaller, type LlmMessage } from './llm-client';
 
 export interface BootstrapLoreEntry {
@@ -945,16 +946,17 @@ export function mergeBootstrapOutputs(
         thread_id: makeId('T'),
         kind: th.kind,
         owner_id: owner?.entity_id ?? null,
-        counterparty_ids: [],
+        counterparty_ids: th.kind === 'promise' ? ['PLAYER'] : [],
         location_region_id: owner?.kind === 'region' ? owner.entity_id : (owner?.state.location_region_id ?? null),
         title,
         content: th.content,
-        frozen: false,
+        frozen: th.kind === 'promise',
         visibility: th.visibility,
         status: 'active',
         ...(th.catalyst ? { catalyst: th.catalyst } : {}),
-        due_day: th.due_label ? parseStoryDay(th.due_label, null) : null,
-        ...(th.due_label ? { due_label: th.due_label } : {}),
+        ...(th.kind === 'promise'
+          ? promiseDeadline(th.due_label, parseStoryDay(storyTime), storyTime)
+          : { due_day: th.due_label ? parseStoryDay(th.due_label) : null, due_label: th.due_label }),
         ...(th.external_sign ? { external_sign: th.external_sign } : {}),
         ...(steps !== undefined ? { clock_steps: steps, clock_progress: progress } : {}),
         last_progress_time: storyTime,

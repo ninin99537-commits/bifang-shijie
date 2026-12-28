@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { h } from 'vue';
+import { renderToString } from 'vue/server-renderer';
+import NowPage from '@/ui/pages/NowPage.vue';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
@@ -29,6 +32,7 @@ import {
 import { MemoryWorldRepository } from '@/storage/repository';
 import {
   GlobalSettingsSchema,
+  SceneRecordSchema,
   createDefaultChatMeta,
   createEmptySnapshot,
   hashText,
@@ -217,6 +221,70 @@ function makeSeedRev(chatId = 'c1'): Revision {
 }
 
 describe('玩家体验核心修复回归验证', () => {
+  it('公开人物的近况、重逢和来信不重复保密材料，异地风声要等传到当地', () => {
+    const rev = makeSeedRev();
+    rev.floor = 20;
+    const npc = rev.snapshot.entities.find((e) => e.entity_id === 'npc_1')!;
+    const secret = '在暗室销毁账页';
+    const rumor = '码头将加收船费';
+    rev.snapshot.entities.push({
+      ...rev.snapshot.entities[0], entity_id: 'cellar', name: '北巷地窖', aliases: ['七号库'], visibility: 'secret',
+    });
+    Object.assign(npc.state, {
+      location_region_id: 'cellar', location_detail: '酒架后的夹层',
+      doing: '在七号库盘货', secret_scheme: secret, next_intent: secret, afterglow_note: '听说' + rumor,
+      inner_burden: '担心北巷地窖暴露', proactive_reach: { ...npc.state.proactive_reach, message: '来七号库' },
+    });
+    rev.snapshot.relations.push({
+      from_id: npc.entity_id, to_id: 'PLAYER', summary: '暗中监视', tags: ['暗中监视'], visibility: 'secret', history_points: [], modifiers: [],
+    });
+    rev.snapshot.rumors.push({
+      rumor_id: 'fare', status: 'ripe', visibility: 'public', origin_region_id: 'reg_1', spread_scope: 'local',
+      channels: [], earliest_reveal_day: 1, ttl_days: 5, core_fact: '行会打算封河', mutated_text: rumor,
+    });
+    const readout = () => projectWorldbookEntries(rev).map((e) => e.content).join('\n');
+    rev.player_region_id = null;
+    const away = readout();
+    expect.soft(away).toContain('林薇');
+    expect.soft(away).not.toMatch(/北巷地窖|夹层|七号库|销毁账页|暗中监视|码头将加收船费|封河|阔别重逢·林薇/);
+    rev.player_region_id = 'reg_1';
+    expect.soft(readout()).toContain(rumor);
+    expect.soft(readout()).not.toContain('行会打算封河');
+    expect(npc.state.next_intent).toBe(secret);
+  });
+
+  it('此刻页只在上帝视角展示当前分支本楼的幕后焦点，旧档的公开标记和残留焦点不作见闻', async () => {
+    const rev = makeSeedRev();
+    rev.snapshot.last_round_highlights = ['旧楼残留的暗号'];
+    const region = rev.snapshot.entities.find((e) => e.entity_id === rev.player_region_id)!;
+    region.visibility = 'secret';
+    const letter = rev.snapshot.entities.find((e) => e.entity_id === 'npc_1')!.state.proactive_reach!;
+    letter.message = '在' + region.name + '碰面';
+    const scene = SceneRecordSchema.parse({
+      scene_id: 'scn', chat_id: rev.chat_id, rev_id: rev.rev_id, kind: 'round_note',
+      title: '幕后', summary: '密信', narrative_markdown: '密信已毁', created_at: 1,
+      visibility: 'public', focal_highlights: ['密信已毁'],
+    });
+    const view = (immersive: boolean, scenes = [scene]) => renderToString(h(NowPage, {
+      revision: rev, scenes, immersive, busy: false, skillsEnabled: false,
+      bootstrapCatalog: null, bootstrapSelectedKeys: [], bootstrapExcludedReasons: {},
+      bootstrapAiBusy: false, bootstrapHasSavedSelection: false, bootstrapBatchChars: 1000,
+      bootstrapResumeInfo: null, unprocessedAiFloors: [],
+    }));
+    const other = { ...scene, rev_id: 'other', focal_highlights: ['别的分支'] };
+    const publicPage = await view(true);
+    expect.soft(publicPage).not.toMatch(/>本轮焦点<|旧楼残留|密信已毁/);
+    expect.soft(publicPage).not.toContain(region.name);
+    const god = await view(false, [other, scene]);
+    expect.soft(god).toContain('密信已毁');
+    expect.soft(god).toContain(region.name);
+    expect.soft(god).not.toMatch(/旧楼残留|别的分支/);
+    expect.soft(await view(false, [other])).not.toContain('>本轮焦点<');
+    expect.soft(await view(false, [{ ...scene, focal_highlights: [] }])).not.toContain('>本轮焦点<');
+    rev.stage2_status = 'skipped';
+    expect.soft(await view(false)).not.toContain('>本轮焦点<');
+  });
+
   it('默认注入配置保护主 AI Prompt Cache，且支持可配置位置与深度', () => {
     const defaults = GlobalSettingsSchema.parse({});
     expect(defaults.injection_position).toBe('in_chat');
@@ -981,6 +1049,24 @@ describe('玩家体验核心修复回归验证', () => {
     expect(echoesA.map((m) => m.memory_id)).not.toContain('m_recent');
     expect(echoesA).toHaveLength(2);
     expect(echoesA[0].memory_id).not.toBe(echoesB[0].memory_id);
+
+    // 过夜仅提前提醒知情者尚未了结的事，已在热记忆出现的内容不再重复。
+    const patrol = mkOldMem('m_patrol', 1, '林薇亲眼见过校门巡查', {
+      open_hooks: ['明早取回暂扣的车证'], salience: 'normal', visibility: 'secret',
+      invalidated_rev_ids: ['other_ending'],
+    });
+    const ordinary = mkOldMem('m_news', 1, '学校公布了比赛结果');
+    const nextDay = { storyOrder: 2, storyDay: 2, ancestorRevIds: new Set([rev.rev_id]) };
+    expect(pickConsequenceEchoes([patrol, ordinary], nextDay)).toEqual([patrol]);
+    expect(pickConsequenceEchoes([patrol], { ...nextDay, storyDay: 1 })).toEqual([]);
+    expect(pickConsequenceEchoes([patrol], { ...nextDay, storyDay: null })).toEqual([]);
+    expect(pickConsequenceEchoes([{ ...patrol, story_day: null }], nextDay)).toEqual([]);
+    expect(pickConsequenceEchoes([ordinary], { ...nextDay, storyOrder: 3 })).toEqual([]);
+    expect(pickConsequenceEchoes([ordinary], { ...nextDay, storyOrder: 4 })).toEqual([ordinary]);
+    expect(pickConsequenceEchoes([{ ...patrol, reveal_order: 2 }], nextDay)).toEqual([]);
+    expect(pickConsequenceEchoes([{ ...patrol, created_rev_id: 'other' }], nextDay)).toEqual([]);
+    expect(pickConsequenceEchoes([{ ...patrol, invalidated_rev_ids: [rev.rev_id] }], nextDay)).toEqual([]);
+    expect(pickConsequenceEchoes([patrol], { ...nextDay, excludeIds: new Set([patrol.memory_id]) })).toEqual([]);
 
     // 长期平静 -> brewing；密集高烈度 -> respite
     rev.snapshot.last_major_change_day = 4;

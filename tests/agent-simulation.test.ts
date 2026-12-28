@@ -10,6 +10,8 @@ import { mergeBootstrapOutputs } from '@/engine/bootstrap';
 import { WorldEngine, stripReplyTags } from '@/engine/pipeline';
 import { MemoryWorldRepository } from '@/storage/repository';
 import {
+  MemoryRecordSchema,
+  RelationEdgeSchema,
   WorldDeltaSchema,
   createEmptySnapshot,
   hashText,
@@ -272,6 +274,42 @@ describe('Agent 级四大世界仿真机制与宏观刻度收口', () => {
     expect(detectMetricCrises(coolingMetrics, 13, 'living')).toHaveLength(1);
   });
 
+  it('同地第四人有未还的人情时优先考虑这对人，双方无需对立', () => {
+    const snap = createEmptySnapshot();
+    for (const name of ['小乔', '小文', '小方', '小宁']) {
+      const npc = makeEntity(name, name, 'npc');
+      npc.state.location_detail = '校报编辑室';
+      snap.entities.push(npc);
+    }
+    snap.relations.push({
+      from_id: '小宁', to_id: '小文', relation_type: '同事', summary: '', tags: [], history_points: [],
+      modifiers: [{ modifier_id: 'm', label: '帮忙顶班', source_story_time: '昨天', polarity: 'positive', intensity: '小', unresolved: true }],
+    });
+    const [first] = detectCoLocationCollisions(snap, snap.entities.map((e) => e.entity_id));
+    expect(first.actors.map((e) => e.id).sort()).toEqual(['小宁', '小文'].sort());
+    expect(first.tension).toContain('帮忙顶班');
+  });
+
+  it('异地搭档优先处理共同事务，已从别处听过的消息不再提示转告', () => {
+    const snap = createEmptySnapshot();
+    const [a, b, c] = ['小乔', '小文', '小宁'].map((name) => makeEntity(name, name, 'npc'));
+    snap.entities.push(a, b, c);
+    for (const other of [b, c]) {
+      snap.relations.push(RelationEdgeSchema.parse({ from_id: a.name, to_id: other.name, relation_type: '同事' }));
+    }
+    const notice = MemoryRecordSchema.parse({
+      memory_id: 'mem_roster', chat_id: 'c1', summary: '小宁调班获批', source_type: 'witnessed',
+      owner_ids: [a.name], entity_ids: [c.name], created_rev_id: 'r1', content_hash: 'roster', created_at: 1,
+    });
+    const context = { focusNpcIds: [a.name], hotMemories: [notice], knownMemories: [notice] };
+    const first = () => detectCoLocationCollisions(snap, [a.name, b.name, c.name], 1, false, context)[0];
+    expect(first().tension).toContain('小乔知悉mem_roster');
+    context.knownMemories.push({ ...notice, memory_id: 'mem_heard', owner_ids: [c.name], source_type: 'told' });
+    a.state.current_goal = c.state.current_goal = '补齐周末排班';
+    expect(first().tension).toContain('目标一致');
+    expect(first().tension).not.toContain('mem_roster');
+  });
+
   it('Stage 2 端到端链路：注入碰撞雷达/危机引爆令并执行 resolve_conflict 工具', async () => {
     const repo = new MemoryWorldRepository();
     let call = 0;
@@ -342,8 +380,11 @@ describe('Agent 级四大世界仿真机制与宏观刻度收口', () => {
       },
     });
 
+    const chat = await engine.ensureChat('c_e2e_agent');
+    chat.switches.faction_turn = true;
+    await repo.saveChat(chat);
     const res = await engine.runRound({
-      chatId: 'c_e2e_agent',
+      chatId: chat.chat_id,
       floor: 2,
       swipeId: 0,
       playerName: 'Lim',

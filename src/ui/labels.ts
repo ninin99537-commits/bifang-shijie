@@ -302,6 +302,7 @@ export const UI_THEME_OPTIONS: ReadonlyArray<{
   swatch: string;
 }> = [
   { id: 'auto', name: '自适应', desc: '跟随系统浅 / 深色', swatch: 'linear-gradient(135deg,#fafdff 50%,#171b24 50%)' },
+  { id: 'jade', name: '青石夜雨', desc: '深青黛底 · 暖金', swatch: 'linear-gradient(135deg,#102226 50%,#f1cb8e 50%)' },
   { id: 'mist', name: '晴岚清蓝', desc: '通透冷白 · 靛蓝', swatch: 'linear-gradient(135deg,#fafdff,#3b59cd)' },
   { id: 'paper', name: '素纸青墨', desc: '温润米白 · 苍翠', swatch: 'linear-gradient(135deg,#f7f4ee,#3d6352)' },
   { id: 'cream', name: '柔杏暖白', desc: '浅杏杂志 · 丹绯', swatch: 'linear-gradient(135deg,#fdf9f6,#a44f49)' },
@@ -310,6 +311,7 @@ export const UI_THEME_OPTIONS: ReadonlyArray<{
 
 export const UI_THEME_LABEL: Record<UiTheme, string> = {
   auto: '自适应',
+  jade: '青石夜雨',
   paper: '素纸青墨',
   mist: '晴岚清蓝',
   cream: '柔杏暖白',

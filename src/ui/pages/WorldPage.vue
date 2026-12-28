@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import {
+  formatPromiseTime,
   isEntityRecentlyRevealed,
   type ClueRecord,
   type CommSpeed,
@@ -11,7 +12,8 @@ import {
   type ThreadRecord,
   type WorldMetric,
 } from '@/storage/schema';
-import { buildSecretNameFilter, collectReachablePublicRumors } from '@/projection/worldbook';
+import { buildSecretNameFilter } from '@/storage/visibility';
+import { collectReachablePublicRumors } from '@/projection/worldbook';
 import {
   CLUE_KIND_LABEL,
   METRIC_KIND_LABEL,
@@ -430,9 +432,12 @@ const clues = computed(() => {
   return list.map((c) => ({ ...c, knowers: c.knowers.filter(safe), misinformed: c.misinformed.filter(safe) }));
 });
 const worldThreads = computed(() =>
-  (props.revision?.snapshot.threads ?? []).filter(
-    (t) => (t.kind === 'world_plot' || t.kind === 'schedule') && (!props.immersive || t.visibility === 'public'),
-  ),
+  (props.revision?.snapshot.threads ?? []).filter((t) => {
+    if (t.kind === 'personal_plot') return false;
+    if (!props.immersive) return true;
+    if (t.visibility !== 'public') return false;
+    return t.kind !== 'promise' || isSafePublicText.value([t.title, t.content, t.due_label, t.result].join(' '));
+  }),
 );
 
 function openRumorEdit(rm: RumorRecord): void {
@@ -500,7 +505,7 @@ function threadClass(status: string): string {
         <button type="button" role="tab" class="ew-seg-pill" :class="{ 'is-active': activeTab === 'regions' }" :aria-selected="activeTab === 'regions'" @click="activeTab = 'regions'">地区层级</button>
         <button type="button" role="tab" class="ew-seg-pill" :class="{ 'is-active': activeTab === 'factions' }" :aria-selected="activeTab === 'factions'" @click="activeTab = 'factions'">组织势力</button>
         <button type="button" role="tab" class="ew-seg-pill" :class="{ 'is-active': activeTab === 'rumors' }" :aria-selected="activeTab === 'rumors'" @click="activeTab = 'rumors'">传闻线索</button>
-        <button type="button" role="tab" class="ew-seg-pill" :class="{ 'is-active': activeTab === 'threads' }" :aria-selected="activeTab === 'threads'" @click="activeTab = 'threads'">世界暗线</button>
+        <button type="button" role="tab" class="ew-seg-pill" :class="{ 'is-active': activeTab === 'threads' }" :aria-selected="activeTab === 'threads'" @click="activeTab = 'threads'">暗线与约定</button>
       </div>
     </div>
 
@@ -1029,14 +1034,14 @@ function threadClass(status: string): string {
       </div>
     </section>
 
-    <!-- 4. 世界暗线与日程（带可视化圆点时钟） -->
+    <!-- 约定、日程与世界暗线 -->
     <section v-else class="ew-card">
       <div class="ew-slide-head">
-        <h2 class="ew-slide-title">世界暗线与日程 <span class="ew-pill">{{ worldThreads.length }}</span></h2>
-        <span class="ew-pill is-bad">点时钟可调格</span>
+        <h2 class="ew-slide-title">约定、日程与世界暗线 <span class="ew-pill">{{ worldThreads.length }}</span></h2>
+        <span v-if="worldThreads.some((t) => t.clock_steps)" class="ew-pill is-bad">点时钟可调格</span>
       </div>
 
-      <p v-if="worldThreads.length === 0" class="ew-empty">暂无世界暗线与日程。</p>
+      <p v-if="worldThreads.length === 0" class="ew-empty">暂无约定、日程或世界暗线。</p>
       <div v-for="t in worldThreads" :key="t.thread_id" class="ew-soft-box" :class="{ 'is-secret': t.visibility === 'secret' }">
         <div v-if="editingThreadId === t.thread_id" class="ew-edit-box">
           <div class="ew-fields">
@@ -1045,8 +1050,8 @@ function threadClass(status: string): string {
               <label>状态
                 <select v-model="threadDraft.status" class="ew-select">
                   <option value="active">进行中</option>
-                  <option value="incubating">酝酿中</option>
-                  <option value="converging">将至</option>
+                  <option v-if="t.kind !== 'promise'" value="incubating">酝酿中</option>
+                  <option v-if="t.kind !== 'promise'" value="converging">将至</option>
                   <option value="completed">已了结</option>
                   <option value="missed">已错过</option>
                   <option value="cancelled">已作废</option>
@@ -1084,7 +1089,8 @@ function threadClass(status: string): string {
                 {{ t.clock_progress ?? 0 }}/{{ t.clock_steps }}
               </span>
             </button>
-            <span v-if="t.due_label" class="ew-pill is-accent">限 {{ t.due_label }}</span>
+            <span v-if="t.kind === 'promise' && (t.due_label || t.due_day !== null)" class="ew-note">{{ formatPromiseTime(t) }}</span>
+            <span v-else-if="t.due_label" class="ew-pill is-accent">限 {{ t.due_label }}</span>
           </div>
           <div class="ew-row" style="justify-content:space-between; margin-bottom:4px;">
             <b>{{ t.title }}</b>

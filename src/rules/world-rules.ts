@@ -3,10 +3,11 @@ import {
   cloneSnapshot,
   computeDisplayAge,
   deriveBirthDateFromAge,
+  formatPromiseTime,
   hashText,
-  isValidGregorianYmd,
+  isCalendarDayMode,
   makeId,
-  utcDateToEpochDay,
+  parseStoryDay,
   type ClueOpInput,
   type ClueRecord,
   type CommSpeed,
@@ -40,7 +41,11 @@ import {
   type AutonomousRelationSignal,
 } from './relation-rules';
 export { detectAutonomousRelationSignals, type AutonomousRelationSignal };
+import { alreadyKnows, buildSocialContacts, isBackstageEntity, isOpenFact, ownsMemory } from './social-contact';
+export { detectCoLocationCollisions, type CoLocationCollision } from './social-contact';
 import { applyPhysiologyEvents } from './physiology-rules';
+import { parseClockMinutes, parseDueDay, promiseDeadline, resolveSafeDay } from './story-time';
+export { isCalendarDayMode, parseStoryDay };
 
 const PLACEHOLDER_RE =
   /^(未知|不详|不明|无|没有|暂无|待定|未具名|无变化|没有变化|无明显变化|暂无变化|暂无明显变化|未变化|未在正文显露|正文未显露|正文未提|正文未提及|未显露|未提及|未表露|暂未显露|暂未提及|未体现|未明确|未出现|尚未明确|无暗线|暂无暗线|无异常|暂无异常|无明显异常|无心事|暂无心事|无目标|暂无目标|依旧|照旧|维持原状|不变|同上|同前|沿用上轮|略|—|--|n\/a|none|null)[。．.!！?？…\s]*$/i;
@@ -83,63 +88,6 @@ export function inferCommSpeed(storyTime: string, worldBaseline = ''): CommSpeed
 }
 
 // ── 时间解析与边界守卫 ───────────────────────────────────────
-const CALENDAR_YMD_RE = /(\d{3,6})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})/;
-
-/** 判断当前是否处于公历/绝对纪元日体系（兼容 1973 年前负纪元日与 1970~1972 小正值） */
-export function isCalendarDayMode(
-  storyTime: string | undefined,
-  currentDay: number | null,
-): boolean {
-  if (currentDay === null) return false;
-  if (storyTime && CALENDAR_YMD_RE.test(storyTime)) return true;
-  return Math.abs(currentDay) > 1000;
-}
-
-export function parseStoryDay(storyTime: string, fallbackDay: number | null = null): number | null {
-  const s = String(storyTime ?? '').trim();
-  if (!s) return fallbackDay;
-  // 优先支持 3~6 位年份的 ISO / 中文年月日（防「2018-09-03 第1天」被低精度相对日劫持）
-  const dateMatch = s.match(CALENDAR_YMD_RE);
-  if (dateMatch) {
-    const y = Number(dateMatch[1]);
-    const m = Number(dateMatch[2]);
-    const d = Number(dateMatch[3]);
-    if (isValidGregorianYmd(y, m, d)) {
-      return utcDateToEpochDay(y, m, d);
-    }
-  }
-  // 回退支持 "第12天" / "Day 12"
-  const dayMatch = s.match(/(?:第\s*(\d+)\s*[天日]|day\s*(\d+))/i);
-  if (dayMatch) return Number(dayMatch[1] ?? dayMatch[2]);
-  return fallbackDay;
-}
-
-/** 防止绝对纪元日（含 1970 年前负纪元日）混入模型写的相对小天数（如 3）导致误判过期或永不过期 */
-function resolveSafeDay(
-  candidateDay: number | null | undefined,
-  currentDay: number | null,
-  storyTime?: string,
-): number | null {
-  if (candidateDay === null || candidateDay === undefined || !Number.isFinite(candidateDay)) {
-    return null;
-  }
-  const rounded = Math.trunc(candidateDay);
-  const calendarMode = isCalendarDayMode(storyTime, currentDay);
-  // 仅当当前公历纪元日远离 1970-1971（|currentDay| >= 500）时，才把 0..499 视作相对偏移天数，避免误伤 1970~1971 年合法公历日
-  if (currentDay !== null && calendarMode && Math.abs(currentDay) >= 500 && rounded > 0 && rounded < 500) {
-    return currentDay + rounded;
-  }
-  if (currentDay !== null && calendarMode && Math.abs(currentDay) >= 500 && rounded === 0) {
-    return currentDay;
-  }
-  return rounded;
-}
-
-function parseClockMinutes(storyTime: string): number | null {
-  const m = String(storyTime ?? '').match(/(?:^|[\sT第日天])([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?(?=$|\s|[^\d:])/);
-  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
-}
-
 export function clampStoryTime(candidate: string, previous: string): { storyTime: string; note?: string } {
   const next = candidate.trim().replace(/\b24:00\b/g, '23:59');
   if (!next || isPlaceholderText(next)) {
@@ -398,137 +346,6 @@ export function resolveConflict(
   };
 }
 
-// ── 机制 B：Smallville 式时空与利益碰撞雷达（纯代码零 token） ──
-export interface CoLocationCollision {
-  place: string;
-  actors: Array<{ id: string; name: string; kind: EntityRecord['kind'] }>;
-  tension: string;
-}
-
-function extractPlaceTokens(entity: EntityRecord, regionNameById: Map<string, string>): string[] {
-  const tokens: string[] = [];
-  const detail = entity.state.location_detail.trim();
-  if (detail) {
-    // 取首段具体场所，切掉分号后的备选时段描述
-    const primary = detail.split(/[；;]/)[0]?.trim() ?? '';
-    for (const seg of primary.split(/\s*[/｜|、,，]\s*/)) {
-      const clean = seg.trim();
-      if (clean.length >= 2 && clean.length <= 24) tokens.push(clean);
-    }
-  }
-  if (tokens.length === 0 && entity.state.location_region_id) {
-    const rName = regionNameById.get(entity.state.location_region_id);
-    if (rName) tokens.push(rName);
-  }
-  return [...new Set(tokens)];
-}
-
-export function detectCoLocationCollisions(
-  snapshot: WorldSnapshot,
-  offscreenNpcIds: readonly string[],
-  maxItems = 4,
-  factionTurnEnabled = true,
-): CoLocationCollision[] {
-  const offSet = new Set(offscreenNpcIds);
-  const regionNameById = new Map(
-    snapshot.entities.filter((e) => e.kind === 'region').map((e) => [e.entity_id, e.name]),
-  );
-  // 仅收集活跃非静默幕后 NPC 与（势力博弈开启时的）活跃非静默组织
-  const actors = snapshot.entities.filter(
-    (e) =>
-      e.status === 'active' &&
-      e.sim_tier !== 'background' &&
-      ((e.kind === 'npc' && offSet.has(e.entity_id)) ||
-        (factionTurnEnabled && e.kind === 'faction')),
-  );
-  if (actors.length < 2) return [];
-
-  const parentRegionIds = new Set(
-    snapshot.entities
-      .filter((e) => e.kind === 'region' && e.parent_id)
-      .map((e) => e.parent_id as string),
-  );
-  const broadRegionNames = new Set(
-    snapshot.entities
-      .filter((e) => e.kind === 'region' && parentRegionIds.has(e.entity_id))
-      .map((e) => e.name),
-  );
-
-  const byPlace = new Map<string, EntityRecord[]>();
-  for (const actor of actors) {
-    const places = extractPlaceTokens(actor, regionNameById).filter((p) => !broadRegionNames.has(p));
-    for (const place of places) {
-      const list = byPlace.get(place) ?? [];
-      if (!list.some((x) => x.entity_id === actor.entity_id)) list.push(actor);
-      byPlace.set(place, list);
-    }
-  }
-
-  const isRelationTense = (rel: RelationEdge): boolean =>
-    Boolean((rel.modifiers ?? []).some((m) => m.unresolved && m.polarity !== 'positive')) ||
-    (rel.trust_value !== undefined && rel.trust_value < 35) ||
-    (rel.stance_value !== undefined && rel.stance_value < 35);
-
-  const findTension = (group: EntityRecord[]): { text: string; tense: boolean } => {
-    const ids = new Set(group.map((e) => e.entity_id));
-    for (const rel of snapshot.relations) {
-      if (!ids.has(rel.from_id) || !ids.has(rel.to_id)) continue;
-      const negMod = (rel.modifiers ?? []).find((m) => m.unresolved && m.polarity !== 'positive');
-      if (negMod) return { text: `存在未解心结「${negMod.label}」`, tense: true };
-      if (isRelationTense(rel)) {
-        return { text: `关系紧张：${rel.relation_type || '低信任'}${rel.summary ? `（${rel.summary}）` : ''}`, tense: true };
-      }
-      if (rel.relation_type) return { text: `既有关系：${rel.relation_type}`, tense: false };
-    }
-    return { text: '同处一地，存在幕后偶遇、听闻风声或利益摩擦机会', tense: false };
-  };
-
-  const results: Array<CoLocationCollision & { priority: number }> = [];
-  const seenPairs = new Set<string>();
-
-  for (const [place, group] of byPlace.entries()) {
-    if (group.length < 2) continue;
-    const picked = group.slice(0, 3);
-    const pairKey = picked.map((e) => e.entity_id).sort().join('|');
-    if (seenPairs.has(pairKey)) continue;
-    seenPairs.add(pairKey);
-    const { text: tension, tense } = findTension(picked);
-    results.push({
-      place,
-      actors: picked.map((e) => ({ id: e.entity_id, name: e.name, kind: e.kind })),
-      tension,
-      priority: (tense ? 10 : 0) + picked.length,
-    });
-  }
-
-  // 补充：即使不在完全同一具体房间，若两个活跃幕后方存在未解负向心结或低信任/低立场数值，也列入碰撞雷达
-  for (const rel of snapshot.relations) {
-    const a = actors.find((e) => e.entity_id === rel.from_id);
-    const b = actors.find((e) => e.entity_id === rel.to_id);
-    if (!a || !b || !isRelationTense(rel)) continue;
-    const negMod = (rel.modifiers ?? []).find((m) => m.unresolved && m.polarity === 'negative');
-    const pairKey = [a.entity_id, b.entity_id].sort().join('|');
-    if (seenPairs.has(pairKey)) continue;
-    seenPairs.add(pairKey);
-    results.push({
-      place: '利益交锋面',
-      actors: [
-        { id: a.entity_id, name: a.name, kind: a.kind },
-        { id: b.entity_id, name: b.name, kind: b.kind },
-      ],
-      tension: negMod
-        ? `未解负向心结「${negMod.label}」`
-        : `${rel.relation_type || '低信任关系'}${rel.summary ? `：${rel.summary}` : ''}`,
-      priority: 12,
-    });
-  }
-
-  return results
-    .sort((a, b) => b.priority - a.priority)
-    .slice(0, maxItems)
-    .map(({ place, actors: act, tension }) => ({ place, actors: act, tension }));
-}
-
 // ── 机制 C：Project Lunar 式信念结晶触发目标/暗线质变检测 ──────
 export interface BeliefInflectionCandidate {
   entity_id: string;
@@ -625,24 +442,28 @@ export function pickConsequenceEchoes(
   visibleMemories: readonly MemoryRecord[],
   input: {
     storyOrder: number;
+    storyDay?: number | null;
     ancestorRevIds?: Set<string>;
     excludeIds?: ReadonlySet<string>;
     maxItems?: number;
   },
 ): MemoryRecord[] {
   const maxItems = Math.max(1, Math.min(4, input.maxItems ?? 2));
-  const minLagOrder = input.storyOrder - 3;
-  if (minLagOrder < 0) return [];
-  const excluded = input.excludeIds ?? new Set<string>();
-
+  let overnight: MemoryRecord | undefined;
   const scored: Array<{ mem: MemoryRecord; priority: number }> = [];
   for (const m of visibleMemories) {
-    if (m.kind === 'reflection') continue;
-    if (m.reveal_order > minLagOrder) continue;
-    if (excluded.has(m.memory_id)) continue;
+    if (m.kind === 'reflection' || input.excludeIds?.has(m.memory_id)) continue;
+    if (input.ancestorRevIds && !input.ancestorRevIds.has(m.created_rev_id)) continue;
     if (isMemoryInvalidatedInBranch(m, input.ancestorRevIds)) continue;
-
-    const hasHooks = (m.open_hooks?.length ?? 0) > 0;
+    const lag = input.storyOrder - m.reveal_order;
+    if (lag <= 0) continue;
+    const hasHooks = m.open_hooks.some((hook) => hook.trim());
+    // 省略一夜可能只隔一轮。为最近的未了事项留一个位置，其余旧事仍轮转。
+    if (lag < 3) {
+      if (hasHooks && input.storyDay != null && m.story_day != null && m.story_day < input.storyDay &&
+          (!overnight || m.reveal_order > overnight.reveal_order)) overnight = m;
+      continue;
+    }
     const isMissed =
       m.concepts.includes('错过') ||
       m.concepts.includes('过期结算') ||
@@ -658,7 +479,8 @@ export function pickConsequenceEchoes(
     else if (isHigh) priority += 1;
     scored.push({ mem: m, priority });
   }
-  if (scored.length === 0) return [];
+  const picked: MemoryRecord[] = overnight ? [overnight] : [];
+  if (scored.length === 0 || picked.length === maxItems) return picked;
 
   scored.sort(
     (a, b) =>
@@ -669,7 +491,6 @@ export function pickConsequenceEchoes(
   // 按 storyOrder 偏移轮转，避免每轮重复把同一两条旧账塞给 Stage 2
   const pool = scored.slice(0, Math.min(scored.length, 10)).map((x) => x.mem);
   const start = Math.abs(input.storyOrder) % pool.length;
-  const picked: MemoryRecord[] = [];
   for (let i = 0; i < pool.length && picked.length < maxItems; i++) {
     picked.push(pool[(start + i) % pool.length]);
   }
@@ -769,28 +590,28 @@ export function sweepExpiredThreads(
   revId: string,
   chatId: string,
   storyOrder: number,
+  floor?: number,
 ): { threads: ThreadRecord[]; memories: MemoryRecord[]; missedIds: string[] } {
-  if (currentDay === null) return { threads, memories: [], missedIds: [] };
   const calendarMode = isCalendarDayMode(storyTime, currentDay);
+  const now = parseClockMinutes(storyTime);
   const memories: MemoryRecord[] = [];
   const missedIds: string[] = [];
   const next = threads.map((t) => {
-    if (
-      t.due_day === null ||
-      t.status === 'completed' ||
-      t.status === 'missed' ||
-      t.status === 'cancelled'
-    ) {
-      return t;
+    if (t.status === 'completed' || t.status === 'missed' || t.status === 'cancelled') return t;
+    if (t.kind === 'promise' && t.due_minute === undefined) {
+      const anchor = t.last_progress_time === storyTime ? currentDay : parseStoryDay(t.last_progress_time);
+      t = { ...t, ...promiseDeadline(t.due_label, anchor, t.last_progress_time, t.due_day) };
     }
+    if (currentDay === null || t.due_day === null) return t;
     // 无日历切入公历纪元日时，把旧小相对天数（0..365）安全重锚定为 currentDay + due_day，防止瞬间全量判错过
     if (calendarMode && Math.abs(currentDay) > 1000 && t.due_day >= 0 && t.due_day <= 365) {
       return { ...t, due_day: currentDay + t.due_day };
     }
-    if (t.due_day >= currentDay) {
-      return t;
-    }
-    const outcome = t.missed_outcome?.trim() || `因无人干预而错失时机（${t.title}）`;
+    if (t.due_day > currentDay) return t;
+    if (t.due_day === currentDay && (t.kind !== 'promise' || now === null || t.due_minute == null || now <= t.due_minute)) return t;
+    const outcome = t.kind === 'promise'
+      ? `已过约定时间${formatPromiseTime(t)}，尚无履约记录`
+      : t.missed_outcome?.trim() || `因无人干预而错失时机（${t.title}）`;
     missedIds.push(t.thread_id);
     const summary = `[错过] ${t.title}：${outcome}`;
     memories.push({
@@ -823,6 +644,7 @@ export function sweepExpiredThreads(
       status: 'missed' as const,
       result: outcome,
       ended_day: currentDay,
+      ended_floor: floor,
       last_progress_time: storyTime,
     };
   });
@@ -1058,12 +880,7 @@ export function reconcileIncomingMemories(
 }
 
 /**
- * 知情传播链结算（Talk of the Town + 老彼方跨地传信依据闸 + 不可变回滚安全）：
- * 信息沿着 `from → to` 关系边扩散；
- * - 绝不原地改写历史 Revision 的旧 MemoryRecord（改为派生带当前 created_rev_id 的新记录，删楼/重 roll 零污染）；
- * - 对非公开记忆强制要求 from 知情（防无知者泄密）；
- * - 幕后跨地非公开私聊要求旧快照中双方本就存在关系边或身处同地，防凭空瞬移情报；
- * - 如实转述告知主角时自动升格 visibility='public'，走样传话则派生 is_fallible: true 主观记忆。
+ * 传播只新增听者视角的记录，保留每一跳。幕后以本轮推演前的地点、关系和知情范围为准。
  */
 export function applyKnowledgePropagations(
   existingVisible: readonly MemoryRecord[],
@@ -1079,6 +896,8 @@ export function applyKnowledgePropagations(
     /** 传入旧快照关系边并置 true 时启用幕后跨地传信依据闸 */
     priorRelations?: readonly RelationEdge[];
     enforceRemoteRelationGate?: boolean;
+    allowedOffscreenIds?: ReadonlySet<string>;
+    factionTurnEnabled?: boolean;
     playerName?: string;
     ancestorRevIds?: Set<string>;
     /** 本轮刚被标为失效的旧记忆 ID 集合，防止传播复活刚失效事实 */
@@ -1099,64 +918,16 @@ export function applyKnowledgePropagations(
     ...existingVisible.filter((m) => !isInvalidated(m)),
     ...newMemories.filter((m) => !isInvalidated(m)),
   ];
-  const entityById = new Map(entities.map((e) => [e.entity_id, e]));
-
-  const resolveActor = (ref: string): { id: string; label: string } | null => {
-    const clean = ref.trim();
-    if (!clean) return null;
-    if (isPlayerRef(clean, ctx.playerName)) {
-      return { id: 'PLAYER', label: '主角' };
-    }
-    const e = findEntity(entities, clean);
+  const contacts = ctx.enforceRemoteRelationGate
+    ? buildSocialContacts(entities, ctx.priorRelations ?? [], ctx)
+    : null;
+  // 同轮接力可复用起始编号，但每位转述者只能复述自己实际收到的版本。
+  const received = new Map<string, Map<string, MemoryRecord>>();
+  const resolveActor = (ref: string) => {
+    if (isPlayerRef(ref, ctx.playerName)) return { id: 'PLAYER', label: '主角', entity: undefined };
+    const e = findEntity(entities, ref);
     if (!e || e.status === 'deceased' || e.status === 'unintroduced') return null;
-    return { id: e.entity_id, label: e.name };
-  };
-
-  const hasKnownLocation = (e: EntityRecord): boolean =>
-    Boolean(e.state.location_region_id || e.state.location_detail.trim());
-
-  const areConfirmedDifferentLocations = (aId: string, bId: string): boolean => {
-    const a = entityById.get(aId);
-    const b = entityById.get(bId);
-    if (!a || !b) return false;
-    // 只有双方均有明确位置记录且不重合时，才判定为「跨地」；未标位置的新建人物不误拦截
-    if (!hasKnownLocation(a) || !hasKnownLocation(b)) return false;
-    if (a.state.location_region_id && a.state.location_region_id === b.state.location_region_id) {
-      return false;
-    }
-    const la = a.state.location_detail.trim();
-    const lb = b.state.location_detail.trim();
-    if (la && lb && (la === lb || la.includes(lb) || lb.includes(la))) {
-      return false;
-    }
-    return true;
-  };
-
-  const hasPriorRelation = (aId: string, bId: string): boolean => {
-    const rels = ctx.priorRelations ?? [];
-    if (
-      rels.some(
-        (r) => (r.from_id === aId && r.to_id === bId) || (r.from_id === bId && r.to_id === aId),
-      )
-    ) {
-      return true;
-    }
-    // 同属一个组织/阵营也视为具备联络依据
-    const factionsOf = (id: string): Set<string> => {
-      const set = new Set<string>();
-      for (const r of rels) {
-        if (r.from_id === id && entityById.get(r.to_id)?.kind === 'faction') set.add(r.to_id);
-        if (r.to_id === id && entityById.get(r.from_id)?.kind === 'faction') set.add(r.from_id);
-      }
-      return set;
-    };
-    const fa = factionsOf(aId);
-    if (fa.size > 0) {
-      for (const f of factionsOf(bId)) {
-        if (fa.has(f)) return true;
-      }
-    }
-    return false;
+    return { id: e.entity_id, label: e.name, entity: e };
   };
 
   for (const prop of propagations) {
@@ -1168,126 +939,75 @@ export function applyKnowledgePropagations(
       notes.push(`传播拦截:${prop.from_name}→${prop.to_name}`);
       continue;
     }
-    const isPublicChannel = Boolean(prop.is_public);
-    // Stage 2 幕后物理隔离：严禁从幕后直接向主角传信注入公开记忆或冒用主角发信（须走 proactive_reach/传闻）
-    if (ctx.enforceRemoteRelationGate && (from.id === 'PLAYER' || to.id === 'PLAYER')) {
-      notes.push(`幕后传播隔离拦截:${from.label}→${to.label}（幕后不得直接向主角注入记忆）`);
-      continue;
-    }
-    if (
-      ctx.enforceRemoteRelationGate &&
-      !isPublicChannel &&
-      areConfirmedDifferentLocations(from.id, to.id) &&
-      !hasPriorRelation(from.id, to.id)
-    ) {
-      notes.push(`跨地传信依据拦截:${from.label}→${to.label}（既不同地也无既有关系边）`);
+    if (contacts && !contacts.between(from.id, to.id)) {
+      notes.push(`跨地传信依据拦截:${from.label}→${to.label}（不在幕后名单或无联络依据）`);
       continue;
     }
 
-    // 仅在 from 真正知情（或源记忆为无归属公开事实）的记忆中定位源记忆，严禁无知者或主角泄露他人私密心声
-    const fromEnt = from.id === 'PLAYER' ? undefined : entities.find((e) => e.entity_id === from.id);
-    const fromIdSet =
-      from.id === 'PLAYER'
-        ? null
-        : new Set([from.id, ...(fromEnt?.merged_from_ids ?? [])]);
-    let best: { mem: MemoryRecord; score: number } | null = null;
-    for (const mem of pool) {
-      const text = `${mem.summary} ${mem.full_text ?? ''} ${(mem.open_hooks ?? []).join(' ')}`;
-      const baseScore = text.includes(hint) ? 1 : bigramOverlap(hint, text);
-      if (baseScore < 0.35) continue;
-      const fromKnows =
-        from.id === 'PLAYER'
-          ? (mem.visibility ?? 'public') === 'public' && mem.kind !== 'reflection'
-          : (mem.owner_ids ?? []).some((id) => fromIdSet!.has(id));
-      const isOpenPublicFact =
-        (mem.visibility ?? 'public') === 'public' && mem.owner_ids.length === 0 && mem.kind !== 'reflection';
-      if (!fromKnows && !isOpenPublicFact) continue;
-      const score = baseScore + (fromKnows ? 0.25 : 0);
-      if (!best || score > best.score) best = { mem, score };
-    }
-    if (!best) {
-      notes.push(`传播拦截:${from.label}→${to.label}（发送方并不知情或源记忆不存在）`);
+    // 编号精确指向某一条旧事，关键词也必须命中知情者的原文。不得借相似词猜出另一件秘密。
+    const exact = received.get(hint)?.get(from.id) ?? pool.find((m) => m.memory_id === hint);
+    const matches = (exact ? [exact] : pool).filter((m) => {
+      if (m.kind === 'reflection') return false;
+      const knows = from.entity ? ownsMemory(from.entity, m) || isOpenFact(m) : m.visibility !== 'secret';
+      if (!knows) return false;
+      return !!exact || m.summary.includes(hint) || m.full_text?.includes(hint) ||
+        m.open_hooks.some((hook) => hook.includes(hint));
+    });
+    const src = matches[0];
+    if (!src || matches.some((m) => m.summary !== src.summary)) {
+      notes.push(`传播拦截:${from.label}→${to.label}（发送方不知情或来源不明确）`);
       continue;
     }
-
-    const srcMem = best.mem;
     const medium = prop.medium.trim() || '口头转述';
-    const distorted = Boolean(prop.distorted_summary?.trim());
-    // 如实转述时，若听者早已知情或主角本来就在正面剧情现场，跳过冗余自复制
-    if (!distorted && ((to.id === 'PLAYER' && srcMem.kind === 'chronicle') || (to.id !== 'PLAYER' && (srcMem.owner_ids ?? []).includes(to.id)))) {
-      continue;
-    }
-    const hop = { from_id: from.id, to_id: to.id, medium, story_time: ctx.storyTime, distorted };
-    const nextPath = [...(srcMem.propagation_path ?? []), hop];
+    const altered = prop.distorted_summary?.trim();
+    const summary = altered || src.summary;
+    const distorted = Boolean(altered);
+    const fallible = distorted || src.is_fallible || src.kind === 'rumor' || src.source_type === 'rumor';
+    // 听者可能已从另一条路径知道同一版本，或正是这条消息最早的发送人。
+    if (!distorted && to.id === 'PLAYER' && src.kind === 'chronicle') continue;
+    if (to.entity ? alreadyKnows(to.entity, summary, pool) :
+      pool.some((m) => m.summary === summary && m.owner_ids.includes('PLAYER'))) continue;
 
-    if (!distorted) {
-      const derived: MemoryRecord = {
-        memory_id: makeId('mem'),
-        chat_id: ctx.chatId,
-        // 转述派生记录一律归为 episodic，绝不复制出双份正面剧情纪要 chronicle
-        kind: 'episodic',
-        owner_ids: to.id === 'PLAYER' ? [] : [to.id],
-        entity_ids: [...new Set([...srcMem.entity_ids, ...(to.id === 'PLAYER' ? [] : [to.id])])],
-        focal_entity_ids: to.id === 'PLAYER' ? [...srcMem.focal_entity_ids] : [to.id],
-        concepts: [...new Set([...(srcMem.concepts ?? []), '知情转述'])],
-        open_hooks: [...(srcMem.open_hooks ?? [])],
-        location: srcMem.location,
-        summary: srcMem.summary,
-        full_text: srcMem.full_text,
-        key_dialogue: srcMem.key_dialogue,
-        propagation_path: nextPath,
-        source_type: 'told',
-        source_detail: `经由${from.label}（${medium}）如实转述得知`,
-        visibility:
-          to.id === 'PLAYER' || isPublicChannel ? 'public' : (srcMem.visibility ?? 'secret'),
-        ...(srcMem.is_fallible ? { is_fallible: true } : {}),
-        salience: srcMem.salience,
-        pinned: false,
-        locked: false,
-        reveal_order: ctx.storyOrder,
-        created_rev_id: ctx.revId,
-        invalidated_rev_ids: [],
-        content_hash: hashText(`${srcMem.summary}|told|${to.id}|${srcMem.memory_id}`),
-        story_time: ctx.storyTime,
-        story_day: ctx.storyDay,
-        created_at: Date.now(),
-      };
-      added.push(derived);
-      pool.push(derived);
-      notes.push(`知情传播:${from.label}→${to.label}`);
-    } else {
-      const distortedText = prop.distorted_summary!.trim();
-      const derived: MemoryRecord = {
-        memory_id: makeId('mem'),
-        chat_id: ctx.chatId,
-        kind: 'rumor',
-        owner_ids: to.id === 'PLAYER' ? [] : [to.id],
-        entity_ids: [...new Set([...srcMem.entity_ids, ...(to.id === 'PLAYER' ? [] : [to.id])])],
-        focal_entity_ids: to.id === 'PLAYER' ? [...srcMem.focal_entity_ids] : [to.id],
-        concepts: [...new Set([...(srcMem.concepts ?? []), '走样转述'])],
-        open_hooks: [...(srcMem.open_hooks ?? [])],
-        location: srcMem.location,
-        summary: distortedText,
-        propagation_path: nextPath,
-        source_type: 'told',
-        source_detail: `经由${from.label}（${medium}）得知（可能失真）`,
-        visibility: to.id === 'PLAYER' || isPublicChannel ? 'public' : 'secret',
-        is_fallible: true,
-        salience: srcMem.salience,
-        pinned: false,
-        locked: false,
-        reveal_order: ctx.storyOrder,
-        created_rev_id: ctx.revId,
-        invalidated_rev_ids: [],
-        content_hash: hashText(distortedText),
-        story_time: ctx.storyTime,
-        story_day: ctx.storyDay,
-        created_at: Date.now(),
-      };
-      added.push(derived);
-      pool.push(derived);
-      notes.push(`走样传播:${from.label}→${to.label}`);
+    const hop = { from_id: from.id, to_id: to.id, medium, story_time: ctx.storyTime, distorted };
+    // 主角能看见原事件，不代表也能看见幕后两人的私聊。秘密不能靠自报公开渠道解密。
+    const isPublic = contacts
+      ? prop.is_public && src.visibility !== 'secret'
+      : to.id === 'PLAYER' || prop.is_public || (!distorted && src.visibility === 'public');
+    const derived: MemoryRecord = {
+      memory_id: makeId('mem'),
+      chat_id: ctx.chatId,
+      kind: distorted ? 'rumor' : 'episodic',
+      owner_ids: [to.id],
+      entity_ids: [...new Set([...src.entity_ids, to.id])],
+      focal_entity_ids: to.id === 'PLAYER' ? [...src.focal_entity_ids] : [to.id],
+      concepts: [...new Set([...src.concepts, distorted ? '走样转述' : '知情转述'])],
+      open_hooks: distorted ? [] : [...src.open_hooks],
+      location: src.location,
+      summary,
+      ...(!distorted ? { full_text: src.full_text, key_dialogue: src.key_dialogue } : {}),
+      propagation_path: [...src.propagation_path, hop],
+      source_type: 'told',
+      source_detail: `经由${from.label}（${medium}）${distorted ? '得知（可能失真）' : '如实转述得知'}`,
+      visibility: isPublic ? 'public' : 'secret',
+      ...(fallible ? { is_fallible: true } : {}),
+      salience: src.salience,
+      pinned: false,
+      locked: false,
+      reveal_order: ctx.storyOrder,
+      created_rev_id: ctx.revId,
+      invalidated_rev_ids: [],
+      content_hash: hashText(`${summary}|told|${to.id}|${src.memory_id}`),
+      story_time: ctx.storyTime,
+      story_day: ctx.storyDay,
+      created_at: Date.now(),
+    };
+    added.push(derived);
+    pool.push(derived);
+    if (exact) {
+      if (!received.has(hint)) received.set(hint, new Map());
+      received.get(hint)!.set(to.id, derived);
     }
+    notes.push(`${distorted ? '走样' : '知情'}传播:${from.label}→${to.label}`);
   }
 
   return {
@@ -1308,12 +1028,20 @@ export function classifySimulationLod(
   offscreenNpcIds: readonly string[],
   maxFocus = 6,
   factionTurnEnabled = true,
+  missedThreadIds: readonly string[] = [],
 ): {
   focusNpcIds: string[];
   peripheralNpcIds: string[];
   peripheralFactionIds: string[];
+  missedPromises: ThreadRecord[];
 } {
   const offSet = new Set(offscreenNpcIds);
+  const eligible = snapshot.entities.filter((e) =>
+    e.kind === 'npc' && e.status === 'active' && e.sim_tier !== 'background' && offSet.has(e.entity_id));
+  const missed = new Set(missedThreadIds);
+  const missedPromises = snapshot.threads.filter((t) =>
+    t.kind === 'promise' && t.status === 'missed' && missed.has(t.thread_id) && eligible.some((e) => e.entity_id === t.owner_id));
+  const waiting = new Set(missedPromises.map((t) => t.owner_id));
   const threadOwners = new Set(
     snapshot.threads
       .filter((t) => t.status === 'active' || t.status === 'incubating' || t.status === 'converging')
@@ -1321,12 +1049,11 @@ export function classifySimulationLod(
       .filter((x): x is string => Boolean(x)),
   );
 
-  const candidates = snapshot.entities
-    .filter((e) => e.kind === 'npc' && e.status === 'active' && offSet.has(e.entity_id))
+  const candidates = eligible
     .map((e) => {
-      let score = 0;
+      // 刚错过约定的人仍须获得本轮回应机会，即使该承诺已经从活跃事项中移除。
+      let score = waiting.has(e.entity_id) ? 200 : 0;
       if (e.sim_tier === 'focus') score += 100;
-      else if (e.sim_tier === 'background') score -= 100;
       if (threadOwners.has(e.entity_id)) score += 30;
       if (e.state.proactive_reach) score += 25;
       if (isRomanceActive(e)) score += 15;
@@ -1340,7 +1067,6 @@ export function classifySimulationLod(
   const peripheralNpcIds: string[] = [];
 
   for (const item of candidates) {
-    if (item.entity.sim_tier === 'background') continue;
     if (
       item.entity.sim_tier !== 'peripheral' &&
       focusNpcIds.length < maxFocus &&
@@ -1364,7 +1090,7 @@ export function classifySimulationLod(
         .map((e) => e.entity_id)
     : [];
 
-  return { focusNpcIds, peripheralNpcIds, peripheralFactionIds };
+  return { focusNpcIds, peripheralNpcIds, peripheralFactionIds, missedPromises };
 }
 
 function nextThreadId(threads: ThreadRecord[]): string {
@@ -1477,41 +1203,6 @@ function mergeStringList(
   return cleanStringList([...(prev ?? []), ...(next ?? [])], maxCount);
 }
 
-const ZH_SMALL_NUM: Record<string, number> = {
-  一: 1,
-  二: 2,
-  两: 2,
-  三: 3,
-  四: 4,
-  五: 5,
-  六: 6,
-  七: 7,
-  八: 8,
-  九: 9,
-  十: 10,
-};
-
-function parseStatusUntilDay(
-  label: string | undefined,
-  storyDay: number | null,
-  storyTime?: string,
-): number | null {
-  if (!label) return null;
-  const s = label.trim();
-  if (!s) return null;
-  const parsed = parseStoryDay(s, null);
-  if (parsed !== null) return resolveSafeDay(parsed, storyDay, storyTime);
-  if (storyDay !== null) {
-    if (/(明天|明日|次日)/.test(s)) return storyDay + 1;
-    if (/后天/.test(s)) return storyDay + 2;
-    const relNum = s.match(/(\d+)\s*(?:天|日)(?:后|内)?/);
-    if (relNum) return storyDay + Number(relNum[1]);
-    const relZh = s.match(/([一二两三四五六七八九十])\s*(?:天|日)(?:后|内)?/);
-    if (relZh && ZH_SMALL_NUM[relZh[1]]) return storyDay + ZH_SMALL_NUM[relZh[1]];
-  }
-  return null;
-}
-
 /** 增量更新主角动态状态，并自动清扫已过恢复日的临时异常状态 */
 function applyProtagonistState(
   snap: WorldSnapshot,
@@ -1573,7 +1264,7 @@ function applyProtagonistState(
         const resolvedUntil =
           upd.status_until_day !== undefined && upd.status_until_day !== null
             ? resolveSafeDay(upd.status_until_day, storyDay, storyTime)
-            : parseStatusUntilDay(upd.status_until_label, storyDay, storyTime);
+            : parseDueDay(upd.status_until_label, storyDay, storyTime);
         if (resolvedUntil !== null) cur.status_until_day = resolvedUntil;
         if (upd.status_until_label !== undefined) {
           cur.status_until_label = isPlaceholderText(upd.status_until_label)
@@ -1588,7 +1279,7 @@ function applyProtagonistState(
       if (upd.status_until_day !== undefined) {
         cur.status_until_day = resolveSafeDay(upd.status_until_day, storyDay, storyTime);
       } else if (upd.status_until_label !== undefined) {
-        const parsed = parseStatusUntilDay(upd.status_until_label, storyDay, storyTime);
+        const parsed = parseDueDay(upd.status_until_label, storyDay, storyTime);
         if (parsed !== null) cur.status_until_day = parsed;
       }
       if (upd.status_until_label !== undefined) {
@@ -2131,6 +1822,33 @@ function promoteEntityToPublic(
   return true;
 }
 
+/** 正文与幕后按同一口径解析发源地和渠道。无效的指定来源不能变成即时公开的风声。 */
+function resolveRumorSource(
+  entities: EntityRecord[],
+  input: Pick<WorldDelta['rumor_ops'][number], 'origin_region_id' | 'channels'>,
+  notes: string[],
+  sceneRegionId?: string | null,
+) {
+  const origin = findEntity(entities.filter((e) => e.kind === 'region'), input.origin_region_id);
+  if (input.origin_region_id && origin?.status !== 'active') {
+    notes.push(`传闻发源地无效:${input.origin_region_id}`);
+    return;
+  }
+  const channels = new Set<string>();
+  let originId = origin?.entity_id ?? sceneRegionId ?? null;
+  for (const name of input.channels ?? []) {
+    const entity = findEntity(entities, name);
+    if (entity?.status !== 'active') continue;
+    channels.add(entity.entity_id);
+    if (entity.kind === 'region') originId ??= entity.entity_id;
+  }
+  if (input.channels?.length && !channels.size) {
+    notes.push(`传闻渠道无效:${input.channels.join('、')}`);
+    return;
+  }
+  return { originId, channelIds: [...channels] };
+}
+
 function appendRevealPublicRumorIfMissing(
   snap: WorldSnapshot,
   subjectName: string,
@@ -2163,6 +1881,13 @@ function appendRevealPublicRumorIfMissing(
   });
 }
 
+function clearPreviousSceneNote(e: EntityRecord, changed: string[], newNote?: string): void {
+  if (newNote !== undefined || !e.state.afterglow_note || e.locked_fields.includes('afterglow_note')) return;
+  if (changed.some((key) => key === 'doing' || key === 'mood_state' || key === 'location_detail')) {
+    delete e.state.afterglow_note;
+  }
+}
+
 export function applyStage1Output(
   base: WorldSnapshot,
   out: Stage1Output,
@@ -2175,7 +1900,8 @@ export function applyStage1Output(
   missedThreadIds: string[];
 } {
   const snap = cloneSnapshot(base);
-  // 每轮重置本轮变动标记，确保“本轮人物变动”严格只反映当前楼层
+  // 焦点与人物变动只属于本轮，跳过或未完成幕后时也不能继承上轮焦点。
+  snap.last_round_highlights = [];
   for (const e of snap.entities) {
     e.state.changed_fields = [];
   }
@@ -2582,7 +2308,6 @@ export function applyStage1Output(
       e.reveal_note = u.reveal_note.trim().slice(0, 40);
     }
     const changed: string[] = [];
-    let coreChanged = false;
     const setField = <K extends keyof EntityRecord['state']>(
       key: K,
       val: EntityRecord['state'][K] | undefined,
@@ -2596,9 +2321,6 @@ export function applyStage1Output(
       }
       e.state[key] = val;
       changed.push(key);
-      if (key === 'doing' || key === 'mood_state' || key === 'location_detail') {
-        coreChanged = true;
-      }
     };
     setField('doing', u.doing);
     setField('mood_state', u.mood_state);
@@ -2611,9 +2333,7 @@ export function applyStage1Output(
     setField('attire_items', u.attire_items);
     setField('injury_stamina', u.injury_stamina);
     setField('afterglow_note', u.afterglow_note);
-    if (coreChanged && u.afterglow_note === undefined && e.state.afterglow_note && !e.locked_fields.includes('afterglow_note')) {
-      delete e.state.afterglow_note;
-    }
+    clearPreviousSceneNote(e, changed, u.afterglow_note);
 
     // 增量静态档案补全（核心外貌/性格/身世采用追加合并，绝不用单轮零碎细节抹除原设定；尊重 locked_fields）
     const setProfile = <K extends keyof EntityRecord>(
@@ -2720,9 +2440,6 @@ export function applyStage1Output(
       setProfile('external_relations', u.external_relations);
     }
 
-    if (coreChanged) {
-      e.state.core_stagnant_rounds = 0;
-    }
     if (changed.length > 0) {
       e.state.changed_fields = [...new Set([...e.state.changed_fields, ...changed])];
     }
@@ -2739,23 +2456,32 @@ export function applyStage1Output(
       );
     }
     if (owner?.status === 'deceased') { notes.push(`防诈尸拦截:已故角色不可立新约(${owner.name})`); continue; }
-    const rawDue = p.due_day ?? (p.due_label ? parseStatusUntilDay(p.due_label, ctx.storyDay, ctx.storyTime) : null);
     snap.threads.push({
       thread_id: nextThreadId(snap.threads), kind: 'promise', owner_id: owner?.entity_id ?? null, counterparty_ids: ['PLAYER'],
       location_region_id: playerRegionId, title: p.title, content: p.content, frozen: true, visibility: 'public', status: 'active',
-      due_day: resolveSafeDay(rawDue, ctx.storyDay, ctx.storyTime), due_label: p.due_label, last_progress_time: ctx.storyTime,
+      due_day: resolveSafeDay(p.due_day, ctx.storyDay, ctx.storyTime), due_label: p.due_label, last_progress_time: ctx.storyTime,
     });
   }
   for (const r of out.resolved_promise_ids) {
     const t = snap.threads.find((x) => x.thread_id === r.thread_id);
-    if (!t || t.status === 'completed' || t.status === 'cancelled') continue;
-    t.status = r.status;
-    t.result = r.result;
-    t.ended_day = ctx.storyDay;
-    t.ended_floor = ctx.floor;
+    if (!r.status || t?.kind !== 'promise' || t.status !== 'active') continue;
+    const action = { completed: '履约', cancelled: '作废', rescheduled: '改期' }[r.status];
+    let detail = r.result || t.content;
+    if (r.status === 'rescheduled') {
+      if (!r.due_label || isPlaceholderText(r.due_label)) continue;
+      const deadline = promiseDeadline(r.due_label, ctx.storyDay, ctx.storyTime);
+      if (t.due_label === deadline.due_label && t.due_day === deadline.due_day) continue;
+      detail = `${t.due_label ?? '原约'}改为${r.due_label}${r.result ? '，' + r.result : ''}`;
+      Object.assign(t, deadline);
+    } else {
+      t.status = r.status;
+      t.result = r.result;
+      t.ended_day = ctx.storyDay;
+      t.ended_floor = ctx.floor;
+    }
     t.last_progress_time = ctx.storyTime;
     if (t.visibility === 'public') {
-      const summary = `[${r.status === 'completed' ? '履约' : '作废'}] ${t.title}：${r.result || t.content}`;
+      const summary = `[${action}] ${t.title}：${detail}`;
       memories.push({
         memory_id: makeId('mem'),
         chat_id: ctx.chatId,
@@ -2763,13 +2489,13 @@ export function applyStage1Output(
         owner_ids: t.owner_id ? [t.owner_id] : [],
         entity_ids: t.owner_id ? [t.owner_id, ...t.counterparty_ids] : [...t.counterparty_ids],
         focal_entity_ids: t.owner_id ? [t.owner_id] : [],
-        concepts: ['约定结果', r.status === 'completed' ? '履约' : '作废'],
+        concepts: ['约定结果', action],
         open_hooks: [],
         location: out.player_location || undefined,
         propagation_path: [],
         summary,
         source_type: 'witnessed',
-        source_detail: `第 ${ctx.floor} 楼约定结案`,
+        source_detail: `第 ${ctx.floor} 楼约定${action}`,
         visibility: 'public',
         salience: 'high',
         pinned: false,
@@ -2938,45 +2664,35 @@ export function applyStage1Output(
 
   // 7b. 正面知情传播链结算（排除本轮刚标失效的旧记忆，绝不复活旧事实）
   if ((out.knowledge_propagations?.length ?? 0) > 0) {
-    const invalidatedNow1 = new Set(
-      reconciled1.toUpsert
-        .filter((x) => (x.invalidated_rev_ids ?? []).includes(ctx.revId))
-        .map((x) => x.memory_id),
-    );
     const prop1 = applyKnowledgePropagations(
       ctx.existingMemories ?? [],
       memories,
       snap.entities,
       out.knowledge_propagations,
-      { ...ctx, invalidatedInRoundIds: invalidatedNow1 },
+      ctx,
     );
-    const byId = new Map(memories.map((x) => [x.memory_id, x]));
-    for (const rec of prop1.mutatedOrAdded) byId.set(rec.memory_id, rec);
-    memories.splice(0, memories.length, ...byId.values());
+    memories.push(...prop1.mutatedOrAdded);
     notes.push(...prop1.notes);
   }
 
-  // 8. 世界涟漪 → 传闻种子（仅保留真实已建档实体 ID，拦截未建档幽灵实体名）
+  // 8. 世界涟漪 → 传闻种子。只有省略发源地才默认在主角所在地发生。
   for (const w of out.world_ripples) {
-    const channelIds = [
-      ...new Set(
-        w.channels
-          .map((n) => findEntity(snap.entities, n)?.entity_id)
-          .filter((x): x is string => Boolean(x)),
-      ),
-    ];
+    const source = resolveRumorSource(snap.entities, w, notes, playerRegionId);
+    if (!source) continue;
+    const { originId, channelIds } = source;
     snap.rumors.push({
       rumor_id: makeId('rum'),
       status: channelIds.length === 0 ? 'ripe' : 'latent',
       core_fact: `${w.title}：${w.content}`,
       mutated_text: w.mutated_text || `${w.title}：${w.content}`,
-      channels: channelIds.length > 0 ? channelIds : playerRegionId ? [playerRegionId] : [],
+      channels: channelIds.length > 0 ? channelIds : originId ? [originId] : [],
       earliest_reveal_day: (ctx.storyDay ?? 0) + (channelIds.length > 0 ? 1 : 0),
       ttl_days: 7,
       visibility: w.visibility,
-      origin_region_id: playerRegionId,
+      origin_region_id: originId,
       created_day: ctx.storyDay,
-      spread_scope: 'regional',
+      spread_scope: w.spread_scope ?? 'regional',
+      ...(w.external_sign ? { external_sign: w.external_sign } : {}),
     });
   }
 
@@ -3075,8 +2791,10 @@ export function applyStage1Output(
     ctx.revId,
     ctx.chatId,
     ctx.storyOrder,
+    ctx.floor,
   );
   snap.threads = swept.threads;
+  settleGoalProgress(base, snap);
   memories.push(...swept.memories);
   snap.rumors = refreshRumors(snap.rumors, ctx.storyDay, ctx.storyTime);
 
@@ -3087,6 +2805,33 @@ export function applyStage1Output(
     notes,
     missedThreadIds: swept.missedIds,
   };
+}
+
+/** 按整轮结算前后的净变化判断进展，避免重复上报、拦截和原地改写造成误判。 */
+function settleGoalProgress(
+  base: WorldSnapshot, snap: WorldSnapshot, targets?: ReadonlySet<string>, steps = 0,
+): void {
+  const priorThreads = new Map(base.threads.map((t) => [t.thread_id, t]));
+  const progressed = new Set<string>();
+  for (const t of snap.threads) {
+    if (t.kind !== 'personal_plot' || !t.owner_id) continue;
+    const old = priorThreads.get(t.thread_id);
+    if (!old || t.status !== old.status || t.visibility !== old.visibility ||
+        (t.clock_progress ?? 0) !== (old.clock_progress ?? 0)) {
+      progressed.add(t.owner_id);
+    }
+  }
+  const previous = new Map(base.entities.map((e) => [e.entity_id, e.state]));
+  const goalFields = ['current_goal', 'secret_scheme', 'resources'] as const;
+  for (const { entity_id: id, kind, status, state } of snap.entities) {
+    const prev = previous.get(id);
+    if (!prev || kind !== 'npc' || status !== 'active') continue;
+    if (progressed.has(id) || goalFields.some((key) => isSubstantiveTextChange(prev[key], state[key]))) {
+      state.core_stagnant_rounds = 0;
+    } else if (targets?.has(id)) {
+      state.core_stagnant_rounds += steps;
+    }
+  }
 }
 
 // ── Stage 2 DiffApplier（白名单 + 冻结 + 锁定 + 防诈尸） ──────
@@ -3106,6 +2851,7 @@ export function applyWorldDelta(
   memories: MemoryRecord[];
   notes: string[];
   revealedEdges: DisclosureEdge[];
+  roundNote: string;
 } {
   const snap = cloneSnapshot(base);
   const rhythmSteps = Math.max(0, Math.round(ctx.rhythmSteps ?? 1));
@@ -3142,7 +2888,6 @@ export function applyWorldDelta(
 
     updatedEntityIds.add(e.entity_id);
     const changed: string[] = [];
-    let coreChanged = false;
     const setState = <K extends keyof EntityRecord['state']>(
       key: K,
       val: EntityRecord['state'][K] | undefined,
@@ -3165,9 +2910,6 @@ export function applyWorldDelta(
       }
       e.state[key] = val;
       changed.push(key);
-      if (key === 'doing' || key === 'mood_state' || key === 'location_detail') {
-        coreChanged = true;
-      }
     };
     setState('doing', u.doing);
     setState('mood_state', u.mood_state);
@@ -3187,9 +2929,7 @@ export function applyWorldDelta(
       }
     }
     setState('afterglow_note', u.afterglow_note);
-    if (coreChanged && u.afterglow_note === undefined && e.state.afterglow_note && !e.locked_fields.includes('afterglow_note')) {
-      delete e.state.afterglow_note;
-    }
+    clearPreviousSceneNote(e, changed, u.afterglow_note);
 
     const isTier2Npc = Boolean(
       ctx.focusNpcIds && e.kind === 'npc' && !ctx.focusNpcIds.has(e.entity_id),
@@ -3267,25 +3007,17 @@ export function applyWorldDelta(
       setTop('external_relations', u.external_relations);
     }
 
-    if (coreChanged) {
-      e.state.core_stagnant_rounds = 0;
-    } else if (rhythmSteps > 0 && !isTier2Npc && !e.locked_fields.includes('doing')) {
-      e.state.core_stagnant_rounds += rhythmSteps;
-    }
     if (changed.length > 0) {
       e.state.changed_fields = [...new Set([...e.state.changed_fields, ...changed])];
     }
   }
 
-  // 仅对 Tier 1 焦点（未传 focusNpcIds 时为全部幕后白名单）活跃 NPC 递增停滞与未回应来信步数，Tier 2 外围角色走静默低频节奏
+  // 仅对焦点人物递增未回应来信步数
   const rhythmTargetIds = ctx.focusNpcIds ?? ctx.allowedOffscreenIds;
   if (rhythmTargetIds && rhythmSteps > 0) {
     for (const e of snap.entities) {
       if (e.kind !== 'npc' || e.status !== 'active' || !rhythmTargetIds.has(e.entity_id)) {
         continue;
-      }
-      if (!updatedEntityIds.has(e.entity_id) && !e.locked_fields.includes('doing')) {
-        e.state.core_stagnant_rounds += rhythmSteps;
       }
       if (
         e.state.proactive_reach &&
@@ -3383,11 +3115,7 @@ export function applyWorldDelta(
         visibility: op.visibility ?? (kind === 'personal_plot' ? 'secret' : 'public'),
         status: 'active',
         catalyst: op.catalyst,
-        due_day: resolveSafeDay(
-          op.due_day ?? (op.due_label ? parseStatusUntilDay(op.due_label, ctx.storyDay, ctx.storyTime) : null),
-          ctx.storyDay,
-          ctx.storyTime,
-        ),
+        due_day: resolveSafeDay(op.due_day, ctx.storyDay, ctx.storyTime) ?? parseDueDay(op.due_label, ctx.storyDay, ctx.storyTime),
         due_label: op.due_label,
         missed_outcome: op.missed_outcome,
         risk_level: op.risk_level,
@@ -3401,6 +3129,10 @@ export function applyWorldDelta(
       if (!t) continue;
       if (TERMINAL_THREAD_STATUSES.has(t.status)) {
         notes.push(`终态线程拦截:${t.thread_id}(已${t.status}不可重复${op.op})`);
+        continue;
+      }
+      if (t.frozen || t.kind === 'promise') {
+        notes.push(`冻结拦截:${t.thread_id} 禁止幕后${op.op}`);
         continue;
       }
       // 校验线程归属方的隔离与模块门禁（已故/待登场/关闭势力博弈/在场 NPC 个人暗线均拦截）
@@ -3427,17 +3159,13 @@ export function applyWorldDelta(
         }
       }
       if (op.op === 'update') {
-        if (t.frozen) {
-          notes.push(`冻结拦截:${t.thread_id}`);
-          continue;
-        }
         if (op.title !== undefined && op.title.trim()) t.title = op.title.trim();
         if (op.content !== undefined) t.content = op.content;
         if (op.catalyst !== undefined) t.catalyst = op.catalyst;
         if (op.due_day !== undefined && op.due_day !== null) {
           t.due_day = resolveSafeDay(op.due_day, ctx.storyDay, ctx.storyTime);
         } else if (op.due_label !== undefined) {
-          const parsedDue = parseStatusUntilDay(op.due_label, ctx.storyDay, ctx.storyTime);
+          const parsedDue = parseDueDay(op.due_label, ctx.storyDay, ctx.storyTime);
           if (parsedDue !== null) t.due_day = parsedDue;
         }
         if (op.due_label !== undefined) t.due_label = op.due_label;
@@ -3487,10 +3215,6 @@ export function applyWorldDelta(
         }
         t.last_progress_time = ctx.storyTime;
       } else if (op.op === 'complete') {
-        if (t.frozen) {
-          notes.push(`冻结承诺禁止幕后越权完结:${t.thread_id}`);
-          continue;
-        }
         t.status = 'completed';
         t.result = op.result ?? t.result;
         if (op.external_sign !== undefined) t.external_sign = op.external_sign;
@@ -3533,10 +3257,6 @@ export function applyWorldDelta(
           });
         }
       } else if (op.op === 'cancel') {
-        if (t.frozen) {
-          notes.push(`冻结承诺禁止幕后越权取消:${t.thread_id}`);
-          continue;
-        }
         t.status = 'cancelled';
         t.result = op.result ?? t.result;
         if (op.external_sign !== undefined) t.external_sign = op.external_sign;
@@ -3597,20 +3317,10 @@ export function applyWorldDelta(
   const liveEntitiesForStage2 = snap.entities.filter(
     (x) => x.status !== 'deceased' && x.status !== 'archived' && x.status !== 'unintroduced',
   );
-  const regionIdSet = new Set(activeRegions.map((r) => r.entity_id));
   for (const op of delta.rumor_ops) {
     if (op.op === 'add' && op.core_fact) {
-      const originEnt = op.origin_region_id
-        ? findEntity(activeRegions, op.origin_region_id)
-        : undefined;
-      const channelIds = [
-        ...new Set(
-          (op.channels ?? [])
-            .map((c) => findEntity(liveEntitiesForStage2, c)?.entity_id)
-            .filter((x): x is string => Boolean(x)),
-        ),
-      ];
-      const fallbackRegionId = channelIds.find((c) => regionIdSet.has(c)) ?? null;
+      const source = resolveRumorSource(snap.entities, op, notes);
+      if (!source) continue;
       const safeReveal =
         resolveSafeDay(op.earliest_reveal_day, ctx.storyDay, ctx.storyTime) ??
         (ctx.storyDay !== null ? ctx.storyDay + 1 : 0);
@@ -3619,11 +3329,11 @@ export function applyWorldDelta(
         status: 'latent',
         core_fact: op.core_fact,
         mutated_text: op.mutated_text ?? op.core_fact,
-        channels: channelIds,
+        channels: source.channelIds,
         earliest_reveal_day: safeReveal,
         ttl_days: op.ttl_days ?? 7,
         visibility: op.visibility ?? 'public',
-        origin_region_id: originEnt?.entity_id ?? fallbackRegionId,
+        origin_region_id: source.originId,
         created_day: ctx.storyDay,
         spread_scope: op.spread_scope ?? 'regional',
         ...(op.external_sign ? { external_sign: op.external_sign } : {}),
@@ -3712,18 +3422,15 @@ export function applyWorldDelta(
     }
     const ownerRes = resolveEntityIdsStrict(activeStage2Entities, m.owner_ids, ctx.playerName);
     const filteredOwners = ownerRes.ids.filter((id) => {
-      if (id === 'PLAYER') return false;
-      if (ctx.allowedOffscreenIds) {
-        const ent = snap.entities.find((x) => x.entity_id === id);
-        if (ent?.kind === 'npc' && !ctx.allowedOffscreenIds.has(id)) return false;
-      }
-      return true;
+      const owner = activeStage2Entities.find((e) => e.entity_id === id);
+      return owner && isBackstageEntity(owner, ctx);
     });
     const entRes = resolveEntityIdsStrict(activeStage2Entities, m.entity_ids, ctx.playerName);
     const focalRes = resolveEntityIdsStrict(activeStage2Entities, m.focal_entity_ids ?? [], ctx.playerName);
-    if (m.owner_ids.length > 0 && filteredOwners.length === 0) {
+    const hearsay = m.source_type === 'rumor';
+    if (filteredOwners.length === 0 && (hearsay || m.owner_ids.length > 0)) {
       notes.push(
-        `幕后记忆归属拦截:${ownerRes.ghosts.join('、') || m.owner_ids.join('、')}`,
+        `幕后记忆归属拦截:${ownerRes.ghosts.join('、') || m.owner_ids.join('、') || '个人听闻缺少知情者'}`,
       );
       continue;
     }
@@ -3741,7 +3448,7 @@ export function applyWorldDelta(
       record: {
         memory_id: makeId('mem'),
         chat_id: ctx.chatId,
-        kind: m.source_type === 'rumor' ? 'rumor' : 'episodic',
+        kind: hearsay ? 'rumor' : 'episodic',
         owner_ids: filteredOwners,
         entity_ids: [...new Set([...filteredOwners, ...entRes.ids, ...focalRes.ids])],
         focal_entity_ids: focalRes.ids.length > 0 ? focalRes.ids : filteredOwners.slice(0, 2),
@@ -3752,8 +3459,8 @@ export function applyWorldDelta(
         propagation_path: [],
         source_type: m.source_type,
         source_detail: m.source_detail,
-        // 幕后推演追加的记忆默认 secret（防止暗线记忆直接回流给主 AI 剧透），显式 public 传闻/事件除外
-        visibility: m.visibility ?? (m.source_type === 'rumor' ? 'public' : 'secret'),
+        // 个人听闻可持续记得，面向旁人的风声只从有地域和期限的传闻表投影。
+        visibility: hearsay ? 'secret' : m.visibility ?? 'secret',
         is_fallible: m.is_fallible,
         salience: m.salience,
         pinned: false,
@@ -3820,7 +3527,6 @@ export function applyWorldDelta(
   notes.push(...reconciled2.notes);
 
   // 9. 幕后非对称关系网变动与知情传播链（启用跨地传信依据闸，幕后变动不刷新玩家互动日）
-  const priorRelationsSnapshot = base.relations;
   if ((delta.social_relation_ops?.length ?? 0) > 0) {
     notes.push(
       ...applySocialRelationOps(snap.relations, snap.entities, delta.social_relation_ops, {
@@ -3836,26 +3542,14 @@ export function applyWorldDelta(
     );
   }
   if ((delta.knowledge_propagations?.length ?? 0) > 0) {
-    const invalidatedNow2 = new Set(
-      reconciled2.toUpsert
-        .filter((x) => (x.invalidated_rev_ids ?? []).includes(ctx.revId))
-        .map((x) => x.memory_id),
-    );
     const prop2 = applyKnowledgePropagations(
       ctx.existingMemories ?? [],
       memories,
-      snap.entities,
+      base.entities,
       delta.knowledge_propagations,
-      {
-        ...ctx,
-        priorRelations: priorRelationsSnapshot,
-        enforceRemoteRelationGate: true,
-        invalidatedInRoundIds: invalidatedNow2,
-      },
+      { ...ctx, priorRelations: base.relations, enforceRemoteRelationGate: true },
     );
-    const byId = new Map(memories.map((x) => [x.memory_id, x]));
-    for (const rec of prop2.mutatedOrAdded) byId.set(rec.memory_id, rec);
-    memories.splice(0, memories.length, ...byId.values());
+    memories.push(...prop2.mutatedOrAdded);
     notes.push(...prop2.notes);
   }
 
@@ -3916,9 +3610,14 @@ export function applyWorldDelta(
     applyClueOps(snap, delta.clue_ops, false, notes);
   }
 
-  if (delta.focal_highlights.length > 0) {
-    snap.last_round_highlights = delta.focal_highlights.slice(0, 3);
-  }
+  settleGoalProgress(base, snap, rhythmTargetIds ?? updatedEntityIds, rhythmSteps);
+  // 同一次结算决定是否有台账，快照、纪要和完成通知共用这组焦点。
+  const stripIds = (s: string) => s.replace(/[（(]\s*(?:npc|faction|reg|T|clu|itm|mem|scn)_[a-z0-9_]+\s*[）)]/gi, '').trim();
+  const note = stripIds(delta.narrative_note.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n'));
+  const hasChanges = delta.entity_updates.length || delta.thread_ops.length || delta.metric_ops.length ||
+    delta.rumor_ops.length || delta.social_relation_ops.length || delta.autonomous_relation_ops.length || memories.length;
+  const roundNote = !hasChanges && note.includes('无实质变动') ? '' : note;
+  snap.last_round_highlights = roundNote ? delta.focal_highlights.map(stripIds).filter(Boolean).slice(0, 3) : [];
   if (delta.faction_turn_ran && ctx.factionTurnEnabled !== false) {
     snap.last_faction_turn_day = ctx.storyDay ?? 0;
   }
@@ -3926,5 +3625,5 @@ export function applyWorldDelta(
     snap.last_major_change_day = ctx.storyDay;
   }
 
-  return { snapshot: snap, memories, notes, revealedEdges };
+  return { snapshot: snap, memories, notes, revealedEdges, roundNote };
 }

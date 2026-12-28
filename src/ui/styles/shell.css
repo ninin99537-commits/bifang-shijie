@@ -1,6 +1,6 @@
 /* ── 悬浮球、轻提示、桌面横向顶栏外壳、状态条、主题抽屉与移动端适配 ── */
 
-/* ── 悬浮球：山峦圆月水波纹章（#ew-crest） ────────────────── */
+/* ── 悬浮球：山峦圆月水波琉璃圆章（#ew-crest） ────────────── */
 #elsewhere-world-root .ew-orb {
   position: fixed;
   top: calc(100vh - 180px - env(safe-area-inset-bottom));
@@ -12,8 +12,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 58px;
-  height: 58px;
+  width: 60px;
+  height: 60px;
   margin: 0;
   padding: 0;
   border: 0;
@@ -26,7 +26,7 @@
   appearance: none;
   -webkit-appearance: none;
   outline: none;
-  box-shadow: var(--ew-shadow-float), inset 0 0 0 1px rgba(255, 255, 255, 0.16), 0 0 0 1px rgba(8, 14, 28, 0.45);
+  box-shadow: 0 4px 18px rgba(3, 13, 16, 0.66), inset 0 0 0 1px rgba(255, 244, 198, 0.25), 0 0 0 1px #07181c;
   transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease, opacity 0.2s ease, filter 0.2s ease;
 }
 #elsewhere-world-root .ew-orb::before {
@@ -35,7 +35,13 @@
   inset: 3px;
   border-radius: inherit;
   border: 1px solid var(--ew-orb-ring-inner);
-  box-shadow: inset 0 0 12px rgba(0, 0, 0, 0.26);
+  background:
+    radial-gradient(circle at 54% 26%, rgba(196, 214, 216, 0.42), rgba(122, 152, 158, 0.18) 34%, transparent 58%),
+    radial-gradient(ellipse 36% 24% at 48% 82%, rgba(114, 174, 178, 0.28), transparent 72%),
+    radial-gradient(ellipse 96% 24% at 50% 62%, rgba(11, 29, 36, 0.62), transparent 72%),
+    linear-gradient(178deg, #4f6b73 0%, #37555e 34%, #1a3740 60%, #1c444d 79%, #0d242b 100%);
+  box-shadow: inset 0 0 11px rgba(4, 14, 18, 0.56);
+  z-index: -1;
   pointer-events: none;
 }
 #elsewhere-world-root .ew-orb::after {
@@ -43,27 +49,29 @@
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: radial-gradient(ellipse 46% 30% at 34% 14%, rgba(255, 255, 255, 0.28), transparent);
+  background:
+    radial-gradient(ellipse 44% 28% at 33% 12%, rgba(255, 255, 255, 0.34), rgba(255, 255, 255, 0)),
+    linear-gradient(150deg, transparent 61%, rgba(112, 213, 210, 0.23));
   pointer-events: none;
 }
-#elsewhere-world-root .ew-orb .ew-crest { position: relative; z-index: 1; width: 39px; height: 39px; filter: drop-shadow(0 1px 3px rgba(6, 12, 24, 0.48)); }
-#elsewhere-world-root .ew-orb:hover { transform: translateY(-2px); box-shadow: 0 0 0 2px var(--ew-orb-ring-inner), var(--ew-shadow-float); }
+#elsewhere-world-root .ew-orb .ew-crest { position: relative; z-index: 1; width: 41px; height: 41px; filter: drop-shadow(0 1px 3px #0c191e); }
+#elsewhere-world-root .ew-orb:hover { transform: translateY(-2px); box-shadow: 0 0 0 2px rgba(235, 209, 154, 0.55), 0 4px 18px rgba(0, 0, 0, 0.4); }
 #elsewhere-world-root .ew-orb:active { transform: scale(0.95); cursor: grabbing; }
 #elsewhere-world-root .ew-orb:focus-visible { outline: 2px solid var(--ew-accent); outline-offset: 3px; }
-#elsewhere-world-root .ew-orb.is-busy { box-shadow: 0 0 0 2px var(--ew-accent), var(--ew-shadow-float); }
-#elsewhere-world-root .ew-orb.is-alert { box-shadow: 0 0 0 2px var(--ew-gold), var(--ew-shadow-float); }
-#elsewhere-world-root .ew-orb.is-paused { filter: grayscale(0.92); opacity: 0.66; }
+#elsewhere-world-root .ew-orb.is-busy { box-shadow: 0 4px 18px rgba(3, 13, 16, 0.66), inset 0 0 0 1px rgba(255, 244, 198, 0.35), 0 0 0 1px #07181c; }
+#elsewhere-world-root .ew-orb.is-alert { box-shadow: 0 4px 18px rgba(3, 13, 16, 0.66), inset 0 0 0 1px rgba(255, 244, 198, 0.34), 0 0 0 1px #07181c; }
+#elsewhere-world-root .ew-orb.is-paused { filter: grayscale(0.95); opacity: 0.7; }
 #elsewhere-world-root .ew-orb.is-open:not([data-fd-docked]) { opacity: 0; pointer-events: none; transform: scale(0.84); }
 #elsewhere-world-root .ew-orb-dot {
   position: absolute;
   top: 3px;
-  right: 2px;
+  right: 1px;
   z-index: 2;
   width: 11px;
   height: 11px;
   border-radius: 50%;
   background: var(--ew-orb-dot);
-  box-shadow: 0 0 0 2px #161d2e;
+  box-shadow: 0 0 0 2px #13282d, 0 0 11px #ebb36c;
   animation: ew-beacon 2.2s ease-in-out infinite;
 }
 #elsewhere-world-root .ew-orb-ring {
@@ -74,9 +82,12 @@
   animation: ew-spin 1.25s linear infinite;
   pointer-events: none;
 }
-#elsewhere-world-root .ew-orb-ring circle { fill: none; stroke: var(--ew-accent); stroke-width: 2; stroke-linecap: round; stroke-dasharray: 38 112; }
+#elsewhere-world-root .ew-orb-ring circle { fill: none; stroke: #ffe292; stroke-width: 2; stroke-linecap: round; stroke-dasharray: 42 108; }
 @keyframes ew-spin { to { transform: rotate(360deg); } }
-@keyframes ew-beacon { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.58; transform: scale(0.88); } }
+@keyframes ew-beacon {
+  0%, 100% { box-shadow: 0 0 0 2px #13282d, 0 0 10px rgba(235, 179, 108, 0.85); transform: scale(1); }
+  50% { box-shadow: 0 0 0 2px #13282d, 0 0 15px rgba(255, 203, 119, 1); transform: scale(1.06); }
+}
 
 /* ── 聊天内轻提示 Toast ─────────────────────────────────────── */
 #elsewhere-world-root .ew-toast {
@@ -247,7 +258,7 @@
   border-radius: 4px 4px 0 0;
   background: var(--ew-accent);
 }
-#elsewhere-world-root .ew-nav-dot { position: absolute; top: 18px; right: -3px; width: 6px; height: 6px; border-radius: 50%; background: var(--ew-orb-dot); }
+#elsewhere-world-root .ew-nav-dot { position: absolute; top: 18px; right: -3px; width: 6px; height: 6px; border-radius: 50%; background: var(--ew-rose); }
 #elsewhere-world-root .ew-nav-short { display: none; }
 
 #elsewhere-world-root .ew-top { grid-column: 2; display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 0 18px 0 8px; z-index: 20; }
@@ -370,8 +381,8 @@
     bottom: auto !important;
     max-width: none;
   }
-  #elsewhere-world-root .ew-orb { width: 52px; height: 52px; right: max(16px, env(safe-area-inset-right)); top: calc(100dvh - 196px - env(safe-area-inset-bottom)); }
-  #elsewhere-world-root .ew-orb .ew-crest { width: 35px; height: 35px; }
+  #elsewhere-world-root .ew-orb { width: 56px; height: 56px; right: max(18px, env(safe-area-inset-right)); top: calc(100dvh - 196px - env(safe-area-inset-bottom)); }
+  #elsewhere-world-root .ew-orb .ew-crest { width: 38px; height: 38px; }
   #elsewhere-world-root .ew-overlay { padding: 0; }
   #elsewhere-world-root .ew-shell { width: 100%; height: 100%; border-radius: 0; box-shadow: none; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
   #elsewhere-world-root .ew-top {

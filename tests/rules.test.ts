@@ -3,16 +3,21 @@ import {
   applyStage1Output,
   applyWorldDelta,
   isPlaceholderText,
+  parseStoryDay,
   refreshRumors,
   rollResistance,
   sweepExpiredThreads,
 } from '@/rules/world-rules';
 import { mergeBootstrapOutputs } from '@/engine/bootstrap';
+import { buildStage2Turn0Messages } from '@/engine/prompts';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 import { applyRomanceEvents, applyStanceEvents } from '@/rules/relation-rules';
 import {
+  BootstrapBatchOutputSchema,
   Stage1OutputSchema,
+  ThreadRecordSchema,
   WorldDeltaSchema,
+  createDefaultChatMeta,
   createEmptySnapshot,
   type EntityRecord,
   type RelationEdge,
@@ -42,7 +47,255 @@ function makeNpc(id: string, name: string, overrides?: Partial<EntityRecord>): E
   };
 }
 
+describe('玩家约定的时间与结算', () => {
+  function advance(base: ReturnType<typeof createEmptySnapshot>, storyTime: string, facts: object = {}) {
+    return applyStage1Output(base, Stage1OutputSchema.parse({ story_time: storyTime, ...facts }), {
+      chatId: 'c', revId: storyTime, floor: 4, storyTime, storyDay: parseStoryDay(storyTime),
+      storyOrder: 4, stanceEnabled: false,
+    });
+  }
+
+  it('周一约明天下午四点面谈，正点仍能赴约，17:30 已错过且只结算一次', () => {
+    const terms = { title: '面谈', content: '明天下午四点在办公室见', due_label: '明天下午四点' };
+    const mon = advance(createEmptySnapshot(), '2018-09-03 12:00', { new_promises: [terms] });
+    const onTime = advance(mon.snapshot, '2018-09-04 16:00');
+    const late = advance(onTime.snapshot, '2018-09-04 17:30');
+    expect(late.missedThreadIds).toEqual(['T1']);
+    expect(late.snapshot.threads[0]).toMatchObject({ ...terms, status: 'missed', ended_floor: 4 });
+    expect(late.memories.map((m) => m.summary)).toEqual([expect.stringContaining('明天下午四点')]);
+    expect(onTime.snapshot.threads[0].status).toBe('active');
+    expect(advance(late.snapshot, '2018-09-05 09:00')).toMatchObject({ missedThreadIds: [], memories: [] });
+  });
+
+  it('今天下午留座只定到当天，不捏造截止钟点', () => {
+    const tue = advance(createEmptySnapshot(), '2018-09-04 07:55', {
+      new_promises: [{ title: '留座', content: '给你留个位子', due_label: '今天下午' }],
+    });
+    expect(tue.snapshot.threads[0].due_day).toBe(parseStoryDay('2018-09-04'));
+    expect(advance(tue.snapshot, '2018-09-04 17:30').missedThreadIds).toEqual([]);
+    expect(advance(tue.snapshot, '2018-09-05 07:55').missedThreadIds).toEqual(['T1']);
+  });
+
+  it('周一说本周五或下周二还款，周五过后仍可还，跳过最后一天才算错过', () => {
+    const terms = { title: '还款', content: '还清借款', due_label: '本周五或下周二' };
+    const mon = advance(createEmptySnapshot(), '2018-09-03 07:55', { new_promises: [terms] });
+    expect(mon.snapshot.threads[0]).toMatchObject({ ...terms, due_day: parseStoryDay('2018-09-11') });
+    const weekend = advance(mon.snapshot, '2018-09-08 09:00');
+    expect(weekend.missedThreadIds).toEqual([]);
+    expect(advance(weekend.snapshot, '2018-09-11 23:59').missedThreadIds).toEqual([]);
+    expect(advance(mon.snapshot, '2018-09-12 09:00').missedThreadIds).toEqual(['T1']);
+  });
+
+  it.each([
+    ['9月4日下午四点半', '2018-09-04 16:30', '2018-09-04 16:31'],
+    ['2018年9月4日16:00，宽限半小时', '2018-09-04 16:30', '2018-09-04 16:31'],
+    ['明天下午四点，最晚五点半', '2018-09-04 17:30', '2018-09-04 17:31'],
+    ['明天23:50，宽限20分钟', '2018-09-05 00:10', '2018-09-05 00:11'],
+    ['本周五16:00或下周二', '2018-09-11 21:00', '2018-09-12 00:01'],
+    ['本周五，最迟下周二上午十点', '2018-09-11 10:00', '2018-09-11 10:01'],
+    ['明天下午四点到五点', '2018-09-04 17:00', '2018-09-04 17:01'],
+    ['明天16:00，宽限一小时，最晚17:00', '2018-09-04 17:00', '2018-09-04 17:01'],
+    ['2018-09-04 16:00–17:30', '2018-09-04 17:30', '2018-09-04 17:31'],
+    ['本周五至下周二下午四点', '2018-09-11 16:00', '2018-09-11 16:01'],
+    ['明天下午四点或五点', '2018-09-04 17:00', '2018-09-04 17:01'],
+  ])('以明确的最后期限为准，保留原话「%s」', (due_label, onTime, late) => {
+    const mon = advance(createEmptySnapshot(), '2018-09-03 08:00', {
+      new_promises: [{ title: '还款', content: '还款', due_label }],
+    });
+    expect(mon.snapshot.threads[0]).toMatchObject({ due_label, due_day: parseStoryDay(onTime) });
+    expect(advance(mon.snapshot, onTime).missedThreadIds).toEqual([]);
+    expect(advance(mon.snapshot, late).missedThreadIds).toEqual(['T1']);
+  });
+
+  it('模糊时段和无效日期都不凑出精确时限，周期安排不当作一次性约定', () => {
+    const mon = advance(createEmptySnapshot(), '2018-09-03 08:00', {
+      new_promises: ['今天下午四点左右', '明天四点以后', '每周五', '2018-09-31', '下周再定'].map((due_label) => ({
+        title: '见面', content: due_label, due_label,
+      })),
+    });
+    expect(mon.snapshot.threads.map((t) => [t.due_day, t.due_minute])).toEqual([
+      [17777, null], [17778, null], [null, null], [null, null], [null, null],
+    ]);
+    expect(advance(mon.snapshot, '2018-09-03 16:01').missedThreadIds).toEqual([]);
+  });
+
+  it('正文已赴约或双方改期优先于扫过期，改期沿用原约且不改写已结案的分支', () => {
+    const terms = { title: '面谈', content: '明天下午四点来办公室', due_label: '明天下午四点' };
+    const mon = advance(createEmptySnapshot(), '2018-09-03 08:00', { new_promises: [terms] });
+    const report = (status: string, result: string, due_label?: string) => ({
+      resolved_promise_ids: [{ thread_id: 'T1', status, result, due_label }],
+    });
+    const done = report('completed', '面谈已结束');
+    const unknown = advance(mon.snapshot, '2018-09-04 15:55', report('待确认', '尚未见面'));
+    expect(unknown.snapshot.threads[0].status).toBe('active');
+    const cancelled = advance(mon.snapshot, '2018-09-04 17:30', report('cancelled', '双方取消'));
+    expect(cancelled.snapshot.threads[0].status).toBe('cancelled');
+    expect(cancelled.missedThreadIds).toEqual([]);
+    const met = advance(mon.snapshot, '2018-09-04 17:30', done);
+    expect(met.missedThreadIds).toEqual([]);
+    expect(met.snapshot.threads[0].status).toBe('completed');
+    const moved = advance(mon.snapshot, '2018-09-04 17:30', report('rescheduled', '对方同意延期', '明天上午九点'));
+    expect(moved.missedThreadIds).toEqual([]);
+    expect(moved.snapshot.threads).toMatchObject([{
+      thread_id: 'T1', status: 'active', content: terms.content, frozen: true,
+      due_label: '明天上午九点', due_day: parseStoryDay('2018-09-05'), due_minute: 540,
+    }]);
+    expect(advance(moved.snapshot, '2018-09-05 09:00').missedThreadIds).toEqual([]);
+    const late = advance(moved.snapshot, '2018-09-05 09:10');
+    expect(late.missedThreadIds).toEqual(['T1']);
+    const replay = advance(late.snapshot, '2018-09-05 09:20', done);
+    expect(replay.snapshot.threads[0].status).toBe('missed');
+    expect(replay.memories).toHaveLength(0);
+    expect(mon.snapshot.threads[0]).toMatchObject(terms);
+  });
+
+  it('未记钟点的旧约按立约时刻算，不挪到读取当天，也不修改原快照', () => {
+    const base = createEmptySnapshot();
+    base.threads = ['明天下午四点', '今天下午', '本周五或下周二'].map((due_label, i) => ThreadRecordSchema.parse({
+      thread_id: 'T' + i, kind: 'promise', frozen: true, title: '旧约', content: due_label, due_label,
+      due_day: i === 0 ? 17778 : null, last_progress_time: i === 1 ? '2018-09-04 07:55' : '2018-09-03 12:00',
+    }));
+    const tue = advance(base, '2018-09-04 17:30');
+    expect(tue.missedThreadIds).toEqual(['T0']);
+    expect(tue.snapshot.threads.map((t) => t.due_day)).toEqual([17778, 17778, 17785]);
+    expect(tue.memories[0].summary).toContain('2018-09-04 16:00');
+    expect(advance(tue.snapshot, '2018-09-05 07:55').missedThreadIds).toEqual(['T1']);
+    expect(base.threads.every((t) => t.due_minute === undefined && t.status === 'active')).toBe(true);
+  });
+
+  it('不替没有公历的世界推算星期，保留第几天与相对天数，缺少时刻不提前判迟到', () => {
+    const initial = advance(createEmptySnapshot(), '第3天 10:00', {
+      new_promises: ['本周五或下周二', '第5天', '明天下午四点', '两天后'].map((due_label) => ({
+        title: '见面', content: due_label, due_label,
+      })),
+    });
+    expect(initial.snapshot.threads.map((t) => t.due_day)).toEqual([null, 5, 4, 5]);
+    expect(advance(initial.snapshot, '第4天').missedThreadIds).toEqual([]);
+    expect(advance(initial.snapshot, '第6天').missedThreadIds).toEqual(['T2', 'T3', 'T4']);
+    expect(advance(initial.snapshot, '暮春').missedThreadIds).toEqual([]);
+  });
+
+  it('开局已有约定也冻结，幕后不能改时间、取消或替玩家履约', () => {
+    const opening = mergeBootstrapOutputs([BootstrapBatchOutputSchema.parse({
+      initial_story_time: '2018-09-03 12:00',
+      initial_threads: [{ kind: 'promise', title: '交还钥匙', content: '到前台交钥匙', due_label: '明早九点' }],
+    })]);
+    const promise = opening.snapshot.threads[0];
+    expect(promise).toMatchObject({ kind: 'promise', frozen: true, due_day: 17778, due_minute: 540 });
+    const delta = WorldDeltaSchema.parse({
+      thread_ops: ['update', 'cancel', 'complete'].map((op) => ({ op, thread_id: promise.thread_id, due_label: '下周三' })),
+    });
+    const applied = applyWorldDelta(opening.snapshot, delta, {
+      chatId: 'c', revId: 'r', floor: 2, storyTime: '2018-09-03 13:00', storyDay: 17777, storyOrder: 2, stanceEnabled: false,
+    });
+    expect(applied.snapshot.threads).toEqual([promise]);
+    expect(advance(opening.snapshot, '2018-09-04 10:00').missedThreadIds).toEqual([promise.thread_id]);
+  });
+});
+
 describe('确定性规则引擎', () => {
+  it('店长轮换日常工作不会消除招工停滞，真正改动目标才重算', () => {
+    const base = createEmptySnapshot();
+    const manager = makeNpc('manager', '店长');
+    manager.state.current_goal = '招到晚班帮手';
+    manager.state.afterglow_note = '刚收到一封求职信';
+    base.entities.push(manager);
+    const ctx = {
+      chatId: 'c', revId: 'r', floor: 1, storyTime: '第1天', storyDay: 1, storyOrder: 1,
+      stanceEnabled: false, focusNpcIds: new Set(['manager']), rhythmSteps: 1,
+    };
+    let snap = base;
+    for (const doing of ['清点饮料', '整理柜台', '擦玻璃', '清点饮料', '整理柜台', '擦玻璃']) {
+      const delta = WorldDeltaSchema.parse({ entity_updates: [{ name: '店长', doing }] });
+      snap = applyWorldDelta(snap, delta, ctx).snapshot;
+    }
+    expect(snap.entities[0].state).toMatchObject({ doing: '擦玻璃', core_stagnant_rounds: 6 });
+    expect(snap.entities[0].state.afterglow_note).toBeUndefined();
+    const changed = WorldDeltaSchema.parse({
+      entity_updates: [{ name: '店长', current_goal: '暂停招工，改为与邻店合用晚班人手' }],
+    });
+    expect(applyWorldDelta(snap, changed, ctx).snapshot.entities[0].state.core_stagnant_rounds).toBe(0);
+    expect(snap.entities[0].state.core_stagnant_rounds).toBe(6);
+    expect(base.entities[0].state.afterglow_note).toBe('刚收到一封求职信');
+  });
+
+  it('回到正文换场只清理旧余波，目标改变或失去关键资源才结束停滞', () => {
+    const base = createEmptySnapshot();
+    const npc = makeNpc('a', '林婉');
+    Object.assign(npc.state, {
+      current_goal: '筹办义诊', resources: '可调药铺存货', core_stagnant_rounds: 4, afterglow_note: '在药铺等信',
+    });
+    base.entities.push(npc);
+    const apply = (update: object) => applyStage1Output(base, Stage1OutputSchema.parse({
+      story_time: '第1天', on_scene_updates: [{ name: '林婉', ...update }],
+    }), { chatId: 'c', revId: 'r', floor: 2, storyTime: '第1天', storyDay: 1, storyOrder: 2, stanceEnabled: false }).snapshot.entities[0].state;
+    const returned = apply({ location_detail: '渡口', mood_state: '担心', next_intent: '回家休息' });
+    expect(returned.afterglow_note).toBeUndefined();
+    expect(returned.core_stagnant_rounds).toBe(4);
+    expect(apply({ current_goal: '筹办义诊。' }).core_stagnant_rounds).toBe(4);
+    expect(apply({ current_goal: '结束义诊，赴外地学医' }).core_stagnant_rounds).toBe(0);
+    expect(apply({ resources: '掌柜收回药库钥匙' }).core_stagnant_rounds).toBe(0);
+  });
+
+  it('暗线推进、受挫和结案只重置当事人，拦截和重复上报不算进展', () => {
+    const base = createEmptySnapshot();
+    const owner = makeNpc('a', '林婉');
+    const other = makeNpc('b', '赵远', { locked_fields: ['current_goal'] });
+    const peripheral = makeNpc('c', '方晴');
+    base.entities.push(owner, other, peripheral);
+    for (const e of base.entities) {
+      e.state.core_stagnant_rounds = 4;
+      e.state.current_goal = '筹齐缺少的药材';
+    }
+    base.threads.push({
+      thread_id: 'T1', kind: 'personal_plot', owner_id: 'a', counterparty_ids: ['b'], location_region_id: null,
+      title: '寻药', content: '联络供货商', frozen: false, visibility: 'secret', status: 'active',
+      clock_steps: 4, clock_progress: 2, due_day: null, last_progress_time: '第1天',
+    });
+    const run = (thread_ops: object[], entity_updates: object[] = [], rhythmSteps = 1) =>
+      applyWorldDelta(base, WorldDeltaSchema.parse({ thread_ops, entity_updates }), {
+        chatId: 'c', revId: 'r', floor: 2, storyTime: '第2天', storyDay: 2, storyOrder: 2,
+        stanceEnabled: false, focusNpcIds: new Set(['a', 'b']), rhythmSteps,
+      }).snapshot.entities.map((e) => e.state.core_stagnant_rounds);
+    const step = { op: 'update', thread_id: 'T1', clock_delta: 1 };
+    expect(run([step])).toEqual([0, 5, 4]);
+    expect(run([{ ...step, clock_delta: -1 }], [], 0)).toEqual([0, 4, 4]);
+    expect(run([{ op: 'complete', thread_id: 'T1', result: '药材已到' }])).toEqual([0, 5, 4]);
+    expect(run([], [{ name: '林婉', secret_scheme: '改从水路运药' }])).toEqual([0, 5, 4]);
+    expect(run([step, { ...step, clock_delta: -1 }])).toEqual([5, 5, 4]);
+    base.threads[0].frozen = true;
+    expect(run([step], [
+      { name: '赵远', current_goal: '启程寻药' }, { name: '赵远', mood_state: '急切' }, { name: '方晴', doing: '抄方' },
+    ], 2)).toEqual([6, 6, 4]);
+    owner.locked_fields = ['doing'];
+    expect(run([], [{ name: '林婉', doing: '收拾药箱' }])).toEqual([5, 5, 4]);
+  });
+
+  it('幕后只催办有实际目标或可推进暗线的人，玩家约定和无事可做者不会被催办', () => {
+    const chat = createDefaultChatMeta('c');
+    chat.switches.autonomy = 'living';
+    const snapshot = createEmptySnapshot();
+    const npc = makeNpc('a', '林婉');
+    npc.state.core_stagnant_rounds = 5;
+    snapshot.entities.push(npc);
+    const prompt = () => buildStage2Turn0Messages({
+      chat, snapshot, storyTime: '第2天', storyDay: 2, storyOrder: 2,
+      timeSpanHours: 2, focusNpcIds: ['a'], hotMemories: [],
+    })[1].content;
+    expect(prompt()).not.toContain('【核心状态久未变化');
+    snapshot.threads.push({
+      thread_id: 'T1', kind: 'promise', owner_id: 'a', counterparty_ids: ['PLAYER'], location_region_id: null,
+      title: '傍晚交药', content: '等主角来取', frozen: true, visibility: 'public', status: 'active',
+      due_day: 2, last_progress_time: '第1天',
+    });
+    expect(prompt()).not.toContain('【幕后行动强制结账】');
+    Object.assign(snapshot.threads[0], { kind: 'personal_plot', frozen: false, due_day: null });
+    expect(prompt()).toContain('【幕后行动强制结账】林婉');
+    expect(prompt()).toContain('归属:林婉');
+    chat.switches.autonomy = 'calm';
+    expect(prompt()).not.toContain('【幕后行动强制结账】');
+  });
+
   it('sweepExpiredThreads 自动将逾期暗线结算为 missed 并生成系统记忆', () => {
     const snap = createEmptySnapshot();
     snap.threads.push({
@@ -65,6 +318,67 @@ describe('确定性规则引擎', () => {
     expect(res.missedIds).toEqual(['T1']);
     expect(res.threads[0].status).toBe('missed');
     expect(res.memories[0].summary).toContain('[错过] 城东粮仓暗火：粮仓起火，米价翻倍');
+  });
+
+  it('正文区分事发地与主角所在地，现场痕迹和传播范围按事发地保存', () => {
+    const snap = createEmptySnapshot();
+    snap.entities.push(makeNpc('north', '北校区', { kind: 'region' }), makeNpc('lin', '林婉'));
+    const out = Stage1OutputSchema.parse({
+      player_location: '南校区',
+      world_ripples: [
+        { title: '巡查', content: '查找失窃试卷', visibility: 'secret', origin_region_id: '北校区',
+          spread_scope: '本地', external_sign: '北门多了一张出入登记表' },
+        { title: '封路', content: '南门施工' },
+        { title: '停课', content: '北楼检修', origin_region_id: 'north', channels: ['林婉', '未建档', 'lin'] },
+      ],
+    });
+    const result = applyStage1Output(snap, out, {
+      chatId: 'school', revId: 'r1', floor: 2, storyTime: '第1天', storyDay: 1, storyOrder: 1, stanceEnabled: false,
+    });
+    expect(result.snapshot.rumors).toMatchObject([
+      { origin_region_id: 'north', channels: ['north'], spread_scope: 'local', visibility: 'secret',
+        external_sign: '北门多了一张出入登记表', status: 'ripe' },
+      { origin_region_id: result.playerRegionId, channels: [result.playerRegionId], spread_scope: 'regional' },
+      { origin_region_id: 'north', channels: ['lin'], earliest_reveal_day: 2, status: 'latent' },
+    ]);
+    expect(snap.rumors).toEqual([]);
+  });
+
+  it('错误发源地、失效渠道不让异地消息变成本地即时风声', () => {
+    const snap = createEmptySnapshot();
+    snap.entities.push(makeNpc('a', '林婉'), makeNpc('b', '周杭', { status: 'unintroduced' }));
+    const out = Stage1OutputSchema.parse({
+      player_location: '南校区',
+      world_ripples: [
+        { title: '巡查', content: '操场戒严', origin_region_id: '不存在的校区' },
+        { title: '停课', content: '校舍检修', origin_region_id: '林婉' },
+        { title: '封路', content: '绕行西门', channels: ['未建档', '周杭'] },
+      ],
+    });
+    const result = applyStage1Output(snap, out, {
+      chatId: 'school', revId: 'r1', floor: 2, storyTime: '第1天', storyDay: 1, storyOrder: 1, stanceEnabled: false,
+    });
+    expect(result.snapshot.rumors).toEqual([]);
+    const delta = WorldDeltaSchema.parse({
+      rumor_ops: out.world_ripples.map((w) => ({ ...w, op: 'add', core_fact: w.content })),
+    });
+    const backstage = applyWorldDelta(result.snapshot, delta, {
+      chatId: 'school', revId: 'r2', floor: 3, storyTime: '第2天', storyDay: 2, storyOrder: 2, stanceEnabled: false,
+    });
+    expect(backstage.snapshot.rumors).toEqual([]);
+  });
+
+  it('幕后个人听闻只留给知情者，不能通过记忆另发一份不受地域和期限约束的风声', () => {
+    const snap = createEmptySnapshot();
+    snap.entities.push(makeNpc('lin', '林婉'));
+    const delta = WorldDeltaSchema.parse({ memory_appends: [
+      { summary: '听说教室临时调换', source_type: 'rumor', owner_ids: ['lin'] },
+      { summary: '传言明天撤销巡查', source_type: 'rumor', visibility: 'public' },
+    ] });
+    const result = applyWorldDelta(snap, delta, {
+      chatId: 'school', revId: 'r2', floor: 3, storyTime: '第2天', storyDay: 2, storyOrder: 2, stanceEnabled: false,
+    });
+    expect(result.memories).toMatchObject([{ owner_ids: ['lin'], kind: 'rumor', visibility: 'secret' }]);
   });
 
   it('refreshRumors 推进 latent -> ripe -> dead', () => {

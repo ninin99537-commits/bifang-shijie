@@ -4,6 +4,7 @@ import type { WorldEngine } from '@/engine/pipeline';
 import { BootstrapBatchError, type BootstrapSource } from '@/engine/bootstrap';
 import { createOpenAiCaller, fetchModelList } from '@/engine/llm-client';
 import { projectWorldbookEntries } from '@/projection/worldbook';
+import { publicKnowledge, unreadReaches } from '@/storage/visibility';
 import { collectAncestorRevIds, isMemoryInvalidatedInBranch } from '@/storage/repository';
 import type { MainAiRecallSnapshot } from '@/storage/events';
 import { checkRemoteSyncUpdate, syncChatPull, syncChatPush } from '@/storage/sync';
@@ -318,11 +319,12 @@ async function runUiAction(label: string, fn: () => Promise<void>): Promise<void
   }
 }
 
-const hasUnreadReach = computed(() =>
-  (revision.value?.snapshot.entities ?? []).some(
-    (e) => e.kind === 'npc' && e.status === 'active' && Boolean(e.state.proactive_reach),
-  ),
-);
+const firstUnread = computed(() => {
+  const rev = revision.value;
+  if (!rev) return;
+  return unreadReaches(immersive.value ? publicKnowledge(rev, chat.value?.comm_speed).entities : rev.snapshot.entities)[0];
+});
+const hasUnreadReach = computed(() => Boolean(firstUnread.value));
 
 const sideSummary = computed(() => {
   if (!pluginEnabled.value) return '已全局暂停 · 零模型调用';
@@ -514,7 +516,7 @@ async function refresh(): Promise<void> {
     ]);
     if (seq !== refreshSeq || currentChatId() !== ctx.chatId) return;
     const ancestors = head ? collectAncestorRevIds(headers, head.rev_id) : new Set<string>();
-    const [mems, ancScenes, trs] = await Promise.all([
+    const [mems, roundScenes, trs] = await Promise.all([
       head
         ? props.engine.repo.listMemories(ctx.chatId, {
             revIds: ancestors,
@@ -522,7 +524,7 @@ async function refresh(): Promise<void> {
           })
         : Promise.resolve<MemoryRecord[]>([]),
       head
-        ? props.engine.repo.listScenes(ctx.chatId, undefined, 25, ancestors)
+        ? props.engine.repo.listScenes(ctx.chatId, head.rev_id)
         : Promise.resolve<SceneRecord[]>([]),
       props.engine.repo.listRunTraces(ctx.chatId, 30),
     ]);
@@ -536,7 +538,7 @@ async function refresh(): Promise<void> {
         ? m
         : { ...m, invalidated_rev_ids: [] },
     );
-    scenes.value = ancScenes;
+    scenes.value = roundScenes;
     traces.value = trs;
     const baseFloor = Math.max(head?.floor ?? 0, meta.cleared_after_floor ?? 0);
     unprocessedAiFloors.value = ctx.messages
@@ -680,14 +682,11 @@ async function runUpdate(manual = true): Promise<void> {
     if (ticket !== epoch || currentChatId() !== startedChatId) return;
     setProgress('本轮推演已完成');
     await refresh();
-    if (!open.value) {
-      const reaches = roundRes.revision.snapshot.entities.filter(
-        (e) => e.kind === 'npc' && e.status === 'active' && Boolean(e.state.proactive_reach),
-      );
+    if (!open.value && revision.value?.rev_id === roundRes.revision.rev_id) {
       if (roundRes.trace.degrade_reasons.length > 0) {
         showToast(`第 ${latestAi.floor} 楼推演降级：${roundRes.trace.degrade_reasons[0]}`, 'warn', 'trace');
-      } else if (reaches.length > 0) {
-        showToast(`收到 ${reaches[0].name} 的彼方来信`, 'info', 'now');
+      } else if (firstUnread.value) {
+        showToast(`收到 ${firstUnread.value.name} 的彼方来信`, 'info', 'now');
       }
     }
   } catch (err) {
@@ -2196,7 +2195,7 @@ onUnmounted(() => {
             <p v-if="!ready" class="ew-empty">正在读取世界数据…</p>
             <NowPage
               v-else-if="activeTab === 'now'"
-              :revision="revision" :scenes="scenes" :immersive="immersive" :busy="busy"
+              :revision="revision" :scenes="scenes" :immersive="immersive" :comm-speed="chat?.comm_speed" :busy="busy"
               :skills-enabled="Boolean(chat?.switches.skills)"
               :bootstrap-catalog="bootstrapCatalog" :bootstrap-selected-keys="bootstrapSelectedKeys"
               :bootstrap-excluded-reasons="bootstrapExcludedReasons" :bootstrap-ai-busy="bootstrapAiBusy"

@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import { publicKnowledge, unreadReaches } from '@/storage/visibility';
 import type {
   BootstrapLoreCandidate,
   BootstrapLoreCatalog,
-  EntityRecord,
+  CommSpeed,
   KeyItemRecord,
   ProtagonistSkill,
   ProtagonistState,
@@ -21,6 +22,7 @@ const props = defineProps<{
   revision: Revision | null;
   scenes: SceneRecord[];
   immersive: boolean;
+  commSpeed?: CommSpeed;
   busy: boolean;
   skillsEnabled: boolean;
   bootstrapCatalog: BootstrapLoreCatalog | null;
@@ -111,7 +113,12 @@ const skillDraft = ref<{
   effect: string;
 }>({ name: '', kind: '', level: '', brief: '', effect: '' });
 
-const highlights = computed(() => props.revision?.snapshot.last_round_highlights ?? []);
+// 旧快照可能沿用上轮焦点，只有本次推演的纪要能证明归属。幕后原文没有逐条知情依据。
+const currentScene = computed(() => {
+  const rev = props.revision;
+  return rev?.stage2_status === 'ok' ? props.scenes.find((s) => s.rev_id === rev.rev_id) : undefined;
+});
+const highlights = computed(() => props.immersive ? [] : currentScene.value?.focal_highlights ?? []);
 const continuationPoints = computed(() => props.revision?.snapshot.continuation_points ?? []);
 const protagonist = computed(() => props.revision?.snapshot.protagonist ?? null);
 const protagonistItems = computed(() => props.revision?.snapshot.items ?? []);
@@ -148,14 +155,11 @@ const activeSkill = computed(
   () => protagonistSkills.value.find((x) => x.skill_id === activeSkillId.value) ?? protagonistSkills.value[0] ?? null,
 );
 
-const activeNpcs = computed(() =>
-  (props.revision?.snapshot.entities ?? []).filter(
-    (e) =>
-      e.kind === 'npc' &&
-      e.status === 'active' &&
-      (!props.immersive || e.visibility !== 'secret'),
-  ),
-);
+const visibleEntities = computed(() => {
+  const rev = props.revision;
+  if (!rev) return [];
+  return props.immersive ? publicKnowledge(rev, props.commSpeed).entities : rev.snapshot.entities;
+});
 
 watch(
   () => props.revision?.chat_id,
@@ -169,35 +173,16 @@ watch(
   },
 );
 
-const proactiveList = computed(() =>
-  activeNpcs.value.filter(
-    (e): e is EntityRecord & { state: { proactive_reach: NonNullable<EntityRecord['state']['proactive_reach']> } } =>
-      Boolean(e.state.proactive_reach),
-  ),
-);
-
+const proactiveList = computed(() => unreadReaches(visibleEntities.value));
 const changedNpcs = computed(() =>
-  (props.revision?.snapshot.entities ?? []).filter((e) => {
-    if (e.kind !== 'npc' || e.state.changed_fields.length === 0) return false;
-    if (props.immersive) {
-      if (e.visibility === 'secret') return false;
-      return e.state.changed_fields.some((f) => f !== 'secret_scheme');
-    }
-    return true;
-  }),
-);
-
-const visibleScenes = computed(() =>
-  props.immersive ? props.scenes.filter((s) => s.visibility === 'public') : props.scenes,
+  visibleEntities.value.filter((e) => e.kind === 'npc' && e.state.changed_fields.length > 0),
 );
 
 const heroTitle = computed(() => props.revision?.story_time || '此刻');
 const heroSub = computed(() => {
   const rev = props.revision;
   if (!rev) return '尚未运行幕后推演 · 可先读世界书或直接推演';
-  const regionName = rev.player_region_id
-    ? rev.snapshot.entities.find((e) => e.entity_id === rev.player_region_id)?.name
-    : '';
+  const regionName = visibleEntities.value.find((e) => e.entity_id === rev.player_region_id)?.name;
   const weather = rev.snapshot.weather?.trim();
   const swipe = rev.swipe_id > 0 ? ` · 重 roll ${rev.swipe_id}` : '';
   return [
@@ -283,9 +268,7 @@ function saveSkillEdit(): void {
   editingSkillId.value = null;
 }
 
-function replyToReach(
-  npc: EntityRecord & { state: { proactive_reach: NonNullable<EntityRecord['state']['proactive_reach']> } },
-): void {
+function replyToReach(npc: (typeof proactiveList.value)[number]): void {
   const reach = npc.state.proactive_reach;
   const medium = reach.medium?.trim() || '消息';
   const promptText = `（收到${npc.name}通过${medium}发来的消息：“${reach.message.trim()}”）\n我回复${npc.name}：`;
@@ -904,13 +887,7 @@ function changedText(fields: string[]): string {
             <div class="ew-change-info" style="cursor:pointer;" @click="emit('go-characters', npc.entity_id)">
               <b>{{ npc.name }}</b>
               <div class="ew-note">
-                {{
-                  changedText(
-                    immersive
-                      ? npc.state.changed_fields.filter((f) => f !== 'secret_scheme')
-                      : npc.state.changed_fields,
-                  ) || '状态变动'
-                }}
+                {{ changedText(npc.state.changed_fields) || '状态变动' }}
               </div>
             </div>
             <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="emit('undo-entity', npc.entity_id)">
@@ -924,28 +901,21 @@ function changedText(fields: string[]): string {
       <section v-else class="ew-card">
         <div class="ew-slide-head">
           <h2 class="ew-slide-title">本轮幕后纪要</h2>
-          <span class="ew-pill is-bad">防剧透联动</span>
         </div>
-        <div v-if="visibleScenes.length === 0 && immersive && scenes.length > 0" class="ew-soft-box ew-backstage-hint">
+        <p v-if="!currentScene" class="ew-empty">本轮暂无幕后纪要。</p>
+        <div v-else-if="immersive" class="ew-soft-box ew-backstage-hint">
           <p class="ew-note" style="margin-bottom:10px;">
-            沉浸见闻下已隐藏幕后完整台账（防剧透），镜头外的变化将通过「彼方来信」与「世界」自然渗入；切至「上帝视角」可查阅全部幕后纪要。
+            本轮焦点和纪要可能涉及你还不知道的事，已在沉浸见闻中隐藏。
           </p>
           <button type="button" class="ew-btn ew-btn-sm" @click="emit('toggle-immersive')">切至上帝视角查阅</button>
         </div>
-        <p v-else-if="visibleScenes.length === 0" class="ew-empty">
-          暂无幕后纪要。完成一轮推演后，这里会简明记录镜头之外发生了什么。
-        </p>
-        <div v-else class="ew-stack">
-          <article v-for="sc in visibleScenes" :key="sc.scene_id" class="ew-soft-box" :class="{ 'is-secret': sc.visibility === 'secret' }">
-            <div class="ew-soft-label">
-              <b>{{ sc.title }}</b>
-              <span class="ew-pill" :class="sc.visibility === 'secret' ? 'is-bad' : 'is-ok'">
-                {{ sc.visibility === 'secret' ? '幕后' : SCENE_KIND_LABEL[sc.kind] }}
-              </span>
-            </div>
-            <p class="ew-prose">{{ sc.narrative_markdown }}</p>
-          </article>
-        </div>
+        <article v-else class="ew-soft-box is-secret">
+          <div class="ew-soft-label">
+            <b>{{ currentScene.title }}</b>
+            <span class="ew-pill is-bad">{{ SCENE_KIND_LABEL[currentScene.kind] }}</span>
+          </div>
+          <p class="ew-prose">{{ currentScene.narrative_markdown }}</p>
+        </article>
       </section>
     </div>
   </div>

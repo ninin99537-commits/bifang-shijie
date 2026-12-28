@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   collectAncestorRevIds,
+  isMemoryInvalidatedInBranch,
   resolveRollbackOnDelete,
   resolveRollbackOnEdit,
   type GcResult,
@@ -83,7 +84,8 @@ import {
 } from '@/projection/worldbook';
 import type { MemoryRuntimeConfig } from '@/storage/schema';
 import { extractJsonObject, type LlmCaller, type LlmMessage } from './llm-client';
-import { buildStage1Messages, buildStage2Tools, buildStage2Turn0Messages } from './prompts';
+import { isBackstageEntity, isOpenFact } from '@/rules/social-contact';
+import { buildStage1Messages, buildStage2Tools, buildStage2Turn0Messages, formatBackstageMemory } from './prompts';
 import {
   runWorldBootstrap,
   selectWorldLoreEntriesWithAi,
@@ -1189,13 +1191,10 @@ export class WorldEngine {
           !interactiveRefs.has(e.name) &&
           !e.aliases.some((a) => interactiveRefs.has(a)),
       );
-      const rawOffscreenIds = offscreenNpcs.map((e) => e.entity_id);
+      const factionTurnActive = isPluginEnabled('faction-turn', chat, s1Applied.snapshot, storyDay);
       const lod = classifySimulationLod(
-        s1Applied.snapshot,
-        req.floor,
-        rawOffscreenIds,
-        6,
-        Boolean(chat.switches.faction_turn),
+        s1Applied.snapshot, req.floor, offscreenNpcs.map((e) => e.entity_id),
+        6, factionTurnActive, s1Applied.missedThreadIds,
       );
       const offscreenIds = [...lod.focusNpcIds, ...lod.peripheralNpcIds];
       const offscreenIdSet = new Set(offscreenIds);
@@ -1212,7 +1211,7 @@ export class WorldEngine {
         if (!t.owner_id) return true;
         const owner = entityByIdS1.get(t.owner_id);
         if (!owner || owner.status !== 'active') return false;
-        if (owner.kind === 'faction' && !chat.switches.faction_turn) return false;
+        if (owner.kind === 'faction' && !factionTurnActive) return false;
         if (owner.kind === 'npc' && t.kind === 'personal_plot' && !offscreenIdSet.has(owner.entity_id)) {
           return false;
         }
@@ -1222,9 +1221,7 @@ export class WorldEngine {
       const hasUrgentThread = activeNonPromiseThreads.some(
         (t) => t.status === 'converging' || (t.due_day !== null && storyDay !== null && t.due_day <= storyDay),
       );
-      const hasMacroWork =
-        (chat.switches.faction_turn && lod.peripheralFactionIds.length > 0) ||
-        activeNonPromiseThreads.length > 0;
+      const hasMacroWork = lod.peripheralFactionIds.length > 0 || activeNonPromiseThreads.length > 0;
       const isOpeningFloor = req.floor <= 0;
       const hasBackstageTargets = !isOpeningFloor && (offscreenIds.length > 0 || hasMacroWork);
       const stage2MinTriggerHours =
@@ -1234,7 +1231,7 @@ export class WorldEngine {
         timeSpanHours,
         prevStoryDay: parentRev?.story_day ?? null,
         storyDay,
-        hasUrgentEvent: metricCrises.length > 0 || hasUrgentThread,
+        hasUrgentEvent: metricCrises.length > 0 || hasUrgentThread || lod.missedPromises.length > 0,
         minTriggerHours: stage2MinTriggerHours,
       });
       // 有幕后对象时暂存跳过态累加时钟；无幕后对象或开场白时归零，防止空舞台积累压到后来离场的新人头上
@@ -1330,14 +1327,13 @@ export class WorldEngine {
             revIds: ancestorIds,
             maxRevealOrder: storyOrder,
           });
-          // 物理与知情隔离：剔除本轮刚在现场发生且幕后角色并不知情的 Stage 1 现场记忆/正面纪要
-          const allMemories = rawBranchMemories.filter(
-            (m) =>
-              !(
-                m.created_rev_id === revId &&
-                !m.owner_ids.some((id) => offscreenIdSet.has(id))
-              ),
-          );
+          // 只向幕后展示有人知悉的记忆和过往公共事实。提及一个人不等于他在场听到了。
+          const scope = { allowedOffscreenIds: offscreenIdSet, factionTurnEnabled: factionTurnActive };
+          const backstageEntities = s1Applied.snapshot.entities.filter((e) => isBackstageEntity(e, scope));
+          const participants = new Set(backstageEntities.map((e) => e.entity_id));
+          const owners = new Set(backstageEntities.flatMap((e) => [e.entity_id, ...(e.merged_from_ids ?? [])]));
+          const allMemories = rawBranchMemories.filter((m) => !isMemoryInvalidatedInBranch(m, ancestorIds) &&
+            (m.owner_ids.some((id) => owners.has(id)) || (m.created_rev_id !== revId && isOpenFact(m))));
           const focusSet = new Set(lod.focusNpcIds);
           const focusNpcs = offscreenNpcs.filter((e) => focusSet.has(e.entity_id));
 
@@ -1349,7 +1345,7 @@ export class WorldEngine {
                   allMemories,
                   disclosureEdges: s1Applied.snapshot.disclosure_edges,
                   request: {
-                    query: focusNpcs.map((e) => `${e.name} ${e.state.next_intent}`).join(' '),
+                    query: focusNpcs.map((e) => `${e.name} ${e.state.current_goal ?? ''} ${e.state.next_intent}`).join(' '),
                     entity_ids: lod.focusNpcIds,
                     // 开场预筛允许 2-hop 图扩散捞出未直接挂焦点 NPC ID 的公共大事件与传闻
                     strict_entity_scope: false,
@@ -1373,8 +1369,10 @@ export class WorldEngine {
           trace.memory_mode = mergeMemoryMode(trace.memory_mode, hotSearch.mode);
           trace.degrade_reasons.push(...hotSearch.degrade_reasons);
 
-          // 纯代码计算时空碰撞雷达、信念结晶拐点、因果回声、戏剧节奏与自主关系雷达（0 额外 token 成本；遵守 Tier 3 静默）
-          const collisions = detectCoLocationCollisions(s1Applied.snapshot, offscreenIds);
+          const hotMemories = hotSearch.hits.map((h) => h.memory);
+          const collisions = detectCoLocationCollisions(s1Applied.snapshot, offscreenIds, 4, factionTurnActive, {
+            focusNpcIds: lod.focusNpcIds, hotMemories, knownMemories: allMemories,
+          });
           const beliefInflections = detectBeliefInflections(
             s1Applied.snapshot,
             allMemories,
@@ -1387,9 +1385,10 @@ export class WorldEngine {
             chat.switches.stance,
           );
           const consequenceEchoes = pickConsequenceEchoes(allMemories, {
+            storyDay,
             storyOrder,
             ancestorRevIds: ancestorIds,
-            excludeIds: new Set(hotSearch.hits.map((h) => h.memory.memory_id)),
+            excludeIds: new Set(hotMemories.map((m) => m.memory_id)),
             maxItems: 2,
           });
           const pacingSignal = assessNarrativePacing(s1Applied.snapshot, allMemories, {
@@ -1418,6 +1417,7 @@ export class WorldEngine {
           // Turn 0 固定前缀（绝不传入 latestReply 与 userInput；传入累计真实流逝时长）
           const messages: LlmMessage[] = buildStage2Turn0Messages({
             chat,
+            floor: req.floor,
             snapshot: s1Applied.snapshot,
             storyTime: clampedTime.storyTime,
             storyDay,
@@ -1429,7 +1429,8 @@ export class WorldEngine {
             peripheralNpcIds: lod.peripheralNpcIds,
             peripheralFactionIds: lod.peripheralFactionIds,
             offscreenNpcIds: offscreenIds,
-            hotMemories: hotSearch.hits.map((h) => h.memory),
+            missedPromises: lod.missedPromises,
+            hotMemories,
             consequenceEchoes,
             worldLore: effectiveWorldLore,
             collisions,
@@ -1438,7 +1439,6 @@ export class WorldEngine {
             autonomousRelationSignals,
             pacingSignal,
           });
-          const factionTurnActive = isPluginEnabled('faction-turn', chat, s1Applied.snapshot, storyDay);
           const tools = buildStage2Tools({
             factionTurnEnabled: factionTurnActive,
           });
@@ -1449,26 +1449,16 @@ export class WorldEngine {
           const turn0Preview = truncatePreview(
             messages.map((m) => `[${m.role}]\n${m.content ?? ''}`).join('\n\n---\n\n'),
           );
-          const stage2NameById = new Map(s1Applied.snapshot.entities.map((e) => [e.entity_id, e.name]));
-          const stage2NameOf = (id: string) => (id === 'PLAYER' ? '主角' : (stage2NameById.get(id) ?? id));
-          const WORLD_DELTA_KNOWN_KEYS = new Set([
-            'narrative_note',
-            'focal_highlights',
-            'entity_updates',
-            'voice_snippets',
-            'thread_ops',
-            'metric_ops',
-            'rumor_ops',
-            'disclosure_ops',
-            'memory_appends',
-            'reflections',
-            'social_relation_ops',
-            'autonomous_relation_ops',
-            'knowledge_propagations',
-            'clue_ops',
-            'faction_turn_ran',
-          ]);
-
+          const parseCommit = (raw: unknown) => {
+            const parsed = WorldDeltaSchema.parse(raw);
+            if (!parsed.narrative_note.trim()) throw new Error('幕后提交缺少 narrative_note');
+            if (parsed.autonomous_relation_ops.some((op) => !op.action || !op.entity_name.trim())) {
+              throw new Error(
+                'autonomous_relation_ops 包含无效 action（仅限 cold_war|solitude|crisis_warning|rupture_leave|ease_mood）或空 entity_name，请修正后重新提交',
+              );
+            }
+            return parsed;
+          };
           let nudgedNoToolCall = false;
           for (let turn = 1; turn <= maxTurns; turn++) {
             if (runSignal.aborted) throw new DOMException('已中断', 'AbortError');
@@ -1511,14 +1501,7 @@ export class WorldEngine {
                       candidate = extracted.arguments as Record<string, unknown>;
                     }
                   }
-                  const hasKnownField = Object.keys(candidate).some((k) =>
-                    WORLD_DELTA_KNOWN_KEYS.has(k),
-                  );
-                  if (!hasKnownField) {
-                    throw new Error('JSON 未包含任何有效的 WorldDelta 业务字段');
-                  }
-                  committedDelta = WorldDeltaSchema.parse(candidate);
-                  if (!committedDelta.narrative_note.trim()) throw new Error('幕后提交缺少 narrative_note');
+                  committedDelta = parseCommit(candidate);
                   committedDeltaRaw = resp.content;
                 } catch {
                   notes.push(`Stage 2 第 ${turn} 轮未提交结构化 delta`);
@@ -1623,13 +1606,7 @@ export class WorldEngine {
                 if (res.degrade_reasons.length) {
                   trace.degrade_reasons.push(...res.degrade_reasons);
                 }
-                const lines = res.hits.map((h) => {
-                  const owners =
-                    h.memory.owner_ids.length > 0
-                      ? h.memory.owner_ids.map(stage2NameOf).join('、')
-                      : '公开';
-                  return `- [${h.memory.kind}/${h.memory.source_type}${h.memory.is_fallible ? '/主观可能失真' : ''}｜知情者:${owners}] (${h.memory.story_time}) ${h.memory.summary}`;
-                });
+                const lines = res.hits.map(({ memory }) => formatBackstageMemory(memory, s1Applied.snapshot.entities));
                 resultText = [...lines, res.radar].join('\n');
                 const modeTag = res.mode === 'degraded_no_l3' ? '本地+向量' : res.mode === 'fallback_local' ? '仅本地' : res.mode;
                 summary = `命中 ${res.hits.length} 条 (${modeTag})`;
@@ -1640,18 +1617,11 @@ export class WorldEngine {
                 const details = ids.map((id) => {
                   const e = findEntity(s1Applied.snapshot.entities, id);
                   if (!e) return { id, error: '未找到实体' };
-                  if (e.status === 'unintroduced') {
-                    return { id: e.entity_id, name: e.name, error: '该角色尚未登场，禁止幕后精读与推演' };
-                  }
-                  if (e.kind === 'npc' && !offscreenIdSet.has(e.entity_id)) {
-                    return { id: e.entity_id, name: e.name, error: '该角色本轮在现场或静默挂机，不可幕后精读' };
-                  }
-                  if (e.kind === 'faction' && !chat.switches.faction_turn) {
-                    return { id: e.entity_id, name: e.name, error: '势力博弈开关未开启' };
-                  }
+                  if (!participants.has(e.entity_id)) return { id, error: '不在本轮幕后名单，禁止精读与推演' };
                   // 精读完整冷档案，并将关系裁剪为无裸数值、无 60 条历史点的语义摘要
                   const relSummaries = s1Applied.snapshot.relations
-                    .filter((r) => r.from_id === e.entity_id || r.to_id === e.entity_id)
+                    .filter((r) => (r.from_id === e.entity_id || r.to_id === e.entity_id) &&
+                      [r.from_id, r.to_id].every((id) => id === 'PLAYER' || participants.has(id)))
                     .map((r) => ({
                       from_id: r.from_id,
                       to_id: r.to_id,
@@ -1723,7 +1693,7 @@ export class WorldEngine {
                     ? parsedArgs.risk_level
                     : 'mid';
                 const verdict = resolveConflict(
-                  s1Applied.snapshot,
+                  { ...s1Applied.snapshot, entities: backstageEntities },
                   {
                     initiator_id: String(parsedArgs.initiator_id ?? ''),
                     target_id: String(parsedArgs.target_id ?? ''),
@@ -1749,17 +1719,7 @@ export class WorldEngine {
                       : parsedArgs.arguments && typeof parsedArgs.arguments === 'object'
                         ? (parsedArgs.arguments as Record<string, unknown>)
                         : parsedArgs;
-                  const parsed = WorldDeltaSchema.parse(unwrapped);
-                  const hasBadOp = parsed.autonomous_relation_ops.some(
-                    (op) => !op.action || !op.entity_name.trim(),
-                  );
-                  if (hasBadOp) {
-                    throw new Error(
-                      'autonomous_relation_ops 包含无效 action（仅限 cold_war|solitude|crisis_warning|rupture_leave|ease_mood）或空 entity_name，请修正后重新提交',
-                    );
-                  }
-                  if (!parsed.narrative_note.trim()) throw new Error('幕后提交缺少 narrative_note');
-                  committedDelta = parsed;
+                  committedDelta = parseCommit(unwrapped);
                   committedDeltaRaw = rawArgs;
                   resultText = JSON.stringify({ ok: true });
                   summary = '已接收变更集';
@@ -1809,10 +1769,9 @@ export class WorldEngine {
           if (committedDelta) {
             const applied2 = applyWorldDelta(s1Applied.snapshot, committedDelta, {
               ...applyCtx,
-              factionTurnEnabled: factionTurnActive,
+              ...scope,
               ancestorRevIds: ancestorIds,
               existingMemories: allMemories,
-              allowedOffscreenIds: offscreenIdSet,
               focusNpcIds: new Set(lod.focusNpcIds),
               rhythmSteps: clockStep.rhythmSteps,
               scarEligibleEntityIds,
@@ -1826,19 +1785,9 @@ export class WorldEngine {
               snapshot: applied2.snapshot,
             };
 
-            const hasSubstantiveDelta =
-              committedDelta.entity_updates.length > 0 ||
-              committedDelta.thread_ops.length > 0 ||
-              committedDelta.metric_ops.length > 0 ||
-              committedDelta.rumor_ops.length > 0 ||
-              (committedDelta.autonomous_relation_ops?.length ?? 0) > 0 ||
-              applied2.memories.length > 0;
-            const stripIds = (s: string) => s.replace(/[（(]\s*(?:npc|faction|reg|T|clu|itm|mem|scn)_[a-z0-9_]+\s*[）)]/gi, '').trim();
-            const cleanNote = stripIds(committedDelta.narrative_note.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n'));
-            const cleanHighlights = committedDelta.focal_highlights.map(stripIds).filter(Boolean).slice(0, 3);
-            const candidateScene: SceneRecord | null =
-              (cleanNote || cleanHighlights.length) &&
-              (hasSubstantiveDelta || !cleanNote.includes('无实质变动'))
+            const cleanNote = applied2.roundNote;
+            const cleanHighlights = applied2.snapshot.last_round_highlights;
+            const candidateScene: SceneRecord | null = cleanNote
                 ? {
                     scene_id: makeId('scn'),
                     chat_id: req.chatId,

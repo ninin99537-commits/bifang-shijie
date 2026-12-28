@@ -14,16 +14,11 @@ export const MemoryKindSchema = z.enum(['chronicle', 'episodic', 'rumor', 'refle
 export const SimTierSchema = z.enum(['focus', 'peripheral', 'background']);
 export const MemorySourceTypeSchema = z.enum(['witnessed', 'told', 'inferred', 'rumor', 'system']);
 export const ThreadKindSchema = z.enum(['promise', 'personal_plot', 'world_plot', 'schedule']);
-export const ThreadStatusSchema = z.enum([
-  'active',
-  'incubating',
-  'converging',
-  'completed',
-  'missed',
-  'cancelled',
-]);
+export const ThreadStatusSchema = z.enum(['active', 'incubating', 'converging', 'completed', 'missed', 'cancelled']);
+export const PROMISE_ACTIONS = ['completed', 'cancelled', 'rescheduled'] as const;
 export const VisibilitySchema = z.enum(['public', 'secret']);
 export const RumorStatusSchema = z.enum(['latent', 'ripe', 'adopted', 'dead']);
+export const RUMOR_SCOPES = ['local', 'regional', 'global'] as const;
 export const RiskLevelSchema = z.enum(['low', 'mid', 'high']);
 export const RomanceTemperamentSchema = z.enum(['内敛', '常规', '外放', '慢热', '病娇']);
 export const EntityGenderSchema = z.enum(['female', 'male', 'other']);
@@ -233,6 +228,8 @@ export const ThreadRecordSchema = z.object({
   status: ThreadStatusSchema.default('active'),
   catalyst: z.string().optional(),
   due_day: z.number().nullable().default(null),
+  /** 约定最终期限在当天的分钟数，null 表示只确定到日。 */
+  due_minute: z.number().int().min(0).max(1439).nullable().optional(),
   due_label: z.string().optional(),
   missed_outcome: z.string().optional(),
   risk_level: RiskLevelSchema.optional(),
@@ -332,8 +329,8 @@ export const RumorRecordSchema = z.object({
   /** 发源地区 ID 与产生日（供邻近/远方传播时滞计算） */
   origin_region_id: z.string().nullable().optional(),
   created_day: z.number().nullable().optional(),
-  spread_scope: z.enum(['local', 'regional', 'global']).optional(),
-  /** 保密暗流在本地留下的外在征兆（不泄底牌） */
+  spread_scope: z.enum(RUMOR_SCOPES).optional(),
+  /** 事发地可见的表象，不随风声向外传播。 */
   external_sign: z.string().optional(),
 });
 
@@ -642,10 +639,10 @@ export const BootstrapLoreCatalogSchema = z.object({
   entries: z.array(BootstrapLoreCandidateSchema).default([]),
 });
 
-export const UiThemeSchema = z.enum(['auto', 'paper', 'mist', 'cream', 'night']);
+export const UiThemeSchema = z.enum(['auto', 'jade', 'mist', 'paper', 'cream', 'night']);
 export const GlobalSettingsSchema = z.object({
   enabled: z.boolean().default(true), // 全局总开关：关闭后停用一切调用并清理注入
-  ui_theme: UiThemeSchema.default('auto'), // 界面主题：自适应/宣纸/雾墨/奶油/柔夜
+  ui_theme: UiThemeSchema.default('auto'), // 界面主题：自适应/青石夜雨/晴岚清蓝/素纸青墨/柔杏暖白/深空柔夜
   llm: LlmPresetSchema.default(() => LlmPresetSchema.parse({})),
   backstage_llm: LlmPresetSchema.optional(), // 可选独立 Stage 2 幕后主脑模型
   presets: z.record(z.string(), LlmPresetSchema).default({}),
@@ -845,38 +842,35 @@ export function utcDateToEpochDay(year: number, month: number, day: number): num
   return Number.isFinite(ms) ? Math.floor(ms / 86_400_000) : Number.NaN;
 }
 
-function parseLooseDay(v: unknown): number | null {
-  if (v === null || v === undefined || v === '') return null;
-  if (typeof v === 'number') return Number.isFinite(v) ? Math.trunc(v) : null;
-  if (typeof v === 'string') {
-    const s = v.trim();
-    if (!s) return null;
-    if (/^-?\d+$/.test(s)) {
-      const n = Number(s);
-      return Number.isSafeInteger(n) ? n : null;
-    }
-    // 优先匹配绝对年月日（3~6 位年），避免 "2018-09-05 开学第3天" 被误解析成相对日 3
-    const dateMatch = s.match(/(\d{3,6})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})/);
-    if (dateMatch) {
-      const y = Number(dateMatch[1]);
-      const m = Number(dateMatch[2]);
-      const d = Number(dateMatch[3]);
-      if (isValidGregorianYmd(y, m, d)) {
-        const epoch = utcDateToEpochDay(y, m, d);
-        return Number.isFinite(epoch) ? epoch : null;
-      }
-    }
-    const dayMatch = s.match(/(?:第\s*(\d+)\s*[天日]|day\s*(\d+))/i);
-    if (dayMatch) {
-      const n = Number(dayMatch[1] ?? dayMatch[2]);
-      return Number.isSafeInteger(n) ? n : null;
-    }
+export const CALENDAR_YMD_RE = /(\d{3,6})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})/;
+
+/** 明示纪年优先。只有时分、没有日期时才用纪元日大小推断。 */
+export function isCalendarDayMode(time: string | undefined, day: number | null): boolean {
+  if (day === null) return false;
+  if (time && parseStoryDay(time) !== null) return CALENDAR_YMD_RE.test(time);
+  return Math.abs(day) > 1000;
+}
+
+/** 公历优先于同一句中的「第几天」，提取契约和剧情时钟共用。 */
+export function parseStoryDay(text: string, fallbackDay: number | null = null): number | null {
+  const date = text.match(CALENDAR_YMD_RE);
+  if (date) {
+    const [, y, m, d] = date.map(Number);
+    const epoch = isValidGregorianYmd(y, m, d) ? utcDateToEpochDay(y, m, d) : NaN;
+    return Number.isFinite(epoch) ? epoch : fallbackDay;
   }
-  return null;
+  const day = text.match(/(?:第\s*(\d+)\s*[天日]|day\s*(\d+))/i);
+  const n = day ? Number(day[1] ?? day[2]) : NaN;
+  return Number.isSafeInteger(n) ? n : fallbackDay;
 }
 
 function llmDay() {
-  return z.preprocess((v) => parseLooseDay(v), z.number().nullable());
+  return z.preprocess((v) => {
+    if (typeof v === 'number') return Number.isFinite(v) ? Math.trunc(v) : null;
+    if (typeof v !== 'string') return null;
+    if (!/^-?\d+$/.test(v.trim())) return parseStoryDay(v);
+    return Number.isSafeInteger(Number(v)) ? Number(v) : null;
+  }, z.number().nullable());
 }
 
 function llmEnum<const T extends readonly [string, ...string[]]>(
@@ -932,13 +926,10 @@ function llmSafeArray<S extends z.ZodTypeAny>(itemSchema: S) {
 /** 若模型把描述性期限（如“明天”）填进 due_day 且 due_label 为空，无损迁回 due_label */
 function normalizeDueObject(v: unknown): unknown {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return v;
-  const obj = { ...(v as Record<string, unknown>) };
-  const rawDay = obj.due_day;
-  const hasLabel = typeof obj.due_label === 'string' && obj.due_label.trim().length > 0;
-  if (typeof rawDay === 'string' && rawDay.trim() && !hasLabel) {
-    obj.due_label = rawDay.trim();
-  }
-  return obj;
+  const { due_day, due_label } = v as Record<string, unknown>;
+  if (typeof due_label === 'string' && due_label.trim()) return v;
+  if (typeof due_day !== 'string' || !due_day.trim() || /^-?\d+$/.test(due_day.trim())) return v;
+  return { ...v, due_label: due_day.trim() };
 }
 
 const SOURCE_TYPE_ALIASES: Record<string, z.infer<typeof MemorySourceTypeSchema>> = {
@@ -1320,6 +1311,12 @@ export const ProtagonistSkillOpInputSchema = z.object({
   effect: llmOptStr(),
 });
 
+const rumorLocationInput = {
+  origin_region_id: z.preprocess((v) => typeof v === 'string' ? v.trim() || undefined : v, z.string().nullish()),
+  spread_scope: llmOptEnum(RUMOR_SCOPES, { 本地: 'local', 区域: 'regional', 全域: 'global' }),
+  external_sign: llmOptStr(),
+};
+
 export const Stage1OutputSchema = z.object({
   story_time: llmStr(),
   time_span_hours: llmOptNum(0),
@@ -1439,11 +1436,11 @@ export const Stage1OutputSchema = z.object({
   resolved_promise_ids: llmSafeArray(
     z.object({
       thread_id: llmStr(),
-      status: llmEnum(['completed', 'cancelled'] as const, 'completed', {
-        已完成: 'completed',
-        已作废: 'cancelled',
-        取消: 'cancelled',
+      status: llmOptEnum(PROMISE_ACTIONS, {
+        已完成: 'completed', 履约: 'completed', 已作废: 'cancelled', 取消: 'cancelled',
+        改期: 'rescheduled', 延期: 'rescheduled',
       }),
+      due_label: llmOptStr(),
       result: llmStr(),
     }),
   ),
@@ -1477,6 +1474,7 @@ export const Stage1OutputSchema = z.object({
       visibility: llmEnum(['public', 'secret'] as const, 'public', VISIBILITY_ALIASES),
       channels: llmStrArr(),
       mutated_text: llmOptStr(),
+      ...rumorLocationInput,
     }),
   ),
   deceased_reports: llmSafeArray(
@@ -1615,18 +1613,7 @@ export const WorldDeltaSchema = z.object({
       earliest_reveal_day: llmDay().optional(),
       ttl_days: llmOptNum(1),
       visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
-      origin_region_id: z
-        .preprocess(
-          (v) => (v === null ? null : typeof v === 'string' && v.trim() ? v.trim() : undefined),
-          z.string().nullable().optional(),
-        )
-        .optional(),
-      spread_scope: llmOptEnum(['local', 'regional', 'global'] as const, {
-        本地: 'local',
-        区域: 'regional',
-        全域: 'global',
-      }),
-      external_sign: llmOptStr(),
+      ...rumorLocationInput,
     }),
   ),
   disclosure_ops: llmSafeArray(
@@ -2020,6 +2007,18 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
 
+/** 同时给出原约和锚定的最终期限，避免次日把「明天」又往后推一天。 */
+export function formatPromiseTime(t: ThreadRecord): string {
+  const label = t.due_label ? `「${t.due_label}」` : '';
+  if (t.due_day === null) return label;
+  const date = new Date(t.due_day * 86_400_000);
+  const day = isCalendarDayMode(t.last_progress_time, t.due_day) && Number.isFinite(date.getTime())
+    ? date.toISOString().split('T')[0] : `第${t.due_day}天`;
+  const m = t.due_minute;
+  const deadline = day + (m == null ? '' : ` ${pad2(Math.floor(m / 60))}:${pad2(m % 60)}`);
+  return `${deadline === t.due_label ? '' : label}（截至${deadline}）`;
+}
+
 /**
  * 按年龄与当前公历时刻确定性推导出生日期（YYYY-MM-DD）：
  * - 已有完整 YYYY-MM-DD 生日直接规范化保留；
@@ -2210,7 +2209,7 @@ export const COMM_DELAY_DAYS: Record<CommSpeed, { adjacent: number; far: number 
   modern: { adjacent: 0, far: 0 },
 };
 
-/** 判定一条公开传闻相对于玩家所在地的地缘关系与传播时滞（worldbook 与 director-bridge 单一事实源） */
+/** 主角、幕后人物与只读查询共用传播规则。地区链从听者所在地向上排列。 */
 export function evaluateRumorPropagation(
   rumor: RumorRecord,
   playerRegionChain: readonly EntityRecord[],
@@ -2219,66 +2218,32 @@ export function evaluateRumorPropagation(
   commSpeed: CommSpeed | undefined,
 ): { reachable: boolean; delayDays: number; relation: 'local' | 'adjacent' | 'far' } {
   const playerIds = new Set(playerRegionChain.map((r) => r.entity_id));
-  const originId = rumor.origin_region_id ?? rumor.channels.find((c) => entityById.has(c)) ?? null;
-  const originRegion = originId ? entityById.get(originId) : undefined;
-  const originChain = originId ? resolveRegionChain(originId, entityById) : [];
-  const originChainIds = new Set(originChain.map((r) => r.entity_id));
-
-  let relation: 'local' | 'adjacent' | 'far' = 'local';
-  if (playerRegionChain.length === 0) {
-    if (rumor.spread_scope === 'local') {
-      return { reachable: false, delayDays: 0, relation: 'far' };
-    }
-    relation = 'far';
-  } else {
-    // 若 originId 已明确且不在玩家地区链中，严禁靠 channels 里的通用词（如“酒馆”“市集”）子串反判为本地；
-    // 但若发源地在玩家所在父级地区的下属子区，仍属本地
-    const playerPrimaryId = playerRegionChain[0]?.entity_id;
-    const originMatchesPlayer =
-      originId !== null &&
-      (playerIds.has(originId) || (playerPrimaryId !== undefined && originChainIds.has(playerPrimaryId)));
-    const channelRegionMatchesPlayer = rumor.channels.some((c) => playerIds.has(c));
-    const channelNameMatchesPlayer =
-      originId === null &&
-      playerRegionChain.some((reg) =>
-        rumor.channels.some((c) => {
-          const clean = c.trim();
-          if (!clean) return false;
-          return clean === reg.name || (reg.aliases ?? []).includes(clean);
-        }),
-      );
-    const isLocal =
-      (originId === null && rumor.channels.length === 0) ||
-      originMatchesPlayer ||
-      channelRegionMatchesPlayer ||
-      channelNameMatchesPlayer;
-
-    if (isLocal) {
-      relation = 'local';
-    } else if (originRegion) {
-      // 同属一个父大区的兄弟子区（如东市/西市同属京城）视作相邻，且支持任意祖先级邻接边
-      const sharesAncestor = originChain.some((r) => playerIds.has(r.entity_id));
-      const isAdj =
-        sharesAncestor ||
-        playerRegionChain.some((reg) =>
-          originChain.some(
-            (oreg) =>
-              reg.adjacent_region_ids?.includes(oreg.entity_id) ||
-              oreg.adjacent_region_ids?.includes(reg.entity_id) ||
-              Boolean(reg.external_relations?.includes(oreg.name)) ||
-              Boolean(oreg.external_relations?.includes(reg.name)),
-          ),
-        );
-      relation = isAdj ? 'adjacent' : 'far';
-    } else {
-      relation = 'adjacent';
-    }
+  const originId = rumor.origin_region_id ?? rumor.channels.find((c) => entityById.get(c)?.kind === 'region') ?? null;
+  const originChain = resolveRegionChain(originId, entityById);
+  // 明确发源地后，其他渠道不能扩大本地范围。未指定编号时可用渠道中的地区全名或别名定位。
+  const local = originId ? playerIds.has(originId) : rumor.channels.some((channel) => {
+    const name = channel.trim();
+    return name && playerRegionChain.some((reg) => name === reg.name || reg.aliases.includes(name));
+  });
+  if (rumor.spread_scope === 'local' && !local) {
+    return { reachable: false, delayDays: 0, relation: 'far' };
   }
 
-  // 1. 作用域边界硬门禁（先于 commSpeed 判定，现代通讯也不得把 local/regional 传闻跨界全域放送）
-  if (rumor.spread_scope === 'local' && relation !== 'local') {
-    return { reachable: false, delayDays: 0, relation };
+  let relation: 'local' | 'adjacent' | 'far' = 'far';
+  if (local || originChain.some((r) => r.entity_id === playerRegionChain[0]?.entity_id)) {
+    relation = 'local';
+  } else if (playerRegionChain.some((reg) => originChain.some((origin) =>
+    reg.entity_id === origin.entity_id ||
+    reg.adjacent_region_ids?.includes(origin.entity_id) ||
+    origin.adjacent_region_ids?.includes(reg.entity_id) ||
+    reg.external_relations?.includes(origin.name) ||
+    origin.external_relations?.includes(reg.name),
+  ))) {
+    // 兄弟地区共享祖先，只按邻区传播。
+    relation = 'adjacent';
   }
+
+  // 地域范围先于速度判定。缺少地区依据的区域传闻不能当作每个地方的本地消息。
   if (rumor.spread_scope === 'regional' && relation === 'far') {
     return { reachable: false, delayDays: 0, relation };
   }
@@ -2286,7 +2251,7 @@ export function evaluateRumorPropagation(
     return { reachable: true, delayDays: 0, relation };
   }
 
-  // 2. 古代/近代传播时滞
+  // 古代/近代传播时滞
   const table = COMM_DELAY_DAYS[commSpeed];
   const delayDays = relation === 'adjacent' ? table.adjacent : table.far;
   if (
@@ -2300,7 +2265,7 @@ export function evaluateRumorPropagation(
   return { reachable: true, delayDays, relation };
 }
 
-/** 收集当前对玩家可达的成熟公开传闻 */
+/** 收集当前传到听者所在地的成熟公开传闻。 */
 export function collectReachablePublicRumors(
   rumors: readonly RumorRecord[],
   playerRegionId: string | null,

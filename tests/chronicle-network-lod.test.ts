@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryWorldRepository } from '@/storage/repository';
 import {
+  RelationEdgeSchema,
   Stage1OutputSchema,
   WorldDeltaSchema,
   createEmptySnapshot,
@@ -251,65 +252,51 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
     expect(kDetail).toContain('走廊替我解围');
   });
 
-  it('知情传播链支持如实转述扩 owner_ids 与走样传话派生 fallible 记忆', () => {
+  function relayScene() {
     const snap = createEmptySnapshot();
     const a = mkNpc('npc_a', '林婉');
     const b = mkNpc('npc_b', '周珩');
     const c = mkNpc('npc_c', '陈默');
     snap.entities.push(a, b, c);
-
-    const origin: MemoryRecord = {
-      memory_id: 'mem_src',
-      chat_id: 'c1',
-      kind: 'episodic',
-      owner_ids: ['npc_a'],
-      entity_ids: ['npc_a'],
-      focal_entity_ids: ['npc_a'],
-      concepts: ['账本'],
-      open_hooks: [],
-      summary: '林婉在储藏室发现了缺页的旧账本',
-      propagation_path: [],
-      source_type: 'witnessed',
-      source_detail: '亲眼目击',
-      salience: 'high',
-      pinned: false,
-      locked: false,
-      reveal_order: 1,
-      created_rev_id: 'r1',
-      invalidated_rev_ids: [],
-      content_hash: hashText('林婉在储藏室发现了缺页的旧账本'),
-      story_time: '第1天',
-      story_day: 1,
-      created_at: 1,
+    for (const npc of snap.entities) npc.state.location_detail = '药铺后堂';
+    const origin = mkChronicle('c1', 'r1', 1, '林婉在储藏室发现了缺页的旧账本', {
+      kind: 'episodic', visibility: 'secret', owner_ids: [a.entity_id], entity_ids: [a.entity_id],
+    });
+    const ctx = {
+      chatId: 'c1', revId: 'r2', floor: 2, storyTime: '第2天', storyDay: 2, storyOrder: 2,
+      stanceEnabled: true, existingMemories: [origin], factionTurnEnabled: false,
+      allowedOffscreenIds: new Set(snap.entities.map((e) => e.entity_id)),
     };
+    const relay = { memory_hint: '缺页的旧账本', from_name: a.name, to_name: b.name, medium: '当面' };
+    return { snap, a, b, c, origin, ctx, relay };
+  }
 
+  it.each(['原文', '编号'])('同地知情人按%s接力传话，走样后继续如实转述也保留完整路径与失真标记', (source) => {
+    const { snap, origin, ctx, relay } = relayScene();
+    const d = mkNpc('npc_d', '赵远');
+    d.state.location_detail = '药铺后堂';
+    snap.entities.push(d);
+    ctx.allowedOffscreenIds.add(d.entity_id);
     const delta = WorldDeltaSchema.parse({
-      narrative_note: '- 林婉 → 告知周珩账本缺页；周珩传话给陈默时添油加醋',
       knowledge_propagations: [
-        { memory_hint: '缺页的旧账本', from_name: '林婉', to_name: '周珩', medium: '密信' },
+        relay,
         {
           memory_hint: '缺页的旧账本',
           from_name: '周珩',
           to_name: '陈默',
-          medium: '酒馆闲聊',
+          medium: '耳语',
           distorted_summary: '听说有人烧毁了全部账本准备卷款跑路',
         },
+        { memory_hint: '烧毁了全部账本', from_name: '陈默', to_name: '赵远', medium: '当面' },
       ],
     });
-
-    const res = applyWorldDelta(snap, delta, {
-      chatId: 'c1',
-      revId: 'r2',
-      floor: 2,
-      storyTime: '第2天',
-      storyDay: 2,
-      storyOrder: 2,
-      stanceEnabled: true,
-      existingMemories: [origin],
-    });
-
-    // 不可变传播原则：绝不原地篡改 r1 原记忆 mem_src（保障删楼/重 roll 零污染），而是派生 r2 新记忆并支持同轮多跳
-    expect(res.memories.find((m) => m.memory_id === 'mem_src')).toBeUndefined();
+    if (source === '编号') {
+      for (const step of delta.knowledge_propagations) step.memory_hint = origin.memory_id;
+    }
+    const res = applyWorldDelta(snap, delta, ctx);
+    expect(res.memories.find((m) => m.memory_id === origin.memory_id)).toBeUndefined();
+    expect(origin.owner_ids).toEqual(['npc_a']);
+    expect(origin.propagation_path).toEqual([]);
     const relayedToB = res.memories.find(
       (m) => !m.is_fallible && m.source_type === 'told' && m.owner_ids.includes('npc_b'),
     );
@@ -321,6 +308,101 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
     expect(distorted?.owner_ids).toEqual(['npc_c']);
     expect(distorted?.propagation_path).toHaveLength(2);
     expect(distorted?.summary).toContain('烧毁了全部账本');
+    expect(res.memories.find((m) => m.owner_ids.includes(d.entity_id))).toMatchObject({
+      visibility: 'secret', is_fallible: true, summary: distorted?.summary,
+      propagation_path: [
+        { from_id: 'npc_a', to_id: 'npc_b', distorted: false },
+        { from_id: 'npc_b', to_id: 'npc_c', distorted: true },
+        { from_id: 'npc_c', to_id: 'npc_d', distorted: false },
+      ],
+    });
+  });
+
+  it('在场人员不能在幕后收发消息，待登场者与关闭的势力同样隔离', () => {
+    const { snap, a, b, c, origin, ctx, relay } = relayScene();
+    ctx.allowedOffscreenIds.delete(b.entity_id);
+    c.status = 'unintroduced';
+    const faction = { ...mkNpc('guild', '商会'), kind: 'faction' as const };
+    faction.state.location_detail = a.state.location_detail;
+    snap.entities.push(faction);
+    for (const excluded of [b, c, faction]) {
+      for (const [from, to] of [[a, excluded], [excluded, a]]) {
+        origin.owner_ids = [from.entity_id];
+        const delta = WorldDeltaSchema.parse({
+          knowledge_propagations: [{ ...relay, from_name: from.name, to_name: to.name }],
+        });
+        expect(applyWorldDelta(snap, delta, ctx).memories, from.name + '→' + to.name).toEqual([]);
+      }
+    }
+  });
+
+  it.each([
+    { reason: '位置未知', place: '' },
+    { reason: '同一区域不同地点', place: '渡口', region: 'town' },
+    { reason: '本轮临时建立关系', place: '码头', social_relation_ops: [{ from_name: '林婉', to_name: '周珩', relation_type: '同门' }] },
+    { reason: '本轮临时搬到一处', place: '书房', entity_updates: [{ name: '周珩', location_detail: '药铺后堂' }] },
+    { reason: '自称公开传播', place: '城门', is_public: true },
+  ])('$reason 不能作为陌生人传话的依据', ({ place, region, is_public, social_relation_ops, entity_updates }) => {
+    const { snap, a, b, ctx, relay } = relayScene();
+    b.state.location_detail = place;
+    if (region) {
+      snap.entities.push({ ...mkNpc(region, '青石镇'), kind: 'region' });
+      a.state.location_region_id = b.state.location_region_id = region;
+    }
+    const delta = WorldDeltaSchema.parse({
+      knowledge_propagations: [{ ...relay, medium: '密信', is_public }],
+      social_relation_ops, entity_updates,
+    });
+    expect(applyWorldDelta(snap, delta, ctx).memories).toEqual([]);
+  });
+
+  it.each([
+    ['无人目击的纪要', { kind: 'chronicle', visibility: 'public', owner_ids: [] }],
+    ['无人认领的传闻', { kind: 'rumor', source_type: 'rumor', visibility: 'public', owner_ids: [] }],
+    ['无主的秘密', { owner_ids: [] }],
+    ['心中反思', { kind: 'reflection' }],
+    ['仅被提及的事', { owner_ids: ['npc_c'], entity_ids: ['npc_a'], focal_entity_ids: ['npc_a'] }],
+  ] satisfies [string, Partial<MemoryRecord>][])('不能把%s当作消息来源', (_, patch) => {
+    const { snap, origin, ctx, relay } = relayScene();
+    Object.assign(origin, patch);
+    const delta = WorldDeltaSchema.parse({ knowledge_propagations: [relay] });
+    expect(applyWorldDelta(snap, delta, ctx).memories).toEqual([]);
+  });
+
+  it('异地旧识可私下转述公开来源，重复发送与回传不增加副本', () => {
+    const { snap, a, b, origin, ctx, relay } = relayScene();
+    b.state.location_detail = '渡口';
+    snap.relations.push(RelationEdgeSchema.parse({ from_id: a.entity_id, to_id: b.entity_id, relation_type: '同门' }));
+    origin.visibility = 'public';
+    relay.medium = '密信';
+    const delta = WorldDeltaSchema.parse({
+      knowledge_propagations: [relay, { ...relay, from_name: b.name, to_name: a.name }, relay],
+    });
+    const { memories } = applyWorldDelta(snap, delta, ctx);
+    expect(memories).toMatchObject([{
+      visibility: 'secret', owner_ids: [b.entity_id], summary: origin.summary,
+      propagation_path: [{ from_id: a.entity_id, to_id: b.entity_id, medium: '密信' }],
+    }]);
+  });
+
+  it('地点名称相似、不同校区各自的办公室都不能让陌生人当面传话', () => {
+    const { snap, a, b, ctx, relay } = relayScene();
+    a.state.location_detail = '南校区/办公室';
+    b.state.location_detail = '北校区/办公室';
+    const delta = WorldDeltaSchema.parse({ knowledge_propagations: [relay] });
+    expect(applyWorldDelta(snap, delta, ctx).memories).toEqual([]);
+  });
+
+  it('相似的消息不能猜，精确点名只传指定版本，保密原文不可自报公开', () => {
+    const { snap, a, ctx, relay, origin } = relayScene();
+    a.merged_from_ids = ['old_a'];
+    const other = { ...origin, memory_id: 'mem_other', owner_ids: ['old_a'], summary: '缺页的旧账本已被取走' };
+    ctx.existingMemories.push(other);
+    const send = (memory_hint: string) => applyWorldDelta(snap, WorldDeltaSchema.parse({
+      knowledge_propagations: [{ ...relay, is_public: true, memory_hint }],
+    }), ctx).memories;
+    expect(send(relay.memory_hint)).toEqual([]);
+    expect(send(other.memory_id)).toMatchObject([{ summary: other.summary, visibility: 'secret' }]);
   });
 
   it('三层 LOD 分层调度（Tier 1 ≤6 人）与进度时钟推进至满格自动 converging', () => {
