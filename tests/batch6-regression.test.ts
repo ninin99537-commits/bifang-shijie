@@ -1297,6 +1297,112 @@ describe('Batch 3-6 核心回归测试', () => {
     expect(ctxFallbackFull.recalledMemories.map((m) => m.memory_id)).toEqual(['chr_2', 'chr_3', 'chr_4']);
   });
 
+  it('过期余波自动清理：跨天、大跨度或角色推进新场景且未写新余波时清除旧 afterglow_note，绝不出现大白天挂昨晚睡裙', () => {
+    const snap = createEmptySnapshot();
+    snap.weather_day = 10;
+    const blair = makeNpc('npc_blair', '布莱尔', {
+      last_mentioned_day: 10,
+      state: {
+        location_region_id: 'reg_1',
+        location_detail: '卧室',
+        doing: '整理笔记',
+        mood_state: '冷静',
+        next_intent: '早起去学校',
+        afterglow_note: '换上丝质睡裙在手机备忘录记信息',
+        core_stagnant_rounds: 0,
+        changed_fields: [],
+      },
+    });
+    const max = makeNpc('npc_max', '麦克斯', {
+      last_mentioned_day: 10,
+      state: {
+        location_region_id: 'reg_1',
+        location_detail: '老城区公寓',
+        doing: '休息',
+        mood_state: '疲惫',
+        next_intent: '明早上早班',
+        afterglow_note: '昨晚险些撞上巡夜警车',
+        core_stagnant_rounds: 0,
+        changed_fields: [],
+      },
+    });
+    snap.entities.push(blair, max);
+
+    // 1) 跨天（Day 10 -> Day 11）：全员昨日未锁定余波自动清空
+    const dayNext = applyStage1Output(
+      snap,
+      {
+        story_time: '2018-09-04 07:40',
+        player_location: '李高中 / 走廊',
+        continuation_points: [],
+        item_ops: [],
+        clue_ops: [],
+        skill_ops: [],
+        presence_map: [{ name: '布莱尔', mode: 'on_scene', interaction_kind: 'private' }],
+        new_entities: [],
+        entity_renames: [],
+        on_scene_updates: [{ name: '布莱尔', location_detail: '主楼走廊', doing: '走向法语教室' }],
+        new_promises: [],
+        resolved_promise_ids: [],
+        stance_events: [],
+        romance_events: [],
+        physiology_events: [],
+        social_relation_ops: [],
+        knowledge_propagations: [],
+        memory_events: [],
+        world_ripples: [],
+        deceased_reports: [],
+      },
+      {
+        chatId: 'c_ag',
+        revId: 'r_ag_1',
+        floor: 2,
+        storyTime: '2018-09-04 07:40',
+        storyDay: 11,
+        storyOrder: 2,
+        stanceEnabled: true,
+      },
+    );
+    expect(dayNext.snapshot.entities.find((e) => e.entity_id === 'npc_blair')?.state.afterglow_note).toBeUndefined();
+    expect(dayNext.snapshot.entities.find((e) => e.entity_id === 'npc_max')?.state.afterglow_note).toBeUndefined();
+
+    // 2) 同天 Stage 2 推进新动态但未写新余波时，也自动清掉旧余波
+    const sameDaySnap = createEmptySnapshot();
+    sameDaySnap.entities.push({
+      ...blair,
+      state: { ...blair.state, afterglow_note: '刚在走廊撞见旧识' },
+    });
+    const afterS2 = applyWorldDelta(
+      sameDaySnap,
+      {
+        entity_updates: [{ name: '布莱尔', entity_id: 'npc_blair', doing: '在教室低头记笔记', location_detail: '法语教室' }],
+        focal_highlights: [],
+        voice_snippets: [],
+        reflections: [],
+        autonomous_relation_ops: [],
+        clue_ops: [],
+        thread_ops: [],
+        metric_ops: [],
+        rumor_ops: [],
+        memory_appends: [],
+        social_relation_ops: [],
+        knowledge_propagations: [],
+        disclosure_ops: [],
+        narrative_note: '布莱尔进入法语教室听课。',
+      },
+      {
+        chatId: 'c_ag',
+        revId: 'r_ag_2',
+        floor: 3,
+        storyTime: '2018-09-04 08:10',
+        storyDay: 11,
+        storyOrder: 3,
+        stanceEnabled: true,
+      },
+    );
+    expect(afterS2.snapshot.entities.find((e) => e.entity_id === 'npc_blair')?.state.afterglow_note).toBeUndefined();
+  });
+
   it('移动端/平板兼容守卫：固定浮层显式视口高度且悬浮球拖拽绝不永久吞点击', async () => {
     const { readFileSync } = await import('node:fs');
     const { resolve } = await import('node:path');

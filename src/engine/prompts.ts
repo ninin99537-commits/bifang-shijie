@@ -216,7 +216,7 @@ export function buildStage1Messages(input: {
       '  "weather": "仅正文明确提及天气/天时变化时填10字内短语如阴雨微凉/暴雨，未提务必省略",',
       '  "player_location": "大地区 / 具体细处（用 / 分隔，勿用 ·）",',
       '  "continuation_points": ["当前场景尚未回应的话茬/问题/待接动作(每轮重算,≤20字,无则空数组)"],',
-      '  "protagonist_update": {"identity":"仅新头衔/身份变化时填","outfit":"仅衣着变化时填","status":"仅伤病/疲劳/异常状态变化时填(恢复填正常)","status_until_label":"预计恢复时间/天数(选填)","status_until_day":null,"resources":"仅金钱/体力/关键资源变化时填"},',
+      '  "protagonist_update": {"identity":"仅新头衔/身份变化时填","outfit":"仅衣着变化时填","status":"仅伤病/疲劳/异常状态变化时填(恢复填正常)","status_until_label":"预计恢复时间/天数(选填)","status_until_day":null,"resources":"仅主角自身知情的金钱/体力/关键资源变化时填（禁写主角不知情的他人秘密计划）"},',
       '  "item_ops": [{"op":"upsert|remove","name":"关键物品名","aliases":["常用简称(选填)"],"owner":"主角或角色名","location":"存放处","brief":"≤20字一句话简介","detail":"仅需记住详细来历或效果时填(将作绿灯)","status":"如已装备/破损/遗失(选填)","quantity":1}],',
       '  "clue_ops": [{"op":"upsert|resolve","clue_id":"更新或结案已有线索时填","title":"线索简短称呼","kind":"clue|info_gap|foreshadow","visibility":"public|secret","question":"≤60字核心问题","related_names":[],"knowers":["知情者具体名"],"misinformed":["未知或误解者具体名"],"confirmed_facts":["已核实事实"],"next_step":"触发条件或下一步(选填)","resolution":"仅op=resolve时填一句话结案结果"}],',
       ...(input.chat.switches.skills
@@ -468,7 +468,7 @@ export function buildStage2Turn0Messages(input: {
     '4. 冲突与阻力裁决：个人高/中风险暗线推进前调用 roll_resistance 掷阻力签；若两个已建档人物/组织之间发生直接对抗、争夺或撞破秘密，必须调用 resolve_conflict 进行多方冲突裁决，并严格按裁决结果落实双方实质得失、关系印记与传闻/异常痕迹；',
     '5. 关系与知情联动：角色间态度变化、心结产生/化解写进 social_relation_ops；仅当主角的公开大事件在某组织/地区形成公认风评时，才更新 from_name=组织或地区、to_name=主角 的风评边；幕后消息沿关系边转述或传歪写进 knowledge_propagations；',
     '6. 幕后纪要定位：commit_world_delta.narrative_note 只写冷峻客观的【幕后变动台账】（3~5 条要点，格式：主体 → 动作/决策 → 客观结果或痕迹；面向玩家阅读，只写中文名，严禁写出 npc_xxx / T_xxx 等内部 ID），严禁写成散文、心理描写或小说式正文；',
-    '7. 零剧透渗透与现场残迹：保密暗线推进、完结(complete)或冲突裁决在当地留下旁人可见的反常表象或物理残迹时，请填 external_sign（只写表象/物证，绝不泄底牌；完结后仍会在当地保留数日供主角撞见）；人物因暗线露出的违和感填 anomaly_trace；被旁人撞见的风声进 rumor_ops；',
+    '7. 零剧透渗透与现场残迹：人物的 doing 与 next_intent 会直接展示给主 AI，凡涉及主角尚不知情的保密暗线或秘密筹划（如暗中跑路、密谋算计、隐藏身份行动），doing/next_intent 只能写外人可见的日常表面动作，秘密内容一律只写进 secret_scheme，绝不写进 doing/next_intent；保密暗线推进、完结(complete)或冲突裁决在当地留下旁人可见的反常表象或物理残迹时，请填 external_sign（只写表象/物证，绝不泄底牌；完结后仍会在当地保留数日供主角撞见）；人物因暗线露出的违和感填 anomaly_trace；被旁人撞见的风声进 rumor_ops；',
     '8. 严禁复活已故角色，严禁篡改冻结的 promise.content，严禁写主角现场行为；某项状态未实质变化时原样照抄或省略，严禁换词润色；幕后非公开跨地传信须基于已有关系边，无既有关系的异地人物不得凭空瞬移情报；metric_ops 仅维护全图/地区/阵营级宏观刻度，严禁为单个普通人物新建个人私事刻度（个人困境用 personal_plot 时钟）。',
   ]
     .filter(Boolean)

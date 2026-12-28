@@ -2183,16 +2183,30 @@ export function applyStage1Output(
   const memories: MemoryRecord[] = [];
   const notes: string[] = [];
 
-  // 0. 天时/天气更新与跨日自动失效（绝不硬截断天气短语；跨天或大跳 ≥8 小时未重提自动清空防连下七天暴雨）
+  // 0. 天时/天气与过夜余波自动失效（跨天或大跳 ≥8 小时自动清空过期天气与昨日余波，防白天挂昨晚睡裙等时间错位）
+  const prevKnownDay =
+    snap.weather_day ??
+    snap.entities.reduce(
+      (maxD, e) => (e.last_mentioned_day != null && e.last_mentioned_day > maxD ? e.last_mentioned_day : maxD),
+      -1,
+    );
+  const crossedNewDay = ctx.storyDay !== null && prevKnownDay >= 0 && ctx.storyDay > prevKnownDay;
+  const bigTimeJump = typeof out.time_span_hours === 'number' && out.time_span_hours >= 8;
+  if (crossedNewDay || bigTimeJump) {
+    for (const e of snap.entities) {
+      if (e.state.afterglow_note && !e.locked_fields.includes('afterglow_note')) {
+        delete e.state.afterglow_note;
+      }
+    }
+  }
   if (out.weather?.trim() && !isPlaceholderText(out.weather)) {
     snap.weather = out.weather.trim();
     snap.weather_day = ctx.storyDay;
   } else if (snap.weather) {
-    const crossedDay =
+    const crossedWeatherDay =
       ctx.storyDay !== null && snap.weather_day != null && ctx.storyDay > snap.weather_day;
-    const bigSpanNoDay =
-      ctx.storyDay === null && typeof out.time_span_hours === 'number' && out.time_span_hours >= 8;
-    if (crossedDay || bigSpanNoDay) {
+    const bigSpanNoDay = ctx.storyDay === null && bigTimeJump;
+    if (crossedWeatherDay || bigSpanNoDay) {
       delete snap.weather;
       snap.weather_day = null;
     }
@@ -2598,6 +2612,9 @@ export function applyStage1Output(
     setField('attire_items', u.attire_items);
     setField('injury_stamina', u.injury_stamina);
     setField('afterglow_note', u.afterglow_note);
+    if (coreChanged && u.afterglow_note === undefined && e.state.afterglow_note && !e.locked_fields.includes('afterglow_note')) {
+      delete e.state.afterglow_note;
+    }
 
     // 增量静态档案补全（核心外貌/性格/身世采用追加合并，绝不用单轮零碎细节抹除原设定；尊重 locked_fields）
     const setProfile = <K extends keyof EntityRecord>(
@@ -3169,6 +3186,9 @@ export function applyWorldDelta(
       }
     }
     setState('afterglow_note', u.afterglow_note);
+    if (coreChanged && u.afterglow_note === undefined && e.state.afterglow_note && !e.locked_fields.includes('afterglow_note')) {
+      delete e.state.afterglow_note;
+    }
 
     const isTier2Npc = Boolean(
       ctx.focusNpcIds && e.kind === 'npc' && !ctx.focusNpcIds.has(e.entity_id),

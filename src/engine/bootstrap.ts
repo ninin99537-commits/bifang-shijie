@@ -311,7 +311,7 @@ function buildBootstrapMessages(input: {
       '  "initial_threads": [{"kind":"world_plot|schedule|personal_plot","owner_name":"归属人物或组织名(公共可空)","title":"","content":"","visibility":"public|secret","catalyst":"引信/触发条件","due_label":"如9月下旬/每周三晚","external_sign":"保密暗线留下的纯表象反常征兆(选填)","clock_steps":6,"clock_progress":1}],',
       '  "initial_metrics": [{"name":"","kind":"pressure|growth","value":45,"trend":"rising|stable|falling","visibility":"public|secret(社会氛围/黑市/矛盾张力标public，仅真隐秘体系暴露风险标secret)","rationale":""}],',
       '  "initial_rumors": [{"core_fact":"","mutated_text":"","channels":[],"visibility":"public"}],',
-      '  "protagonist": {"identity":"开局主角当前头衔/身份(仅设定明确写时填)","outfit":"开场衣着(仅开场白/设定明确写时填)","status":"开局伤病/异常状态(正常则省)","resources":"开局金钱/关键资源(未提则省)"},',
+      '  "protagonist": {"identity":"开局主角当前头衔/身份(仅设定明确写时填)","outfit":"开场衣着(仅开场白/设定明确写时填)","status":"开局伤病/异常状态(正常则省)","resources":"开局主角自身知情的金钱/关键资源（禁写主角不知情的他人秘密计划或断供剧透，未提则省）"},',
       '  "initial_items": [{"name":"仅设定或开场白明确提到的关键信物/钥匙/重要装备(禁收日用品)","aliases":[],"owner":"主角或角色名","location":"存放处","brief":"≤20字简介","detail":"详细来历/效果(选填)","status":"","quantity":1}],',
       '  "initial_clues": [{"title":"仅开局已明确存在的未解谜团或信息差(无则空数组,禁编造)","kind":"clue|info_gap|foreshadow","visibility":"public|secret(主角已察觉或手头物品引发的悬念标public，仅幕后未暴露隐情标secret)","question":"核心问题","related_names":[],"knowers":[],"misinformed":[],"confirmed_facts":[],"next_step":""}]' +
         (input.skillsEnabled ? ',' : ''),
