@@ -1222,20 +1222,19 @@ export function applyKnowledgePropagations(
     const srcMem = best.mem;
     const medium = prop.medium.trim() || '口头转述';
     const distorted = Boolean(prop.distorted_summary?.trim());
-    const hop = {
-      from_id: from.id,
-      to_id: to.id,
-      medium,
-      story_time: ctx.storyTime,
-      distorted,
-    };
+    // 如实转述时，若听者早已知情或主角本来就在正面剧情现场，跳过冗余自复制
+    if (!distorted && ((to.id === 'PLAYER' && srcMem.kind === 'chronicle') || (to.id !== 'PLAYER' && (srcMem.owner_ids ?? []).includes(to.id)))) {
+      continue;
+    }
+    const hop = { from_id: from.id, to_id: to.id, medium, story_time: ctx.storyTime, distorted };
     const nextPath = [...(srcMem.propagation_path ?? []), hop];
 
     if (!distorted) {
       const derived: MemoryRecord = {
         memory_id: makeId('mem'),
         chat_id: ctx.chatId,
-        kind: srcMem.kind === 'reflection' ? 'episodic' : srcMem.kind,
+        // 转述派生记录一律归为 episodic，绝不复制出双份正面剧情纪要 chronicle
+        kind: 'episodic',
         owner_ids: to.id === 'PLAYER' ? [] : [to.id],
         entity_ids: [...new Set([...srcMem.entity_ids, ...(to.id === 'PLAYER' ? [] : [to.id])])],
         focal_entity_ids: to.id === 'PLAYER' ? [...srcMem.focal_entity_ids] : [to.id],
@@ -2736,35 +2735,22 @@ export function applyStage1Output(
     }
   }
 
-  // 5. 新承诺（写入即冻结，拒绝已故角色与未建档幽灵实体，安全校准纪元日）
+  // 5. 新承诺（写入即冻结，仅拒绝已故角色；主角自己立约或模糊称呼绝不误删，并自动关联标题/正文提及的活跃对象）
   for (const p of out.new_promises) {
     const cleanOwnerName = p.owner_name.trim();
-    const owner = cleanOwnerName ? findEntity(snap.entities, cleanOwnerName) : undefined;
-    if (cleanOwnerName && !owner) {
-      notes.push(`幽灵实体拦截:承诺「${p.title}」引用了未建档对象(${cleanOwnerName})`);
-      continue;
+    let owner = cleanOwnerName && !isPlayerRef(cleanOwnerName, ctx.playerName) ? findEntity(snap.entities, cleanOwnerName) : undefined;
+    if (!owner) {
+      const promiseText = `${p.title} ${p.content}`;
+      owner = snap.entities.find(
+        (e) => e.kind === 'npc' && e.status === 'active' && [e.name, ...e.aliases].some((n) => n.trim().length >= 2 && promiseText.includes(n.trim())),
+      );
     }
-    if (owner?.status === 'deceased') {
-      notes.push(`防诈尸拦截:已故角色不可立新约(${owner.name})`);
-      continue;
-    }
-    const rawDue =
-      p.due_day ??
-      (p.due_label ? parseStatusUntilDay(p.due_label, ctx.storyDay, ctx.storyTime) : null);
+    if (owner?.status === 'deceased') { notes.push(`防诈尸拦截:已故角色不可立新约(${owner.name})`); continue; }
+    const rawDue = p.due_day ?? (p.due_label ? parseStatusUntilDay(p.due_label, ctx.storyDay, ctx.storyTime) : null);
     snap.threads.push({
-      thread_id: nextThreadId(snap.threads),
-      kind: 'promise',
-      owner_id: owner?.entity_id ?? null,
-      counterparty_ids: ['PLAYER'],
-      location_region_id: playerRegionId,
-      title: p.title,
-      content: p.content,
-      frozen: true,
-      visibility: 'public',
-      status: 'active',
-      due_day: resolveSafeDay(rawDue, ctx.storyDay, ctx.storyTime),
-      due_label: p.due_label,
-      last_progress_time: ctx.storyTime,
+      thread_id: nextThreadId(snap.threads), kind: 'promise', owner_id: owner?.entity_id ?? null, counterparty_ids: ['PLAYER'],
+      location_region_id: playerRegionId, title: p.title, content: p.content, frozen: true, visibility: 'public', status: 'active',
+      due_day: resolveSafeDay(rawDue, ctx.storyDay, ctx.storyTime), due_label: p.due_label, last_progress_time: ctx.storyTime,
     });
   }
   for (const r of out.resolved_promise_ids) {

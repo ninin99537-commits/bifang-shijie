@@ -1378,4 +1378,124 @@ describe('Batch 3-6 核心回归测试', () => {
     expect(resOver.fixedIds).toEqual(['chr_2', 'chr_3']);
     expect(resOver.recalledMemories.length).toBeLessThanOrEqual(2);
   });
+
+  it('52 楼实测回归：主角承诺不误删、知情传播不复制重复纪要、关系变动自动补齐往来摘要、流式请求带 usage 且支持 400 降级', async () => {
+    const snap = createEmptySnapshot();
+    snap.entities.push(makeNpc('npc_cassie', '卡西·霍华德', { aliases: ['卡西'] }));
+    snap.entities.push(makeNpc('npc_hannah', '汉娜'));
+
+    const res = applyStage1Output(
+      snap,
+      {
+        story_time: '2018-09-03 11:51',
+        time_span_hours: 0.15,
+        player_location: '李高中 / 食堂',
+        continuation_points: [],
+        item_ops: [],
+        clue_ops: [],
+        skill_ops: [],
+        presence_map: [{ name: '卡西·霍华德', mode: 'on_scene', interaction_kind: 'private' }],
+        new_entities: [],
+        entity_renames: [],
+        on_scene_updates: [],
+        chronicle_entry: {
+          location: '食堂',
+          summary: 'Lim在食堂向卡西转述音乐社招新传闻并约定周三同去',
+          detail: '两人聊起音乐社招新传闻。',
+          key_dialogue: '周三中午一起去看看吧。',
+          focal_names: ['Lim', '卡西·霍华德'],
+          entity_names: ['卡西·霍华德'],
+          concepts: ['音乐社'],
+          open_hooks: [],
+          salience: 'normal',
+        },
+        new_promises: [
+          {
+            owner_name: 'Lim',
+            title: '周三中午陪卡西看音乐社排练',
+            content: '周三中午陪卡西去音乐与艺术中心看音乐社排练',
+            due_day: null,
+            due_label: '周三中午',
+          },
+        ],
+        resolved_promise_ids: [],
+        stance_events: [
+          {
+            entity_name: '卡西·霍华德',
+            kind: 'init',
+            init_stage: '相熟',
+            direction: '拉近',
+            strength: '小',
+            evidence: '两人约好周三中午一起看排练',
+          },
+        ],
+        romance_events: [],
+        physiology_events: [],
+        social_relation_ops: [],
+        knowledge_propagations: [
+          // 1) 对已经在场的卡西重复传播同楼正面纪要 -> 应跳过不复制
+          { memory_hint: '音乐社招新传闻', from_name: 'Lim', to_name: '卡西·霍华德', medium: '当面' },
+          // 2) 对未在场的汉娜转述同楼正面纪要 -> 派生为 episodic，绝不产生第二条 chronicle
+          { memory_hint: '音乐社招新传闻', from_name: 'Lim', to_name: '汉娜', medium: '短信' },
+        ],
+        memory_events: [],
+        world_ripples: [],
+        deceased_reports: [],
+      },
+      {
+        chatId: 'c_52',
+        revId: 'rev_18',
+        floor: 18,
+        storyTime: '2018-09-03 11:51',
+        storyDay: 17777,
+        storyOrder: 18,
+        playerName: 'Lim',
+        stanceEnabled: true,
+        romanceAuto: false,
+        physiologyEnabled: false,
+        skillsEnabled: false,
+      },
+    );
+
+    // 1) 主角自己立的承诺保留下来并自动关联到卡西
+    const promise = res.snapshot.threads.find((t) => t.title === '周三中午陪卡西看音乐社排练');
+    expect(promise).toBeDefined();
+    expect(promise?.owner_id).toBe('npc_cassie');
+
+    // 2) 正面纪要只有 1 条，绝不因知情传播复制出重复 chronicle；给汉娜的转述为 episodic
+    const chronicles = res.memories.filter((m) => m.kind === 'chronicle');
+    expect(chronicles.length).toBe(1);
+    const toldHannah = res.memories.find((m) => m.kind === 'episodic' && m.owner_ids.includes('npc_hannah'));
+    expect(toldHannah?.source_type).toBe('told');
+    expect(res.memories.some((m) => m.kind === 'episodic' && m.owner_ids.includes('npc_cassie'))).toBe(false);
+
+    // 3) 关系变动自动补齐 summary，不再留空显示「暂无往来记录」
+    const cassieRel = res.snapshot.relations.find((r) => r.from_id === 'npc_cassie' && r.to_id === 'PLAYER');
+    expect(cassieRel?.summary).toContain('约好周三中午一起看排练');
+
+    // 4) SSE 流式请求带 stream_options.include_usage，若网关 400 拒绝则自动降级重发成功
+    let calls = 0;
+    const caller = createOpenAiCaller(
+      { baseUrl: 'https://mock-usage-fallback.local/v1', apiKey: 'k', model: 'm-test', temperature: 0.2, maxTokens: 512 },
+      async (_url, init) => {
+        calls++;
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        if (calls === 1) {
+          expect(parsed.stream_options).toEqual({ include_usage: true });
+          return new Response('Unknown parameter: stream_options', { status: 400 });
+        }
+        expect(parsed.stream_options).toBeUndefined();
+        return new Response(
+          JSON.stringify({
+            choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }],
+            usage: { prompt_tokens: 100, completion_tokens: 20 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    );
+    const resp = await caller({ messages: [{ role: 'user', content: 'hi' }] });
+    expect(calls).toBe(2);
+    expect(resp.usage.prompt).toBe(100);
+  });
 });

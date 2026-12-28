@@ -97,34 +97,24 @@ const recallRefreshing = ref(false);
 const recallLive = ref<{ stage: string; startedAt: number } | null>(null);
 const recallElapsedSec = ref(0);
 let recallClockTimer: ReturnType<typeof setInterval> | null = null;
-const recallStatusText = computed(() => {
-  if (!recallLive.value) return '';
-  return `正在找记忆 · ${recallLive.value.stage} · ${recallElapsedSec.value.toFixed(1)}s`;
-});
-
+let lastRecallRunStartedAt = 0;
+const recallStatusText = computed(() =>
+  recallLive.value ? `正在找记忆 · ${recallLive.value.stage} · ${recallElapsedSec.value.toFixed(1)}s` : '',
+);
 function stopRecallClock(): void {
-  if (recallClockTimer) {
-    clearInterval(recallClockTimer);
-    recallClockTimer = null;
-  }
+  if (recallClockTimer) { clearInterval(recallClockTimer); recallClockTimer = null; }
   recallLive.value = null;
   recallElapsedSec.value = 0;
 }
-
 function updateRecallLive(active: boolean, stage?: string, startedAt?: number): void {
-  if (!active) {
-    stopRecallClock();
-    return;
-  }
+  if (!active) { stopRecallClock(); return; }
   const baseStart = startedAt ?? recallLive.value?.startedAt ?? Date.now();
+  lastRecallRunStartedAt = baseStart;
   recallLive.value = { stage: stage || '检索中', startedAt: baseStart };
   recallElapsedSec.value = Math.max(0, (Date.now() - baseStart) / 1000);
   if (!recallClockTimer) {
     recallClockTimer = setInterval(() => {
-      if (!recallLive.value) {
-        stopRecallClock();
-        return;
-      }
+      if (!recallLive.value) { stopRecallClock(); return; }
       recallElapsedSec.value = Math.max(0, (Date.now() - recallLive.value.startedAt) / 1000);
     }, 100);
   }
@@ -183,48 +173,40 @@ function openFromToast(): void {
   open.value = true;
 }
 
-// 可拖拽悬浮球位置（持久化到 localStorage，自动约束在视口内）
 const orbPos = ref<OrbPosition | null>(loadOrbPosition());
-let orbDragState: {
-  pointerId: number;
-  startX: number;
-  startY: number;
-  origX: number;
-  origY: number;
-  threshold: number;
-  moved: boolean;
-} | null = null;
+const viewportTick = ref(0);
+let orbDragState: { pointerId: number; startX: number; startY: number; origX: number; origY: number; threshold: number; moved: boolean } | null = null;
 let suppressOrbClickUntil = 0;
-
-const orbStyle = computed(() => {
-  if (!orbPos.value) return {};
-  return {
-    left: `${orbPos.value.x}px`,
-    top: `${orbPos.value.y}px`,
-    right: 'auto',
-    bottom: 'auto',
-  };
-});
-
-function clampOrbPos(x: number, y: number): OrbPosition {
-  const size = 48;
-  const pad = 8;
+const orbStyle = computed(() =>
+  orbPos.value ? { left: `${orbPos.value.x}px`, top: `${orbPos.value.y}px`, right: 'auto', bottom: 'auto' } : {},
+);
+/** 桌面端提示条自动跟随悬浮球（支持自由拖拽与外部收纳球实时定位；手机/平板由 CSS 固定在顶栏安全区） */
+const toastStyle = computed(() => {
+  void viewportTick.value;
+  void toast.value;
+  void recallLive.value;
   const vw = window.visualViewport?.width ?? window.innerWidth;
   const vh = window.visualViewport?.height ?? window.innerHeight;
-  const maxX = Math.max(pad, vw - size - pad);
-  const maxY = Math.max(pad, vh - size - pad);
-  return {
-    x: Math.max(pad, Math.min(maxX, x)),
-    y: Math.max(pad, Math.min(maxY, y)),
-  };
+  if (vw <= 900 || globalSettings.value.hide_orb) return {};
+  const rect = orbEl.value?.getBoundingClientRect();
+  const ox = orbPos.value && !orbEl.value?.hasAttribute('data-fd-docked') ? orbPos.value.x : (rect?.left ?? vw - 66);
+  const oy = orbPos.value && !orbEl.value?.hasAttribute('data-fd-docked') ? orbPos.value.y : (rect?.top ?? vh - 140);
+  const ow = rect?.width || 48;
+  const top = Math.max(12, Math.min(vh - 68, Math.round(oy)));
+  return ox + ow / 2 < vw / 2
+    ? { left: `${Math.min(vw - 220, Math.round(ox + ow + 12))}px`, right: 'auto', top: `${top}px`, bottom: 'auto' }
+    : { right: `${Math.max(12, Math.round(vw - ox + 12))}px`, left: 'auto', top: `${top}px`, bottom: 'auto' };
+});
+function clampOrbPos(x: number, y: number): OrbPosition {
+  const vw = window.visualViewport?.width ?? window.innerWidth;
+  const vh = window.visualViewport?.height ?? window.innerHeight;
+  return { x: Math.max(8, Math.min(Math.max(8, vw - 56), x)), y: Math.max(8, Math.min(Math.max(8, vh - 56), y)) };
 }
-
 function onWindowResize(): void {
+  viewportTick.value++;
   if (!orbPos.value) return;
   const clamped = clampOrbPos(orbPos.value.x, orbPos.value.y);
-  if (clamped.x !== orbPos.value.x || clamped.y !== orbPos.value.y) {
-    orbPos.value = clamped;
-  }
+  if (clamped.x !== orbPos.value.x || clamped.y !== orbPos.value.y) orbPos.value = clamped;
 }
 
 function onOrbPointerDown(ev: PointerEvent): void {
@@ -1770,11 +1752,19 @@ onMounted(() => {
   window.visualViewport?.addEventListener('resize', onWindowResize);
   disposeRecallEvent = props.engine.events.on('recall:updated', (payload) => {
     if (payload.chatId !== currentChatId()) return;
-    if ('cleared' in payload) {
-      lastRecall.value = null;
-      return;
-    }
+    if ('cleared' in payload) { lastRecall.value = null; return; }
     lastRecall.value = payload;
+    if (!open.value && toast.value?.tone !== 'error') {
+      const elapsed = lastRecallRunStartedAt > 0 ? ` · ${((Date.now() - lastRecallRunStartedAt) / 1000).toFixed(1)}s` : '';
+      const glCount = payload.semanticGreenlightHits?.length ?? 0;
+      const gl = glCount ? ` · 补亮 ${glCount} 绿灯` : '';
+      const memCount = payload.recalledMemories.length;
+      const msg = payload.degradeReasons.length
+        ? `记忆已降级召回 ${memCount} 条${gl}${elapsed}`
+        : `已找回 ${memCount} 条记忆${gl}${elapsed}`;
+      showToast(msg, payload.degradeReasons.length ? 'warn' : 'info', 'trace');
+    }
+    lastRecallRunStartedAt = 0;
   });
   disposeRecallProgressEvent = props.engine.events.on('recall:progress', (payload) => {
     if (payload.chatId !== currentChatId()) return;
@@ -1987,11 +1977,11 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="!open && recallStatusText" class="ew-toast is-recall" role="status" aria-live="polite">
+  <div v-if="!open && recallStatusText" class="ew-toast is-recall" :style="toastStyle" role="status" aria-live="polite">
     <span class="ew-toast-dot" aria-hidden="true" />
     <span class="ew-toast-body ew-recall-live">{{ recallStatusText }}</span>
   </div>
-  <div v-else-if="!open && toast" class="ew-toast" :class="`is-${toast.tone}`" role="status" aria-live="polite">
+  <div v-else-if="!open && toast" class="ew-toast" :class="`is-${toast.tone}`" :style="toastStyle" role="status" aria-live="polite">
     <span class="ew-toast-dot" aria-hidden="true" />
     <button type="button" class="ew-toast-body" @click="openFromToast">
       {{ toast.text }}

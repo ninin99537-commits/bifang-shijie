@@ -92,18 +92,10 @@ function pushPoint(
   reason: string,
   ctx: { revId: string; floor: number; storyTime: string },
 ): void {
-  edge.history_points.push({
-    rev_id: ctx.revId,
-    floor: ctx.floor,
-    story_time: ctx.storyTime,
-    axis,
-    value,
-    stage_label: stageLabel,
-    reason: reason.trim(),
-  });
-  if (edge.history_points.length > 60) {
-    edge.history_points.splice(0, edge.history_points.length - 60);
-  }
+  const cleanReason = reason.trim();
+  edge.history_points.push({ rev_id: ctx.revId, floor: ctx.floor, story_time: ctx.storyTime, axis, value, stage_label: stageLabel, reason: cleanReason });
+  if (cleanReason && !edge.summary.trim()) edge.summary = cleanReason;
+  if (edge.history_points.length > 60) edge.history_points.splice(0, edge.history_points.length - 60);
 }
 
 /** 构造每日涨幅上限键：有数值日用数字，无数值日剥离中文时段词避免同日早晚绕过上限 */
@@ -390,7 +382,11 @@ export function applyStanceEvents(
       if (mid !== null) {
         value = mid;
         changed = true;
-        reasons.push(`开局(${initEv.init_stage})`);
+        reasons.push(
+          initEv.evidence?.trim()
+            ? `开局(${initEv.init_stage})：${initEv.evidence.trim()}`
+            : `开局(${initEv.init_stage})`,
+        );
       }
     }
 

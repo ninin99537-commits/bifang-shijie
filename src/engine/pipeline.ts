@@ -1833,12 +1833,11 @@ export class WorldEngine {
               committedDelta.rumor_ops.length > 0 ||
               (committedDelta.autonomous_relation_ops?.length ?? 0) > 0 ||
               applied2.memories.length > 0;
-            const cleanNote = committedDelta.narrative_note
-              .replace(/\\r\\n/g, '\n')
-              .replace(/\\n/g, '\n')
-              .trim();
+            const stripIds = (s: string) => s.replace(/[（(]\s*(?:npc|faction|reg|T|clu|itm|mem|scn)_[a-z0-9_]+\s*[）)]/gi, '').trim();
+            const cleanNote = stripIds(committedDelta.narrative_note.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n'));
+            const cleanHighlights = committedDelta.focal_highlights.map(stripIds).filter(Boolean).slice(0, 3);
             const candidateScene: SceneRecord | null =
-              (cleanNote || committedDelta.focal_highlights.length) &&
+              (cleanNote || cleanHighlights.length) &&
               (hasSubstantiveDelta || !cleanNote.includes('无实质变动'))
                 ? {
                     scene_id: makeId('scn'),
@@ -1846,11 +1845,8 @@ export class WorldEngine {
                     rev_id: revId,
                     kind: 'round_note',
                     title: `第 ${req.floor} 楼 · ${clampedTime.storyTime || '幕后纪要'}`,
-                    summary:
-                      committedDelta.focal_highlights[0] ??
-                      cleanNote.split(/\r?\n/)[0] ??
-                      '幕后状态变动',
-                    focal_highlights: committedDelta.focal_highlights.slice(0, 3),
+                    summary: cleanHighlights[0] ?? cleanNote.split(/\r?\n/)[0] ?? '幕后状态变动',
+                    focal_highlights: cleanHighlights,
                     participant_ids: offscreenIds.slice(0, 8),
                     location_region_id: s1Applied.playerRegionId,
                     // 幕后变动台账包含暗线与秘密动向，默认保密防沉浸见闻剧透（上帝视角全量可阅）

@@ -376,6 +376,8 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 const corsNoSessionHeaderOrigins = new Set<string>();
 /** 按 origin::model 记住不接受 Claude content 数组块断点的网关模型组合，防止单模型 400 误杀整站缓存 */
 const plainMessageOriginModels = new Set<string>();
+/** 按 origin::model 记住不接受 OpenAI stream_options 的网关，自动降级重发 */
+const noStreamOptionsOriginModels = new Set<string>();
 
 function originKeyOf(url: string): string {
   try {
@@ -563,6 +565,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
     let httpRetries = 0;
     let corsFallbackUsed = false;
     let plainFallbackUsed = false;
+    let streamOptionsFallbackUsed = false;
     let lastError: unknown;
 
     for (let step = 0; step < 5; step++) {
@@ -584,6 +587,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         Boolean(req.cacheKey?.trim()) && !corsNoSessionHeaderOrigins.has(originKey);
       const usePlainStrings = plainMessageOriginModels.has(originModelKey);
       const usedBreakpoints = !usePlainStrings && /claude/i.test(config.model) && req.messages.length >= 2;
+      const sendStreamOptions = !noStreamOptionsOriginModels.has(originModelKey);
 
       try {
         const body: Record<string, unknown> = {
@@ -592,6 +596,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
           temperature: req.temperature ?? config.temperature ?? 0.3,
           max_tokens: req.maxTokens ?? config.maxTokens ?? 4096,
           stream: true,
+          ...(sendStreamOptions ? { stream_options: { include_usage: true } } : {}),
         };
         if (req.tools?.length) {
           body.tools = [...req.tools].sort((a, b) => a.function.name.localeCompare(b.function.name));
@@ -609,6 +614,17 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         });
         if (!res.ok) {
           const text = await res.text().catch(() => '');
+          if (
+            res.status === 400 &&
+            sendStreamOptions &&
+            !streamOptionsFallbackUsed &&
+            /stream_options|include_usage/i.test(text) &&
+            !req.signal?.aborted
+          ) {
+            streamOptionsFallbackUsed = true;
+            noStreamOptionsOriginModels.add(originModelKey);
+            continue;
+          }
           if (res.status === 400 && usedBreakpoints && !plainFallbackUsed && !req.signal?.aborted) {
             plainFallbackUsed = true;
             plainMessageOriginModels.add(originModelKey);

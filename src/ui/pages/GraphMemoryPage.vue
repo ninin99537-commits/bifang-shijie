@@ -555,47 +555,39 @@ watch(centerId, async () => {
 // ── 人物面板 ──────────────────────────────────────────────────
 const focusedPlayerRel = computed(() => (focused.value ? relToPlayer(focused.value) : undefined));
 const focusedLabel = computed(() =>
-  focused.value
-    ? relationLabel(focusedPlayerRel.value, isEntityRomanceActive(focused.value), props.immersive)
-    : '',
+  focused.value ? relationLabel(focusedPlayerRel.value, isEntityRomanceActive(focused.value), props.immersive) : '',
 );
+const focusedPlayerSummary = computed(() => {
+  const rel = focusedPlayerRel.value;
+  if (rel?.summary?.trim()) return rel.summary.trim();
+  const latestPt = [...(rel?.history_points ?? [])].reverse().find((p) => p.reason?.trim());
+  if (latestPt) return `第 ${latestPt.floor} 楼（${latestPt.stage_label}）：${latestPt.reason}`;
+  return focusedLabel.value || '暂无往来记录';
+});
 
 const focusedPeers = computed(() => {
   const me = focused.value;
   if (!me) return [];
   return relations.value
     .filter((r) => {
-      const match =
-        (r.from_id === me.entity_id && r.to_id !== 'PLAYER') ||
-        (r.to_id === me.entity_id && r.from_id !== 'PLAYER');
-      if (!match) return false;
-      if (props.immersive && r.visibility === 'secret') return false;
-      const otherId = r.from_id === me.entity_id ? r.to_id : r.from_id;
-      return Boolean(nodeOf(otherId));
+      const match = (r.from_id === me.entity_id && r.to_id !== 'PLAYER') || (r.to_id === me.entity_id && r.from_id !== 'PLAYER');
+      if (!match || (props.immersive && r.visibility === 'secret')) return false;
+      return Boolean(nodeOf(r.from_id === me.entity_id ? r.to_id : r.from_id));
     })
     .map((r) => {
       const outgoing = r.from_id === me.entity_id;
       const otherId = outgoing ? r.to_id : r.from_id;
-      const mods = (r.modifiers ?? []).filter(
-        (m) => m.unresolved && (!props.immersive || m.visibility !== 'secret'),
-      );
+      const mods = (r.modifiers ?? []).filter((m) => m.unresolved && (!props.immersive || m.visibility !== 'secret'));
       return {
-        key: `${r.from_id}->${r.to_id}`,
-        fromId: r.from_id,
-        toId: r.to_id,
+        key: `${r.from_id}->${r.to_id}`, fromId: r.from_id, toId: r.to_id,
         direction: outgoing ? `→ ${nameOf(otherId)}` : `← ${nameOf(otherId)}`,
-        relationType: r.relation_type ?? '',
-        summary: r.summary,
-        trust: !props.immersive && r.trust_value !== undefined ? r.trust_value : null,
-        modifiers: mods,
+        relationType: r.relation_type ?? '', summary: r.summary,
+        trust: !props.immersive && r.trust_value !== undefined ? r.trust_value : null, modifiers: mods,
       };
     });
 });
-
 const focusedPlayerModifiers = computed(() =>
-  (focusedPlayerRel.value?.modifiers ?? []).filter(
-    (m) => m.unresolved && (!props.immersive || m.visibility !== 'secret'),
-  ),
+  (focusedPlayerRel.value?.modifiers ?? []).filter((m) => m.unresolved && (!props.immersive || m.visibility !== 'secret')),
 );
 
 const visiblePropagationPath = computed(() => {
@@ -821,7 +813,7 @@ function sourceText(m: MemoryRecord): string {
 
             <dl class="ew-kv">
               <dt>与你</dt>
-              <dd>{{ focusedPlayerRel?.summary || '暂无往来记录' }}</dd>
+              <dd>{{ focusedPlayerSummary }}</dd>
             </dl>
             <div v-if="focusedPlayerModifiers.length > 0" class="ew-row">
               <span
