@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { computeBirthdayReminder, computeDisplayAge, isEntityRecentlyRevealed } from '@/storage/schema';
 import type {
   AttachmentStyle,
@@ -58,9 +58,9 @@ const emit = defineEmits<{
 }>();
 
 const tierFilter = ref<'all' | SimTier>('all');
-const deckEl = ref<HTMLElement | null>(null);
+const searchQuery = ref('');
 const selectedId = ref<string | null>(null);
-const flippedIds = ref<Set<string>>(new Set());
+const mobileDetailOpen = ref(false);
 const manageOpenId = ref<string | null>(null);
 const editOpenId = ref<string | null>(null);
 const mergeOpenId = ref<string | null>(null);
@@ -75,96 +75,14 @@ const editDraft = ref({
   secret_scheme: '', resources: '', visibility: 'public' as 'public' | 'secret',
 });
 
-const allNpcs = computed(() =>
-  (props.revision?.snapshot.entities ?? []).filter(
-    (e): e is EntityRecord =>
-      e.kind === 'npc' && e.status !== 'archived' && (!props.immersive || e.visibility !== 'secret'),
-  ),
-);
-
-const filteredNpcs = computed(() =>
-  tierFilter.value === 'all'
-    ? allNpcs.value
-    : allNpcs.value.filter((n) => (n.sim_tier ?? 'focus') === tierFilter.value),
-);
-
-watch(
-  () => props.revision?.chat_id,
-  () => {
-    flippedIds.value = new Set();
-    manageOpenId.value = null;
-    editOpenId.value = null;
-    mergeOpenId.value = null;
-    confirmDeleteId.value = null;
-    deceasedForm.value.id = null;
-  },
-);
-
-watch(
-  filteredNpcs,
-  (list) => {
-    if (!list.length) selectedId.value = null;
-    else if (!selectedId.value || !list.some((n) => n.entity_id === selectedId.value)) {
-      selectedId.value = list[0].entity_id;
-    }
-  },
-  { immediate: true },
-);
-
-watch(
-  () => props.focusEntityId,
-  async (id) => {
-    if (!id) return;
-    if (allNpcs.value.some((n) => n.entity_id === id)) {
-      tierFilter.value = 'all';
-      selectedId.value = id;
-      await nextTick();
-      scrollToNpc(id);
-    }
-  },
-  { immediate: true },
-);
-
-function scrollToNpc(entityId: string): void {
-  selectedId.value = entityId;
-  const idx = filteredNpcs.value.findIndex((n) => n.entity_id === entityId);
-  if (idx < 0 || !deckEl.value) return;
-  const slide = deckEl.value.children[idx] as HTMLElement | undefined;
-  slide?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
-}
-
-let scrollRaf: number | null = null;
-function onDeckScroll(): void {
-  if (scrollRaf || !deckEl.value) return;
-  scrollRaf = requestAnimationFrame(() => {
-    scrollRaf = null;
-    const deck = deckEl.value;
-    if (!deck) return;
-    const center = deck.scrollLeft + deck.clientWidth / 2;
-    let best = 0;
-    let bestDist = Infinity;
-    [...deck.children].forEach((el, i) => {
-      const htmlEl = el as HTMLElement;
-      const d = Math.abs(htmlEl.offsetLeft + htmlEl.clientWidth / 2 - center);
-      if (d < bestDist) { bestDist = d; best = i; }
-    });
-    const hit = filteredNpcs.value[best];
-    if (hit) selectedId.value = hit.entity_id;
-  });
-}
-
-function toggleFlip(entityId: string, ev?: MouseEvent): void {
-  if (ev && (ev.target as HTMLElement | null)?.closest('button, select, input, label, a')) return;
-  const next = new Set(flippedIds.value);
-  if (next.has(entityId)) next.delete(entityId);
-  else next.add(entityId);
-  flippedIds.value = next;
-  selectedId.value = entityId;
-}
-
-function toneClass(idx: number): string {
-  return `is-t${(idx % 4) + 1}`;
-}
+const STATUS_RANK: Record<EntityRecord['status'], number> = {
+  active: 0,
+  unintroduced: 1,
+  sleeping_auto: 2,
+  sleeping_manual: 3,
+  deceased: 4,
+  archived: 5,
+};
 
 const entityNameById = computed(
   () => new Map((props.revision?.snapshot.entities ?? []).map((e) => [e.entity_id, e.name])),
@@ -176,16 +94,106 @@ const hiddenEntityIds = computed(() => {
   }
   return set;
 });
-
 function regionNameFor(regionId: string | null | undefined): string {
   if (!regionId || hiddenEntityIds.value.has(regionId)) return '';
   return entityNameById.value.get(regionId) ?? '';
 }
 
+const allNpcs = computed(() =>
+  (props.revision?.snapshot.entities ?? [])
+    .filter(
+      (e): e is EntityRecord =>
+        e.kind === 'npc' && e.status !== 'archived' && (!props.immersive || e.visibility !== 'secret'),
+    )
+    .sort((a, b) => (STATUS_RANK[a.status] ?? 9) - (STATUS_RANK[b.status] ?? 9)),
+);
+
+const filteredNpcs = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase();
+  return allNpcs.value.filter((n) => {
+    if (tierFilter.value !== 'all' && (n.sim_tier ?? 'focus') !== tierFilter.value) return false;
+    if (!q) return true;
+    const region = regionNameFor(n.state.location_region_id);
+    return (
+      n.name.toLowerCase().includes(q) ||
+      n.aliases.some((a) => a.toLowerCase().includes(q)) ||
+      (n.identity_anchor ?? '').toLowerCase().includes(q) ||
+      (n.state.location_detail ?? '').toLowerCase().includes(q) ||
+      region.toLowerCase().includes(q) ||
+      (n.state.doing ?? '').toLowerCase().includes(q)
+    );
+  });
+});
+
+const selectedIndex = computed(() =>
+  filteredNpcs.value.findIndex((n) => n.entity_id === selectedId.value),
+);
+const selectedNpc = computed(() =>
+  (selectedIndex.value >= 0 ? filteredNpcs.value[selectedIndex.value] : filteredNpcs.value[0]) ?? null,
+);
+const selectedToneClass = computed(() =>
+  toneClass(Math.max(0, selectedIndex.value)),
+);
+
+watch(
+  () => props.revision?.chat_id,
+  () => {
+    searchQuery.value = '';
+    mobileDetailOpen.value = false;
+    manageOpenId.value = null;
+    editOpenId.value = null;
+    mergeOpenId.value = null;
+    confirmDeleteId.value = null;
+    deceasedForm.value.id = null;
+  },
+);
+
+watch(
+  filteredNpcs,
+  (list) => {
+    if (!list.length) {
+      selectedId.value = null;
+    } else if (!selectedId.value || !list.some((n) => n.entity_id === selectedId.value)) {
+      selectedId.value = list[0].entity_id;
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  () => props.focusEntityId,
+  (id) => {
+    if (!id) return;
+    if (allNpcs.value.some((n) => n.entity_id === id)) {
+      tierFilter.value = 'all';
+      searchQuery.value = '';
+      selectedId.value = id;
+      mobileDetailOpen.value = true;
+    }
+  },
+  { immediate: true },
+);
+
+function selectNpc(entityId: string, openMobile = true): void {
+  selectedId.value = entityId;
+  if (openMobile) mobileDetailOpen.value = true;
+}
+
+function stepNpc(delta: -1 | 1): void {
+  const list = filteredNpcs.value;
+  if (list.length < 2) return;
+  const cur = Math.max(0, selectedIndex.value);
+  const next = (cur + delta + list.length) % list.length;
+  selectedId.value = list[next].entity_id;
+}
+
+function toneClass(idx: number): string {
+  return `is-t${(idx % 4) + 1}`;
+}
+
 function relFor(npc: EntityRecord) {
   return props.revision?.snapshot.relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
 }
-
 function romanceModeOf(npc: EntityRecord): RomanceMode {
   return npc.romance_mode ?? 'auto';
 }
@@ -194,6 +202,11 @@ function isRomanceOn(npc: EntityRecord): boolean {
 }
 function relBadgeOf(npc: EntityRecord): string {
   return relationLabel(relFor(npc), isRomanceOn(npc), props.immersive);
+}
+function rosterSubOf(npc: EntityRecord): string {
+  const loc = regionNameFor(npc.state.location_region_id) || npc.state.location_detail;
+  const act = npc.state.doing || npc.identity_anchor || ENTITY_STATUS_LABEL[npc.status];
+  return [loc, act].filter(Boolean).join(' · ');
 }
 function curveAxis(npc: EntityRecord): 'stance' | 'affection' {
   return isRomanceOn(npc) ? 'affection' : 'stance';
@@ -394,7 +407,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
 </script>
 
 <template>
-  <div class="ew-page ew-page-people">
+  <div class="ew-page ew-page-dir">
     <h1 class="ew-sr-only">人物</h1>
     <div class="ew-page-strip">
       <div class="ew-seg-bar" role="tablist" aria-label="人物层级筛选">
@@ -411,366 +424,377 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           静态 T3
         </button>
       </div>
-      <span class="ew-muted" style="flex-shrink:0;">滑卡 · 点翻面</span>
     </div>
 
-    <div v-if="filteredNpcs.length === 0" class="ew-card">
+    <div v-if="allNpcs.length === 0" class="ew-card">
       <p class="ew-empty">
-        {{ allNpcs.length === 0 ? '还没有追踪任何人物。先在「此刻」页运行一轮推演，让 AI 自动识别重要角色。' : '当前层级下暂无人物。' }}
+        还没有追踪任何人物。先在「此刻」页运行一轮推演，让 AI 自动识别重要角色。
       </p>
     </div>
 
-    <template v-else>
-      <div ref="deckEl" class="ew-char-deck" aria-label="人物立绘翻转卡册" @scroll="onDeckScroll">
-        <div v-for="(npc, idx) in filteredNpcs" :key="npc.entity_id" class="ew-flip-slide">
-          <div class="ew-flip-card" :class="{ 'is-flipped': flippedIds.has(npc.entity_id) }">
-            <!-- 正面：全幅立绘收藏卡 / 姓氏海报 -->
-            <div
-              class="ew-flip-face ew-flip-front"
-              :class="{ 'has-art': Boolean(npc.avatar_ref) }"
-              @click="toggleFlip(npc.entity_id, $event)"
+    <div v-else class="ew-dir" :class="{ 'is-detail': mobileDetailOpen }">
+      <!-- 左侧（手机为全屏列表）：可搜索纵向人物名录 -->
+      <aside class="ew-dir-side" aria-label="人物名录">
+        <div class="ew-dir-head">
+          <div class="ew-search">
+            <input
+              v-model="searchQuery"
+              type="search"
+              class="ew-input"
+              autocomplete="off"
+              aria-label="搜索人物"
+              placeholder="搜索姓名、别名、地点或近况…"
+            />
+            <button
+              type="button"
+              class="ew-clear ew-infield"
+              :class="{ 'is-on': searchQuery }"
+              :tabindex="searchQuery ? 0 : -1"
+              aria-label="清空搜索"
+              @click="searchQuery = ''"
             >
-              <template v-if="npc.avatar_ref">
-                <img class="ew-card-art-bg" :src="npc.avatar_ref" width="352" height="460" :alt="npc.name" />
-                <div class="ew-card-art-scrim" aria-hidden="true" />
-              </template>
-              <div v-else class="ew-card-surname-bg" :class="toneClass(idx)" aria-hidden="true">
-                <div class="ew-card-surname-ring" />
-                <div class="ew-card-surname-glyph">{{ npc.name.slice(0, 1) }}</div>
+              <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 5l6 6M11 5l-6 6" /></svg>
+            </button>
+          </div>
+          <div class="ew-dir-meta">
+            <span>{{ searchQuery.trim() ? `匹配 ${filteredNpcs.length} / ${allNpcs.length} 人` : `共 ${filteredNpcs.length} 人` }}</span>
+            <span>点击查看完整档案</span>
+          </div>
+        </div>
+
+        <p v-if="filteredNpcs.length === 0" class="ew-empty">当前筛选下没有匹配的人物。</p>
+        <div v-else class="ew-dir-list">
+          <button
+            v-for="(npc, idx) in filteredNpcs"
+            :key="npc.entity_id"
+            type="button"
+            class="ew-dir-item"
+            :class="{ 'is-active': selectedNpc?.entity_id === npc.entity_id }"
+            :aria-current="selectedNpc?.entity_id === npc.entity_id ? 'true' : undefined"
+            @click="selectNpc(npc.entity_id)"
+          >
+            <img v-if="npc.avatar_ref" :src="npc.avatar_ref" class="ew-avatar" width="34" height="34" :alt="npc.name" />
+            <span v-else class="ew-avatar" :class="toneClass(idx)">{{ npc.name.slice(0, 1) }}</span>
+            <div class="ew-dir-item-body">
+              <div class="ew-dir-item-top">
+                <span class="ew-dir-name">{{ npc.name }}</span>
+                <span v-if="relBadgeOf(npc)" class="ew-pill is-accent">{{ relBadgeOf(npc) }}</span>
+                <span v-else-if="npc.status !== 'active'" class="ew-pill" :class="ENTITY_STATUS_CLASS[npc.status]">
+                  {{ ENTITY_STATUS_LABEL[npc.status] }}
+                </span>
+              </div>
+              <span class="ew-dir-sub">{{ rosterSubOf(npc) }}</span>
+            </div>
+          </button>
+        </div>
+      </aside>
+
+      <!-- 右侧（手机为全屏详情）：选中人物完整档案、立绘、走势与管理 -->
+      <section v-if="selectedNpc" class="ew-dir-detail" :aria-label="`${selectedNpc.name} 完整档案`">
+        <div class="ew-dir-mobile-bar">
+          <button type="button" class="ew-btn ew-btn-sm" @click="mobileDetailOpen = false">
+            ← 返回名录 ({{ filteredNpcs.length }})
+          </button>
+          <div v-if="filteredNpcs.length > 1" class="ew-row">
+            <span class="ew-muted">{{ selectedIndex + 1 }} / {{ filteredNpcs.length }}</span>
+            <button type="button" class="ew-btn ew-btn-sm" @click="stepNpc(-1)">上一位</button>
+            <button type="button" class="ew-btn ew-btn-sm" @click="stepNpc(1)">下一位</button>
+          </div>
+        </div>
+
+        <article class="ew-card ew-stack">
+          <!-- 人物头卡：立绘框 + 基本标签 + 操作 -->
+          <div class="ew-person-hero">
+            <div class="ew-person-portrait" :class="selectedToneClass">
+              <img v-if="selectedNpc.avatar_ref" :src="selectedNpc.avatar_ref" width="96" height="120" :alt="selectedNpc.name" />
+              <span v-else class="ew-person-glyph" aria-hidden="true">{{ selectedNpc.name.slice(0, 1) }}</span>
+            </div>
+            <div class="ew-person-head-main">
+              <div class="ew-person-title-row">
+                <h2 class="ew-person-name">{{ selectedNpc.name }}</h2>
+                <div class="ew-row">
+                  <label class="ew-btn ew-btn-sm" :title="selectedNpc.avatar_ref ? '更换立绘' : '导入立绘'">
+                    <span>{{ selectedNpc.avatar_ref ? '换立绘' : '导入立绘' }}</span>
+                    <input type="file" accept="image/*" class="ew-sr-only" :disabled="busy" @change="onAvatarPick(selectedNpc, $event)" />
+                  </label>
+                  <button
+                    v-if="selectedNpc.avatar_ref"
+                    type="button"
+                    class="ew-btn ew-btn-sm ew-btn-ghost"
+                    :disabled="busy"
+                    @click="emit('update-entity', selectedNpc.entity_id, { avatar_ref: '' })"
+                  >
+                    清除立绘
+                  </button>
+                  <button
+                    type="button"
+                    class="ew-btn ew-btn-sm"
+                    :class="{ 'ew-btn-primary': manageOpenId === selectedNpc.entity_id }"
+                    @click="manageOpenId = manageOpenId === selectedNpc.entity_id ? null : selectedNpc.entity_id"
+                  >
+                    {{ manageOpenId === selectedNpc.entity_id ? '收起管理' : '管理' }}
+                  </button>
+                </div>
               </div>
 
-              <div class="ew-card-front-inner">
-                <div class="ew-card-front-top">
-                  <span class="ew-pill">
-                    📍 {{ regionNameFor(npc.state.location_region_id) || npc.state.location_detail || '位置未记' }}
-                  </span>
-                  <div class="ew-row" @click.stop>
-                    <label class="ew-art-mini-btn" :title="npc.avatar_ref ? '更换立绘' : '导入立绘'">
-                      <span>🖼 {{ npc.avatar_ref ? '换图' : '导入立绘' }}</span>
-                      <input type="file" accept="image/*" class="ew-sr-only" :disabled="busy" @change="onAvatarPick(npc, $event)" />
-                    </label>
-                    <button
-                      v-if="npc.avatar_ref"
-                      type="button"
-                      class="ew-art-mini-btn"
-                      :disabled="busy"
-                      aria-label="清除立绘"
-                      title="清除立绘"
-                      @click="emit('update-entity', npc.entity_id, { avatar_ref: '' })"
-                    >
-                      ×
-                    </button>
-                    <span v-if="relBadgeOf(npc)" class="ew-pill is-accent">{{ relBadgeOf(npc) }}</span>
-                    <span v-else class="ew-pill" :class="ENTITY_STATUS_CLASS[npc.status]">{{ ENTITY_STATUS_LABEL[npc.status] }}</span>
-                  </div>
-                </div>
+              <div class="ew-row">
+                <span class="ew-pill" :class="ENTITY_STATUS_CLASS[selectedNpc.status]">{{ ENTITY_STATUS_LABEL[selectedNpc.status] }}</span>
+                <span v-if="selectedNpc.gender" class="ew-pill">{{ GENDER_LABEL[selectedNpc.gender] }}</span>
+                <span class="ew-pill">恋爱：{{ ROMANCE_MODE_LABEL[romanceModeOf(selectedNpc)] }}</span>
+                <span v-if="!immersive && selectedNpc.visibility === 'secret'" class="ew-pill is-warn">保密</span>
+                <span v-if="revision && isEntityRecentlyRevealed(selectedNpc, revision.floor, revision.story_day)" class="ew-pill is-accent">近期曝光</span>
+                <span v-if="!immersive && selectedNpc.sim_tier" class="ew-pill">{{ SIM_TIER_LABEL[selectedNpc.sim_tier] }}</span>
+                <span v-if="relBadgeOf(selectedNpc)" class="ew-pill is-accent">{{ relBadgeOf(selectedNpc) }}</span>
+                <span v-if="relFor(selectedNpc)?.emotion_state && relFor(selectedNpc)?.emotion_state !== 'normal' && relFor(selectedNpc)?.emotion_state !== 'ruptured'" class="ew-pill is-warn">
+                  {{ RELATION_EMOTION_LABEL[relFor(selectedNpc)!.emotion_state!] }}
+                </span>
+                <span v-if="computeDisplayAge(selectedNpc.birth_date, revision?.story_time, selectedNpc.age)" class="ew-pill">
+                  {{ computeDisplayAge(selectedNpc.birth_date, revision?.story_time, selectedNpc.age) }}
+                </span>
+                <span v-if="computeBirthdayReminder(selectedNpc.birth_date, revision?.story_time)" class="ew-pill is-accent">
+                  {{ computeBirthdayReminder(selectedNpc.birth_date, revision?.story_time) }}
+                </span>
+                <span v-if="physioDisplay(selectedNpc)" class="ew-pill">{{ physioDisplay(selectedNpc) }}</span>
+              </div>
 
-                <div style="flex:1;" />
+              <p v-if="(!immersive && selectedNpc.state.last_voice_snippet) || selectedNpc.core_boundary || selectedNpc.identity_anchor" class="ew-voice" style="margin-top:0;">
+                “{{ (!immersive && selectedNpc.state.last_voice_snippet) || selectedNpc.core_boundary || selectedNpc.identity_anchor }}”
+              </p>
+            </div>
+          </div>
 
-                <div>
-                  <div class="ew-row" style="justify-content:space-between; align-items:baseline; margin-bottom:6px;">
-                    <div class="ew-card-front-name">{{ npc.name }}</div>
-                    <div class="ew-card-front-meta">
-                      {{ npc.gender ? `${GENDER_LABEL[npc.gender]} · ` : '' }}{{ ENTITY_STATUS_LABEL[npc.status] }} · 恋爱:{{ ROMANCE_MODE_LABEL[romanceModeOf(npc)] }}
-                    </div>
-                  </div>
-                  <div class="ew-card-front-act">
-                    {{ npc.state.doing || npc.state.current_goal || npc.identity_anchor || '暂无近况' }}
-                  </div>
-                  <div v-if="(!immersive && npc.state.last_voice_snippet) || npc.core_boundary || npc.identity_anchor" class="ew-card-front-quote">
-                    “{{ (!immersive && npc.state.last_voice_snippet) || npc.core_boundary || npc.identity_anchor }}”
-                  </div>
-                  <div class="ew-flip-hint-bar">↻ 点击翻面查看完整档案与操作</div>
+          <!-- 管理操作面板 -->
+          <div v-if="manageOpenId === selectedNpc.entity_id" class="ew-edit-box">
+            <div class="ew-controls" style="border-top:0; padding-top:0;">
+              <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="editOpenId === selectedNpc.entity_id ? (editOpenId = null) : openEditForm(selectedNpc)">
+                {{ editOpenId === selectedNpc.entity_id ? '收起编辑' : '编辑档案' }}
+              </button>
+              <button v-if="allNpcs.length >= 2" type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="mergeOpenId = mergeOpenId === selectedNpc.entity_id ? null : selectedNpc.entity_id; mergeTargetId = ''">
+                合并重复
+              </button>
+              <select
+                class="ew-select"
+                aria-label="性别"
+                :disabled="busy"
+                :value="selectedNpc.gender || ''"
+                @change="emit('update-entity', selectedNpc.entity_id, { gender: (($event.target as HTMLSelectElement).value || undefined) as EntityGender | undefined })"
+              >
+                <option value="">性别未标</option>
+                <option v-for="g in GENDER_OPTIONS" :key="g" :value="g">{{ GENDER_LABEL[g] }}</option>
+              </select>
+              <select
+                class="ew-select"
+                aria-label="恋爱线控制"
+                :disabled="busy"
+                :value="romanceModeOf(selectedNpc)"
+                @change="emit('update-entity', selectedNpc.entity_id, { romance_mode: ($event.target as HTMLSelectElement).value as RomanceMode })"
+              >
+                <option v-for="m in ROMANCE_MODE_OPTIONS" :key="m" :value="m">恋爱：{{ ROMANCE_MODE_LABEL[m] }}</option>
+              </select>
+              <select
+                v-if="isRomanceOn(selectedNpc)"
+                class="ew-select"
+                aria-label="情感倾向"
+                :disabled="busy"
+                :value="selectedNpc.romance_temperament || '常规'"
+                @change="emit('update-entity', selectedNpc.entity_id, { romance_temperament: ($event.target as HTMLSelectElement).value as RomanceTemperament })"
+              >
+                <option v-for="t in ROMANCE_TEMPERAMENT_OPTIONS" :key="t" :value="t">{{ t }}</option>
+              </select>
+              <select
+                v-if="!immersive && isRomanceOn(selectedNpc)"
+                class="ew-select"
+                aria-label="依恋模式"
+                :disabled="busy"
+                :value="selectedNpc.attachment_style || ''"
+                @change="emit('update-entity', selectedNpc.entity_id, { attachment_style: (($event.target as HTMLSelectElement).value || undefined) as AttachmentStyle | undefined })"
+              >
+                <option value="">依恋未标</option>
+                <option v-for="a in ATTACHMENT_STYLE_OPTIONS" :key="a" :value="a">{{ ATTACHMENT_STYLE_LABEL[a] }}</option>
+              </select>
+              <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="toggleLock(selectedNpc, 'doing')">
+                {{ selectedNpc.locked_fields.includes('doing') ? '解除锁定' : '锁定在做' }}
+              </button>
+              <button
+                v-if="selectedNpc.status !== 'deceased'"
+                type="button"
+                class="ew-btn ew-btn-sm"
+                :disabled="busy"
+                @click="emit('update-entity', selectedNpc.entity_id, { status: selectedNpc.status === 'active' ? 'sleeping_manual' : 'active' })"
+              >
+                {{ selectedNpc.status === 'active' ? '休眠' : '唤醒' }}
+              </button>
+              <button v-if="selectedNpc.status !== 'deceased'" type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="openDeceasedForm(selectedNpc)">
+                标记已故
+              </button>
+              <button v-else type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="emit('update-entity', selectedNpc.entity_id, { status: 'active' })">
+                恢复在世
+              </button>
+              <button v-if="confirmDeleteId !== selectedNpc.entity_id" type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="confirmDeleteId = selectedNpc.entity_id">
+                删错建档
+              </button>
+              <template v-else>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="confirmDeleteId = null; emit('delete-entity', selectedNpc.entity_id)">
+                  确认删除
+                </button>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="confirmDeleteId = null">取消</button>
+              </template>
+            </div>
+
+            <!-- 编辑档案表单 -->
+            <div v-if="editOpenId === selectedNpc.entity_id" class="ew-soft-box">
+              <div class="ew-fields">
+                <div class="ew-field"><label>正式名称<input v-model="editDraft.name" class="ew-input" /></label></div>
+                <div class="ew-field"><label>别名/绿灯词<input v-model="editDraft.aliasesText" class="ew-input" /></label></div>
+                <div class="ew-field"><label>身份锚点<input v-model="editDraft.identity_anchor" class="ew-input" /></label></div>
+                <div class="ew-field"><label>位置<input v-model="editDraft.location_detail" class="ew-input" /></label></div>
+                <div class="ew-field"><label>在做<input v-model="editDraft.doing" class="ew-input" /></label></div>
+                <div class="ew-field"><label>状态/情绪<input v-model="editDraft.mood_state" class="ew-input" /></label></div>
+                <div class="ew-field"><label>打算<input v-model="editDraft.next_intent" class="ew-input" /></label></div>
+                <div class="ew-field"><label>当前目标<input v-model="editDraft.current_goal" class="ew-input" /></label></div>
+                <div class="ew-field"><label>心事<input v-model="editDraft.inner_burden" class="ew-input" /></label></div>
+                <div class="ew-field"><label>资源/筹码<input v-model="editDraft.resources" class="ew-input" /></label></div>
+                <div class="ew-field"><label>核心底线<input v-model="editDraft.core_boundary" class="ew-input" /></label></div>
+                <div class="ew-field"><label>外貌特征<input v-model="editDraft.appearance" class="ew-input" /></label></div>
+                <div class="ew-field"><label>核心性格<input v-model="editDraft.personality" class="ew-input" /></label></div>
+                <div class="ew-field"><label>经历留痕<input v-model="editDraft.scarsText" class="ew-input" /></label></div>
+                <div class="ew-field"><label>言行习惯<input v-model="editDraft.speech_habit" class="ew-input" /></label></div>
+                <div class="ew-field"><label>公开来历<input v-model="editDraft.background" class="ew-input" /></label></div>
+                <div v-if="!immersive" class="ew-field"><label>暗线账本<input v-model="editDraft.secret_scheme" class="ew-input" /></label></div>
+                <div v-if="!immersive" class="ew-field">
+                  <label>公开性
+                    <select v-model="editDraft.visibility" class="ew-select">
+                      <option value="public">公开</option>
+                      <option value="secret">保密</option>
+                    </select>
+                  </label>
                 </div>
+              </div>
+              <div class="ew-row ew-form-block" style="margin-bottom:0;">
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="submitEditForm(selectedNpc)">保存修改</button>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editOpenId = null">取消</button>
               </div>
             </div>
 
-            <!-- 背面：完整档案、走势图与角色管理 -->
-            <article class="ew-flip-face ew-flip-back" :aria-label="`${npc.name} 完整档案`">
-              <div class="ew-slide-head" style="padding-bottom:7px; margin-bottom:2px;">
-                <div class="ew-row" style="min-width:0;">
-                  <img v-if="npc.avatar_ref" :src="npc.avatar_ref" class="ew-avatar ew-avatar-sm" width="24" height="24" :alt="npc.name" />
-                  <span v-else class="ew-avatar ew-avatar-sm" :class="toneClass(idx)">{{ npc.name.slice(0, 1) }}</span>
-                  <b style="font-family:var(--ew-voice); font-size:15px;">{{ npc.name }}</b>
-                </div>
-                <div class="ew-row">
-                  <button type="button" class="ew-btn ew-btn-sm" @click="manageOpenId = manageOpenId === npc.entity_id ? null : npc.entity_id">
-                    ⚙ 管理
-                  </button>
-                  <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" @click="toggleFlip(npc.entity_id)">
-                    ↻ 翻回
-                  </button>
-                </div>
-              </div>
-
-              <!-- 标签行 -->
+            <!-- 合并重复表单 -->
+            <div v-if="mergeOpenId === selectedNpc.entity_id" class="ew-soft-box">
+              <p class="ew-note" style="margin-bottom:6px;">将「{{ selectedNpc.name }}」合并进目标主档案（别名、关系与线索一并迁移）：</p>
               <div class="ew-row">
-                <span class="ew-pill" :class="ENTITY_STATUS_CLASS[npc.status]">{{ ENTITY_STATUS_LABEL[npc.status] }}</span>
-                <span v-if="!immersive && npc.visibility === 'secret'" class="ew-pill is-warn">保密</span>
-                <span v-if="revision && isEntityRecentlyRevealed(npc, revision.floor, revision.story_day)" class="ew-pill is-accent">近期曝光</span>
-                <span v-if="!immersive && npc.sim_tier" class="ew-pill">{{ SIM_TIER_LABEL[npc.sim_tier] }}</span>
-                <span v-if="relBadgeOf(npc)" class="ew-pill is-accent">{{ relBadgeOf(npc) }}</span>
-                <span v-if="relFor(npc)?.emotion_state && relFor(npc)?.emotion_state !== 'normal' && relFor(npc)?.emotion_state !== 'ruptured'" class="ew-pill is-warn">
-                  {{ RELATION_EMOTION_LABEL[relFor(npc)!.emotion_state!] }}
-                </span>
-                <span v-if="computeDisplayAge(npc.birth_date, revision?.story_time, npc.age)" class="ew-pill">
-                  {{ computeDisplayAge(npc.birth_date, revision?.story_time, npc.age) }}
-                </span>
-                <span v-if="computeBirthdayReminder(npc.birth_date, revision?.story_time)" class="ew-pill is-accent">
-                  {{ computeBirthdayReminder(npc.birth_date, revision?.story_time) }}
-                </span>
-                <span v-if="physioDisplay(npc)" class="ew-pill">{{ physioDisplay(npc) }}</span>
+                <select v-model="mergeTargetId" class="ew-select ew-mid" aria-label="合并目标人物">
+                  <option value="">选择保留的主档案…</option>
+                  <option v-for="other in allNpcs.filter((x) => x.entity_id !== selectedNpc.entity_id)" :key="other.entity_id" :value="other.entity_id">
+                    {{ other.name }}
+                  </option>
+                </select>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy || !mergeTargetId" @click="submitMerge(selectedNpc)">确认合并</button>
               </div>
+            </div>
 
-              <!-- 管理操作面板（点「⚙ 管理」展开） -->
-              <div v-if="manageOpenId === npc.entity_id" class="ew-edit-box">
-                <div class="ew-controls" style="border-top:0; padding-top:0;">
-                  <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="editOpenId === npc.entity_id ? (editOpenId = null) : openEditForm(npc)">
-                    {{ editOpenId === npc.entity_id ? '收起编辑' : '✎ 编辑档案' }}
-                  </button>
-                  <button v-if="allNpcs.length >= 2" type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="mergeOpenId = mergeOpenId === npc.entity_id ? null : npc.entity_id; mergeTargetId = ''">
-                    🔗 合并重复
-                  </button>
-                  <select
-                    class="ew-select"
-                    aria-label="性别"
-                    :disabled="busy"
-                    :value="npc.gender || ''"
-                    @change="emit('update-entity', npc.entity_id, { gender: (($event.target as HTMLSelectElement).value || undefined) as EntityGender | undefined })"
-                  >
-                    <option value="">性别未标</option>
-                    <option v-for="g in GENDER_OPTIONS" :key="g" :value="g">{{ GENDER_LABEL[g] }}</option>
-                  </select>
-                  <select
-                    class="ew-select"
-                    aria-label="恋爱线控制"
-                    :disabled="busy"
-                    :value="romanceModeOf(npc)"
-                    @change="emit('update-entity', npc.entity_id, { romance_mode: ($event.target as HTMLSelectElement).value as RomanceMode })"
-                  >
-                    <option v-for="m in ROMANCE_MODE_OPTIONS" :key="m" :value="m">恋爱：{{ ROMANCE_MODE_LABEL[m] }}</option>
-                  </select>
-                  <select
-                    v-if="isRomanceOn(npc)"
-                    class="ew-select"
-                    aria-label="情感倾向"
-                    :disabled="busy"
-                    :value="npc.romance_temperament || '常规'"
-                    @change="emit('update-entity', npc.entity_id, { romance_temperament: ($event.target as HTMLSelectElement).value as RomanceTemperament })"
-                  >
-                    <option v-for="t in ROMANCE_TEMPERAMENT_OPTIONS" :key="t" :value="t">{{ t }}</option>
-                  </select>
-                  <select
-                    v-if="!immersive && isRomanceOn(npc)"
-                    class="ew-select"
-                    aria-label="依恋模式"
-                    :disabled="busy"
-                    :value="npc.attachment_style || ''"
-                    @change="emit('update-entity', npc.entity_id, { attachment_style: (($event.target as HTMLSelectElement).value || undefined) as AttachmentStyle | undefined })"
-                  >
-                    <option value="">依恋未标</option>
-                    <option v-for="a in ATTACHMENT_STYLE_OPTIONS" :key="a" :value="a">{{ ATTACHMENT_STYLE_LABEL[a] }}</option>
-                  </select>
-                  <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="toggleLock(npc, 'doing')">
-                    {{ npc.locked_fields.includes('doing') ? '解除锁定' : '🔒 锁定在做' }}
-                  </button>
-                  <button
-                    v-if="npc.status !== 'deceased'"
-                    type="button"
-                    class="ew-btn ew-btn-sm"
-                    :disabled="busy"
-                    @click="emit('update-entity', npc.entity_id, { status: npc.status === 'active' ? 'sleeping_manual' : 'active' })"
-                  >
-                    {{ npc.status === 'active' ? '休眠' : '唤醒' }}
-                  </button>
-                  <button v-if="npc.status !== 'deceased'" type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="openDeceasedForm(npc)">
-                    标记已故
-                  </button>
-                  <button v-else type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="emit('update-entity', npc.entity_id, { status: 'active' })">
-                    恢复在世
-                  </button>
-                  <button v-if="confirmDeleteId !== npc.entity_id" type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="confirmDeleteId = npc.entity_id">
-                    删错建档
-                  </button>
-                  <template v-else>
-                    <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="confirmDeleteId = null; emit('delete-entity', npc.entity_id)">
-                      确认删除
-                    </button>
-                    <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="confirmDeleteId = null">取消</button>
-                  </template>
-                </div>
-
-                <!-- 编辑档案表单 -->
-                <div v-if="editOpenId === npc.entity_id" class="ew-soft-box">
-                  <div class="ew-fields">
-                    <div class="ew-field"><label>正式名称<input v-model="editDraft.name" class="ew-input" /></label></div>
-                    <div class="ew-field"><label>别名/绿灯词<input v-model="editDraft.aliasesText" class="ew-input" /></label></div>
-                    <div class="ew-field"><label>身份锚点<input v-model="editDraft.identity_anchor" class="ew-input" /></label></div>
-                    <div class="ew-field"><label>位置<input v-model="editDraft.location_detail" class="ew-input" /></label></div>
-                    <div class="ew-field"><label>在做<input v-model="editDraft.doing" class="ew-input" /></label></div>
-                    <div class="ew-field"><label>状态/情绪<input v-model="editDraft.mood_state" class="ew-input" /></label></div>
-                    <div class="ew-field"><label>打算<input v-model="editDraft.next_intent" class="ew-input" /></label></div>
-                    <div class="ew-field"><label>当前目标<input v-model="editDraft.current_goal" class="ew-input" /></label></div>
-                    <div class="ew-field"><label>心事<input v-model="editDraft.inner_burden" class="ew-input" /></label></div>
-                    <div class="ew-field"><label>资源/筹码<input v-model="editDraft.resources" class="ew-input" /></label></div>
-                    <div class="ew-field"><label>核心底线<input v-model="editDraft.core_boundary" class="ew-input" /></label></div>
-                    <div class="ew-field"><label>外貌特征<input v-model="editDraft.appearance" class="ew-input" /></label></div>
-                    <div class="ew-field"><label>核心性格<input v-model="editDraft.personality" class="ew-input" /></label></div>
-                    <div class="ew-field"><label>经历留痕<input v-model="editDraft.scarsText" class="ew-input" /></label></div>
-                    <div class="ew-field"><label>言行习惯<input v-model="editDraft.speech_habit" class="ew-input" /></label></div>
-                    <div class="ew-field"><label>公开来历<input v-model="editDraft.background" class="ew-input" /></label></div>
-                    <div v-if="!immersive" class="ew-field"><label>暗线账本<input v-model="editDraft.secret_scheme" class="ew-input" /></label></div>
-                    <div v-if="!immersive" class="ew-field">
-                      <label>公开性
-                        <select v-model="editDraft.visibility" class="ew-select">
-                          <option value="public">公开</option>
-                          <option value="secret">保密</option>
-                        </select>
-                      </label>
-                    </div>
-                  </div>
-                  <div class="ew-row ew-form-block" style="margin-bottom:0;">
-                    <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="submitEditForm(npc)">保存修改</button>
-                    <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editOpenId = null">取消</button>
-                  </div>
-                </div>
-
-                <!-- 合并重复表单 -->
-                <div v-if="mergeOpenId === npc.entity_id" class="ew-soft-box">
-                  <p class="ew-note" style="margin-bottom:6px;">将「{{ npc.name }}」合并进目标主档案（别名、关系与线索一并迁移）：</p>
-                  <div class="ew-row">
-                    <select v-model="mergeTargetId" class="ew-select ew-mid" aria-label="合并目标人物">
-                      <option value="">选择保留的主档案…</option>
-                      <option v-for="other in allNpcs.filter((x) => x.entity_id !== npc.entity_id)" :key="other.entity_id" :value="other.entity_id">
-                        {{ other.name }}
-                      </option>
-                    </select>
-                    <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy || !mergeTargetId" @click="submitMerge(npc)">确认合并</button>
-                  </div>
-                </div>
-
-                <!-- 标记已故表单 -->
-                <div v-if="deceasedForm.id === npc.entity_id" class="ew-soft-box">
-                  <div class="ew-fields">
-                    <input v-model="deceasedForm.time" class="ew-input" placeholder="死亡时间" aria-label="死亡时间" />
-                    <input v-model="deceasedForm.reason" class="ew-input" placeholder="死因简述" aria-label="死因简述" />
-                  </div>
-                  <div class="ew-row ew-form-block" style="margin-bottom:0;">
-                    <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="submitDeceased(npc)">确认已故</button>
-                    <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="deceasedForm.id = null">取消</button>
-                  </div>
-                </div>
+            <!-- 标记已故表单 -->
+            <div v-if="deceasedForm.id === selectedNpc.entity_id" class="ew-soft-box">
+              <div class="ew-fields">
+                <input v-model="deceasedForm.time" class="ew-input" placeholder="死亡时间" aria-label="死亡时间" />
+                <input v-model="deceasedForm.reason" class="ew-input" placeholder="死因简述" aria-label="死因简述" />
               </div>
-
-              <!-- 档案键值表 -->
-              <div class="ew-kv-list">
-                <div v-if="npc.identity_anchor" class="ew-kv-row"><span class="ew-kv-k">身份</span><span class="ew-kv-v">{{ npc.identity_anchor }}</span></div>
-                <div class="ew-kv-row"><span class="ew-kv-k">位置</span><span class="ew-kv-v">{{ [regionNameFor(npc.state.location_region_id), npc.state.location_detail].filter(Boolean).join(' · ') || '未知' }}</span></div>
-                <div class="ew-kv-row">
-                  <span class="ew-kv-k">在做</span>
-                  <span class="ew-kv-v">{{ npc.state.doing || '—' }} <span v-if="npc.locked_fields.includes('doing')" class="ew-pill">已锁</span></span>
-                </div>
-                <div v-if="npc.state.mood_state" class="ew-kv-row"><span class="ew-kv-k">状态</span><span class="ew-kv-v">{{ npc.state.mood_state }}</span></div>
-                <div v-if="npc.state.next_intent" class="ew-kv-row"><span class="ew-kv-k">打算</span><span class="ew-kv-v">{{ npc.state.next_intent }}</span></div>
-                <div v-if="npc.state.current_goal" class="ew-kv-row"><span class="ew-kv-k">当前目标</span><span class="ew-kv-v">{{ npc.state.current_goal }}</span></div>
-                <div v-if="npc.state.inner_burden" class="ew-kv-row"><span class="ew-kv-k">心事</span><span class="ew-kv-v">{{ npc.state.inner_burden }}</span></div>
-                <div v-if="!immersive && npc.state.secret_scheme" class="ew-kv-row"><span class="ew-kv-k">暗线账本</span><span class="ew-kv-v">{{ npc.state.secret_scheme }}</span></div>
-                <div v-if="npc.state.anomaly_trace" class="ew-kv-row"><span class="ew-kv-k">异常痕迹</span><span class="ew-kv-v">{{ npc.state.anomaly_trace }}</span></div>
-                <div v-if="npc.state.resources" class="ew-kv-row"><span class="ew-kv-k">资源/筹码</span><span class="ew-kv-v">{{ npc.state.resources }}</span></div>
-                <div v-if="npc.core_boundary" class="ew-kv-row"><span class="ew-kv-k">核心底线</span><span class="ew-kv-v">{{ npc.core_boundary }}</span></div>
-                <div v-if="npc.appearance" class="ew-kv-row"><span class="ew-kv-k">外貌特征</span><span class="ew-kv-v">{{ npc.appearance }}</span></div>
-                <div v-if="npc.personality" class="ew-kv-row"><span class="ew-kv-k">核心性格</span><span class="ew-kv-v">{{ npc.personality }}</span></div>
-                <div v-if="npc.scars?.length" class="ew-kv-row">
-                  <span class="ew-kv-k">经历留痕</span>
-                  <span class="ew-kv-v">
-                    <span v-for="(sc, si) in npc.scars" :key="`${sc}-${si}`" class="ew-pill" style="margin:0 4px 4px 0;">
-                      {{ sc }}
-                      <button type="button" class="ew-pill-x" :disabled="busy" :aria-label="`移除留痕 ${sc}`" @click="removeScar(npc, si)">×</button>
-                    </span>
-                  </span>
-                </div>
-                <div v-if="npc.background" class="ew-kv-row"><span class="ew-kv-k">公开来历</span><span class="ew-kv-v">{{ npc.background }}</span></div>
-                <div v-if="npc.speech_habit" class="ew-kv-row"><span class="ew-kv-k">言行习惯</span><span class="ew-kv-v">{{ npc.speech_habit }}</span></div>
-                <div v-if="npc.birth_date" class="ew-kv-row"><span class="ew-kv-k">出生日期</span><span class="ew-kv-v">{{ npc.birth_date }}</span></div>
-                <div v-if="npc.state.attire_items" class="ew-kv-row"><span class="ew-kv-k">随身穿着</span><span class="ew-kv-v">{{ npc.state.attire_items }}</span></div>
-                <div v-if="npc.state.injury_stamina" class="ew-kv-row"><span class="ew-kv-k">伤势体力</span><span class="ew-kv-v">{{ npc.state.injury_stamina }}</span></div>
-                <div v-if="npc.state.afterglow_note" class="ew-kv-row"><span class="ew-kv-k">近况余波</span><span class="ew-kv-v">{{ npc.state.afterglow_note }}</span></div>
-                <div v-if="npc.status === 'deceased'" class="ew-kv-row"><span class="ew-kv-k">已故</span><span class="ew-kv-v">{{ npc.deceased_at || '时间未记' }} · {{ npc.deceased_reason || '原因未记' }}</span></div>
+              <div class="ew-row ew-form-block" style="margin-bottom:0;">
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="submitDeceased(selectedNpc)">确认已故</button>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="deceasedForm.id = null">取消</button>
               </div>
-
-              <!-- 立场/好感走势图 -->
-              <figure v-if="curvePoints(npc).length >= 2" class="ew-chart">
-                <figcaption class="ew-chart-head">
-                  <span>{{ curveAxis(npc) === 'affection' ? '好感走势' : '立场走势' }}</span>
-                  <b>{{ curveHead(npc, curvePoints(npc)) }}</b>
-                </figcaption>
-                <div class="ew-plot">
-                  <div v-if="!immersive" class="ew-plot-y" aria-hidden="true"><span>100</span><span>50</span><span>0</span></div>
-                  <svg class="ew-plot-svg" viewBox="0 0 220 100" preserveAspectRatio="none" role="img" :aria-label="`${npc.name}关系走势`">
-                    <line x1="0" y1="0" x2="220" y2="0" />
-                    <line x1="0" y1="50" x2="220" y2="50" />
-                    <line x1="0" y1="100" x2="220" y2="100" />
-                    <path class="ew-plot-area" :class="{ 'is-romance': curveAxis(npc) === 'affection' }" :d="areaPathFor(curvePoints(npc))" />
-                    <polyline :class="{ 'is-romance': curveAxis(npc) === 'affection' }" :points="polylineFor(curvePoints(npc))" />
-                  </svg>
-                </div>
-                <div class="ew-plot-x" aria-hidden="true">
-                  <span>第 {{ floorRange(curvePoints(npc)).min }} 楼</span>
-                  <span>第 {{ floorRange(curvePoints(npc)).max }} 楼</span>
-                </div>
-              </figure>
-
-              <!-- 人际与隶属 -->
-              <div v-if="peerRelationsFor(npc.entity_id).length > 0" class="ew-soft-box">
-                <div class="ew-soft-label"><b>人际与隶属</b><span>{{ peerRelationsFor(npc.entity_id).length }}</span></div>
-                <div v-for="pr in peerRelationsFor(npc.entity_id)" :key="pr.key" style="margin-top:5px; font-size:12px;">
-                  <b>{{ pr.target }}</b> <span v-if="pr.type" class="ew-pill">{{ pr.type }}</span>
-                  <div v-if="pr.summary" class="ew-note">{{ pr.summary }}</div>
-                </div>
-              </div>
-
-              <!-- 未了推进项 -->
-              <div v-if="visibleThreads(npc.entity_id).length > 0" class="ew-soft-box">
-                <div class="ew-soft-label"><b>未了推进项</b></div>
-                <div v-for="t in visibleThreads(npc.entity_id)" :key="t.thread_id" style="margin-top:6px;">
-                  <div class="ew-row">
-                    <b>{{ THREAD_KIND_LABEL[t.kind] }} · {{ t.title }}</b>
-                    <span class="ew-pill">{{ THREAD_STATUS_LABEL[t.status] }}</span>
-                    <span class="ew-spacer" />
-                    <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="emit('update-thread', t.thread_id, { status: 'completed', result: '玩家手动结案' })">结案</button>
-                    <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="emit('delete-thread', t.thread_id)">删</button>
-                  </div>
-                  <p class="ew-note">{{ t.content }}</p>
-                </div>
-              </div>
-
-              <!-- 信念结晶 -->
-              <div v-if="!immersive && reflectionsFor(npc).length > 0" class="ew-soft-box is-secret">
-                <div class="ew-soft-label"><b>✦ 信念结晶</b></div>
-                <p v-for="rf in reflectionsFor(npc)" :key="rf.memory_id" class="ew-note">{{ rf.summary }}</p>
-              </div>
-            </article>
+            </div>
           </div>
-        </div>
-      </div>
 
-      <!-- 底部人物快捷头像条 -->
-      <div class="ew-avatar-rail" aria-label="人物快捷切换">
-        <button
-          v-for="(npc, idx) in filteredNpcs"
-          :key="npc.entity_id"
-          type="button"
-          class="ew-rail-item"
-          :class="{ 'is-active': selectedId === npc.entity_id }"
-          @click="scrollToNpc(npc.entity_id)"
-        >
-          <img v-if="npc.avatar_ref" :src="npc.avatar_ref" class="ew-avatar ew-avatar-sm" width="20" height="20" :alt="npc.name" style="width:20px;height:20px;" />
-          <span v-else class="ew-avatar ew-avatar-sm" :class="toneClass(idx)" style="width:20px;height:20px;font-size:10.5px;">
-            {{ npc.name.slice(0, 1) }}
-          </span>
-          <span>{{ npc.name }}</span>
-        </button>
+          <!-- 档案键值表 -->
+          <div class="ew-kv-list">
+            <div v-if="selectedNpc.identity_anchor" class="ew-kv-row"><span class="ew-kv-k">身份</span><span class="ew-kv-v">{{ selectedNpc.identity_anchor }}</span></div>
+            <div class="ew-kv-row"><span class="ew-kv-k">位置</span><span class="ew-kv-v">{{ [regionNameFor(selectedNpc.state.location_region_id), selectedNpc.state.location_detail].filter(Boolean).join(' · ') || '未知' }}</span></div>
+            <div class="ew-kv-row">
+              <span class="ew-kv-k">在做</span>
+              <span class="ew-kv-v">{{ selectedNpc.state.doing || '—' }} <span v-if="selectedNpc.locked_fields.includes('doing')" class="ew-pill">已锁</span></span>
+            </div>
+            <div v-if="selectedNpc.state.mood_state" class="ew-kv-row"><span class="ew-kv-k">状态</span><span class="ew-kv-v">{{ selectedNpc.state.mood_state }}</span></div>
+            <div v-if="selectedNpc.state.next_intent" class="ew-kv-row"><span class="ew-kv-k">打算</span><span class="ew-kv-v">{{ selectedNpc.state.next_intent }}</span></div>
+            <div v-if="selectedNpc.state.current_goal" class="ew-kv-row"><span class="ew-kv-k">当前目标</span><span class="ew-kv-v">{{ selectedNpc.state.current_goal }}</span></div>
+            <div v-if="selectedNpc.state.inner_burden" class="ew-kv-row"><span class="ew-kv-k">心事</span><span class="ew-kv-v">{{ selectedNpc.state.inner_burden }}</span></div>
+            <div v-if="!immersive && selectedNpc.state.secret_scheme" class="ew-kv-row"><span class="ew-kv-k">暗线账本</span><span class="ew-kv-v">{{ selectedNpc.state.secret_scheme }}</span></div>
+            <div v-if="selectedNpc.state.anomaly_trace" class="ew-kv-row"><span class="ew-kv-k">异常痕迹</span><span class="ew-kv-v">{{ selectedNpc.state.anomaly_trace }}</span></div>
+            <div v-if="selectedNpc.state.resources" class="ew-kv-row"><span class="ew-kv-k">资源/筹码</span><span class="ew-kv-v">{{ selectedNpc.state.resources }}</span></div>
+            <div v-if="selectedNpc.core_boundary" class="ew-kv-row"><span class="ew-kv-k">核心底线</span><span class="ew-kv-v">{{ selectedNpc.core_boundary }}</span></div>
+            <div v-if="selectedNpc.appearance" class="ew-kv-row"><span class="ew-kv-k">外貌特征</span><span class="ew-kv-v">{{ selectedNpc.appearance }}</span></div>
+            <div v-if="selectedNpc.personality" class="ew-kv-row"><span class="ew-kv-k">核心性格</span><span class="ew-kv-v">{{ selectedNpc.personality }}</span></div>
+            <div v-if="selectedNpc.scars?.length" class="ew-kv-row">
+              <span class="ew-kv-k">经历留痕</span>
+              <span class="ew-kv-v">
+                <span v-for="(sc, si) in selectedNpc.scars" :key="`${sc}-${si}`" class="ew-pill" style="margin:0 4px 4px 0;">
+                  {{ sc }}
+                  <button type="button" class="ew-pill-x" :disabled="busy" :aria-label="`移除留痕 ${sc}`" @click="removeScar(selectedNpc, si)">×</button>
+                </span>
+              </span>
+            </div>
+            <div v-if="selectedNpc.background" class="ew-kv-row"><span class="ew-kv-k">公开来历</span><span class="ew-kv-v">{{ selectedNpc.background }}</span></div>
+            <div v-if="selectedNpc.speech_habit" class="ew-kv-row"><span class="ew-kv-k">言行习惯</span><span class="ew-kv-v">{{ selectedNpc.speech_habit }}</span></div>
+            <div v-if="selectedNpc.birth_date" class="ew-kv-row"><span class="ew-kv-k">出生日期</span><span class="ew-kv-v">{{ selectedNpc.birth_date }}</span></div>
+            <div v-if="selectedNpc.state.attire_items" class="ew-kv-row"><span class="ew-kv-k">随身穿着</span><span class="ew-kv-v">{{ selectedNpc.state.attire_items }}</span></div>
+            <div v-if="selectedNpc.state.injury_stamina" class="ew-kv-row"><span class="ew-kv-k">伤势体力</span><span class="ew-kv-v">{{ selectedNpc.state.injury_stamina }}</span></div>
+            <div v-if="selectedNpc.state.afterglow_note" class="ew-kv-row"><span class="ew-kv-k">近况余波</span><span class="ew-kv-v">{{ selectedNpc.state.afterglow_note }}</span></div>
+            <div v-if="selectedNpc.status === 'deceased'" class="ew-kv-row"><span class="ew-kv-k">已故</span><span class="ew-kv-v">{{ selectedNpc.deceased_at || '时间未记' }} · {{ selectedNpc.deceased_reason || '原因未记' }}</span></div>
+          </div>
+
+          <!-- 立场/好感走势图 -->
+          <figure v-if="curvePoints(selectedNpc).length >= 2" class="ew-chart">
+            <figcaption class="ew-chart-head">
+              <span>{{ curveAxis(selectedNpc) === 'affection' ? '好感走势' : '立场走势' }}</span>
+              <b>{{ curveHead(selectedNpc, curvePoints(selectedNpc)) }}</b>
+            </figcaption>
+            <div class="ew-plot">
+              <div v-if="!immersive" class="ew-plot-y" aria-hidden="true"><span>100</span><span>50</span><span>0</span></div>
+              <svg class="ew-plot-svg" viewBox="0 0 220 100" preserveAspectRatio="none" role="img" :aria-label="`${selectedNpc.name}关系走势`">
+                <line x1="0" y1="0" x2="220" y2="0" />
+                <line x1="0" y1="50" x2="220" y2="50" />
+                <line x1="0" y1="100" x2="220" y2="100" />
+                <path class="ew-plot-area" :class="{ 'is-romance': curveAxis(selectedNpc) === 'affection' }" :d="areaPathFor(curvePoints(selectedNpc))" />
+                <polyline :class="{ 'is-romance': curveAxis(selectedNpc) === 'affection' }" :points="polylineFor(curvePoints(selectedNpc))" />
+              </svg>
+            </div>
+            <div class="ew-plot-x" aria-hidden="true">
+              <span>第 {{ floorRange(curvePoints(selectedNpc)).min }} 楼</span>
+              <span>第 {{ floorRange(curvePoints(selectedNpc)).max }} 楼</span>
+            </div>
+          </figure>
+
+          <!-- 人际与隶属 -->
+          <div v-if="peerRelationsFor(selectedNpc.entity_id).length > 0" class="ew-soft-box">
+            <div class="ew-soft-label"><b>人际与隶属</b><span>{{ peerRelationsFor(selectedNpc.entity_id).length }}</span></div>
+            <div v-for="pr in peerRelationsFor(selectedNpc.entity_id)" :key="pr.key" style="margin-top:5px; font-size:13px;">
+              <b>{{ pr.target }}</b> <span v-if="pr.type" class="ew-pill">{{ pr.type }}</span>
+              <div v-if="pr.summary" class="ew-note">{{ pr.summary }}</div>
+            </div>
+          </div>
+
+          <!-- 未了推进项 -->
+          <div v-if="visibleThreads(selectedNpc.entity_id).length > 0" class="ew-soft-box">
+            <div class="ew-soft-label"><b>未了推进项</b></div>
+            <div v-for="t in visibleThreads(selectedNpc.entity_id)" :key="t.thread_id" style="margin-top:6px;">
+              <div class="ew-row">
+                <b>{{ THREAD_KIND_LABEL[t.kind] }} · {{ t.title }}</b>
+                <span class="ew-pill">{{ THREAD_STATUS_LABEL[t.status] }}</span>
+                <span class="ew-spacer" />
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="emit('update-thread', t.thread_id, { status: 'completed', result: '玩家手动结案' })">结案</button>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="emit('delete-thread', t.thread_id)">删</button>
+              </div>
+              <p class="ew-note">{{ t.content }}</p>
+            </div>
+          </div>
+
+          <!-- 信念结晶 -->
+          <div v-if="!immersive && reflectionsFor(selectedNpc).length > 0" class="ew-soft-box is-secret">
+            <div class="ew-soft-label"><b>信念结晶</b></div>
+            <p v-for="rf in reflectionsFor(selectedNpc)" :key="rf.memory_id" class="ew-note">{{ rf.summary }}</p>
+          </div>
+        </article>
+      </section>
+      <div v-else class="ew-dir-detail">
+        <div class="ew-card"><p class="ew-empty">从左侧名录中点选一位人物查看完整档案。</p></div>
       </div>
-    </template>
+    </div>
   </div>
 </template>

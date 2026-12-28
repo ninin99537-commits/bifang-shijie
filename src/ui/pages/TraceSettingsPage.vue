@@ -674,7 +674,7 @@ function stage2Class(t: RunTrace): string {
           <p>可选单独指定更强推理/叙事模型做幕后推演；关闭时自动沿用主接口。</p>
         </div>
         <div class="ew-set-body">
-          <label class="ew-check">
+          <label class="ew-check-inline">
             <input
               type="checkbox"
               :checked="backstageEnabled"

@@ -522,11 +522,11 @@ function inspectMemoryInKnow(id: string): void {
       </div>
     </div>
 
-    <!-- 0. 手账关系图（全景 / 双向箭头 + 全屏缩放 + 2列往来卡） -->
+    <!-- 0. 关系图（全景 / 双向箭头 + 全屏缩放 + 2列往来卡） -->
     <section v-if="activeTab === 'network'" class="ew-card">
       <div class="ew-rel-mode-bar">
         <div class="ew-mode-pills">
-          <button type="button" class="ew-mode-btn" :class="{ 'is-active': relMode === 'full' }" @click="relMode = 'full'">手账全景</button>
+          <button type="button" class="ew-mode-btn" :class="{ 'is-active': relMode === 'full' }" @click="relMode = 'full'">关系全景</button>
           <button type="button" class="ew-mode-btn" :class="{ 'is-active': relMode === 'bi' }" @click="relMode = 'bi'">双向箭头</button>
         </div>
         <div class="ew-row">
@@ -536,7 +536,7 @@ function inspectMemoryInKnow(id: string): void {
         </div>
       </div>
 
-      <p v-if="graphEntities.length === 0" class="ew-empty">暂无人物或组织。跑一轮推演后，这里会出现手账关系图。</p>
+      <p v-if="graphEntities.length === 0" class="ew-empty">暂无人物或组织。跑一轮推演后，这里会出现关系网图。</p>
 
       <template v-else>
         <!-- 若中心是「你」且暂无直接往来，给出枢纽人物入口 -->
@@ -764,7 +764,7 @@ function inspectMemoryInKnow(id: string): void {
     <!-- 1. 知情链（谁知道这条记忆 + 延迟揭晓边） -->
     <section v-else-if="activeTab === 'know'" class="ew-card">
       <div class="ew-slide-head">
-        <h2 class="ew-slide-title">👁 谁知道这条记忆</h2>
+        <h2 class="ew-slide-title">谁知道这条记忆</h2>
         <span class="ew-pill is-sky">信息差视图</span>
       </div>
 
@@ -828,7 +828,7 @@ function inspectMemoryInKnow(id: string): void {
           </div>
         </template>
         <div v-else class="ew-soft-box is-secret">
-          <p class="ew-note">沉浸见闻下已隐藏上帝视角的全员知情矩阵（防剧透），切至顶栏「✦ 上帝」可查看四档知情分组。</p>
+          <p class="ew-note">沉浸见闻下已隐藏上帝视角的全员知情矩阵（防剧透），切至顶栏「上帝」可查看四档知情分组。</p>
         </div>
       </template>
 
@@ -851,7 +851,7 @@ function inspectMemoryInKnow(id: string): void {
     <!-- 2. 统一记忆库 -->
     <section v-else class="ew-card">
       <div class="ew-slide-head">
-        <h2 class="ew-slide-title">📚 统一记忆库 <span class="ew-pill">{{ visibleMemories.length }}</span></h2>
+        <h2 class="ew-slide-title">统一记忆库 <span class="ew-pill">{{ visibleMemories.length }}</span></h2>
         <button v-if="revision" type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="openMemEdit()">+ 补录</button>
       </div>
 
@@ -924,7 +924,7 @@ function inspectMemoryInKnow(id: string): void {
                 {{ m.pinned ? '★ 铭刻' : '铭刻' }}
               </button>
               <button type="button" class="ew-mem-act-btn" :class="{ 'is-on': m.locked }" :disabled="busy" @click="emit('toggle-memory', m.memory_id, { locked: !m.locked })">
-                {{ m.locked ? '🔒' : '锁' }}
+                {{ m.locked ? '已锁' : '锁' }}
               </button>
               <button type="button" class="ew-mem-act-btn" :disabled="busy" @click="openMemEdit(m)">改</button>
               <button type="button" class="ew-mem-act-btn is-danger" :disabled="busy" @click="emit('delete-memory', m.memory_id)">删</button>
@@ -961,7 +961,7 @@ function inspectMemoryInKnow(id: string): void {
     <!-- 全屏关系图缩放弹窗 -->
     <div v-if="zoomOpen" class="ew-zoom-modal" role="dialog" aria-modal="true" aria-label="全屏关系图">
       <div class="ew-zoom-head">
-        <b style="font-family:var(--ew-voice); font-size:15px;">🕸 全屏关系图（可拖拽缩放）</b>
+        <b style="font-size:15px;">全屏关系图（可拖拽缩放）</b>
         <button type="button" class="ew-pill ew-pill-btn" @click="zoomOpen = false">收起 ×</button>
       </div>
       <div class="ew-zoom-stage" @pointerdown="onZoomStageDown" @pointermove="onZoomStageMove" @pointerup="onZoomStageUp" @pointercancel="onZoomStageUp">

@@ -1,223 +1,197 @@
-/* ── 五大页面专属手账视觉布局：此刻 / 人物 / 世界 / 关系记忆 / 设置轨迹 ── */
+/* ── 五大业务页专属布局：此刻 / 人物 / 世界 / 关系记忆 / 设置轨迹 ── */
 
-/* ── 1. 此刻页：时间头卡 + 彼方来信条 + 4可点入标签 + 宣纸便签 ─── */
+/* ── 1. 此刻页：通栏头区 + 双栏焦点与来信 + 细线分页 + 栅格便签 ── */
+#elsewhere-world-root .ew-page-now {
+  display: grid;
+  grid-template-columns: minmax(0, 1.22fr) minmax(300px, 0.92fr);
+  gap: 22px 36px;
+  align-items: start;
+}
+#elsewhere-world-root .ew-page-now > * {
+  grid-column: 1 / -1;
+}
+#elsewhere-world-root .ew-page-now:has(.ew-focus) .ew-now-letter {
+  grid-column: 2;
+  grid-row: 2;
+}
+#elsewhere-world-root .ew-page-now:has(.ew-now-letter) .ew-focus {
+  grid-column: 1;
+  grid-row: 2;
+}
+
 #elsewhere-world-root .ew-now-hero {
+  margin: 0 calc(-1 * var(--ew-gutter));
+  padding: 24px var(--ew-gutter);
+  min-height: 132px;
+  border-bottom: 1px solid var(--ew-border);
   background: var(--ew-hero-bg);
-  border-radius: 18px;
-  border: 1px solid var(--ew-border);
-  box-shadow: var(--ew-shadow-card);
-  padding: 12px 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 16px;
 }
 #elsewhere-world-root .ew-now-day {
   margin: 0;
-  font-family: var(--ew-voice);
-  font-size: 17px;
-  font-weight: 700;
-  line-height: 1.25;
+  font-size: clamp(26px, 3vw, 36px);
+  font-weight: 650;
+  line-height: 1.22;
+  letter-spacing: 0.02em;
   color: var(--ew-text);
 }
 #elsewhere-world-root .ew-now-loc {
-  font-size: 11.5px;
+  margin-top: 8px;
+  font-size: 13.5px;
+  line-height: 1.55;
   color: var(--ew-muted);
-  margin-top: 3px;
 }
 #elsewhere-world-root .ew-now-btns {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  align-items: center;
+  gap: 8px;
   flex-shrink: 0;
 }
+#elsewhere-world-root .ew-now-btns .ew-btn {
+  min-height: 38px;
+  padding: 0 20px;
+  font-size: 14.5px;
+}
 
+#elsewhere-world-root .ew-focus {
+  padding: 3px 0;
+}
+
+#elsewhere-world-root .ew-now-letter > .ew-card {
+  margin-top: 10px;
+}
 #elsewhere-world-root .ew-letter-bar {
+  position: relative;
   width: 100%;
-  background: var(--ew-surface);
+  padding: 18px 20px;
   border: 1px solid var(--ew-border);
-  border-left: 3px solid var(--ew-gold);
-  border-radius: 14px;
-  padding: 9px 12px;
-  box-shadow: var(--ew-shadow-card);
+  border-radius: 15px;
+  background: var(--ew-surface);
+  color: var(--ew-text);
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
   text-align: left;
   font: inherit;
   cursor: pointer;
-  transition: transform 0.14s ease, border-color 0.14s ease;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
 }
 #elsewhere-world-root .ew-letter-bar:hover {
-  border-color: var(--ew-border-strong);
-  border-left-color: var(--ew-gold);
-}
-#elsewhere-world-root .ew-letter-bar:active {
-  transform: scale(0.99);
+  border-color: var(--ew-accent);
 }
 #elsewhere-world-root .ew-letter-bar-main {
   min-width: 0;
   flex: 1;
 }
 #elsewhere-world-root .ew-letter-bar-head {
-  font-size: 11.5px;
-  font-weight: 700;
-  color: var(--ew-gold);
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-bottom: 2px;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-right: 52px;
+  margin-bottom: 10px;
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--ew-accent);
 }
 #elsewhere-world-root .ew-letter-bar-txt {
-  font-size: 12px;
-  color: var(--ew-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  font-size: 14px;
+  line-height: 1.8;
+  color: var(--ew-text);
+}
+#elsewhere-world-root .ew-letter-bar > .ew-pill {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  min-height: 27px;
+  color: var(--ew-accent);
+  background: transparent;
 }
 
 #elsewhere-world-root .ew-now-tabs {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 6px;
+  display: flex;
+  align-items: stretch;
+  gap: 28px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--ew-border);
 }
 #elsewhere-world-root .ew-now-tab {
-  padding: 8px 4px;
-  border-radius: 12px;
-  background: var(--ew-surface);
-  border: 1px solid var(--ew-border);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 600;
+  min-height: 42px;
+  padding: 9px 0 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: none;
   color: var(--ew-muted);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  box-shadow: var(--ew-shadow-card);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
-  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+  transition: color 0.16s ease, border-color 0.16s ease;
 }
 #elsewhere-world-root .ew-now-tab:hover {
-  border-color: var(--ew-border-strong);
   color: var(--ew-text);
 }
-#elsewhere-world-root .ew-now-tab .ew-tab-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--ew-faint);
-  opacity: 0.55;
-}
 #elsewhere-world-root .ew-now-tab.is-active {
-  background: var(--ew-accent);
-  color: var(--ew-accent-ink);
-  border-color: transparent;
-  box-shadow: 0 4px 12px var(--ew-accent-soft);
-}
-#elsewhere-world-root .ew-now-tab.is-active .ew-tab-dot {
-  background: currentColor;
-  opacity: 0.9;
+  color: var(--ew-accent);
+  font-weight: 600;
+  border-bottom-color: currentColor;
 }
 
-/* 待接续：宣纸手账便签 */
+/* 待接续：平整响应式便签卡片栅格 */
 #elsewhere-world-root .ew-sticky-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 13px;
-  padding: 8px 2px 4px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(295px, 100%), 1fr));
+  gap: 14px;
+  padding: 6px 0;
 }
 #elsewhere-world-root .ew-sticky-note {
-  position: relative;
-  background-color: var(--ew-note-bg);
-  background-image: repeating-linear-gradient(
-    to bottom,
-    transparent 0px,
-    transparent 24px,
-    var(--ew-note-line) 24px,
-    var(--ew-note-line) 25px
-  );
-  border-radius: 6px 14px 14px 14px;
+  background: var(--ew-surface);
   border: 1px solid var(--ew-border);
-  box-shadow: var(--ew-shadow-note);
-  padding: 15px 14px 13px;
-  transform: rotate(-0.45deg);
-  transition: transform 0.18s ease;
-}
-#elsewhere-world-root .ew-sticky-note:nth-child(2n) {
-  background-color: var(--ew-note-bg-2);
-  transform: rotate(0.45deg);
+  border-radius: 12px;
+  padding: 15px 18px;
+  transition: border-color 0.16s ease;
 }
 #elsewhere-world-root .ew-sticky-note:hover {
-  transform: rotate(0deg);
-}
-#elsewhere-world-root .ew-sticky-note::before {
-  content: '';
-  position: absolute;
-  top: -7px;
-  left: 50%;
-  transform: translateX(-50%) rotate(-1.5deg);
-  width: 54px;
-  height: 14px;
-  border-radius: 3px;
-  background: var(--ew-note-tape);
-}
-#elsewhere-world-root .ew-sticky-note:nth-child(2n)::before {
-  background: var(--ew-note-tape-2);
-  transform: translateX(-50%) rotate(1.8deg);
-}
-#elsewhere-world-root .ew-sticky-note::after {
-  content: '';
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  width: 16px;
-  height: 16px;
-  background: linear-gradient(135deg, transparent 50%, var(--ew-border) 50%);
-  border-bottom-right-radius: 14px;
-  opacity: 0.7;
+  border-color: var(--ew-border-strong);
 }
 #elsewhere-world-root .ew-note-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 4px;
+  margin-bottom: 6px;
 }
 #elsewhere-world-root .ew-note-title {
-  font-family: var(--ew-voice);
-  font-size: 14.5px;
-  font-weight: 700;
-  color: var(--ew-text);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ew-accent);
+}
+#elsewhere-world-root .ew-sticky-note:nth-child(2n) .ew-note-title {
+  color: var(--ew-good);
 }
 #elsewhere-world-root .ew-note-body {
   margin: 0;
-  font-size: 12.5px;
-  color: var(--ew-muted);
-  line-height: 1.65;
+  font-size: 14px;
+  color: var(--ew-text);
+  line-height: 1.7;
 }
 
-#elsewhere-world-root .ew-focus {
-  padding: 12px 14px;
-  border: 1px solid var(--ew-border);
-  border-radius: 14px;
-  background: var(--ew-surface);
-  box-shadow: var(--ew-shadow-card);
-}
 #elsewhere-world-root .ew-backstage-hint {
   text-align: center;
-  padding: 18px 14px;
-}
-#elsewhere-world-root .ew-backstage-icon {
-  font-size: 24px;
-  margin-bottom: 6px;
+  padding: 20px 16px;
 }
 #elsewhere-world-root .ew-change-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
 }
 #elsewhere-world-root .ew-change-info {
   flex: 1;
@@ -234,22 +208,23 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
 }
 #elsewhere-world-root .ew-lore-search {
-  flex: 1 1 160px;
+  flex: 1 1 170px;
   min-width: 140px;
 }
 #elsewhere-world-root .ew-lore-list {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: 340px;
+  max-height: 360px;
   overflow-y: auto;
   padding: 10px;
   border: 1px solid var(--ew-border);
   border-radius: 12px;
   background: var(--ew-soft);
+  scrollbar-width: thin;
 }
 #elsewhere-world-root .ew-lore-group {
   display: flex;
@@ -260,19 +235,19 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  padding-bottom: 5px;
+  gap: 7px;
+  padding-bottom: 6px;
   border-bottom: 1px solid var(--ew-border);
 }
 #elsewhere-world-root .ew-lore-book {
   font-weight: 600;
-  font-size: 12.5px;
+  font-size: 13px;
 }
 #elsewhere-world-root .ew-lore-item {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 6px 8px;
+  padding: 7px 9px;
   border-radius: 8px;
   background: var(--ew-surface);
   cursor: pointer;
@@ -292,284 +267,75 @@
 }
 #elsewhere-world-root .ew-lore-len {
   margin-left: auto;
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--ew-faint);
 }
 #elsewhere-world-root .ew-lore-preview {
-  margin: 2px 0 0;
-  font-size: 11.5px;
+  margin: 3px 0 0;
+  font-size: 12px;
   color: var(--ew-faint);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-/* ── 2. 人物页：3D翻转立绘收藏卡 + 底部横滑头像条 ─────────────── */
-#elsewhere-world-root .ew-page-people {
-  height: 100%;
-  min-height: 0;
-  gap: 8px;
-}
-#elsewhere-world-root .ew-char-deck {
-  flex: 1;
-  min-height: 440px;
+/* ── 2. 人物页：详情头卡、立绘框、管理区与走势图 ──────────────── */
+#elsewhere-world-root .ew-person-hero {
   display: flex;
-  gap: 12px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scroll-snap-type: x mandatory;
-  padding: 2px 2px 6px;
-  scroll-behavior: smooth;
+  align-items: flex-start;
+  gap: 16px;
 }
-#elsewhere-world-root .ew-flip-slide {
-  flex: 0 0 min(88%, 352px);
-  scroll-snap-align: center;
-  perspective: 1100px;
-  display: flex;
-  min-height: 0;
-}
-#elsewhere-world-root .ew-flip-card {
+#elsewhere-world-root .ew-person-portrait {
   position: relative;
-  width: 100%;
-  height: 100%;
-  min-height: 430px;
-  transform-style: preserve-3d;
-  transition: transform 0.52s cubic-bezier(0.22, 1, 0.36, 1);
-}
-#elsewhere-world-root .ew-flip-card.is-flipped {
-  transform: rotateY(180deg);
-}
-#elsewhere-world-root .ew-flip-card .ew-flip-front { pointer-events: auto; }
-#elsewhere-world-root .ew-flip-card .ew-flip-back { pointer-events: none; }
-#elsewhere-world-root .ew-flip-card.is-flipped .ew-flip-front { pointer-events: none; }
-#elsewhere-world-root .ew-flip-card.is-flipped .ew-flip-back { pointer-events: auto; }
-
-#elsewhere-world-root .ew-flip-face {
-  position: absolute;
-  inset: 0;
-  backface-visibility: hidden;
-  -webkit-backface-visibility: hidden;
-  background: var(--ew-surface);
-  border-radius: 22px;
+  flex: none;
+  width: 96px;
+  height: 120px;
+  border-radius: 13px;
   border: 1px solid var(--ew-border-strong);
-  box-shadow: var(--ew-shadow-card);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-#elsewhere-world-root .ew-flip-front {
-  background: linear-gradient(160deg, var(--ew-surface) 0%, var(--ew-soft) 100%);
-  justify-content: space-between;
-  cursor: pointer;
-}
-#elsewhere-world-root .ew-card-art-bg {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  object-position: center 18%;
-  z-index: 0;
-}
-#elsewhere-world-root .ew-card-art-scrim {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  background: linear-gradient(
-    to bottom,
-    rgba(16, 16, 18, 0.34) 0%,
-    rgba(16, 16, 18, 0.06) 36%,
-    rgba(16, 16, 18, 0.58) 66%,
-    rgba(16, 16, 18, 0.9) 100%
-  );
-}
-#elsewhere-world-root .ew-card-surname-bg {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
+  background: var(--ew-soft);
   overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
-  pointer-events: none;
-  user-select: none;
 }
-#elsewhere-world-root .ew-card-surname-bg.is-t1 { background: radial-gradient(circle at 50% 34%, var(--ew-accent-soft) 0%, transparent 74%); }
-#elsewhere-world-root .ew-card-surname-bg.is-t2 { background: radial-gradient(circle at 50% 34%, var(--ew-gold-soft) 0%, transparent 74%); }
-#elsewhere-world-root .ew-card-surname-bg.is-t3 { background: radial-gradient(circle at 50% 34%, var(--ew-rose-soft) 0%, transparent 74%); }
-#elsewhere-world-root .ew-card-surname-bg.is-t4 { background: radial-gradient(circle at 50% 34%, var(--ew-sky-soft) 0%, transparent 74%); }
-
-#elsewhere-world-root .ew-card-surname-glyph {
-  font-family: var(--ew-voice);
-  font-size: 205px;
+#elsewhere-world-root .ew-person-portrait.is-t1 { background: radial-gradient(circle at 50% 35%, var(--ew-accent-soft), var(--ew-soft)); color: var(--ew-accent); }
+#elsewhere-world-root .ew-person-portrait.is-t2 { background: radial-gradient(circle at 50% 35%, var(--ew-gold-soft), var(--ew-soft)); color: var(--ew-gold); }
+#elsewhere-world-root .ew-person-portrait.is-t3 { background: radial-gradient(circle at 50% 35%, var(--ew-rose-soft), var(--ew-soft)); color: var(--ew-rose); }
+#elsewhere-world-root .ew-person-portrait.is-t4 { background: radial-gradient(circle at 50% 35%, var(--ew-sky-soft), var(--ew-soft)); color: var(--ew-sky); }
+#elsewhere-world-root .ew-person-portrait img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 18%;
+  display: block;
+}
+#elsewhere-world-root .ew-person-glyph {
+  font-size: 44px;
   font-weight: 700;
   line-height: 1;
-  transform: translateY(-28px);
-  opacity: 0.16;
+  opacity: 0.72;
+  user-select: none;
 }
-#elsewhere-world-root .ew-card-surname-bg.is-t1 .ew-card-surname-glyph { color: var(--ew-accent); }
-#elsewhere-world-root .ew-card-surname-bg.is-t2 .ew-card-surname-glyph { color: var(--ew-gold); }
-#elsewhere-world-root .ew-card-surname-bg.is-t3 .ew-card-surname-glyph { color: var(--ew-rose); }
-#elsewhere-world-root .ew-card-surname-bg.is-t4 .ew-card-surname-glyph { color: var(--ew-sky); }
-
-#elsewhere-world-root .ew-card-surname-ring {
-  position: absolute;
-  width: 204px;
-  height: 204px;
-  border-radius: 50%;
-  border: 1px solid var(--ew-border-strong);
-  transform: translateY(-28px);
-  opacity: 0.45;
-}
-#elsewhere-world-root .ew-card-surname-ring::after {
-  content: '';
-  position: absolute;
-  inset: 10px;
-  border-radius: 50%;
-  border: 1px dashed var(--ew-border-strong);
-  opacity: 0.65;
-}
-
-#elsewhere-world-root .ew-card-front-inner {
-  position: relative;
-  z-index: 2;
+#elsewhere-world-root .ew-person-head-main {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  padding: 13px 14px 12px;
-  min-height: 0;
+  gap: 8px;
 }
-#elsewhere-world-root .ew-card-front-top {
+#elsewhere-world-root .ew-person-title-row {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
 }
-#elsewhere-world-root .ew-card-front-name {
-  font-family: var(--ew-voice);
+#elsewhere-world-root .ew-person-name {
+  margin: 0;
   font-size: 21px;
   font-weight: 700;
-  letter-spacing: 0.03em;
-}
-#elsewhere-world-root .ew-card-front-meta {
-  font-size: 11px;
-  color: var(--ew-muted);
-}
-#elsewhere-world-root .ew-card-front-act {
-  background: var(--ew-surface);
-  border: 1px solid var(--ew-border);
-  border-radius: 12px;
-  padding: 8px 10px;
-  font-size: 12px;
-  line-height: 1.5;
-  margin-bottom: 7px;
-}
-#elsewhere-world-root .ew-card-front-quote {
-  font-family: var(--ew-voice);
-  font-size: 11.5px;
-  font-style: italic;
-  color: var(--ew-accent);
-  text-align: center;
-  padding: 5px 9px;
-  background: var(--ew-surface);
-  border-radius: 10px;
-  border: 1px solid var(--ew-border);
-  margin-bottom: 7px;
-}
-#elsewhere-world-root .ew-flip-hint-bar {
-  text-align: center;
-  font-size: 11px;
-  color: var(--ew-faint);
-  padding-top: 6px;
-  border-top: 1px dashed var(--ew-border-strong);
-}
-#elsewhere-world-root .ew-art-mini-btn {
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 99px;
-  background: var(--ew-elevated);
-  color: var(--ew-muted);
-  border: 1px solid var(--ew-border-strong);
-  font-size: 11px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  cursor: pointer;
-}
-
-/* 有立绘时的全幅玻璃态覆层 */
-#elsewhere-world-root .ew-flip-front.has-art .ew-card-front-inner { color: #f8f5ef; }
-#elsewhere-world-root .ew-flip-front.has-art .ew-card-front-meta { color: rgba(248, 245, 239, 0.85); }
-#elsewhere-world-root .ew-flip-front.has-art .ew-pill {
-  background: rgba(20, 20, 24, 0.56);
-  color: #ffffff;
-  backdrop-filter: blur(8px);
-}
-#elsewhere-world-root .ew-flip-front.has-art .ew-art-mini-btn {
-  background: rgba(20, 20, 24, 0.56);
-  backdrop-filter: blur(8px);
-  color: #ffffff;
-  border-color: rgba(255, 255, 255, 0.24);
-}
-#elsewhere-world-root .ew-flip-front.has-art .ew-card-front-act {
-  background: rgba(18, 18, 22, 0.52);
-  backdrop-filter: blur(10px);
-  border-color: rgba(255, 255, 255, 0.16);
-  color: rgba(255, 255, 255, 0.95);
-}
-#elsewhere-world-root .ew-flip-front.has-art .ew-card-front-quote {
-  color: rgba(248, 238, 215, 0.94);
-  background: rgba(18, 18, 22, 0.42);
-  border-color: rgba(255, 255, 255, 0.14);
-}
-#elsewhere-world-root .ew-flip-front.has-art .ew-flip-hint-bar {
-  color: rgba(255, 255, 255, 0.78);
-  border-top-color: rgba(255, 255, 255, 0.2);
-}
-
-#elsewhere-world-root .ew-flip-back {
-  transform: rotateY(180deg);
-  padding: 13px 14px;
-  overflow-y: auto;
-  gap: 10px;
-}
-
-/* 人物底部快捷头像条 */
-#elsewhere-world-root .ew-avatar-rail {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 2px 2px;
-  overflow-x: auto;
-  scroll-behavior: smooth;
-}
-#elsewhere-world-root .ew-rail-item {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 10px 4px 5px;
-  border-radius: var(--ew-r-pill);
-  background: var(--ew-surface);
-  border: 1px solid var(--ew-border);
-  font: inherit;
-  font-size: 11.5px;
-  color: var(--ew-muted);
-  cursor: pointer;
-  transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease;
-}
-#elsewhere-world-root .ew-rail-item.is-active {
-  border-color: var(--ew-accent);
-  background: var(--ew-accent-soft);
-  color: var(--ew-accent);
-  font-weight: 600;
-}
-#elsewhere-world-root .ew-rail-item.is-active .ew-avatar {
-  background: var(--ew-accent);
-  color: var(--ew-accent-ink);
+  line-height: 1.3;
+  color: var(--ew-text);
 }
 
 /* 人物管理控制区 & 走势图 */
@@ -577,20 +343,20 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 7px;
   padding-top: 8px;
   border-top: 1px solid var(--ew-border);
 }
 #elsewhere-world-root .ew-controls .ew-select {
   width: auto;
-  min-width: 92px;
-  min-height: 27px;
-  padding: 2px 24px 2px 8px;
-  font-size: 11.5px;
+  min-width: 96px;
+  min-height: 30px;
+  padding: 3px 26px 3px 9px;
+  font-size: 12.5px;
 }
 #elsewhere-world-root .ew-chart {
   margin: 0;
-  padding: 10px 12px;
+  padding: 11px 13px;
   border: 1px solid var(--ew-border);
   border-radius: 12px;
   background: var(--ew-soft);
@@ -598,23 +364,23 @@
 #elsewhere-world-root .ew-chart-head {
   display: flex;
   justify-content: space-between;
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--ew-faint);
-  margin-bottom: 6px;
+  margin-bottom: 7px;
 }
 #elsewhere-world-root .ew-chart-head b { color: var(--ew-text); }
 #elsewhere-world-root .ew-plot {
   display: flex;
   gap: 6px;
-  height: 92px;
+  height: 94px;
 }
 #elsewhere-world-root .ew-plot-y {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  width: 22px;
+  width: 24px;
   color: var(--ew-faint);
-  font-size: 10.5px;
+  font-size: 11px;
   text-align: right;
 }
 #elsewhere-world-root .ew-plot-svg {
@@ -643,70 +409,37 @@
 #elsewhere-world-root .ew-plot-x {
   display: flex;
   justify-content: space-between;
-  margin: 5px 0 0 28px;
+  margin: 6px 0 0 30px;
   color: var(--ew-faint);
-  font-size: 10.5px;
+  font-size: 11px;
 }
 
-/* ── 3. 世界页：地区子区条 ─────────────────────────────────── */
-#elsewhere-world-root .ew-region-subbar {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  overflow-x: auto;
-  padding: 6px 8px;
-  background: var(--ew-soft);
-  border-radius: 11px;
-  border: 1px solid var(--ew-border);
-  margin-bottom: 10px;
-}
-#elsewhere-world-root .ew-region-subtag {
-  font-size: 10.5px;
-  color: var(--ew-faint);
-  flex-shrink: 0;
-}
-
-/* ── 4. 关系与记忆页：手账全景图 + 双向箭头 + 全屏缩放 + 记忆卡 ── */
+/* ── 4. 关系与记忆页：清爽网格画布 + 双向箭头 + 全屏缩放 + 记忆卡 ── */
 #elsewhere-world-root .ew-rel-canvas-card {
   position: relative;
-  background-color: var(--ew-note-bg);
-  background-image: repeating-linear-gradient(
-    to bottom,
-    transparent 0px,
-    transparent 20px,
-    var(--ew-note-line) 20px,
-    var(--ew-note-line) 21px
-  );
-  border-radius: 16px;
+  background-color: var(--ew-canvas-bg);
+  background-image:
+    linear-gradient(to right, var(--ew-canvas-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--ew-canvas-grid) 1px, transparent 1px);
+  background-size: 24px 24px;
+  border-radius: 14px;
   border: 1px solid var(--ew-border-strong);
-  box-shadow: var(--ew-shadow-note);
-  padding: 10px 8px 8px;
-  margin-bottom: 10px;
-}
-#elsewhere-world-root .ew-rel-canvas-card::before {
-  content: '';
-  position: absolute;
-  top: -6px;
-  left: 50%;
-  transform: translateX(-50%) rotate(-1deg);
-  width: 52px;
-  height: 12px;
-  border-radius: 3px;
-  background: var(--ew-note-tape);
+  padding: 12px 10px 10px;
+  margin-bottom: 12px;
 }
 #elsewhere-world-root .ew-rel-mode-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 8px;
+  gap: 8px;
+  margin-bottom: 10px;
 }
 #elsewhere-world-root .ew-rel-graph-wrap {
   position: relative;
   width: 100%;
   aspect-ratio: 1 / 0.82;
-  max-height: 310px;
+  max-height: 320px;
   margin: 0 auto;
   display: flex;
   align-items: center;
@@ -728,39 +461,40 @@
   display: flex;
   justify-content: center;
   flex-wrap: wrap;
-  gap: 10px;
-  font-size: 10.5px;
+  gap: 12px;
+  font-size: 11.5px;
   color: var(--ew-faint);
-  margin-top: 6px;
-  padding-top: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
   border-top: 1px dashed var(--ew-border-strong);
 }
 #elsewhere-world-root .ew-rel-legend span {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
 }
 #elsewhere-world-root .ew-rel-legend i {
-  width: 12px;
+  width: 13px;
   height: 2.5px;
   border-radius: 2px;
   display: inline-block;
 }
 #elsewhere-world-root .ew-rel-pair-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
-  gap: 7px;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 8px;
 }
 #elsewhere-world-root .ew-rel-pair-card {
   background: var(--ew-soft);
   border: 1px solid var(--ew-border);
   border-radius: 12px;
-  padding: 8px 10px;
+  padding: 10px 12px;
   text-align: left;
   font: inherit;
+  color: var(--ew-text);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   cursor: pointer;
   transition: border-color 0.14s ease, transform 0.12s ease;
 }
@@ -768,20 +502,20 @@
   border-color: var(--ew-border-strong);
 }
 #elsewhere-world-root .ew-rel-pair-card:active {
-  transform: scale(0.98);
+  transform: scale(0.985);
 }
 #elsewhere-world-root .ew-rel-pair-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
-  font-size: 12px;
+  gap: 6px;
+  font-size: 13px;
   font-weight: 700;
 }
 #elsewhere-world-root .ew-rel-pair-arrows {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ew-muted);
-  line-height: 1.4;
+  line-height: 1.45;
 }
 
 /* 全屏关系图弹窗 */
@@ -794,7 +528,7 @@
   flex-direction: column;
 }
 #elsewhere-world-root .ew-zoom-head {
-  padding: 10px 14px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--ew-border);
   display: flex;
   align-items: center;
@@ -806,25 +540,22 @@
   overflow: hidden;
   position: relative;
   touch-action: none;
-  background-color: var(--ew-note-bg);
-  background-image: repeating-linear-gradient(
-    to bottom,
-    transparent 0px,
-    transparent 24px,
-    var(--ew-note-line) 24px,
-    var(--ew-note-line) 25px
-  );
+  background-color: var(--ew-canvas-bg);
+  background-image:
+    linear-gradient(to right, var(--ew-canvas-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--ew-canvas-grid) 1px, transparent 1px);
+  background-size: 28px 28px;
   display: flex;
   align-items: center;
   justify-content: center;
 }
 #elsewhere-world-root .ew-zoom-inner {
-  width: min(520px, 94vw);
+  width: min(560px, 94vw);
   transform-origin: center center;
   transition: transform 0.08s linear;
 }
 #elsewhere-world-root .ew-zoom-foot {
-  padding: 10px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+  padding: 12px 16px calc(14px + env(safe-area-inset-bottom, 0px));
   border-top: 1px solid var(--ew-border);
   background: var(--ew-nav-bg);
   display: flex;
@@ -837,22 +568,23 @@
 #elsewhere-world-root .ew-mem-toolbar {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 10px;
+  gap: 8px;
+  margin-bottom: 12px;
 }
 #elsewhere-world-root .ew-mem-toolbar .ew-search {
-  flex: 1 1 160px;
-  min-width: 140px;
+  flex: 1 1 180px;
+  min-width: 150px;
 }
 #elsewhere-world-root .ew-mem-toolbar .ew-select {
-  width: 120px;
+  width: 132px;
   flex: none;
 }
 #elsewhere-world-root .ew-mem-card {
   background: var(--ew-soft);
-  border-radius: 14px;
-  padding: 10px 12px;
+  border-radius: 13px;
+  padding: 12px 14px;
   border: 1px solid var(--ew-border);
+  transition: border-color 0.14s ease;
 }
 #elsewhere-world-root .ew-mem-card.is-active {
   border-color: var(--ew-accent);
@@ -864,17 +596,22 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px;
-  margin-bottom: 6px;
+  margin-bottom: 7px;
 }
 #elsewhere-world-root .ew-mem-act-btn {
-  padding: 2px 7px;
+  padding: 3px 8px;
   border-radius: 7px;
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
   background: var(--ew-surface);
   border: 1px solid var(--ew-border);
   color: var(--ew-muted);
   cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease;
+}
+#elsewhere-world-root .ew-mem-act-btn:hover {
+  border-color: var(--ew-border-strong);
+  color: var(--ew-text);
 }
 #elsewhere-world-root .ew-mem-act-btn.is-on {
   background: var(--ew-gold-soft);
@@ -893,24 +630,24 @@
   background: none;
   color: var(--ew-text);
   font: inherit;
-  font-size: 12.5px;
-  line-height: 1.55;
+  font-size: 14px;
+  line-height: 1.7;
   text-align: left;
   cursor: pointer;
 }
 #elsewhere-world-root .ew-mem-source {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ew-faint);
-  margin-top: 5px;
+  margin-top: 6px;
 }
 #elsewhere-world-root .ew-lane-dot {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   display: inline-block;
   flex: none;
 }
-#elsewhere-world-root .ew-lane-dot.is-owner { background: var(--ew-accent); }
+#elsewhere-world-root .ew-lane-dot.is-owner { background: var(--ew-good); }
 #elsewhere-world-root .ew-lane-dot.is-fallible { background: var(--ew-gold); }
 #elsewhere-world-root .ew-lane-dot.is-mentioned { background: var(--ew-sky); }
 #elsewhere-world-root .ew-lane-dot.is-none { background: var(--ew-faint); }
@@ -918,53 +655,54 @@
 /* ── 5. 设置与轨迹页 ────────────────────────────────────────── */
 #elsewhere-world-root .ew-set {
   display: grid;
-  grid-template-columns: 200px minmax(0, 1fr);
-  gap: 18px;
+  grid-template-columns: 210px minmax(0, 1fr);
+  gap: 20px;
   align-items: start;
-  padding: 14px 16px;
+  padding: 18px 20px;
   border: 1px solid var(--ew-border);
   border-radius: var(--ew-r-card);
   background: var(--ew-surface);
-  box-shadow: var(--ew-shadow-card);
 }
 #elsewhere-world-root .ew-set-head h2 {
   margin: 0;
-  font-family: var(--ew-voice);
-  font-size: 15px;
+  font-size: 17px;
   font-weight: 700;
+  line-height: 1.4;
 }
 #elsewhere-world-root .ew-set-head p {
-  margin: 4px 0 0;
+  margin: 5px 0 0;
   color: var(--ew-faint);
-  font-size: 11.5px;
-  line-height: 1.5;
+  font-size: 13px;
+  line-height: 1.65;
 }
 #elsewhere-world-root .ew-set-body {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 11px;
   min-width: 0;
 }
 #elsewhere-world-root .ew-revs {
-  max-height: 300px;
+  max-height: 320px;
   overflow-y: auto;
+  scrollbar-width: thin;
 }
 #elsewhere-world-root .ew-rev {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 10px;
-  padding: 9px 11px;
+  padding: 10px 12px;
   border-radius: 11px;
   background: var(--ew-soft);
   border: 1px solid var(--ew-border);
 }
-#elsewhere-world-root .ew-rev + .ew-rev { margin-top: 6px; }
+#elsewhere-world-root .ew-rev + .ew-rev { margin-top: 7px; }
 #elsewhere-world-root .ew-rev-meta {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
 }
 #elsewhere-world-root .ew-danger {
@@ -972,7 +710,7 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
-  padding: 10px 11px;
+  padding: 11px 13px;
   border-radius: 12px;
   background: var(--ew-soft);
   border: 1px solid var(--ew-border);
@@ -981,25 +719,25 @@
   flex: 1;
   min-width: 180px;
   margin: 0;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--ew-muted);
 }
 #elsewhere-world-root .ew-stats-bar {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(88px, 1fr));
-  gap: 7px;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: 8px;
 }
 #elsewhere-world-root .ew-stats-bar > div {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 8px 10px;
+  gap: 3px;
+  padding: 9px 11px;
   border: 1px solid var(--ew-border);
   border-radius: 11px;
   background: var(--ew-soft);
 }
-#elsewhere-world-root .ew-stats-bar span { font-size: 11px; color: var(--ew-faint); }
-#elsewhere-world-root .ew-stats-bar b { font-size: 14px; font-weight: 700; color: var(--ew-text); }
+#elsewhere-world-root .ew-stats-bar span { font-size: 12px; color: var(--ew-faint); }
+#elsewhere-world-root .ew-stats-bar b { font-size: 15px; font-weight: 700; color: var(--ew-text); }
 
 #elsewhere-world-root .ew-preview,
 #elsewhere-world-root .ew-trace {
@@ -1015,8 +753,8 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 7px;
-  padding: 10px 12px;
-  font-size: 12.5px;
+  padding: 11px 13px;
+  font-size: 13.5px;
 }
 #elsewhere-world-root .ew-preview > summary::-webkit-details-marker,
 #elsewhere-world-root .ew-trace > summary::-webkit-details-marker {
@@ -1026,43 +764,81 @@
 #elsewhere-world-root .ew-trace-body {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px 12px;
+  gap: 9px;
+  padding: 11px 13px 13px;
   border-top: 1px dashed var(--ew-border-strong);
 }
 #elsewhere-world-root .ew-preview-body pre,
 #elsewhere-world-root .ew-trace-body pre {
-  max-height: 240px;
+  max-height: 260px;
   margin: 0;
-  padding: 10px;
+  padding: 11px;
   overflow: auto;
   border: 1px solid var(--ew-border);
   border-radius: 9px;
   background: var(--ew-surface);
   color: var(--ew-muted);
   font-family: var(--ew-mono);
-  font-size: 11.5px;
-  line-height: 1.5;
+  font-size: 12.5px;
+  line-height: 1.55;
   white-space: pre-wrap;
   word-break: break-word;
+  scrollbar-width: thin;
 }
 #elsewhere-world-root .ew-recall-item {
-  padding: 8px 10px;
+  padding: 9px 11px;
   border-radius: 10px;
   background: var(--ew-surface);
   border: 1px solid var(--ew-border);
 }
-#elsewhere-world-root .ew-turn-log { font-size: 12px; color: var(--ew-muted); }
+#elsewhere-world-root .ew-turn-log { font-size: 13px; color: var(--ew-muted); }
 #elsewhere-world-root .ew-turn-log.is-warn { color: var(--ew-gold); }
 #elsewhere-world-root .ew-turn-log.is-bad { color: var(--ew-rose); }
 
+/* ── 响应式断点 ─────────────────────────────────────────────── */
 @media (max-width: 900px) {
+  #elsewhere-world-root .ew-page-now { gap: 18px 24px; }
   #elsewhere-world-root .ew-set {
     grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
-    padding: 12px;
+    gap: 12px;
+    padding: 15px;
   }
-  #elsewhere-world-root .ew-char-deck {
-    min-height: 410px;
+}
+
+@media (max-width: 730px) {
+  #elsewhere-world-root .ew-page-now {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 15px;
   }
+  #elsewhere-world-root .ew-now-hero {
+    min-height: 132px;
+    padding: 19px var(--ew-gutter);
+    gap: 14px;
+  }
+  #elsewhere-world-root .ew-now-day { font-size: 26px; }
+  #elsewhere-world-root .ew-now-loc { margin-top: 6px; font-size: 13px; }
+  #elsewhere-world-root .ew-now-btns .ew-btn { font-size: 14px; min-height: 36px; padding: 0 16px; }
+  #elsewhere-world-root .ew-focus { padding: 0; }
+  #elsewhere-world-root .ew-letter-bar { padding: 13px 15px; }
+  #elsewhere-world-root .ew-letter-bar-head { font-size: 15px; margin-bottom: 7px; }
+  #elsewhere-world-root .ew-letter-bar-txt { font-size: 13.5px; line-height: 1.7; }
+  #elsewhere-world-root .ew-letter-bar > .ew-pill { top: 11px; right: 10px; }
+  #elsewhere-world-root .ew-now-tabs { justify-content: space-between; gap: 0; margin-bottom: 12px; }
+  #elsewhere-world-root .ew-now-tab { font-size: 14px; min-height: 40px; padding: 5px 3px 8px; }
+  #elsewhere-world-root .ew-sticky-stack { gap: 10px; }
+  #elsewhere-world-root .ew-sticky-note { padding: 13px 14px; }
+  #elsewhere-world-root .ew-person-portrait { width: 74px; height: 92px; }
+  #elsewhere-world-root .ew-person-glyph { font-size: 34px; }
+  #elsewhere-world-root .ew-person-name { font-size: 18.5px; }
+  #elsewhere-world-root .ew-set-head h2 { font-size: 16px; }
+}
+
+@media (max-width: 510px) {
+  #elsewhere-world-root .ew-set { padding: 13px; }
+}
+
+@media (max-width: 369px) {
+  #elsewhere-world-root .ew-now-tab { font-size: 13px; }
 }

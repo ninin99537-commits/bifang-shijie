@@ -301,19 +301,19 @@ export const UI_THEME_OPTIONS: ReadonlyArray<{
   desc: string;
   swatch: string;
 }> = [
-  { id: 'auto', name: '自适应', desc: '跟随系统浅/深色', swatch: 'linear-gradient(135deg,#f6f3ec 50%,#181a1e 50%)' },
-  { id: 'paper', name: '宣纸手账', desc: '米白暖底 · 墨绿', swatch: 'linear-gradient(135deg,#f6f3ec,#527360)' },
-  { id: 'mist', name: '雾墨青蓝', desc: '清透灰蓝 · 琉璃', swatch: 'linear-gradient(135deg,#eef3f8,#427092)' },
-  { id: 'cream', name: '奶油柔杏', desc: '奶白浅杏 · 杂志', swatch: 'linear-gradient(135deg,#fdf8f4,#c5736d)' },
-  { id: 'night', name: '柔夜护眼', desc: '暖灰低对比护眼', swatch: 'linear-gradient(135deg,#181a1e,#88b499)' },
+  { id: 'auto', name: '自适应', desc: '跟随系统浅 / 深色', swatch: 'linear-gradient(135deg,#fafdff 50%,#171b24 50%)' },
+  { id: 'mist', name: '晴岚清蓝', desc: '通透冷白 · 靛蓝', swatch: 'linear-gradient(135deg,#fafdff,#3b59cd)' },
+  { id: 'paper', name: '素纸青墨', desc: '温润米白 · 苍翠', swatch: 'linear-gradient(135deg,#f7f4ee,#3d6352)' },
+  { id: 'cream', name: '柔杏暖白', desc: '浅杏杂志 · 丹绯', swatch: 'linear-gradient(135deg,#fdf9f6,#a44f49)' },
+  { id: 'night', name: '深空柔夜', desc: '深蓝灰底 · 护眼', swatch: 'linear-gradient(135deg,#171b24,#a6bcff)' },
 ];
 
 export const UI_THEME_LABEL: Record<UiTheme, string> = {
   auto: '自适应',
-  paper: '宣纸手账',
-  mist: '雾墨青蓝',
-  cream: '奶油柔杏',
-  night: '柔夜护眼',
+  paper: '素纸青墨',
+  mist: '晴岚清蓝',
+  cream: '柔杏暖白',
+  night: '深空柔夜',
 };
 
 /** 本轮变动字段名 → 人话；未登记的按原样显示 */

@@ -201,8 +201,8 @@ const heroSub = computed(() => {
   const weather = rev.snapshot.weather?.trim();
   const swipe = rev.swipe_id > 0 ? ` · 重 roll ${rev.swipe_id}` : '';
   return [
-    regionName ? `📍 ${regionName}` : '',
-    weather ? `🍃 ${weather}` : '',
+    regionName || '',
+    weather || '',
     `第 ${rev.floor} 楼${swipe}`,
   ].filter(Boolean).join(' · ');
 });
@@ -418,8 +418,8 @@ function changedText(fields: string[]): string {
 </script>
 
 <template>
-  <div class="ew-page">
-    <!-- 顶部时间地点头卡 -->
+  <div class="ew-page ew-page-now">
+    <!-- 顶部时间地点头区 -->
     <header class="ew-now-hero">
       <div>
         <h1 class="ew-now-day">{{ heroTitle }}</h1>
@@ -433,7 +433,7 @@ function changedText(fields: string[]): string {
           :disabled="busy || bootstrapAiBusy"
           @click="emit('open-bootstrap-picker')"
         >
-          📖 读世界书
+          读世界书
         </button>
         <button
           v-if="unprocessedAiFloors.length > 1"
@@ -449,17 +449,17 @@ function changedText(fields: string[]): string {
           中断
         </button>
         <button type="button" class="ew-btn ew-btn-primary" :disabled="busy || bootstrapAiBusy" @click="emit('run-update')">
-          {{ busy ? '⏳ 推演中…' : '✦ 推演' }}
+          {{ busy ? '推演中…' : '推演' }}
         </button>
       </div>
     </header>
 
-    <!-- 彼方来信精致信笺条 -->
-    <template v-if="proactiveList.length > 0">
+    <!-- 彼方来信信笺卡 -->
+    <div v-if="proactiveList.length > 0" class="ew-now-letter">
       <button type="button" class="ew-letter-bar" :aria-expanded="lettersOpen" @click="lettersOpen = !lettersOpen">
         <div class="ew-letter-bar-main">
           <div class="ew-letter-bar-head">
-            <span>✉ 彼方来信</span>
+            <span>彼方来信</span>
             <span class="ew-pill is-accent">{{ proactiveList.length }} 封未读</span>
           </div>
           <div class="ew-letter-bar-txt">
@@ -471,7 +471,7 @@ function changedText(fields: string[]): string {
 
       <section v-if="lettersOpen" class="ew-card" aria-label="彼方来信详情">
         <div class="ew-slide-head">
-          <h2 class="ew-slide-title">✉ 彼方来信 <span class="ew-pill is-accent">{{ proactiveList.length }}</span></h2>
+          <h2 class="ew-slide-title">彼方来信 <span class="ew-pill is-accent">{{ proactiveList.length }}</span></h2>
           <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="lettersOpen = false">收起</button>
         </div>
         <div class="ew-stack">
@@ -494,7 +494,7 @@ function changedText(fields: string[]): string {
           </article>
         </div>
       </section>
-    </template>
+    </div>
 
     <!-- 冷启动断点恢复 -->
     <section v-if="bootstrapResumeInfo" class="ew-card ew-notice-card">
@@ -547,11 +547,11 @@ function changedText(fields: string[]): string {
       </p>
       <ol class="ew-steps">
         <li>在「设置」页填好主接口地址与模型名。</li>
-        <li>点下方「读取世界书初始化世界」挑选设定建档，或点右上角「✦ 推演」直接开始。</li>
+        <li>点下方「读取世界书初始化世界」挑选设定建档，或点右上角「推演」直接开始。</li>
       </ol>
       <div class="ew-row">
         <button type="button" class="ew-btn ew-btn-primary" :disabled="busy || bootstrapAiBusy" @click="emit('open-bootstrap-picker')">
-          {{ busy ? '初始化中…' : '📖 读取世界书初始化世界' }}
+          {{ busy ? '初始化中…' : '读取世界书初始化世界' }}
         </button>
         <button type="button" class="ew-btn" @click="emit('go-settings')">去配置接口</button>
       </div>
@@ -561,7 +561,7 @@ function changedText(fields: string[]): string {
     <section v-if="bootstrapCatalog" class="ew-card ew-lore-picker" aria-label="世界冷启动条目预检清单">
       <div class="ew-slide-head">
         <h2 class="ew-slide-title">
-          📖 冷启动设定预检
+          冷启动设定预检
           <span v-if="bootstrapHasSavedSelection" class="ew-pill is-accent">已记本卡</span>
         </h2>
         <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy || bootstrapAiBusy" @click="emit('close-bootstrap-picker')">
@@ -651,26 +651,27 @@ function changedText(fields: string[]): string {
 
     <!-- 本轮焦点句 -->
     <section v-if="highlights.length > 0" class="ew-focus">
+      <h2 class="ew-section-heading">本轮焦点</h2>
       <p class="ew-lead">{{ highlights[0] }}</p>
       <ul v-if="highlights.length > 1" class="ew-list">
         <li v-for="(h, i) in highlights.slice(1)" :key="i">{{ h }}</li>
       </ul>
     </section>
 
-    <!-- 4 个可点入小标题标签（待接续 / 主角近况 / 人物变动 / 幕后纪要） -->
-    <template v-if="revision">
+    <!-- 4 个可点入分页（待接续 / 主角近况 / 人物变动 / 幕后纪要） -->
+    <div v-if="revision">
       <div class="ew-now-tabs" role="tablist" aria-label="此刻分区">
         <button type="button" role="tab" class="ew-now-tab" :class="{ 'is-active': activeNowTab === 'todo' }" :aria-selected="activeNowTab === 'todo'" @click="activeNowTab = 'todo'">
-          <span class="ew-tab-dot" aria-hidden="true" />待接续
+          待接续
         </button>
         <button type="button" role="tab" class="ew-now-tab" :class="{ 'is-active': activeNowTab === 'me' }" :aria-selected="activeNowTab === 'me'" @click="activeNowTab = 'me'">
-          <span class="ew-tab-dot" aria-hidden="true" />主角近况
+          主角近况
         </button>
         <button type="button" role="tab" class="ew-now-tab" :class="{ 'is-active': activeNowTab === 'changes' }" :aria-selected="activeNowTab === 'changes'" @click="activeNowTab = 'changes'">
-          <span class="ew-tab-dot" aria-hidden="true" />人物变动
+          人物变动
         </button>
         <button type="button" role="tab" class="ew-now-tab" :class="{ 'is-active': activeNowTab === 'backstage' }" :aria-selected="activeNowTab === 'backstage'" @click="activeNowTab = 'backstage'">
-          <span class="ew-tab-dot" aria-hidden="true" />幕后纪要
+          幕后纪要
         </button>
       </div>
 
@@ -679,7 +680,7 @@ function changedText(fields: string[]): string {
         <div class="ew-row" style="justify-content:space-between; margin-bottom:6px; padding:0 2px;">
           <span class="ew-muted"><b>待接续</b> <span class="ew-pill is-accent">{{ continuationPoints.length }}</span></span>
           <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="editingCont ? (editingCont = false) : openContEdit()">
-            {{ editingCont ? '取消' : '✎ 编辑 / 新增' }}
+            {{ editingCont ? '取消' : '编辑 / 新增' }}
           </button>
         </div>
 
@@ -699,14 +700,14 @@ function changedText(fields: string[]): string {
         <div v-else-if="continuationPoints.length > 0" class="ew-sticky-stack">
           <article v-for="(pt, idx) in continuationPoints" :key="idx" class="ew-sticky-note">
             <div class="ew-note-head">
-              <span class="ew-note-title">📌 待接续 #{{ idx + 1 }}</span>
+              <span class="ew-note-title">待接续 #{{ idx + 1 }}</span>
               <span class="ew-pill" :class="idx % 2 === 0 ? 'is-accent' : 'is-ok'">便签</span>
             </div>
             <p class="ew-note-body">{{ pt }}</p>
           </article>
         </div>
         <div v-else class="ew-card">
-          <p class="ew-empty">暂无待接续事项，点右上角「✎ 编辑 / 新增」可手动贴一条便签。</p>
+          <p class="ew-empty">暂无待接续事项，点右上角「编辑 / 新增」可手动贴一条便签。</p>
         </div>
       </section>
 
@@ -715,13 +716,13 @@ function changedText(fields: string[]): string {
         <div class="ew-slide-head">
           <div class="ew-mode-pills">
             <button type="button" class="ew-mode-btn" :class="{ 'is-active': meSubTab === 'profile' }" @click="meSubTab = 'profile'">
-              👤 近况档案
+              近况档案
             </button>
             <button type="button" class="ew-mode-btn" :class="{ 'is-active': meSubTab === 'items' }" @click="meSubTab = 'items'">
-              🎒 重要物品 ({{ protagonistItems.length }})
+              重要物品 ({{ protagonistItems.length }})
             </button>
             <button v-if="skillsEnabled" type="button" class="ew-mode-btn" :class="{ 'is-active': meSubTab === 'skills' }" @click="meSubTab = 'skills'">
-              ✨ 技能 ({{ protagonistSkills.length }})
+              技能 ({{ protagonistSkills.length }})
             </button>
           </div>
           <button
@@ -823,7 +824,7 @@ function changedText(fields: string[]): string {
               </div>
               <div class="ew-row" style="margin-bottom:8px;">
                 <span v-if="activeItem.owner" class="ew-pill">属：{{ activeItem.owner }}</span>
-                <span v-if="activeItem.location" class="ew-pill is-sky">📍 {{ activeItem.location }}</span>
+                <span v-if="activeItem.location" class="ew-pill is-sky">{{ activeItem.location }}</span>
                 <span v-if="activeItem.status" class="ew-pill is-accent">{{ activeItem.status }}</span>
               </div>
               <div v-if="activeItem.brief || activeItem.detail" class="ew-kv-row" style="display:block;">
@@ -890,8 +891,8 @@ function changedText(fields: string[]): string {
       <!-- 子页 2：本轮人物变动 -->
       <section v-else-if="activeNowTab === 'changes'" class="ew-card">
         <div class="ew-slide-head">
-          <h2 class="ew-slide-title">👥 本轮人物变动 <span class="ew-pill is-sky">{{ changedNpcs.length }}</span></h2>
-          <button type="button" class="ew-btn ew-btn-sm" @click="emit('go-characters')">立绘卡册 →</button>
+          <h2 class="ew-slide-title">本轮人物变动 <span class="ew-pill is-sky">{{ changedNpcs.length }}</span></h2>
+          <button type="button" class="ew-btn ew-btn-sm" @click="emit('go-characters')">全部人物 →</button>
         </div>
         <p v-if="changedNpcs.length === 0" class="ew-empty">本轮暂无人物状态变动。</p>
         <div v-else class="ew-stack">
@@ -922,15 +923,14 @@ function changedText(fields: string[]): string {
       <!-- 子页 3：幕后纪要 -->
       <section v-else class="ew-card">
         <div class="ew-slide-head">
-          <h2 class="ew-slide-title">🌙 本轮幕后纪要</h2>
+          <h2 class="ew-slide-title">本轮幕后纪要</h2>
           <span class="ew-pill is-bad">防剧透联动</span>
         </div>
         <div v-if="visibleScenes.length === 0 && immersive && scenes.length > 0" class="ew-soft-box ew-backstage-hint">
-          <div class="ew-backstage-icon" aria-hidden="true">🌫️</div>
           <p class="ew-note" style="margin-bottom:10px;">
             沉浸见闻下已隐藏幕后完整台账（防剧透），镜头外的变化将通过「彼方来信」与「世界」自然渗入；切至「上帝视角」可查阅全部幕后纪要。
           </p>
-          <button type="button" class="ew-btn ew-btn-sm" @click="emit('toggle-immersive')">✦ 切至上帝视角查阅</button>
+          <button type="button" class="ew-btn ew-btn-sm" @click="emit('toggle-immersive')">切至上帝视角查阅</button>
         </div>
         <p v-else-if="visibleScenes.length === 0" class="ew-empty">
           暂无幕后纪要。完成一轮推演后，这里会简明记录镜头之外发生了什么。
@@ -947,6 +947,6 @@ function changedText(fields: string[]): string {
           </article>
         </div>
       </section>
-    </template>
+    </div>
   </div>
 </template>

@@ -57,6 +57,11 @@ type WorldTab = 'metrics' | 'regions' | 'factions' | 'rumors' | 'threads';
 const activeTab = ref<WorldTab>('metrics');
 const activeRegionId = ref<string | null>(null);
 const activeFactionId = ref<string | null>(null);
+const regionSearch = ref('');
+const factionSearch = ref('');
+const regionMobileDetail = ref(false);
+const factionMobileDetail = ref(false);
+const showAllResidents = ref(false);
 
 const baselineOpen = ref(false);
 const baselineEditing = ref(false);
@@ -117,6 +122,10 @@ watch(
   () => {
     baselineEditing.value = false;
     baselineOpen.value = false;
+    regionSearch.value = '';
+    factionSearch.value = '';
+    regionMobileDetail.value = false;
+    factionMobileDetail.value = false;
     editingEntityId.value = null;
     editingMetricId.value = null;
     editingRumorId.value = null;
@@ -124,6 +133,11 @@ watch(
     editingThreadId.value = null;
   },
 );
+
+watch(activeTab, () => {
+  regionMobileDetail.value = false;
+  factionMobileDetail.value = false;
+});
 
 const allEntities = computed(() => props.revision?.snapshot.entities ?? []);
 const nameById = computed(() => new Map(allEntities.value.map((e) => [e.entity_id, e.name])));
@@ -231,6 +245,70 @@ const activeRegionGroup = computed(() => {
   return regionGroups.value.find((g) => g.root.entity_id === curId || g.subs.some((s) => s.entity_id === curId)) ?? regionGroups.value[0] ?? null;
 });
 const activeFaction = computed(() => factions.value.find((f) => f.entity_id === activeFactionId.value) ?? factions.value[0] ?? null);
+
+function matchesRegion(r: EntityRecord, q: string): boolean {
+  return (
+    r.name.toLowerCase().includes(q) ||
+    r.aliases.some((a) => a.toLowerCase().includes(q)) ||
+    (r.identity_anchor ?? '').toLowerCase().includes(q) ||
+    (r.controller ?? '').toLowerCase().includes(q) ||
+    (r.situation ?? '').toLowerCase().includes(q)
+  );
+}
+
+const filteredRegionGroups = computed(() => {
+  const q = regionSearch.value.trim().toLowerCase();
+  if (!q) return regionGroups.value;
+  return regionGroups.value
+    .map((g) => {
+      const rootHit = matchesRegion(g.root, q);
+      const hitSubs = rootHit ? g.subs : g.subs.filter((s) => matchesRegion(s, q));
+      if (!rootHit && hitSubs.length === 0) return null;
+      return { root: g.root, subs: hitSubs };
+    })
+    .filter((g): g is { root: EntityRecord; subs: EntityRecord[] } => Boolean(g));
+});
+
+const filteredRegionCount = computed(() =>
+  filteredRegionGroups.value.reduce((acc, g) => acc + 1 + g.subs.length, 0),
+);
+
+const filteredFactions = computed(() => {
+  const q = factionSearch.value.trim().toLowerCase();
+  if (!q) return factions.value;
+  return factions.value.filter((f) => {
+    const loc = visibleNameOf(f.state.location_region_id);
+    return (
+      f.name.toLowerCase().includes(q) ||
+      f.aliases.some((a) => a.toLowerCase().includes(q)) ||
+      (f.leader_name ?? '').toLowerCase().includes(q) ||
+      (f.identity_anchor ?? '').toLowerCase().includes(q) ||
+      (f.faction_goal ?? '').toLowerCase().includes(q) ||
+      loc.toLowerCase().includes(q)
+    );
+  });
+});
+
+function selectRegion(regionId: string): void {
+  activeRegionId.value = regionId;
+  regionMobileDetail.value = true;
+  showAllResidents.value = false;
+}
+
+function selectFaction(factionId: string): void {
+  activeFactionId.value = factionId;
+  factionMobileDetail.value = true;
+}
+
+function factionSubOf(f: EntityRecord): string {
+  const loc = visibleNameOf(f.state.location_region_id);
+  const parts = [
+    f.leader_name ? `首领：${f.leader_name}` : '',
+    loc ? `驻 ${loc}` : '',
+    f.identity_anchor || f.state.doing || '',
+  ].filter(Boolean);
+  return parts.join(' · ') || '暂无简述';
+}
 
 function residentsOf(regionId: string): EntityRecord[] {
   return visibleNpcs.value.filter((n) => n.state.location_region_id === regionId);
@@ -414,7 +492,7 @@ function threadClass(status: string): string {
 </script>
 
 <template>
-  <div class="ew-page">
+  <div class="ew-page" :class="{ 'ew-page-dir': Boolean(revision) && (activeTab === 'regions' || activeTab === 'factions') }">
     <h1 class="ew-sr-only">世界</h1>
     <div class="ew-page-strip">
       <div class="ew-seg-bar" role="tablist" aria-label="世界分栏">
@@ -433,7 +511,7 @@ function threadClass(status: string): string {
     <!-- 0. 局势刻度 + 幕后世界观基线 -->
     <section v-else-if="activeTab === 'metrics'" class="ew-card">
       <div class="ew-slide-head">
-        <h2 class="ew-slide-title">📊 宏观局势刻度 <span class="ew-pill">{{ metrics.length }}</span></h2>
+        <h2 class="ew-slide-title">宏观局势刻度 <span class="ew-pill">{{ metrics.length }}</span></h2>
         <button v-if="hasMoreMetrics" type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="showAllMetrics = !showAllMetrics">
           {{ showAllMetrics ? '只看重点' : `全部 ${metrics.length} 条` }}
         </button>
@@ -443,7 +521,7 @@ function threadClass(status: string): string {
       <p v-if="metricGroups.length === 0" class="ew-empty">暂无宏观局势刻度。</p>
       <div v-for="g in metricGroups" :key="g.kind" class="ew-soft-box">
         <div class="ew-soft-label">
-          <span>{{ g.kind === 'pressure' ? '🔥' : '🌱' }} {{ g.label }}刻度 ({{ g.items.length }})</span>
+          <span>{{ g.label }}刻度 ({{ g.items.length }})</span>
           <span>{{ g.kind === 'pressure' ? '越高越紧迫' : '正向积累' }}</span>
         </div>
         <div v-for="m in (showAllMetrics ? g.items : g.items.slice(0, 3))" :key="m.metric_id" class="ew-meter-row">
@@ -504,7 +582,7 @@ function threadClass(status: string): string {
       <div class="ew-soft-box" style="margin-top:10px;">
         <div class="ew-soft-label">
           <span>
-            <b>🌍 幕后世界观基线</b>
+            <b>幕后世界观基线</b>
             <span v-if="commSpeed" class="ew-pill is-sky" style="margin-left:6px;">{{ COMM_SPEED_LABEL[commSpeed].split('（')[0] }}传讯</span>
           </span>
           <div class="ew-row">
@@ -539,236 +617,333 @@ function threadClass(status: string): string {
       </div>
     </section>
 
-    <!-- 1. 地区层级（主区 / 子区顶部双行切换 + 原地完整展开卡） -->
-    <section v-else-if="activeTab === 'regions'" class="ew-card">
-      <div class="ew-slide-head">
-        <h2 class="ew-slide-title">🗺 地区层级 <span class="ew-pill is-sky">{{ regions.length }}</span></h2>
-        <span v-if="activeRegionGroup" class="ew-pill is-ok">
-          {{ activeRegion?.entity_id === activeRegionGroup.root.entity_id ? '主区' : `属 ${activeRegionGroup.root.name}` }}
-        </span>
+    <!-- 1. 地区层级（可搜索树状目录 + 详情工作区） -->
+    <template v-else-if="activeTab === 'regions'">
+      <div v-if="regions.length === 0" class="ew-card">
+        <p class="ew-empty">暂无地区档案。</p>
       </div>
-
-      <p v-if="regions.length === 0" class="ew-empty">暂无地区档案。</p>
-      <template v-else-if="activeRegion && activeRegionGroup">
-        <!-- 主区横向条 -->
-        <div class="ew-seg-bar" style="margin-bottom:7px;">
-          <button
-            v-for="g in regionGroups"
-            :key="g.root.entity_id"
-            type="button"
-            class="ew-seg-pill"
-            :class="{ 'is-active': g.root.entity_id === activeRegionGroup.root.entity_id }"
-            @click="activeRegionId = g.root.entity_id"
-          >
-            {{ g.root.name }}<template v-if="g.subs.length"> · {{ g.subs.length }}子区</template>
-          </button>
-        </div>
-
-        <!-- 子区归类切换条 -->
-        <div v-if="activeRegionGroup.subs.length > 0" class="ew-region-subbar">
-          <span class="ew-region-subtag">↳ 子区</span>
-          <button
-            type="button"
-            class="ew-rail-item"
-            :class="{ 'is-active': activeRegion.entity_id === activeRegionGroup.root.entity_id }"
-            @click="activeRegionId = activeRegionGroup.root.entity_id"
-          >
-            主区总览
-          </button>
-          <button
-            v-for="sub in activeRegionGroup.subs"
-            :key="sub.entity_id"
-            type="button"
-            class="ew-rail-item"
-            :class="{ 'is-active': activeRegion.entity_id === sub.entity_id }"
-            @click="activeRegionId = sub.entity_id"
-          >
-            {{ sub.name }}
-          </button>
-        </div>
-
-        <!-- 当前选中地区完整卡 -->
-        <div class="ew-row" style="justify-content:space-between; margin-bottom:6px;">
-          <b style="font-family:var(--ew-voice); font-size:16px;">{{ activeRegion.name }}</b>
-          <div class="ew-row">
-            <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="openEntityEdit(activeRegion)">编辑</button>
-            <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="emit('delete-entity', activeRegion.entity_id)">删除</button>
-          </div>
-        </div>
-
-        <div class="ew-row" style="margin-bottom:8px;">
-          <span v-if="visibleNameOf(activeRegion.parent_id)" class="ew-pill is-ok">属 {{ visibleNameOf(activeRegion.parent_id) }}</span>
-          <span v-else class="ew-pill is-sky">顶层主区</span>
-          <span v-if="visibleControllerOf(activeRegion)" class="ew-pill">主事：{{ visibleControllerOf(activeRegion) }}</span>
-          <span v-if="activeRegion.visibility === 'secret'" class="ew-pill is-warn">隐秘</span>
-          <span v-else-if="isEntityRecentlyRevealed(activeRegion, revision.floor, revision.story_day)" class="ew-pill is-accent">近期曝光</span>
-        </div>
-
-        <p v-if="activeRegion.identity_anchor" class="ew-note" style="margin-bottom:8px;">{{ activeRegion.identity_anchor }}</p>
-
-        <div v-if="editingEntityId === activeRegion.entity_id" class="ew-edit-box ew-form-block">
-          <div class="ew-fields">
-            <div class="ew-field"><label>地区名<input v-model="entityDraft.name" class="ew-input" /></label></div>
-            <div class="ew-field"><label>别名/绿灯词<input v-model="entityDraft.aliasesText" class="ew-input" /></label></div>
-            <div class="ew-field">
-              <label>上级地区
-                <select v-model="entityDraft.parent_id" class="ew-select">
-                  <option value="">顶层地区</option>
-                  <option v-for="cand in editingRegionParentCandidates" :key="cand.entity_id" :value="cand.entity_id">{{ cand.name }}</option>
-                </select>
-              </label>
+      <div v-else class="ew-dir" :class="{ 'is-detail': regionMobileDetail }">
+        <aside class="ew-dir-side" aria-label="地区层级目录">
+          <div class="ew-dir-head">
+            <div class="ew-search">
+              <input
+                v-model="regionSearch"
+                type="search"
+                class="ew-input"
+                autocomplete="off"
+                aria-label="搜索地区"
+                placeholder="搜索地区、主事方或别名…"
+              />
+              <button
+                type="button"
+                class="ew-clear ew-infield"
+                :class="{ 'is-on': regionSearch }"
+                :tabindex="regionSearch ? 0 : -1"
+                aria-label="清空搜索"
+                @click="regionSearch = ''"
+              >
+                <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 5l6 6M11 5l-6 6" /></svg>
+              </button>
             </div>
-            <div class="ew-field"><label>主事方<input v-model="entityDraft.controller" class="ew-input" /></label></div>
-            <div class="ew-field"><label>概况<input v-model="entityDraft.identity_anchor" class="ew-input" /></label></div>
-            <div class="ew-field"><label>局势<input v-model="entityDraft.situation" class="ew-input" /></label></div>
-            <div v-if="!immersive" class="ew-field">
-              <label>公开性
-                <select v-model="entityDraft.visibility" class="ew-select">
-                  <option value="public">公开</option>
-                  <option value="secret">隐秘</option>
-                </select>
-              </label>
+            <div class="ew-dir-meta">
+              <span>{{ regionSearch.trim() ? `匹配 ${filteredRegionCount} / ${regions.length} 个地区` : `共 ${regions.length} 个地区` }}</span>
+              <span>{{ regionGroups.length }} 主区</span>
             </div>
           </div>
-          <div class="ew-row">
-            <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveEntityEdit(activeRegion)">保存</button>
-            <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingEntityId = null">取消</button>
-          </div>
-        </div>
 
-        <div class="ew-kv-list" style="margin-bottom:8px;">
-          <div v-if="activeRegion.appearance" class="ew-kv-row"><span class="ew-kv-k">风貌</span><span class="ew-kv-v">{{ activeRegion.appearance }}</span></div>
-          <div v-if="activeRegion.background" class="ew-kv-row"><span class="ew-kv-k">渊源</span><span class="ew-kv-v">{{ activeRegion.background }}</span></div>
-          <div v-if="activeRegion.situation" class="ew-kv-row"><span class="ew-kv-k">局势</span><span class="ew-kv-v">{{ activeRegion.situation }}</span></div>
-          <div v-if="reputationOf(activeRegion.entity_id)" class="ew-kv-row">
-            <span class="ew-kv-k">对你的风评</span>
-            <span class="ew-kv-v">
-              <span class="ew-pill is-accent">
-                {{ reputationOf(activeRegion.entity_id) }}
-                <button type="button" class="ew-pill-x" :disabled="busy" aria-label="清除风评" @click="emit('delete-relation', activeRegion.entity_id, 'PLAYER')">×</button>
-              </span>
+          <p v-if="filteredRegionGroups.length === 0" class="ew-empty">没有匹配的地区。</p>
+          <div v-else class="ew-dir-list">
+            <div v-for="g in filteredRegionGroups" :key="g.root.entity_id" class="ew-dir-group">
+              <button
+                type="button"
+                class="ew-dir-item"
+                :class="{ 'is-active': activeRegion?.entity_id === g.root.entity_id }"
+                :aria-current="activeRegion?.entity_id === g.root.entity_id ? 'true' : undefined"
+                @click="selectRegion(g.root.entity_id)"
+              >
+                <div class="ew-dir-item-body">
+                  <div class="ew-dir-item-top">
+                    <span class="ew-dir-name">{{ g.root.name }}</span>
+                    <span v-if="g.subs.length" class="ew-pill">{{ g.subs.length }}子区</span>
+                    <span v-else-if="residentsOf(g.root.entity_id).length" class="ew-pill is-ok">{{ residentsOf(g.root.entity_id).length }}人</span>
+                  </div>
+                  <span class="ew-dir-sub">{{ visibleControllerOf(g.root) || g.root.identity_anchor || '顶层主区' }}</span>
+                </div>
+              </button>
+              <button
+                v-for="sub in g.subs"
+                :key="sub.entity_id"
+                type="button"
+                class="ew-dir-item is-child"
+                :class="{ 'is-active': activeRegion?.entity_id === sub.entity_id }"
+                :aria-current="activeRegion?.entity_id === sub.entity_id ? 'true' : undefined"
+                @click="selectRegion(sub.entity_id)"
+              >
+                <div class="ew-dir-item-body">
+                  <div class="ew-dir-item-top">
+                    <span class="ew-dir-name">{{ sub.name }}</span>
+                    <span v-if="residentsOf(sub.entity_id).length" class="ew-pill is-ok">{{ residentsOf(sub.entity_id).length }}人</span>
+                  </div>
+                  <span class="ew-dir-sub">{{ visibleControllerOf(sub) || sub.identity_anchor || `属 ${g.root.name}` }}</span>
+                </div>
+              </button>
+            </div>
+          </div>
+        </aside>
+
+        <section v-if="activeRegion && activeRegionGroup" class="ew-dir-detail" :aria-label="`${activeRegion.name} 地区详情`">
+          <div class="ew-dir-mobile-bar">
+            <button type="button" class="ew-btn ew-btn-sm" @click="regionMobileDetail = false">
+              ← 返回地区列表 ({{ regions.length }})
+            </button>
+            <span class="ew-pill is-ok">
+              {{ activeRegion.entity_id === activeRegionGroup.root.entity_id ? '主区' : `属 ${activeRegionGroup.root.name}` }}
             </span>
           </div>
-          <div v-if="activeRegion.external_relations" class="ew-kv-row"><span class="ew-kv-k">外部关系</span><span class="ew-kv-v">{{ activeRegion.external_relations }}</span></div>
-        </div>
 
-        <div v-if="residentsOf(activeRegion.entity_id).length > 0" class="ew-row" style="margin-bottom:6px;">
-          <span class="ew-muted">驻留：</span>
-          <button
-            v-for="npc in residentsOf(activeRegion.entity_id)"
-            :key="npc.entity_id"
-            type="button"
-            class="ew-pill ew-pill-btn is-ok"
-            @click="emit('go-character', npc.entity_id)"
-          >
-            {{ npc.name }} →
-          </button>
-        </div>
-        <div v-if="adjacentRegionsOf(activeRegion).length > 0" class="ew-row">
-          <span class="ew-muted">相邻跳转：</span>
-          <button
-            v-for="adj in adjacentRegionsOf(activeRegion)"
-            :key="adj.entity_id"
-            type="button"
-            class="ew-pill ew-pill-btn is-sky"
-            @click="activeRegionId = adj.entity_id"
-          >
-            {{ adj.name }}
-          </button>
-        </div>
-      </template>
-    </section>
+          <article class="ew-card">
+            <div class="ew-slide-head">
+              <h2 class="ew-slide-title">
+                {{ activeRegion.name }}
+                <span v-if="visibleNameOf(activeRegion.parent_id)" class="ew-pill is-ok">属 {{ visibleNameOf(activeRegion.parent_id) }}</span>
+                <span v-else class="ew-pill is-sky">顶层主区</span>
+              </h2>
+              <div class="ew-row">
+                <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="openEntityEdit(activeRegion)">编辑</button>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="emit('delete-entity', activeRegion.entity_id)">删除</button>
+              </div>
+            </div>
 
-    <!-- 2. 组织势力（顶部胶囊切换 + 原地完整展开卡） -->
-    <section v-else-if="activeTab === 'factions'" class="ew-card">
-      <div class="ew-slide-head">
-        <h2 class="ew-slide-title">🏛 组织势力 <span class="ew-pill is-accent">{{ factions.length }}</span></h2>
-        <span v-if="activeFaction?.state.mood_state" class="ew-pill is-ok">{{ activeFaction.state.mood_state }}</span>
+            <div class="ew-row" style="margin-bottom:8px;">
+              <span v-if="visibleControllerOf(activeRegion)" class="ew-pill">主事：{{ visibleControllerOf(activeRegion) }}</span>
+              <span v-if="activeRegion.visibility === 'secret'" class="ew-pill is-warn">隐秘</span>
+              <span v-else-if="isEntityRecentlyRevealed(activeRegion, revision.floor, revision.story_day)" class="ew-pill is-accent">近期曝光</span>
+            </div>
+
+            <p v-if="activeRegion.identity_anchor" class="ew-note" style="margin-bottom:10px;">{{ activeRegion.identity_anchor }}</p>
+
+            <div v-if="editingEntityId === activeRegion.entity_id" class="ew-edit-box ew-form-block">
+              <div class="ew-fields">
+                <div class="ew-field"><label>地区名<input v-model="entityDraft.name" class="ew-input" /></label></div>
+                <div class="ew-field"><label>别名/绿灯词<input v-model="entityDraft.aliasesText" class="ew-input" /></label></div>
+                <div class="ew-field">
+                  <label>上级地区
+                    <select v-model="entityDraft.parent_id" class="ew-select">
+                      <option value="">顶层地区</option>
+                      <option v-for="cand in editingRegionParentCandidates" :key="cand.entity_id" :value="cand.entity_id">{{ cand.name }}</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="ew-field"><label>主事方<input v-model="entityDraft.controller" class="ew-input" /></label></div>
+                <div class="ew-field"><label>概况<input v-model="entityDraft.identity_anchor" class="ew-input" /></label></div>
+                <div class="ew-field"><label>局势<input v-model="entityDraft.situation" class="ew-input" /></label></div>
+                <div v-if="!immersive" class="ew-field">
+                  <label>公开性
+                    <select v-model="entityDraft.visibility" class="ew-select">
+                      <option value="public">公开</option>
+                      <option value="secret">隐秘</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+              <div class="ew-row">
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveEntityEdit(activeRegion)">保存</button>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingEntityId = null">取消</button>
+              </div>
+            </div>
+
+            <div class="ew-kv-list" style="margin-bottom:10px;">
+              <div v-if="activeRegion.appearance" class="ew-kv-row"><span class="ew-kv-k">风貌</span><span class="ew-kv-v">{{ activeRegion.appearance }}</span></div>
+              <div v-if="activeRegion.background" class="ew-kv-row"><span class="ew-kv-k">渊源</span><span class="ew-kv-v">{{ activeRegion.background }}</span></div>
+              <div v-if="activeRegion.situation" class="ew-kv-row"><span class="ew-kv-k">局势</span><span class="ew-kv-v">{{ activeRegion.situation }}</span></div>
+              <div v-if="reputationOf(activeRegion.entity_id)" class="ew-kv-row">
+                <span class="ew-kv-k">对你的风评</span>
+                <span class="ew-kv-v">
+                  <span class="ew-pill is-accent">
+                    {{ reputationOf(activeRegion.entity_id) }}
+                    <button type="button" class="ew-pill-x" :disabled="busy" aria-label="清除风评" @click="emit('delete-relation', activeRegion.entity_id, 'PLAYER')">×</button>
+                  </span>
+                </span>
+              </div>
+              <div v-if="activeRegion.external_relations" class="ew-kv-row"><span class="ew-kv-k">外部关系</span><span class="ew-kv-v">{{ activeRegion.external_relations }}</span></div>
+            </div>
+
+            <div v-if="residentsOf(activeRegion.entity_id).length > 0" class="ew-row" style="margin-bottom:8px;">
+              <span class="ew-muted">驻留 ({{ residentsOf(activeRegion.entity_id).length }})：</span>
+              <button
+                v-for="npc in (showAllResidents ? residentsOf(activeRegion.entity_id) : residentsOf(activeRegion.entity_id).slice(0, 12))"
+                :key="npc.entity_id"
+                type="button"
+                class="ew-pill ew-pill-btn is-ok"
+                @click="emit('go-character', npc.entity_id)"
+              >
+                {{ npc.name }} →
+              </button>
+              <button
+                v-if="residentsOf(activeRegion.entity_id).length > 12"
+                type="button"
+                class="ew-pill ew-pill-btn"
+                @click="showAllResidents = !showAllResidents"
+              >
+                {{ showAllResidents ? '收起' : `其余 ${residentsOf(activeRegion.entity_id).length - 12} 人` }}
+              </button>
+            </div>
+            <div v-if="adjacentRegionsOf(activeRegion).length > 0" class="ew-row">
+              <span class="ew-muted">相邻跳转：</span>
+              <button
+                v-for="adj in adjacentRegionsOf(activeRegion)"
+                :key="adj.entity_id"
+                type="button"
+                class="ew-pill ew-pill-btn is-sky"
+                @click="selectRegion(adj.entity_id)"
+              >
+                {{ adj.name }}
+              </button>
+            </div>
+          </article>
+        </section>
       </div>
+    </template>
 
-      <p v-if="factions.length === 0" class="ew-empty">暂无组织档案。</p>
-      <template v-else-if="activeFaction">
-        <div class="ew-seg-bar" style="margin-bottom:9px;">
-          <button
-            v-for="f in factions"
-            :key="f.entity_id"
-            type="button"
-            class="ew-seg-pill"
-            :class="{ 'is-active': f.entity_id === activeFaction.entity_id }"
-            @click="activeFactionId = f.entity_id"
-          >
-            {{ f.name }}
-          </button>
-        </div>
-
-        <div class="ew-row" style="justify-content:space-between; margin-bottom:6px;">
-          <b style="font-family:var(--ew-voice); font-size:16px;">{{ activeFaction.name }}</b>
-          <div class="ew-row">
-            <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="openEntityEdit(activeFaction)">编辑</button>
-            <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="emit('delete-entity', activeFaction.entity_id)">删除</button>
-          </div>
-        </div>
-
-        <div class="ew-row" style="margin-bottom:8px;">
-          <span v-if="visibleNameOf(activeFaction.parent_id)" class="ew-pill">隶属 {{ visibleNameOf(activeFaction.parent_id) }}</span>
-          <span v-else-if="visibleNameOf(activeFaction.state.location_region_id)" class="ew-pill">驻 {{ visibleNameOf(activeFaction.state.location_region_id) }}</span>
-          <span v-if="activeFaction.leader_name" class="ew-pill is-accent">首领：{{ activeFaction.leader_name }}</span>
-          <span v-if="activeFaction.visibility === 'secret'" class="ew-pill is-warn">保密</span>
-        </div>
-
-        <p v-if="activeFaction.identity_anchor" class="ew-note" style="margin-bottom:8px;">{{ activeFaction.identity_anchor }}</p>
-
-        <div v-if="editingEntityId === activeFaction.entity_id" class="ew-edit-box ew-form-block">
-          <div class="ew-fields">
-            <div class="ew-field"><label>组织名<input v-model="entityDraft.name" class="ew-input" /></label></div>
-            <div class="ew-field"><label>别名/绿灯词<input v-model="entityDraft.aliasesText" class="ew-input" /></label></div>
-            <div class="ew-field"><label>负责人<input v-model="entityDraft.leader_name" class="ew-input" /></label></div>
-            <div class="ew-field"><label>定位<input v-model="entityDraft.identity_anchor" class="ew-input" /></label></div>
-            <div class="ew-field"><label>诉求<input v-model="entityDraft.faction_goal" class="ew-input" /></label></div>
-            <div class="ew-field"><label>近期动向<input v-model="entityDraft.doing" class="ew-input" /></label></div>
-            <div v-if="!immersive" class="ew-field"><label>底线<input v-model="entityDraft.doctrine" class="ew-input" /></label></div>
-            <div v-if="!immersive" class="ew-field"><label>筹码<input v-model="entityDraft.leverage" class="ew-input" /></label></div>
-            <div v-if="!immersive" class="ew-field">
-              <label>公开性
-                <select v-model="entityDraft.visibility" class="ew-select">
-                  <option value="public">公开</option>
-                  <option value="secret">保密</option>
-                </select>
-              </label>
+    <!-- 2. 组织势力（可搜索名录 + 详情工作区） -->
+    <template v-else-if="activeTab === 'factions'">
+      <div v-if="factions.length === 0" class="ew-card">
+        <p class="ew-empty">暂无组织档案。</p>
+      </div>
+      <div v-else class="ew-dir" :class="{ 'is-detail': factionMobileDetail }">
+        <aside class="ew-dir-side" aria-label="组织势力目录">
+          <div class="ew-dir-head">
+            <div class="ew-search">
+              <input
+                v-model="factionSearch"
+                type="search"
+                class="ew-input"
+                autocomplete="off"
+                aria-label="搜索组织"
+                placeholder="搜索组织、首领、驻地或别名…"
+              />
+              <button
+                type="button"
+                class="ew-clear ew-infield"
+                :class="{ 'is-on': factionSearch }"
+                :tabindex="factionSearch ? 0 : -1"
+                aria-label="清空搜索"
+                @click="factionSearch = ''"
+              >
+                <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 5l6 6M11 5l-6 6" /></svg>
+              </button>
+            </div>
+            <div class="ew-dir-meta">
+              <span>{{ factionSearch.trim() ? `匹配 ${filteredFactions.length} / ${factions.length} 个组织` : `共 ${factions.length} 个组织` }}</span>
+              <span>点击查看档案</span>
             </div>
           </div>
-          <div class="ew-row">
-            <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveEntityEdit(activeFaction)">保存</button>
-            <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingEntityId = null">取消</button>
-          </div>
-        </div>
 
-        <div class="ew-kv-list">
-          <div v-if="activeFaction.appearance" class="ew-kv-row"><span class="ew-kv-k">风格标识</span><span class="ew-kv-v">{{ activeFaction.appearance }}</span></div>
-          <div v-if="activeFaction.background" class="ew-kv-row"><span class="ew-kv-k">渊源</span><span class="ew-kv-v">{{ activeFaction.background }}</span></div>
-          <div v-if="activeFaction.faction_goal" class="ew-kv-row"><span class="ew-kv-k">诉求</span><span class="ew-kv-v">{{ activeFaction.faction_goal }}</span></div>
-          <div v-if="activeFaction.state.doing" class="ew-kv-row"><span class="ew-kv-k">动向</span><span class="ew-kv-v">{{ activeFaction.state.doing }}</span></div>
-          <div v-if="activeFaction.territory" class="ew-kv-row"><span class="ew-kv-k">范围</span><span class="ew-kv-v">{{ activeFaction.territory }}</span></div>
-          <div v-if="reputationOf(activeFaction.entity_id)" class="ew-kv-row">
-            <span class="ew-kv-k">对你的风评</span>
-            <span class="ew-kv-v">
-              <span class="ew-pill is-accent">
-                {{ reputationOf(activeFaction.entity_id) }}
-                <button type="button" class="ew-pill-x" :disabled="busy" aria-label="清除风评" @click="emit('delete-relation', activeFaction.entity_id, 'PLAYER')">×</button>
-              </span>
-            </span>
+          <p v-if="filteredFactions.length === 0" class="ew-empty">没有匹配的组织。</p>
+          <div v-else class="ew-dir-list">
+            <button
+              v-for="f in filteredFactions"
+              :key="f.entity_id"
+              type="button"
+              class="ew-dir-item"
+              :class="{ 'is-active': activeFaction?.entity_id === f.entity_id }"
+              :aria-current="activeFaction?.entity_id === f.entity_id ? 'true' : undefined"
+              @click="selectFaction(f.entity_id)"
+            >
+              <div class="ew-dir-item-body">
+                <div class="ew-dir-item-top">
+                  <span class="ew-dir-name">{{ f.name }}</span>
+                  <span v-if="f.state.mood_state" class="ew-pill is-ok">{{ f.state.mood_state }}</span>
+                  <span v-else-if="f.visibility === 'secret'" class="ew-pill is-warn">保密</span>
+                </div>
+                <span class="ew-dir-sub">{{ factionSubOf(f) }}</span>
+              </div>
+            </button>
           </div>
-          <div v-if="activeFaction.external_relations" class="ew-kv-row"><span class="ew-kv-k">对外关系</span><span class="ew-kv-v">{{ activeFaction.external_relations }}</span></div>
-          <div v-if="!immersive && activeFaction.doctrine" class="ew-kv-row"><span class="ew-kv-k">底线</span><span class="ew-kv-v">{{ activeFaction.doctrine }}</span></div>
-          <div v-if="!immersive && activeFaction.leverage" class="ew-kv-row"><span class="ew-kv-k">筹码</span><span class="ew-kv-v">{{ activeFaction.leverage }}</span></div>
-        </div>
-      </template>
-    </section>
+        </aside>
+
+        <section v-if="activeFaction" class="ew-dir-detail" :aria-label="`${activeFaction.name} 组织详情`">
+          <div class="ew-dir-mobile-bar">
+            <button type="button" class="ew-btn ew-btn-sm" @click="factionMobileDetail = false">
+              ← 返回组织列表 ({{ factions.length }})
+            </button>
+            <span v-if="activeFaction.state.mood_state" class="ew-pill is-ok">{{ activeFaction.state.mood_state }}</span>
+          </div>
+
+          <article class="ew-card">
+            <div class="ew-slide-head">
+              <h2 class="ew-slide-title">
+                {{ activeFaction.name }}
+                <span v-if="activeFaction.state.mood_state" class="ew-pill is-ok">{{ activeFaction.state.mood_state }}</span>
+              </h2>
+              <div class="ew-row">
+                <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="openEntityEdit(activeFaction)">编辑</button>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="emit('delete-entity', activeFaction.entity_id)">删除</button>
+              </div>
+            </div>
+
+            <div class="ew-row" style="margin-bottom:8px;">
+              <span v-if="visibleNameOf(activeFaction.parent_id)" class="ew-pill">隶属 {{ visibleNameOf(activeFaction.parent_id) }}</span>
+              <span v-else-if="visibleNameOf(activeFaction.state.location_region_id)" class="ew-pill">驻 {{ visibleNameOf(activeFaction.state.location_region_id) }}</span>
+              <span v-if="activeFaction.leader_name" class="ew-pill is-accent">首领：{{ activeFaction.leader_name }}</span>
+              <span v-if="activeFaction.visibility === 'secret'" class="ew-pill is-warn">保密</span>
+            </div>
+
+            <p v-if="activeFaction.identity_anchor" class="ew-note" style="margin-bottom:10px;">{{ activeFaction.identity_anchor }}</p>
+
+            <div v-if="editingEntityId === activeFaction.entity_id" class="ew-edit-box ew-form-block">
+              <div class="ew-fields">
+                <div class="ew-field"><label>组织名<input v-model="entityDraft.name" class="ew-input" /></label></div>
+                <div class="ew-field"><label>别名/绿灯词<input v-model="entityDraft.aliasesText" class="ew-input" /></label></div>
+                <div class="ew-field"><label>负责人<input v-model="entityDraft.leader_name" class="ew-input" /></label></div>
+                <div class="ew-field"><label>定位<input v-model="entityDraft.identity_anchor" class="ew-input" /></label></div>
+                <div class="ew-field"><label>诉求<input v-model="entityDraft.faction_goal" class="ew-input" /></label></div>
+                <div class="ew-field"><label>近期动向<input v-model="entityDraft.doing" class="ew-input" /></label></div>
+                <div v-if="!immersive" class="ew-field"><label>底线<input v-model="entityDraft.doctrine" class="ew-input" /></label></div>
+                <div v-if="!immersive" class="ew-field"><label>筹码<input v-model="entityDraft.leverage" class="ew-input" /></label></div>
+                <div v-if="!immersive" class="ew-field">
+                  <label>公开性
+                    <select v-model="entityDraft.visibility" class="ew-select">
+                      <option value="public">公开</option>
+                      <option value="secret">保密</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+              <div class="ew-row">
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveEntityEdit(activeFaction)">保存</button>
+                <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingEntityId = null">取消</button>
+              </div>
+            </div>
+
+            <div class="ew-kv-list">
+              <div v-if="activeFaction.appearance" class="ew-kv-row"><span class="ew-kv-k">风格标识</span><span class="ew-kv-v">{{ activeFaction.appearance }}</span></div>
+              <div v-if="activeFaction.background" class="ew-kv-row"><span class="ew-kv-k">渊源</span><span class="ew-kv-v">{{ activeFaction.background }}</span></div>
+              <div v-if="activeFaction.faction_goal" class="ew-kv-row"><span class="ew-kv-k">诉求</span><span class="ew-kv-v">{{ activeFaction.faction_goal }}</span></div>
+              <div v-if="activeFaction.state.doing" class="ew-kv-row"><span class="ew-kv-k">动向</span><span class="ew-kv-v">{{ activeFaction.state.doing }}</span></div>
+              <div v-if="activeFaction.territory" class="ew-kv-row"><span class="ew-kv-k">范围</span><span class="ew-kv-v">{{ activeFaction.territory }}</span></div>
+              <div v-if="reputationOf(activeFaction.entity_id)" class="ew-kv-row">
+                <span class="ew-kv-k">对你的风评</span>
+                <span class="ew-kv-v">
+                  <span class="ew-pill is-accent">
+                    {{ reputationOf(activeFaction.entity_id) }}
+                    <button type="button" class="ew-pill-x" :disabled="busy" aria-label="清除风评" @click="emit('delete-relation', activeFaction.entity_id, 'PLAYER')">×</button>
+                  </span>
+                </span>
+              </div>
+              <div v-if="activeFaction.external_relations" class="ew-kv-row"><span class="ew-kv-k">对外关系</span><span class="ew-kv-v">{{ activeFaction.external_relations }}</span></div>
+              <div v-if="!immersive && activeFaction.doctrine" class="ew-kv-row"><span class="ew-kv-k">底线</span><span class="ew-kv-v">{{ activeFaction.doctrine }}</span></div>
+              <div v-if="!immersive && activeFaction.leverage" class="ew-kv-row"><span class="ew-kv-k">筹码</span><span class="ew-kv-v">{{ activeFaction.leverage }}</span></div>
+            </div>
+          </article>
+        </section>
+      </div>
+    </template>
 
     <!-- 3. 传闻与未解线索 -->
     <section v-else-if="activeTab === 'rumors'" class="ew-card">
       <div class="ew-slide-head">
-        <h2 class="ew-slide-title">🔎 传闻与未解线索</h2>
+        <h2 class="ew-slide-title">传闻与未解线索</h2>
         <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="openClueEdit()">+ 线索</button>
       </div>
 
@@ -798,7 +973,7 @@ function threadClass(status: string): string {
         </div>
       </div>
 
-      <div class="ew-soft-label" style="margin:2px 2px 6px;"><span>💬 传闻流转 ({{ rumors.length }})</span><span>本地可达</span></div>
+      <div class="ew-soft-label" style="margin:2px 2px 6px;"><span>传闻流转 ({{ rumors.length }})</span><span>本地可达</span></div>
       <p v-if="rumorGroups.length === 0" class="ew-note" style="margin-bottom:10px;">暂无可见传闻。</p>
       <template v-for="g in rumorGroups" :key="g.status">
         <div v-for="rm in g.items" :key="rm.rumor_id" class="ew-soft-box">
@@ -830,7 +1005,7 @@ function threadClass(status: string): string {
         </div>
       </template>
 
-      <div class="ew-soft-label" style="margin:12px 2px 6px;"><span>🧩 未解线索与信息差 ({{ clues.length }})</span><span>追查中</span></div>
+      <div class="ew-soft-label" style="margin:12px 2px 6px;"><span>未解线索与信息差 ({{ clues.length }})</span><span>追查中</span></div>
       <p v-if="clues.length === 0" class="ew-empty">暂无未解线索，点右上角「+ 线索」可记录。</p>
       <div v-for="c in clues" :key="c.clue_id" class="ew-soft-box" :class="{ 'is-secret': c.visibility === 'secret' }">
         <div class="ew-soft-label">
@@ -857,7 +1032,7 @@ function threadClass(status: string): string {
     <!-- 4. 世界暗线与日程（带可视化圆点时钟） -->
     <section v-else class="ew-card">
       <div class="ew-slide-head">
-        <h2 class="ew-slide-title">⏳ 世界暗线与日程 <span class="ew-pill">{{ worldThreads.length }}</span></h2>
+        <h2 class="ew-slide-title">世界暗线与日程 <span class="ew-pill">{{ worldThreads.length }}</span></h2>
         <span class="ew-pill is-bad">点时钟可调格</span>
       </div>
 

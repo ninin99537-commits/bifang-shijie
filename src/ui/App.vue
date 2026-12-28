@@ -204,7 +204,9 @@ const toastStyle = computed(() => {
 function clampOrbPos(x: number, y: number): OrbPosition {
   const vw = window.visualViewport?.width ?? window.innerWidth;
   const vh = window.visualViewport?.height ?? window.innerHeight;
-  return { x: Math.max(8, Math.min(Math.max(8, vw - 56), x)), y: Math.max(8, Math.min(Math.max(8, vh - 56), y)) };
+  const ow = orbEl.value?.offsetWidth || 58;
+  const oh = orbEl.value?.offsetHeight || 58;
+  return { x: Math.max(8, Math.min(Math.max(8, vw - ow - 8), x)), y: Math.max(8, Math.min(Math.max(8, vh - oh - 8), y)) };
 }
 function onWindowResize(): void {
   viewportTick.value++;
@@ -2018,7 +2020,7 @@ onUnmounted(() => {
   <div class="ew-theme-root" :data-theme="uiTheme">
     <svg class="ew-symbols" aria-hidden="true" focusable="false">
       <defs>
-        <symbol id="crest" viewBox="0 0 48 48">
+        <symbol id="ew-crest" viewBox="0 0 48 48">
           <g fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round">
             <path d="M6 32a20 20 0 1 1 36 0M5.5 31.5 17 18l9 11 6-7 10 10M11 30l7-7 4 5m-4.5 6h21M10 34h4m1 4h15m5 0h1m-16 4h6" />
             <circle cx="29.7" cy="14" r="4" fill="currentColor" stroke="none" />
@@ -2067,7 +2069,7 @@ onUnmounted(() => {
       @pointercancel="onOrbPointerUp"
       @click="onOrbClick"
     >
-      <svg class="ew-crest" aria-hidden="true" viewBox="0 0 48 48"><use href="#crest" /></svg>
+      <svg class="ew-crest" aria-hidden="true" viewBox="0 0 48 48"><use href="#ew-crest" /></svg>
       <svg v-if="busy || Boolean(recallLive)" class="ew-orb-ring" viewBox="0 0 52 52" aria-hidden="true">
         <circle cx="26" cy="26" r="25" />
       </svg>
@@ -2085,11 +2087,11 @@ onUnmounted(() => {
       >
         <aside class="ew-side">
           <div class="ew-wordmark">
-            <div class="ew-brand-seal" aria-hidden="true"><svg class="ew-crest" viewBox="0 0 48 48"><use href="#crest" /></svg></div>
+            <div class="ew-brand-seal" aria-hidden="true"><svg class="ew-crest" viewBox="0 0 48 48"><use href="#ew-crest" /></svg></div>
             <div class="ew-wordmark-text">
               <span class="ew-wordmark-title">
                 <span>彼方世界</span>
-                <span class="ew-status-dot" :class="{ 'is-off': !pluginEnabled }" aria-hidden="true" />
+                <span v-if="chat?.title" class="ew-wordmark-chat">{{ chat.title }}</span>
               </span>
               <span class="ew-wordmark-sub">{{ sideSummary }}</span>
             </div>
@@ -2140,7 +2142,7 @@ onUnmounted(() => {
 
         <header class="ew-top">
           <div class="ew-scope">
-            <div class="ew-brand-seal ew-scope-mobile-brand" aria-hidden="true"><svg class="ew-crest" viewBox="0 0 48 48"><use href="#crest" /></svg></div>
+            <div class="ew-brand-seal ew-scope-mobile-brand" aria-hidden="true"><svg class="ew-crest" viewBox="0 0 48 48"><use href="#ew-crest" /></svg></div>
             <div class="ew-scope-text">
               <div class="ew-scope-name">
                 <span>{{ chat?.title || '彼方世界' }}</span>
@@ -2150,39 +2152,23 @@ onUnmounted(() => {
             </div>
           </div>
           <div class="ew-top-actions">
-            <button
-              type="button"
-              class="ew-icon-pill"
-              :class="{ 'is-off': !pluginEnabled }"
-              :aria-pressed="pluginEnabled"
-              :title="pluginEnabled ? '点击全局关闭彼方世界' : '点击重新开启彼方世界'"
-              @click="onToggleEnabled(!pluginEnabled)"
-            >
+            <button type="button" class="ew-icon-pill" :class="{ 'is-off': !pluginEnabled }" :aria-pressed="pluginEnabled" :title="pluginEnabled ? '点击全局关闭彼方世界' : '点击重新开启彼方世界'" @click="onToggleEnabled(!pluginEnabled)">
               <span class="ew-status-dot" :class="{ 'is-off': !pluginEnabled }" aria-hidden="true" />
               <span>{{ pluginEnabled ? '运行' : '暂停' }}</span>
             </button>
-            <button
-              type="button"
-              class="ew-icon-pill"
-              :class="{ 'is-god': !immersive }"
-              :aria-pressed="!immersive"
-              :title="immersive ? '当前沉浸见闻，点击切至上帝视角' : '当前上帝视角，点击切回沉浸见闻'"
-              @click="immersive = !immersive"
-            >
-              {{ immersive ? '👁 见闻' : '✦ 上帝' }}
+            <button type="button" class="ew-icon-pill" :class="{ 'is-god': !immersive }" :aria-pressed="!immersive" :title="immersive ? '当前沉浸见闻，点击切至上帝视角' : '当前上帝视角，点击切回沉浸见闻'" @click="immersive = !immersive">
+              <svg class="ew-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <template v-if="immersive"><path d="M2 12Q12-3 22 12 12 27 2 12Z" /><circle cx="12" cy="12" r="3.5" /></template>
+                <path v-else d="M10 4c.8 6.4 2.5 8.2 8 9-5.5.8-7.2 2.6-8 9-.8-6.4-2.5-8.2-8-9 5.5-.8 7.2-2.6 8-9Zm8-2v6m-3-3h6" />
+              </svg>
+              <span>{{ immersive ? '见闻' : '上帝' }}</span>
             </button>
-            <button
-              type="button"
-              class="ew-icon-pill"
-              :aria-expanded="themeSheetOpen"
-              @click="themeSheetOpen = !themeSheetOpen"
-            >
-              🎨 主题
+            <button type="button" class="ew-icon-pill" :aria-expanded="themeSheetOpen" @click="themeSheetOpen = !themeSheetOpen">
+              <svg class="ew-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none" /></svg>
+              <span>主题</span>
             </button>
             <button type="button" class="ew-icon-btn" aria-label="收起工作台" title="收起" @click="open = false">
-              <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true">
-                <path d="M4 4l8 8M12 4l-8 8" />
-              </svg>
+              <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
             </button>
           </div>
         </header>
