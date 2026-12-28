@@ -608,6 +608,8 @@ export const MemoryConfigSchema = z.object({
   decisions: DecisionsConfigSchema.optional(),
   /** 详细记忆回流上限（默认 20；正面剧情纪要未满此数时直接全送，超过后启用混合筛选） */
   detailLimit: z.number().int().min(1).max(50).optional(),
+  /** 可选：发给酒馆 AI 时仅保留最近 N 条消息（0/未设 = 不干预，自动识别酒馆可见楼层） */
+  visibleMessageLimit: z.number().int().min(0).max(200).optional(),
 });
 
 export const BootstrapLoreSourceKindSchema = z.enum(['char_primary', 'char_additional', 'chat', 'global']);

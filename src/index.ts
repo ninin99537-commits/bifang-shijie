@@ -168,6 +168,7 @@ function bootstrap(): void {
           recall = await engine.prepareMainAiContext(chatId, queryBundle.focusedQuery, {
             l3Query: queryBundle.fullContextQuery,
             scanText: queryBundle.scanText,
+            skipRecentChronicles: options?.skipRecentChronicles,
             l2TimeoutMs: RECALL_L2_TIMEOUT_MS,
             l3TimeoutMs: RECALL_L3_TIMEOUT_MS,
             onProgress: (stage) => {
@@ -189,6 +190,8 @@ function bootstrap(): void {
             rev,
             queryBundle.focusedQuery,
             `召回超时或异常已降级本地 L1: ${err instanceof Error ? err.message : String(err)}`,
+            undefined,
+            options?.skipRecentChronicles,
           );
         } finally {
           clearTimeout(recallTimer);

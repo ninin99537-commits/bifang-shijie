@@ -1,6 +1,7 @@
 {
   "display_name": "彼方世界 (ElsewhereWorld)",
   "loading_order": 20,
+  "generate_interceptor": "elsewhereWorldGenerateInterceptor",
   "requires": [],
   "optional": [],
   "js": "dist/index.js",

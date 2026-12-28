@@ -1892,11 +1892,16 @@ onMounted(() => {
         }
       });
     },
-    onBeforeGenerate: async () => {
+    onBeforeGenerate: async (info) => {
       if (!pluginEnabled.value) return;
       const ctx = readCurrentChatContext();
-      // 仅在用户点击发送前触发一次完整混合召回（L1/L2/L3）
-      if (ctx) await props.engine.syncWorldbookForChat(ctx.chatId, { runRecall: true });
+      // 仅在用户点击发送前触发一次完整混合召回（L1/L2/L3），并按实际可见楼层对齐保底起点
+      if (ctx) {
+        await props.engine.syncWorldbookForChat(ctx.chatId, {
+          runRecall: true,
+          skipRecentChronicles: info?.skipRecentChronicles,
+        });
+      }
     },
     onChatChanged: async (chatId) => {
       resetChatScopedUiState(!chatId);

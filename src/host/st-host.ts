@@ -41,9 +41,7 @@ export function loadOrbPosition(): OrbPosition | null {
     if (typeof p.x === 'number' && typeof p.y === 'number' && Number.isFinite(p.x) && Number.isFinite(p.y)) {
       return { x: p.x, y: p.y };
     }
-  } catch {
-    // ignore
-  }
+  } catch { /* ignore */ }
   return null;
 }
 
@@ -51,27 +49,21 @@ export function saveOrbPosition(pos: OrbPosition | null): void {
   try {
     if (pos) localStorage.setItem(ORB_POS_KEY, JSON.stringify({ x: Math.round(pos.x), y: Math.round(pos.y) }));
     else localStorage.removeItem(ORB_POS_KEY);
-  } catch {
-    // ignore
-  }
+  } catch { /* ignore */ }
 }
 
 function loadLastCharPrimaryBook(): string | null {
   try {
     const v = localStorage.getItem(LAST_CHAR_PRIMARY_KEY);
     return v && v.trim() ? v.trim() : null;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
 function saveLastCharPrimaryBook(name: string | null): void {
   try {
     if (name && name.trim()) localStorage.setItem(LAST_CHAR_PRIMARY_KEY, name.trim());
     else localStorage.removeItem(LAST_CHAR_PRIMARY_KEY);
-  } catch {
-    // ignore
-  }
+  } catch { /* ignore */ }
 }
 
 let lastCharPrimaryBook: string | null = loadLastCharPrimaryBook();
@@ -106,12 +98,37 @@ export interface WorldLoreSource {
   entries: WorldLoreEntry[];
 }
 
+export const GENERATE_INTERCEPTOR_KEY = 'elsewhereWorldGenerateInterceptor';
+
+export interface CoreChatMessageLike {
+  is_user?: boolean;
+  is_system?: boolean;
+  mes?: string;
+}
+
+/** 发送前仅在本次 coreChat 副本上裁剪至最近 N 条，并统计实际发给 AI 的可见 AI 回复层数 */
+export function applyVisibleMessageWindow(
+  coreChat: CoreChatMessageLike[],
+  options: { visibleMessageLimit?: number; hasSystemHidden?: boolean } = {},
+): { trimmed: boolean; skipRecentChronicles?: number } {
+  const limit = Math.max(0, Math.round(Number(options.visibleMessageLimit) || 0));
+  const trimmed = limit > 0 && coreChat.length > limit;
+  if (trimmed) coreChat.splice(0, coreChat.length - limit);
+  const firstNonEmpty = coreChat.findIndex((m) => String(m?.mes ?? '').trim().length > 0);
+  const hasWipedPrefix = coreChat.length > 0 && (firstNonEmpty > 0 || firstNonEmpty === -1);
+  if (!trimmed && !hasWipedPrefix && !options.hasSystemHidden) return { trimmed: false };
+  const visibleAiCount = coreChat.filter(
+    (m) => !m?.is_user && !m?.is_system && String(m?.mes ?? '').trim().length > 0,
+  ).length;
+  return { trimmed, skipRecentChronicles: visibleAiCount };
+}
+
 export interface HostEvents {
   onMessageReceived?: (floor: number) => void;
   onMessageDeleted?: (maxFloor: number) => void;
   onMessageSwiped?: (floor: number, swipeId: number) => void;
   onMessageEdited?: (floor: number, newText: string) => void;
-  onBeforeGenerate?: () => Promise<void> | void;
+  onBeforeGenerate?: (info?: { skipRecentChronicles?: number }) => Promise<void> | void;
   onChatChanged?: (chatId: string | null) => void;
 }
 
@@ -153,12 +170,7 @@ interface SillyTavernGlobal {
       persona_description?: string;
     };
     characters?: Record<string | number, SillyTavernCharacter> | SillyTavernCharacter[];
-    chat?: Array<{
-      is_user?: boolean;
-      mes?: string;
-      swipe_id?: number;
-      swipes?: string[];
-    }>;
+    chat?: Array<{ is_user?: boolean; is_system?: boolean; mes?: string; swipe_id?: number; swipes?: string[] }>;
     eventSource?: {
       on: (event: string, fn: (...args: unknown[]) => void) => void;
       removeListener?: (event: string, fn: (...args: unknown[]) => void) => void;
@@ -174,12 +186,6 @@ interface SillyTavernGlobal {
       scan?: boolean,
       role?: number,
     ) => void;
-    generateRaw?: (opts: {
-      prompt: string;
-      systemPrompt?: string;
-      responseLength?: number;
-      quietToLoud?: boolean;
-    }) => Promise<string>;
   };
 }
 
@@ -274,15 +280,11 @@ export function loadGlobalSettings(): GlobalSettings {
   try {
     const rawLlm = localStorage.getItem(LEGACY_CONFIG_KEY);
     if (rawLlm) llm = JSON.parse(rawLlm) as Partial<LlmConfig>;
-  } catch {
-    // ignore corrupted legacy config
-  }
+  } catch { /* ignore corrupted legacy config */ }
   try {
     const rawMem = localStorage.getItem(LEGACY_MEMORY_CFG_KEY);
     if (rawMem) memory = JSON.parse(rawMem) as MemoryRuntimeConfig;
-  } catch {
-    // ignore corrupted legacy memory config
-  }
+  } catch { /* ignore corrupted legacy memory config */ }
   const migrated = GlobalSettingsSchema.parse({
     llm: {
       baseUrl: String(llm.baseUrl ?? ''),
@@ -299,9 +301,7 @@ export function loadGlobalSettings(): GlobalSettings {
   try {
     localStorage.removeItem(LEGACY_CONFIG_KEY);
     localStorage.removeItem(LEGACY_MEMORY_CFG_KEY);
-  } catch {
-    // ignore
-  }
+  } catch { /* ignore */ }
   return migrated;
 }
 
@@ -309,18 +309,13 @@ export function saveGlobalSettings(settings: GlobalSettings): boolean {
   try {
     localStorage.setItem(SETTINGS_V2_KEY, JSON.stringify(GlobalSettingsSchema.parse(settings)));
     return true;
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
 function encodeUtf8ToBase64(text: string): string {
   const bytes = new TextEncoder().encode(text);
   let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(binary);
 }
 
@@ -331,9 +326,7 @@ export function createStFilesTransport(fetchFn: typeof fetch = fetch): SyncTrans
     try {
       const h = getSt()?.getContext?.()?.getRequestHeaders?.();
       if (h && typeof h === 'object') return { ...h };
-    } catch {
-      // ignore outside SillyTavern host
-    }
+    } catch { /* ignore outside SillyTavern host */ }
     return {};
   };
   return {
@@ -1199,34 +1192,42 @@ export function subscribeHostEvents(handlers: HostEvents): () => void {
         if (msg) handlers.onMessageEdited?.(idx, msg.text);
       });
     }
+    const g = globalThis as unknown as Record<string, unknown>;
+    const installedInterceptor = Boolean(handlers.onBeforeGenerate);
     if (handlers.onBeforeGenerate) {
-      bind(types.GENERATION_AFTER_COMMANDS, async (type, option, dryRun) => {
-        const opt = option && typeof option === 'object' ? (option as Record<string, unknown>) : null;
-        if (dryRun || String(type ?? '').toLowerCase() === 'quiet' || Boolean(opt?.quiet_prompt)) return;
-        await handlers.onBeforeGenerate?.();
-      });
+      g[GENERATE_INTERCEPTOR_KEY] = async (coreChat: unknown, _ctxSize: unknown, _abort: unknown, type: unknown) => {
+        if (String(type ?? '').toLowerCase() === 'quiet') return;
+        const settings = loadGlobalSettings();
+        if (settings.enabled === false) return;
+        const stChat = getSt()?.getContext?.()?.chat;
+        const hasSystemHidden = Array.isArray(stChat) && stChat.some((m) => Boolean(m?.is_system));
+        const win = Array.isArray(coreChat)
+          ? applyVisibleMessageWindow(coreChat as CoreChatMessageLike[], {
+              visibleMessageLimit: settings.memory.visibleMessageLimit,
+              hasSystemHidden,
+            })
+          : { trimmed: false };
+        await handlers.onBeforeGenerate?.({ skipRecentChronicles: win.skipRecentChronicles });
+      };
     }
     bind(types.CHAT_CHANGED, () => {
       chatLoadedAt = Date.now();
       const c = readCurrentChatContext();
       handlers.onChatChanged?.(c ? c.chatId : null);
     });
-
     return () => {
+      if (installedInterceptor) delete g[GENERATE_INTERCEPTOR_KEY];
       for (const [event, fn] of bindings) {
         try {
           if (typeof bus.removeListener === 'function') bus.removeListener(event, fn);
           else if (typeof bus.off === 'function') bus.off(event, fn);
-        } catch {
-          // ignore unbind errors
-        }
+        } catch { /* ignore */ }
       }
     };
   };
 
   const immediate = tryBind();
   if (immediate) return immediate;
-
   // 扩展可能比酒馆的事件总线先挂载（刷新页面后常见）：隔一会儿再试，试到就绑定
   let disposed = false;
   let attempts = 0;
@@ -1243,7 +1244,6 @@ export function subscribeHostEvents(handlers: HostEvents): () => void {
     if (!unbind) timer = setTimeout(retry, 500);
   };
   timer = setTimeout(retry, 300);
-
   return () => {
     disposed = true;
     if (timer) clearTimeout(timer);

@@ -131,6 +131,7 @@ const memForm = reactive({
   decMinScore: props.memoryConfig.decisions?.minScore ?? DEFAULT_DECISIONS_MIN_SCORE,
   decSemanticGreenlight: Boolean(props.memoryConfig.decisions?.semanticGreenlight),
   detailLimit: props.memoryConfig.detailLimit ?? 20,
+  visibleMessageLimit: props.memoryConfig.visibleMessageLimit ?? 0,
 });
 const confirmClear = ref(false);
 const confirmGc = ref(false);
@@ -276,6 +277,7 @@ watch(
     memForm.decMinScore = v.decisions?.minScore ?? DEFAULT_DECISIONS_MIN_SCORE;
     memForm.decSemanticGreenlight = Boolean(v.decisions?.semanticGreenlight);
     memForm.detailLimit = v.detailLimit ?? 20;
+    memForm.visibleMessageLimit = v.visibleMessageLimit ?? 0;
   },
   { deep: true },
 );
@@ -364,8 +366,11 @@ function saveMem(): void {
   const minScore = Number.isFinite(minScoreRaw) ? Math.max(0, Math.min(3, Math.round(minScoreRaw * 10) / 10)) : DEFAULT_DECISIONS_MIN_SCORE;
   const detailRaw = Number(memForm.detailLimit);
   const detailLimit = Number.isFinite(detailRaw) ? Math.max(1, Math.min(50, Math.round(detailRaw))) : 20;
+  const visibleRaw = Number(memForm.visibleMessageLimit);
+  const visibleMessageLimit = Number.isFinite(visibleRaw) ? Math.max(0, Math.min(200, Math.round(visibleRaw))) : 0;
   emit('save-memory-cfg', {
     detailLimit,
+    ...(visibleMessageLimit > 0 ? { visibleMessageLimit } : {}),
     embedding:
       embBaseUrl && embModel
         ? {
@@ -901,29 +906,11 @@ function stage2Class(t: RunTrace): string {
           <div class="ew-fields">
             <div class="ew-field">
               <label for="ew-dec-base">精排接口地址</label>
-              <input
-                id="ew-dec-base"
-                v-model="memForm.decBaseUrl"
-                class="ew-input"
-                name="rerank-base-url"
-                type="url"
-                inputmode="url"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="https://generativelanguage.googleapis.com"
-              />
+              <input id="ew-dec-base" v-model="memForm.decBaseUrl" class="ew-input" name="rerank-base-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://generativelanguage.googleapis.com" />
             </div>
             <div class="ew-field">
               <label for="ew-dec-model">精排模型</label>
-              <input
-                id="ew-dec-model"
-                v-model="memForm.decModel"
-                class="ew-input"
-                name="rerank-model"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="gemini-2.5-flash"
-              />
+              <input id="ew-dec-model" v-model="memForm.decModel" class="ew-input" name="rerank-model" autocomplete="off" spellcheck="false" placeholder="gemini-2.5-flash" />
             </div>
             <div class="ew-field">
               <label for="ew-dec-min-score">最低入选分（0–3，默认 {{ DEFAULT_DECISIONS_MIN_SCORE }}）</label>
@@ -932,6 +919,10 @@ function stage2Class(t: RunTrace): string {
             <div class="ew-field">
               <label for="ew-mem-detail-limit">详细纪要上限（1–50，默认 20；未满直接全送）</label>
               <input id="ew-mem-detail-limit" v-model.number="memForm.detailLimit" type="number" step="1" min="1" max="50" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label for="ew-mem-visible-limit">仅发给 AI 最近几条消息（0 不限制；开启后请关酒馆远楼层正则）</label>
+              <input id="ew-mem-visible-limit" v-model.number="memForm.visibleMessageLimit" type="number" step="1" min="0" max="200" class="ew-input" />
             </div>
           </div>
           <div class="ew-field">

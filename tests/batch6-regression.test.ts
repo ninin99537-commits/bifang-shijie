@@ -1143,27 +1143,148 @@ describe('Batch 3-6 核心回归测试', () => {
           },
           removeListener: () => {},
         },
-        event_types: { GENERATION_AFTER_COMMANDS: 'GEN_AFTER', CHAT_CHANGED: 'CHAT_CHANGED' },
+        event_types: { CHAT_CHANGED: 'CHAT_CHANGED' },
       }),
     };
     try {
+      const { GENERATE_INTERCEPTOR_KEY } = await import('@/host/st-host');
       const onBeforeGenerate = vi.fn();
       const unbind = subscribeHostEvents({ onBeforeGenerate });
-      const emit = async (...args: unknown[]) => {
-        for (const fn of listeners.get('GEN_AFTER') ?? []) await fn(...args);
-      };
-      await emit('normal', {}, true); // 进聊天 / 算 token 的 dryRun
-      await emit('quiet', { quiet_prompt: 'bg' }, false); // 其它插件静默后台请求
-      await emit('', { quiet_prompt: 'bg' }, false);
+      const interceptor = g[GENERATE_INTERCEPTOR_KEY] as (
+        chat: unknown[],
+        ctxSize: number,
+        abort: () => void,
+        type: string,
+      ) => Promise<void>;
+      expect(interceptor).toBeTypeOf('function');
+
+      await interceptor([], 8192, () => {}, 'quiet'); // 其它插件静默后台请求不触发
       expect(onBeforeGenerate).not.toHaveBeenCalled();
 
-      await emit('normal', {}, false); // 用户真正点击发送
+      await interceptor(
+        [
+          { is_user: false, mes: '' },
+          { is_user: true, mes: 'p1' },
+          { is_user: false, mes: 'ai1' },
+          { is_user: true, mes: 'p2' },
+          { is_user: false, mes: 'ai2' },
+          { is_user: true, mes: 'p3' },
+        ],
+        8192,
+        () => {},
+        'normal',
+      );
       expect(onBeforeGenerate).toHaveBeenCalledTimes(1);
+      expect(onBeforeGenerate).toHaveBeenCalledWith({ skipRecentChronicles: 2 });
       unbind();
+      expect(g[GENERATE_INTERCEPTOR_KEY]).toBeUndefined();
     } finally {
       if (prevSt === undefined) delete g.SillyTavern;
       else g.SillyTavern = prevSt;
     }
+  });
+
+  it('可见楼层裁剪与最近保底无缝对齐：visibleMessageLimit 仅裁剪副本并自动把保底挪到可见楼层之外', async () => {
+    const { applyVisibleMessageWindow } = await import('@/host/st-host');
+
+    // 1) 插件限制为最近 5 条：从 10 条裁成 5 条（含 2 层 AI 正文），自动跳过最近 2 条纪要
+    const coreChat = [
+      { is_user: false, mes: '开场白' },
+      { is_user: true, mes: 'u1' },
+      { is_user: false, mes: 'a2' },
+      { is_user: true, mes: 'u3' },
+      { is_user: false, mes: 'a4' },
+      { is_user: true, mes: 'u5' },
+      { is_user: false, mes: 'a6' },
+      { is_user: true, mes: 'u7' },
+      { is_user: false, mes: 'a8' },
+      { is_user: true, mes: 'u9' },
+    ];
+    const r1 = applyVisibleMessageWindow(coreChat, { visibleMessageLimit: 5 });
+    expect(r1).toEqual({ trimmed: true, skipRecentChronicles: 2 });
+    expect(coreChat.map((m) => m.mes)).toEqual(['u5', 'a6', 'u7', 'a8', 'u9']);
+
+    // 2) 未开启插件限制但酒馆正则清空了远楼层：同样识别出可见 2 层 AI
+    const regexWiped = [
+      { is_user: false, mes: '' },
+      { is_user: true, mes: '' },
+      { is_user: false, mes: '' },
+      { is_user: true, mes: 'u5' },
+      { is_user: false, mes: 'a6' },
+      { is_user: true, mes: 'u7' },
+      { is_user: false, mes: 'a8' },
+      { is_user: true, mes: 'u9' },
+    ];
+    expect(applyVisibleMessageWindow(regexWiped, { visibleMessageLimit: 0 })).toEqual({
+      trimmed: false,
+      skipRecentChronicles: 2,
+    });
+
+    // 3) 既无裁剪也无正则清空/隐藏：返回 undefined，沿用默认跳过最新 1 条
+    const fullChat = [
+      { is_user: true, mes: 'u1' },
+      { is_user: false, mes: 'a2' },
+      { is_user: true, mes: 'u3' },
+    ];
+    expect(applyVisibleMessageWindow(fullChat, { visibleMessageLimit: 0 })).toEqual({
+      trimmed: false,
+    });
+
+    // 4) prepareMainAiContext 传入 skipRecentChronicles=2：最新 2 条纪要不进保底也不进召回，保底精准紧接可见窗口外 2 条
+    const repo = new MemoryWorldRepository();
+    const chat = createDefaultChatMeta('c_vis_win', '可见窗口测试');
+    await repo.saveChat(chat);
+    const snap = createEmptySnapshot();
+    const rev: Revision = {
+      rev_id: 'r_head',
+      chat_id: 'c_vis_win',
+      floor: 12,
+      swipe_id: 0,
+      parent_rev_id: 'r_old_5',
+      story_time: '第1天 18:00',
+      story_day: 1,
+      story_order: 10,
+      floor_content_hash: 'fh_12',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'skipped',
+      created_at: Date.now(),
+      snapshot: snap,
+    };
+    await repo.saveRevision({ ...rev, rev_id: 'r_old_1', floor: 2, story_order: 1, parent_rev_id: null });
+    for (let i = 2; i <= 5; i++) {
+      await repo.saveRevision({ ...rev, rev_id: `r_old_${i}`, floor: i * 2, story_order: i, parent_rev_id: `r_old_${i - 1}` });
+    }
+    await repo.saveRevision(rev);
+    await repo.saveChat({ ...chat, head_rev_id: rev.rev_id });
+
+    const chronicles: MemoryRecord[] = Array.from({ length: 6 }, (_, i) =>
+      makeMem(`chr_${i + 1}`, `第${(i + 1) * 2}楼剧情纪要：操场买白鞋事件${i + 1}`, {
+        chat_id: 'c_vis_win',
+        created_rev_id: i === 5 ? 'r_head' : `r_old_${i + 1}`,
+        reveal_order: i + 1,
+        concepts: ['白鞋'],
+        source_detail: `第 ${(i + 1) * 2} 楼`,
+        created_at: 1000 + i,
+      }),
+    );
+    await repo.upsertMemories(chronicles);
+
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => ({ content: '{}', tool_calls: [], usage: { prompt: 0, completion: 0, cached: 0 } }),
+    });
+    // detailLimit=3（超限走保底+召回），skipRecentChronicles=2（跳过 chr_5、chr_6）
+    const ctx = await engine.prepareMainAiContext('c_vis_win', '白鞋', {
+      detailLimit: 3,
+      recentDetailFixed: 2,
+      skipRecentChronicles: 2,
+    });
+    expect(ctx.chronicleIndex).toHaveLength(6); // 目录仍全量保留
+    expect(ctx.fixedIds).toEqual(['chr_3', 'chr_4']); // 精准保护可见窗口外的紧邻 2 条
+    const recalledIds = ctx.recalledMemories.map((m) => m.memory_id);
+    expect(recalledIds).not.toContain('chr_5');
+    expect(recalledIds).not.toContain('chr_6');
   });
 
   it('移动端/平板兼容守卫：固定浮层显式视口高度且悬浮球拖拽绝不永久吞点击', async () => {

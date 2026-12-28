@@ -134,7 +134,7 @@ export interface WorldEngineOptions {
   onWorldCommitted?: (
     rev: Revision | null,
     chatId: string,
-    options?: { runRecall?: boolean },
+    options?: { runRecall?: boolean; skipRecentChronicles?: number },
   ) => Promise<void> | void;
   rng?: () => number;
   fetchFn?: typeof fetch;
@@ -320,6 +320,29 @@ function mergeMemoryMode(
   return MEMORY_MODE_RANK[next] > MEMORY_MODE_RANK[current] ? next : current;
 }
 
+/** 统一计算可见正文窗口外的详版保底与召回排除集（主路径与本地兜底共用，单一事实源） */
+function selectRecentChronicleBounds(
+  visibleChronicles: MemoryRecord[],
+  pinnedIds: Set<string>,
+  detailLimit: number,
+  recentDetailFixed: number,
+  skipRecentChronicles?: number,
+) {
+  const skipCount = Math.max(0, Math.round(skipRecentChronicles ?? 1));
+  const skipped = skipCount > 0 ? visibleChronicles.slice(-skipCount) : [];
+  const skippedIds = new Set(skipped.map((m) => m.memory_id));
+  const skippedRevIds = new Set(skipped.map((m) => m.created_rev_id));
+  const eligible = visibleChronicles.filter((m) => !pinnedIds.has(m.memory_id) && !skippedIds.has(m.memory_id));
+  const allChroniclesDirect = eligible.length <= detailLimit;
+  const fixedDetail = allChroniclesDirect ? eligible : recentDetailFixed > 0 ? eligible.slice(-recentDetailFixed) : [];
+  const fixedDetailIds = new Set(fixedDetail.map((m) => m.memory_id));
+  const recallQuota = allChroniclesDirect ? Math.min(6, detailLimit) : Math.max(0, detailLimit - fixedDetail.length);
+  const isInVisibleWindow = (m: MemoryRecord) =>
+    skippedIds.has(m.memory_id) ||
+    (skippedRevIds.has(m.created_rev_id) && !m.pinned && m.kind === 'episodic' && m.source_type === 'witnessed' && m.source_detail.startsWith('第 '));
+  return { allChroniclesDirect, fixedDetail, fixedDetailIds, recallQuota, isInVisibleWindow };
+}
+
 export class WorldEngine {
   readonly repo: WorldRepository;
   readonly events: WorldEventBus;
@@ -331,7 +354,7 @@ export class WorldEngine {
   private onWorldCommitted?: (
     rev: Revision | null,
     chatId: string,
-    options?: { runRecall?: boolean },
+    options?: { runRecall?: boolean; skipRecentChronicles?: number },
   ) => Promise<void> | void;
   private rng: () => number;
   private fetchFn?: typeof fetch;
@@ -648,6 +671,8 @@ export class WorldEngine {
       indexLimit?: number;
       recentIndexFixed?: number;
       recentDetailFixed?: number;
+      /** 跳过已处于酒馆可见正文窗口内的最新 N 条纪要（默认 1） */
+      skipRecentChronicles?: number;
       onProgress?: (stage: string) => void;
       signal?: AbortSignal;
     },
@@ -764,33 +789,16 @@ export class WorldEngine {
       );
     }
 
-    // 轨道 B：详情原貌回溯（跳过最新 1 条刚在正文出现的纪要与已常驻铭刻项；正面纪要未满上限直接全送，其余独有记忆/传闻/公开世界线照常筛选）
-    const latestChronicleId = visibleChronicles[visibleChronicles.length - 1]?.memory_id;
-    const eligibleChronicles = visibleChronicles.filter(
-      (m) => !pinnedIdSet.has(m.memory_id) && m.memory_id !== latestChronicleId,
-    );
-    const allChroniclesDirect = eligibleChronicles.length <= detailLimit;
-    const fixedDetail = allChroniclesDirect
-      ? eligibleChronicles
-      : recentDetailFixed > 0
-        ? eligibleChronicles.slice(-recentDetailFixed)
-        : [];
-    const fixedDetailIds = new Set(fixedDetail.map((m) => m.memory_id));
-    const recallQuota = allChroniclesDirect
-      ? Math.min(6, detailLimit)
-      : Math.max(0, detailLimit - fixedDetail.length);
+    // 轨道 B：详情原貌回溯（跳过可见正文窗口内最近 N 条纪要与常驻铭刻；未满上限直接全送，超限时保底紧接可见窗口外）
+    const { allChroniclesDirect, fixedDetail, fixedDetailIds, recallQuota, isInVisibleWindow } =
+      selectRecentChronicleBounds(visibleChronicles, pinnedIdSet, detailLimit, recentDetailFixed, options?.skipRecentChronicles);
     const recallPool = [
       ...allMemories.filter(
         (m) =>
           m.visibility !== 'secret' &&
           !pinnedIdSet.has(m.memory_id) &&
           !fixedDetailIds.has(m.memory_id) &&
-          !(
-            m.created_rev_id === head.rev_id &&
-            !m.pinned &&
-            (m.kind === 'chronicle' ||
-              (m.kind === 'episodic' && m.source_type === 'witnessed' && m.source_detail.startsWith('第 ')))
-          ),
+          !isInVisibleWindow(m),
       ),
       ...virtualSnapshotCandidates,
     ];
@@ -880,6 +888,7 @@ export class WorldEngine {
     focusedQuery: string,
     reason: string,
     detailLimit = this.memoryConfig?.detailLimit ?? 20,
+    skipRecentChronicles?: number,
   ): Promise<Awaited<ReturnType<WorldEngine['prepareMainAiContext']>>> {
     const allHeaders = await this.repo.listRevisionHeaders(chatId).catch(() => []);
     const anc = collectAncestorRevIds(allHeaders, rev.rev_id);
@@ -893,26 +902,15 @@ export class WorldEngine {
       .filter((m) => m.kind === 'chronicle')
       .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
     const chronicleIndex = visibleChronicles.slice(-CHRONICLE_INDEX_LIMIT);
-    const latestChronicleId = visibleChronicles[visibleChronicles.length - 1]?.memory_id;
-    const eligibleChronicles = visibleChronicles.filter(
-      (m) => !pinnedIds.has(m.memory_id) && m.memory_id !== latestChronicleId,
-    );
-    const allChroniclesDirect = eligibleChronicles.length <= detailLimit;
-    const fixedDetail = allChroniclesDirect ? eligibleChronicles : eligibleChronicles.slice(-2);
-    const fixedIds = new Set(fixedDetail.map((m) => m.memory_id));
-    const recallQuota = allChroniclesDirect ? Math.min(6, detailLimit) : Math.max(0, detailLimit - fixedDetail.length);
+    const { allChroniclesDirect, fixedDetail, fixedDetailIds: fixedIds, recallQuota, isInVisibleWindow } =
+      selectRecentChronicleBounds(visibleChronicles, pinnedIds, detailLimit, 2, skipRecentChronicles);
     const l1Pool = visibleAll.filter(
       (m) =>
         m.visibility !== 'secret' &&
         !pinnedIds.has(m.memory_id) &&
         !fixedIds.has(m.memory_id) &&
-        m.kind !== 'reflection' &&
-        !(
-          m.created_rev_id === rev.rev_id &&
-          !m.pinned &&
-          (m.kind === 'chronicle' ||
-            (m.kind === 'episodic' && m.source_type === 'witnessed' && m.source_detail.startsWith('第 ')))
-        ),
+        !isInVisibleWindow(m) &&
+        m.kind !== 'reflection',
     );
     const l1Hits =
       focusedQuery && recallQuota > 0
@@ -2137,7 +2135,7 @@ export class WorldEngine {
 
   async syncWorldbookForChat(
     chatId: string,
-    options?: { runRecall?: boolean },
+    options?: { runRecall?: boolean; skipRecentChronicles?: number },
   ): Promise<void> {
     const chat = await this.repo.getChat(chatId);
     if (!chat?.head_rev_id) {

@@ -744,35 +744,38 @@ describe('全维度深度审计回归测试集', () => {
   });
 
   it('P0/P1 多维审计回归：宿主异步等待、backstage_clock 保留、跨聊导入拦截、同步恢复与只读事件视图', async () => {
-    // 1. subscribeHostEvents 必须 return Promise 链，确保 SillyTavern 能 await onBeforeGenerate
+    // 1. subscribeHostEvents 必须注册可 await 的 generate_interceptor，确保 SillyTavern 等待本轮混合召回完成
     const listeners = new Map<string, (...args: unknown[]) => unknown>();
-    const origST = (globalThis as Record<string, unknown>).SillyTavern;
-    (globalThis as Record<string, unknown>).SillyTavern = {
+    const g = globalThis as Record<string, unknown>;
+    const origST = g.SillyTavern;
+    g.SillyTavern = {
       getContext: () => ({
         eventSource: {
           on: (ev: string, fn: (...args: unknown[]) => unknown) => listeners.set(ev, fn),
           removeListener: (ev: string) => listeners.delete(ev),
         },
-        event_types: { GENERATION_AFTER_COMMANDS: 'GEN_AFTER' },
+        event_types: { CHAT_CHANGED: 'CHAT_CHANGED' },
       }),
     };
     let finished = false;
     try {
+      const { GENERATE_INTERCEPTOR_KEY } = await import('@/host/st-host');
       const dispose = subscribeHostEvents({
         onBeforeGenerate: async () => {
           await new Promise((r) => setTimeout(r, 15));
           finished = true;
         },
       });
-      const handler = listeners.get('GEN_AFTER');
+      const handler = g[GENERATE_INTERCEPTOR_KEY] as ((...args: unknown[]) => unknown) | undefined;
       expect(handler).toBeTypeOf('function');
-      const ret = handler?.();
+      const ret = handler?.([], 8192, () => {}, 'normal');
       expect(ret).toBeInstanceOf(Promise);
       await ret;
       expect(finished).toBe(true);
       dispose();
+      expect(g[GENERATE_INTERCEPTOR_KEY]).toBeUndefined();
     } finally {
-      (globalThis as Record<string, unknown>).SillyTavern = origST;
+      g.SillyTavern = origST;
     }
 
     // 2. normalizeRevision 必须保留 backstage_clock，绝不跨轮归零
