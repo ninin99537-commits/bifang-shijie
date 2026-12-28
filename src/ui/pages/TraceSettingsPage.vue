@@ -129,6 +129,7 @@ const memForm = reactive({
   decModel: props.memoryConfig.decisions?.model ?? '',
   decMinScore: props.memoryConfig.decisions?.minScore ?? 1.8,
   decSemanticGreenlight: Boolean(props.memoryConfig.decisions?.semanticGreenlight),
+  detailLimit: props.memoryConfig.detailLimit ?? 20,
 });
 const confirmClear = ref(false);
 const confirmGc = ref(false);
@@ -273,6 +274,7 @@ watch(
     memForm.decModel = v.decisions?.model ?? '';
     memForm.decMinScore = v.decisions?.minScore ?? 1.8;
     memForm.decSemanticGreenlight = Boolean(v.decisions?.semanticGreenlight);
+    memForm.detailLimit = v.detailLimit ?? 20;
   },
   { deep: true },
 );
@@ -358,10 +360,11 @@ function saveMem(): void {
   const decBaseUrl = memForm.decBaseUrl.trim();
   const decModel = memForm.decModel.trim();
   const minScoreRaw = Number(memForm.decMinScore);
-  const minScore = Number.isFinite(minScoreRaw)
-    ? Math.max(0, Math.min(3, Math.round(minScoreRaw * 10) / 10))
-    : 1.8;
+  const minScore = Number.isFinite(minScoreRaw) ? Math.max(0, Math.min(3, Math.round(minScoreRaw * 10) / 10)) : 1.8;
+  const detailRaw = Number(memForm.detailLimit);
+  const detailLimit = Number.isFinite(detailRaw) ? Math.max(1, Math.min(50, Math.round(detailRaw))) : 20;
   emit('save-memory-cfg', {
+    detailLimit,
     embedding:
       embBaseUrl && embModel
         ? {
@@ -924,15 +927,11 @@ function stage2Class(t: RunTrace): string {
             </div>
             <div class="ew-field">
               <label for="ew-dec-min-score">最低入选分（0–3，默认 1.8）</label>
-              <input
-                id="ew-dec-min-score"
-                v-model.number="memForm.decMinScore"
-                type="number"
-                step="0.1"
-                min="0"
-                max="3"
-                class="ew-input"
-              />
+              <input id="ew-dec-min-score" v-model.number="memForm.decMinScore" type="number" step="0.1" min="0" max="3" class="ew-input" />
+            </div>
+            <div class="ew-field">
+              <label for="ew-mem-detail-limit">详细纪要上限（1–50，默认 20；未满直接全送）</label>
+              <input id="ew-mem-detail-limit" v-model.number="memForm.detailLimit" type="number" step="1" min="1" max="50" class="ew-input" />
             </div>
           </div>
           <div class="ew-field">

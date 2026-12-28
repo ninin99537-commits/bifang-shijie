@@ -1270,4 +1270,112 @@ describe('Batch 3-6 核心回归测试', () => {
     });
     expect(longMacro.shouldRunStage2).toBe(true);
   });
+
+  it('详细纪要直出与非纪要召回并存：未满 detailLimit 时正面纪要 0 延迟全送，同时传闻/独有记忆与语义绿灯照常召回', async () => {
+    const repo = new MemoryWorldRepository();
+    const chatId = 'chat_direct_chronicles';
+    await repo.saveChat({
+      ...createDefaultChatMeta(chatId, '测试'),
+      head_rev_id: 'rev_4',
+    });
+    const snap = createEmptySnapshot();
+    snap.entities.push(makeNpc('npc_a', '卡西'));
+    for (let i = 1; i <= 4; i++) {
+      await repo.saveRevision({
+        rev_id: `rev_${i}`,
+        chat_id: chatId,
+        floor: i * 2,
+        swipe_id: 0,
+        parent_rev_id: i > 1 ? `rev_${i - 1}` : null,
+        story_time: `Day 1 0${i + 6}:00`,
+        story_day: 1,
+        story_order: i,
+        floor_content_hash: `h${i}`,
+        player_region_id: null,
+        stage1_ok: true,
+        stage2_status: 'skipped',
+        created_at: i,
+        snapshot: snap,
+      }, i === 4);
+      await repo.upsertMemories([
+        {
+          memory_id: `chr_${i}`,
+          chat_id: chatId,
+          created_rev_id: `rev_${i}`,
+          kind: 'chronicle',
+          owner_ids: ['PLAYER'],
+          entity_ids: ['npc_a'],
+          focal_entity_ids: ['PLAYER'],
+          summary: `第${i}幕剧情`,
+          full_text: `第${i}幕完整经过`,
+          salience: 'normal',
+          source_type: 'witnessed',
+          source_detail: `第 ${i * 2} 楼`,
+          is_fallible: false,
+          visibility: 'public',
+          reveal_order: i,
+          concepts: [`幕${i}`],
+          open_hooks: [],
+          propagation_path: [],
+          locked: false,
+          story_time: `Day 1 0${i + 6}:00`,
+          story_day: 1,
+          pinned: false,
+          invalidated_rev_ids: [],
+          content_hash: `ch_${i}`,
+          created_at: i,
+        },
+      ]);
+    }
+    // 再塞一条独有事件记忆（非纪要）验证仍能走召回
+    await repo.upsertMemories([
+      {
+        memory_id: 'epi_secret_note',
+        chat_id: chatId,
+        created_rev_id: 'rev_2',
+        kind: 'episodic',
+        owner_ids: ['npc_a'],
+        entity_ids: ['npc_a'],
+        focal_entity_ids: ['npc_a'],
+        summary: '卡西在储物柜藏了蓝色纸条',
+        salience: 'high',
+        source_type: 'told',
+        source_detail: '卡西私下透露',
+        is_fallible: false,
+        visibility: 'public',
+        reveal_order: 2,
+        concepts: ['蓝色纸条', '储物柜'],
+        open_hooks: [],
+        propagation_path: [],
+        locked: false,
+        story_time: 'Day 1 08:00',
+        story_day: 1,
+        pinned: false,
+        invalidated_rev_ids: [],
+        content_hash: 'ep_1',
+        created_at: 10,
+      },
+    ]);
+
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => ({ content: '{}', tool_calls: [], usage: { prompt: 0, completion: 0, cached: 0 } }),
+      memoryConfig: { detailLimit: 20 },
+    });
+
+    // 1) 未满 detailLimit=20：排除本楼 rev_4 的 chr_4 后，chr_1/chr_2/chr_3 全部直出，且非纪要 epi_secret_note 照常被召回
+    const resUnder = await engine.prepareMainAiContext(chatId, '储物柜 蓝色纸条');
+    const underIds = resUnder.recalledMemories.map((m) => m.memory_id);
+    expect(underIds).toContain('chr_1');
+    expect(underIds).toContain('chr_2');
+    expect(underIds).toContain('chr_3');
+    expect(underIds).not.toContain('chr_4');
+    expect(underIds).toContain('epi_secret_note');
+    expect(resUnder.fixedIds).toEqual(['chr_1', 'chr_2', 'chr_3']);
+
+    // 2) 超过 detailLimit=2：只固定近 2 条（chr_2/chr_3），总数封顶 2 条
+    const resOver = await engine.prepareMainAiContext(chatId, '储物柜 蓝色纸条', { detailLimit: 2 });
+    expect(resOver.fixedIds).toEqual(['chr_2', 'chr_3']);
+    expect(resOver.recalledMemories.length).toBeLessThanOrEqual(2);
+  });
 });
