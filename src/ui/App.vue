@@ -12,6 +12,7 @@ import {
   ChatBackupSchema,
   GlobalSettingsSchema,
   hashText,
+  isNarrativeRecord,
   type BootstrapBatchOutput,
   type BootstrapLoreCatalog,
   type ChatMeta,
@@ -48,6 +49,7 @@ import {
   loadOrbPosition,
   mountHostMenuEntry,
   readCurrentChatContext,
+  readMessageResources,
   readWorldLoreCatalog,
   saveGlobalSettings,
   saveOrbPosition,
@@ -290,7 +292,7 @@ const traces = shallowRef<RunTrace[]>([]);
 
 let epoch = 0;
 let refreshSeq = 0;
-let swipeSeq = 0;
+let pendingSwipe: symbol | null = null;
 let deleteSeq = 0;
 let editSeq = 0;
 let syncingInFlight = false;
@@ -369,7 +371,7 @@ const worldbookPreview = computed(() =>
         chronicleIndex: memories.value
           .filter(
             (m) =>
-              m.kind === 'chronicle' &&
+              isNarrativeRecord(m) &&
               !(m.invalidated_rev_ids?.length),
           )
           .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at),
@@ -1390,12 +1392,20 @@ async function onDeleteEntity(entityId: string): Promise<void> {
   });
 }
 
+function resourceOptions() {
+  const rev = revision.value;
+  return rev && !immersive.value
+    ? readMessageResources(rev.chat_id, rev.floor, rev.swipe_id, rev.floor_content_hash) : [];
+}
+
 async function onUpdateProtagonist(patch: Partial<ProtagonistState>): Promise<void> {
-  if (!chat.value || busy.value) return;
-  const chatId = chat.value.chat_id;
+  const rev = revision.value;
+  if (!rev || busy.value || currentChatId() !== rev.chat_id) return;
+  if (pendingSwipe) return setProgress('正在切换回复，未保存。请切换完成后重新核对主角近况。', true);
   await runUiAction('更新主角近况', async () => {
-    await props.engine.updateProtagonist(chatId, patch);
-    setProgress('已更新主角近况');
+    const saved = await props.engine.updateProtagonist(rev.chat_id, patch, rev.rev_id);
+    if (currentChatId() !== rev.chat_id) return;
+    setProgress(saved ? '已更新主角近况' : '回复已切换或所选变量已变化，未保存。请重新打开「改近况」核对。', !saved);
     await refresh();
   });
 }
@@ -1839,17 +1849,18 @@ onMounted(() => {
       const ctx = readCurrentChatContext();
       if (!ctx) return;
       const targetChatId = ctx.chatId;
-      // 在首个 await 前立刻中断在途推演并分配单调序号，防止快速连点 Swipe 乱序覆盖
+      // 在首次异步读取前标记分支切换，只有最后一次切换可以重新开放保存。
       invalidateInFlight();
-      const mySwipeSeq = ++swipeSeq;
+      const swipe = Symbol();
+      pendingSwipe = swipe;
       await runUiAction('切换分支', async () => {
         const meta = await props.engine.ensureChat(targetChatId, ctx.title);
-        if (mySwipeSeq !== swipeSeq || currentChatId() !== targetChatId || !pluginEnabled.value) return;
+        if (pendingSwipe !== swipe || currentChatId() !== targetChatId || !pluginEnabled.value) return;
         const latestAiFloor = [...ctx.messages].reverse().find((m) => !m.isUser)?.floor ?? -1;
         const headRev = meta.head_rev_id
           ? await props.engine.repo.getRevision(meta.head_rev_id)
           : null;
-        if (mySwipeSeq !== swipeSeq || currentChatId() !== targetChatId || !pluginEnabled.value) return;
+        if (pendingSwipe !== swipe || currentChatId() !== targetChatId || !pluginEnabled.value) return;
         const headFloor = headRev?.floor ?? -1;
         // lag_one_floor 下仅当最新楼尚未被手动推演过时才忽略其 swipe；若已推演到该楼则必须正常回退
         if (meta.switches.lag_one_floor && floor === latestAiFloor && headFloor < floor) return;
@@ -1860,13 +1871,14 @@ onMounted(() => {
           swipeId,
           swipedMsg ? hashText(swipedMsg.text) : undefined,
         );
-        if (mySwipeSeq !== swipeSeq || currentChatId() !== targetChatId) return;
+        if (pendingSwipe !== swipe || currentChatId() !== targetChatId) return;
         await refresh();
-        if (mySwipeSeq !== swipeSeq || currentChatId() !== targetChatId || !pluginEnabled.value) return;
+        if (pendingSwipe !== swipe || currentChatId() !== targetChatId || !pluginEnabled.value) return;
         if (!res.matched && swipedMsg && swipedMsg.text.trim() && meta.switches.auto_update) {
           scheduleAutoRun();
         }
       });
+      if (pendingSwipe === swipe) pendingSwipe = null;
     },
     onMessageEdited: async (floor, newText) => {
       if (!pluginEnabled.value) return;
@@ -2195,6 +2207,7 @@ onUnmounted(() => {
             <p v-if="!ready" class="ew-empty">正在读取世界数据…</p>
             <NowPage
               v-else-if="activeTab === 'now'"
+              :resource-options="resourceOptions"
               :revision="revision" :scenes="scenes" :immersive="immersive" :comm-speed="chat?.comm_speed" :busy="busy"
               :skills-enabled="Boolean(chat?.switches.skills)"
               :bootstrap-catalog="bootstrapCatalog" :bootstrap-selected-keys="bootstrapSelectedKeys"

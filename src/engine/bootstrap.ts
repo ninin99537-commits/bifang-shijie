@@ -9,7 +9,7 @@ import {
   type TokenUsage,
   type WorldSnapshot,
 } from '@/storage/schema';
-import { clampStoryTime, isPlaceholderText, parseStoryDay } from '@/rules/world-rules';
+import { clampStoryTime, parseStoryDay } from '@/rules/world-rules';
 import { promiseDeadline } from '@/rules/story-time';
 import { extractJsonObject, type LlmCaller, type LlmMessage } from './llm-client';
 
@@ -33,6 +33,7 @@ export interface BootstrapSource {
 export interface BootstrapResult {
   snapshot: WorldSnapshot;
   worldBaseline: string;
+  commSpeed?: BootstrapBatchOutput['comm_speed'];
   storyTime: string;
   storyDay: number | null;
   playerRegionId: string | null;
@@ -303,14 +304,15 @@ function buildBootstrapMessages(input: {
       '【输出 JSON 契约】',
       '{',
       '  "world_baseline_fragment": "本批提炼的固定世界观要点（无新要点可空字符串）",',
+      '  "comm_speed": "ancient|early_modern|modern（根据实际通信条件判断，缺依据省略）",',
       '  "initial_story_time": "初始时刻字符串（按本世界纪年/时间写法，未提可省略）",',
       '  "player_location": "大地区 / 具体细处（用 / 分隔，未提可省略）",',
       '  "regions": [{"name":"","aliases":["正文常用简称/别称，禁填泛词"],"parent_name":"所属上级地区名（顶层大区留空）","identity_anchor":"概况","appearance":"环境风貌与标志建筑/氛围(选填)","background":"地区历史渊源(选填)","situation":"当地人看得见的处境与潜规则","controller":"主事方","external_relations":"外部关系","adjacent_names":[],"location_detail":"具体方位与内部重要细处（含房间/暗道等）","visibility":"public"}],',
       '  "factions": [{"name":"","aliases":["正文常用简称/俗称，禁填泛词"],"parent_name":"所属上级组织或所属机构/地区名（独立组织留空）","region_name":"主要驻地地区名","identity_anchor":"组织定位","appearance":"徽记/制服/外在风格(选填)","background":"成立渊源与背景(选填)","faction_goal":"核心诉求/目标","doing":"当前动向","mood_state":"现状(活跃/蛰伏/扩张等)","doctrine":"底线/潜规则","leverage":"实力/筹码","territory":"覆盖范围","leader_name":"具名负责人","external_relations":"对外关系","location_detail":"","visibility":"public|secret"}],',
       '  "npcs": [{"name":"","aliases":["正文常用简称/名字部分/小名/外号/称号，禁填泛词或多人共用姓"],"gender":"female|male|other","age":"年龄或大致年纪如18岁/三十出头(选填)","birth_date":"YYYY-MM-DD或MM-DD(仅设定明确写时填，未提则省略，代码会按年龄自动推算)","attachment_style":"secure|anxious|avoidant|disorganized(选填)","core_boundary":"1句绝对底线(选填)","identity_anchor":"独立身份与日常作息","appearance":"固定外貌特征如发色瞳色体型印记(选填)","personality":"核心性格与处事风格(选填)","background":"公开身世来历1~2句(选填)","speech_habit":"腔调口癖","current_goal":"这段时间在推进的目标","inner_burden":"心里的刺/纠结/执念(公开可感知)","secret_scheme":"私下盘算/秘密/隐藏能力(仅幕后可见)","resources":"外人可见的资源/筹码","attire_items":"典型穿着或随身物","region_name":"常驻地区名","location_detail":"常去具体位置","appeared_in_opening":false}],',
       '  "initial_relations": [{"from_name":"人物或组织名","to_name":"人物或组织名","relation_type":"隶属/首领/闺蜜/死对头/利用等","summary":"一句话交代关系","bidirectional":false}],',
-      '  "initial_threads": [{"kind":"world_plot|schedule|personal_plot","owner_name":"归属人物或组织名(公共可空)","title":"","content":"","visibility":"public|secret","catalyst":"引信/触发条件","due_label":"如9月下旬/每周三晚","external_sign":"保密暗线留下的纯表象反常征兆(选填)","clock_steps":6,"clock_progress":1}],',
-      '  "initial_metrics": [{"name":"","kind":"pressure|growth","value":45,"trend":"rising|stable|falling","visibility":"public|secret(社会氛围/黑市/矛盾张力标public，仅真隐秘体系暴露风险标secret)","rationale":""}],',
+      '  "initial_threads": [{"kind":"world_plot|schedule|personal_plot","owner_name":"归属人物或组织名(公共可空)","title":"","content":"","visibility":"public|secret","catalyst":"引信/触发条件","due_day":"最后期限的 YYYY-MM-DD 或剧情日序号，不确定省略","due_minute":"精确截止时刻距零点分钟数，否则省略","due_label":"如9月下旬/每周三晚","external_sign":"保密暗线留下的纯表象反常征兆(选填)","clock_steps":6,"clock_progress":1}],',
+      '  "initial_metrics": [{"name":"同一刻度沿用全名，个人困境改填个人暗线","personal_owner":"仅个人刻度填姓名","kind":"pressure|growth","value":45,"trend":"rising|stable|falling","visibility":"public|secret(社会氛围/黑市/矛盾张力标public，仅真隐秘体系暴露风险标secret)","rationale":""}],',
       '  "initial_rumors": [{"core_fact":"","mutated_text":"","channels":[],"visibility":"public"}],',
       '  "protagonist": {"identity":"开局主角当前头衔/身份(仅设定明确写时填)","outfit":"开场衣着(仅开场白/设定明确写时填)","status":"开局伤病/异常状态(正常则省)","resources":"开局主角自身知情的金钱/关键资源（禁写主角不知情的他人秘密计划或断供剧透，未提则省）"},',
       '  "initial_items": [{"name":"仅设定或开场白明确提到的关键信物/钥匙/重要装备(禁收日用品)","aliases":[],"owner":"主角或角色名","location":"存放处","brief":"≤20字简介","detail":"详细来历/效果(选填)","status":"","quantity":1}],',
@@ -376,18 +378,18 @@ function isPlayerSelfName(name: string, playerName?: string): boolean {
 
 function cleanField(val: string | undefined): string | undefined {
   const s = String(val ?? '').trim();
-  return s && !isPlaceholderText(s) ? s : undefined;
+  return s ? s : undefined;
 }
 
 function mergeAliases(existing: string[], extra: string[] | undefined, canonical: string): string[] {
   const set = new Set(
     existing
       .map((a) => a.trim())
-      .filter((a) => a && a !== canonical && !isPlaceholderText(a)),
+      .filter((a) => a && a !== canonical),
   );
   for (const a of extra ?? []) {
     const clean = a.trim();
-    if (clean && clean !== canonical && !isPlaceholderText(clean)) set.add(clean);
+    if (clean && clean !== canonical) set.add(clean);
   }
   return [...set];
 }
@@ -409,52 +411,7 @@ function wouldCreateParentCycle(
   return false;
 }
 
-function metricNameSimilarity(a: string, b: string): number {
-  const norm = (s: string) =>
-    s
-      .replace(/（[^）]*）|\([^)]*\)/g, '')
-      .replace(/(压力|风险|热度|强度|程度|活跃度|紧张度|水平)$/g, '')
-      .replace(/[\s\p{P}\p{S}]+/gu, '')
-      .toLowerCase();
-  const na = norm(a);
-  const nb = norm(b);
-  if (!na || !nb) return 0;
-  if (na === nb || na.includes(nb) || nb.includes(na)) return 1;
-  const setOf = (x: string) => {
-    const s = new Set<string>();
-    for (let i = 0; i < x.length - 1; i++) s.add(x.slice(i, i + 2));
-    if (s.size === 0) s.add(x);
-    return s;
-  };
-  const sa = setOf(na);
-  const sb = setOf(nb);
-  let inter = 0;
-  for (const ch of sa) if (sb.has(ch)) inter++;
-  return inter / Math.min(sa.size, sb.size);
-}
-
 const MACRO_METRIC_LIMIT = 8;
-
-/**
- * 识别误建到宏观刻度里的“单个普通人物私事刻度”（如「麦克斯的房租红线」「塞丽娜的话题热度」），
- * 匹配到已建档 NPC 时自动降格为该角色的 personal_plot 进度时钟，不污染宏观大盘。
- */
-function findPersonalMetricOwner(
-  metricName: string,
-  npcs: readonly EntityRecord[],
-): EntityRecord | undefined {
-  const clean = metricName.trim();
-  for (const npc of npcs) {
-    const names = [npc.name, ...npc.aliases].filter((n) => n.trim().length >= 2);
-    for (const raw of names) {
-      const n = raw.trim();
-      if (clean.startsWith(`${n}的`) || clean.startsWith(`${n}·`) || clean.startsWith(`${n} `)) {
-        return npc;
-      }
-    }
-  }
-  return undefined;
-}
 
 /**
  * 纯函数：把一个或多个冷启动批次的提炼结果合并为不可变基准 WorldSnapshot。
@@ -476,10 +433,10 @@ export function mergeBootstrapOutputs(
 
   // 跨批预扫 storyTime 与 playerLocation，确保无论哪一批提供初始日期，所有批次的 NPC 均可正确推导生日
   for (const b of batches) {
-    if (!storyTime && b.initial_story_time?.trim() && !isPlaceholderText(b.initial_story_time)) {
+    if (!storyTime && b.initial_story_time?.trim()) {
       storyTime = clampStoryTime(b.initial_story_time, '').storyTime;
     }
-    if (!playerLocation && b.player_location?.trim() && !isPlaceholderText(b.player_location)) {
+    if (!playerLocation && b.player_location?.trim()) {
       playerLocation = b.player_location.trim();
     }
   }
@@ -491,21 +448,16 @@ export function mergeBootstrapOutputs(
 
     if (b.protagonist) {
       const p = snap.protagonist ?? { identity: '', outfit: '', status: '', resources: '' };
-      if (!p.identity && b.protagonist.identity && !isPlaceholderText(b.protagonist.identity)) {
+      if (!p.identity && b.protagonist.identity) {
         p.identity = b.protagonist.identity.trim();
       }
-      if (!p.outfit && b.protagonist.outfit && !isPlaceholderText(b.protagonist.outfit)) {
+      if (!p.outfit && b.protagonist.outfit) {
         p.outfit = b.protagonist.outfit.trim();
       }
-      if (
-        !p.status &&
-        b.protagonist.status &&
-        !isPlaceholderText(b.protagonist.status) &&
-        b.protagonist.status.trim() !== '正常'
-      ) {
+      if (!p.status && b.protagonist.status) {
         p.status = b.protagonist.status.trim();
       }
-      if (!p.resources && b.protagonist.resources && !isPlaceholderText(b.protagonist.resources)) {
+      if (!p.resources && b.protagonist.resources) {
         p.resources = b.protagonist.resources.trim();
       }
       if (p.identity || p.outfit || p.status || p.resources) {
@@ -515,7 +467,7 @@ export function mergeBootstrapOutputs(
 
     for (const it of b.initial_items ?? []) {
       const name = it.name.trim();
-      if (!name || isPlaceholderText(name)) continue;
+      if (!name) continue;
       const itemKeys = [name, ...(it.aliases ?? [])].map((x) => x.trim().toLowerCase()).filter(Boolean);
       if (
         snap.items.some((x) =>
@@ -528,11 +480,11 @@ export function mergeBootstrapOutputs(
         item_id: makeId('itm'),
         name,
         aliases: mergeAliases([], it.aliases, name),
-        owner: it.owner && !isPlaceholderText(it.owner) ? it.owner.trim() : '主角',
-        location: it.location && !isPlaceholderText(it.location) ? it.location.trim() : '',
-        brief: it.brief && !isPlaceholderText(it.brief) ? it.brief.trim() : '',
-        ...(it.detail && !isPlaceholderText(it.detail) ? { detail: it.detail.trim() } : {}),
-        ...(it.status && !isPlaceholderText(it.status) ? { status: it.status.trim() } : {}),
+        owner: it.owner ? it.owner.trim() : '主角',
+        location: it.location ? it.location.trim() : '',
+        brief: it.brief ? it.brief.trim() : '',
+        ...(it.detail ? { detail: it.detail.trim() } : {}),
+        ...(it.status ? { status: it.status.trim() } : {}),
         ...(it.quantity !== undefined ? { quantity: it.quantity } : {}),
       });
     }
@@ -540,7 +492,7 @@ export function mergeBootstrapOutputs(
     for (const cl of b.initial_clues ?? []) {
       const title = cl.title.trim();
       const question = cl.question.trim();
-      if (!title || !question || isPlaceholderText(title) || isPlaceholderText(question)) continue;
+      if (!title || !question) continue;
       if (snap.clues.some((x) => x.title.trim().toLowerCase() === title.toLowerCase())) continue;
       snap.clues.push({
         clue_id: makeId('clu'),
@@ -548,18 +500,18 @@ export function mergeBootstrapOutputs(
         kind: cl.kind ?? 'clue',
         visibility: cl.visibility ?? 'public',
         question,
-        related_names: (cl.related_names ?? []).map((x) => x.trim()).filter((x) => x && !isPlaceholderText(x)),
-        knowers: (cl.knowers ?? []).map((x) => x.trim()).filter((x) => x && !isPlaceholderText(x)),
-        misinformed: (cl.misinformed ?? []).map((x) => x.trim()).filter((x) => x && !isPlaceholderText(x)),
-        confirmed_facts: (cl.confirmed_facts ?? []).map((x) => x.trim()).filter((x) => x && !isPlaceholderText(x)),
-        ...(cl.next_step && !isPlaceholderText(cl.next_step) ? { next_step: cl.next_step.trim() } : {}),
+        related_names: (cl.related_names ?? []).map((x) => x.trim()).filter((x) => x),
+        knowers: (cl.knowers ?? []).map((x) => x.trim()).filter((x) => x),
+        misinformed: (cl.misinformed ?? []).map((x) => x.trim()).filter((x) => x),
+        confirmed_facts: (cl.confirmed_facts ?? []).map((x) => x.trim()).filter((x) => x),
+        ...(cl.next_step ? { next_step: cl.next_step.trim() } : {}),
       });
     }
 
     if (options?.skillsEnabled) {
       for (const sk of b.initial_skills ?? []) {
         const name = sk.name.trim();
-        if (!name || isPlaceholderText(name)) continue;
+        if (!name) continue;
         const skillKeys = [name, ...(sk.aliases ?? [])].map((x) => x.trim().toLowerCase()).filter(Boolean);
         if (
           snap.skills.some((x) =>
@@ -572,17 +524,17 @@ export function mergeBootstrapOutputs(
           skill_id: makeId('skl'),
           name,
           aliases: mergeAliases([], sk.aliases, name),
-          ...(sk.kind && !isPlaceholderText(sk.kind) ? { kind: sk.kind.trim() } : {}),
-          ...(sk.level && !isPlaceholderText(sk.level) ? { level: sk.level.trim() } : {}),
-          brief: sk.brief && !isPlaceholderText(sk.brief) ? sk.brief.trim() : '',
-          ...(sk.effect && !isPlaceholderText(sk.effect) ? { effect: sk.effect.trim() } : {}),
+          ...(sk.kind ? { kind: sk.kind.trim() } : {}),
+          ...(sk.level ? { level: sk.level.trim() } : {}),
+          brief: sk.brief ? sk.brief.trim() : '',
+          ...(sk.effect ? { effect: sk.effect.trim() } : {}),
         });
       }
     }
 
     for (const r of b.regions) {
       const name = r.name.trim();
-      if (!name || isPlaceholderText(name)) continue;
+      if (!name) continue;
       const anchor = cleanField(r.identity_anchor);
       const appearance = cleanField(r.appearance);
       const background = cleanField(r.background);
@@ -649,7 +601,7 @@ export function mergeBootstrapOutputs(
 
     for (const f of b.factions) {
       const name = f.name.trim();
-      if (!name || isPlaceholderText(name)) continue;
+      if (!name) continue;
       const anchor = cleanField(f.identity_anchor);
       const appearance = cleanField(f.appearance);
       const background = cleanField(f.background);
@@ -733,7 +685,7 @@ export function mergeBootstrapOutputs(
 
     for (const n of b.npcs) {
       const name = n.name.trim();
-      if (!name || isPlaceholderText(name) || isPlayerSelfName(name, options?.playerName)) continue;
+      if (!name || isPlayerSelfName(name, options?.playerName)) continue;
       const anchor = cleanField(n.identity_anchor);
       const speechHabit = cleanField(n.speech_habit);
       const appearance = cleanField(n.appearance);
@@ -954,9 +906,7 @@ export function mergeBootstrapOutputs(
         visibility: th.visibility,
         status: 'active',
         ...(th.catalyst ? { catalyst: th.catalyst } : {}),
-        ...(th.kind === 'promise'
-          ? promiseDeadline(th.due_label, parseStoryDay(storyTime), storyTime)
-          : { due_day: th.due_label ? parseStoryDay(th.due_label) : null, due_label: th.due_label }),
+        ...promiseDeadline(th, parseStoryDay(storyTime), storyTime),
         ...(th.external_sign ? { external_sign: th.external_sign } : {}),
         ...(steps !== undefined ? { clock_steps: steps, clock_progress: progress } : {}),
         last_progress_time: storyTime,
@@ -964,7 +914,7 @@ export function mergeBootstrapOutputs(
     }
   }
 
-  // 宏观局势刻度收口：个人级压力降格为该 NPC 的 personal_plot 时钟，同义宏观刻度合并，总量收敛 ≤ 8 条
+  // 个人压力按明确归属转入个人时钟，宏观刻度按正式名称、类别和可见范围合并。
   const npcsOnly = snap.entities.filter((e) => e.kind === 'npc');
   const rawMetrics = batches.flatMap((b) => b.initial_metrics ?? []);
   const macroCandidates: typeof snap.metrics = [];
@@ -972,7 +922,8 @@ export function mergeBootstrapOutputs(
     const name = m.name.trim();
     if (!name) continue;
     const val = Math.max(0, Math.min(100, Math.round(m.value ?? 45)));
-    const personalOwner = findPersonalMetricOwner(name, npcsOnly);
+    const personalOwner = m.personal_owner ? findEntityLoose(npcsOnly, m.personal_owner) : undefined;
+    if (m.personal_owner && !personalOwner) continue;
     if (personalOwner) {
       if (!snap.threads.some((t) => t.title === name)) {
         snap.threads.push({
@@ -994,18 +945,10 @@ export function mergeBootstrapOutputs(
       }
       continue;
     }
-    const dup = macroCandidates.find(
-      (x) =>
-        x.name === name ||
-        (x.kind === m.kind &&
-          x.visibility === m.visibility &&
-          (metricNameSimilarity(x.name, name) >= 0.5 ||
-            (/(暴露|失控|超自然|异类|魔法)/.test(x.name) &&
-              /(暴露|失控|超自然|异类|魔法)/.test(name)))),
-    );
+    const dup = macroCandidates.find((x) => x.name === name && x.kind === m.kind && x.visibility === m.visibility);
     if (dup) {
       dup.value = Math.max(dup.value, val);
-      if (m.rationale.trim() && !dup.rationale.includes(m.rationale.trim())) {
+      if (m.rationale.trim() && dup.rationale !== m.rationale.trim()) {
         dup.rationale = dup.rationale ? `${dup.rationale}；${m.rationale.trim()}` : m.rationale.trim();
       }
       continue;
@@ -1094,6 +1037,7 @@ export function mergeBootstrapOutputs(
   return {
     snapshot: snap,
     worldBaseline: baselineParts.join('\n'),
+    commSpeed: batches.find((b) => b.comm_speed)?.comm_speed,
     storyTime,
     storyDay,
     playerRegionId,

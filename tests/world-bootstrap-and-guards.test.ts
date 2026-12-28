@@ -12,8 +12,6 @@ import {
   applyStage1Output,
   applyWorldDelta,
   clampStoryTime,
-  inferCommSpeed,
-  isSubstantiveTextChange,
   parseStoryDay,
 } from '@/rules/world-rules';
 import {
@@ -230,7 +228,7 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
           {
             name: '格温·斯黛西',
             kind: 'npc',
-            aliases: ['格温', '斯黛西小姐', '格温·斯黛西', '未知'],
+            aliases: ['格温', '斯黛西小姐', '格温·斯黛西', ''],
             identity_anchor: '鼓手',
           },
         ],
@@ -1081,18 +1079,17 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
     expect(stripped).not.toContain('选项A');
     expect(stripped).not.toContain('隐藏注释');
 
-    // 2. 3~6 位年份 + 占位词护栏 + 传讯速度自动推断
+    // 世界的通信条件只读明确分类，不从年号、年代和说明猜。
     expect(parseStoryDay('0137年6月12日 08:00')).not.toBeNull();
     expect(parseStoryDay('12640-03-01 10:19')).not.toBeNull();
-    expect(clampStoryTime('未知', '2018-09-03 08:00').storyTime).toBe('2018-09-03 08:00');
+    expect(clampStoryTime('', '2018-09-03 08:00').storyTime).toBe('2018-09-03 08:00');
     expect(clampStoryTime('2018-09-03 24:00', '').storyTime).toBe('2018-09-03 23:59');
-    expect(inferCommSpeed('天启三年春', '朝廷与江湖宗门并立')).toBe('ancient');
-    expect(inferCommSpeed('1925-04-12', '报馆与电报局')).toBe('early_modern');
-    expect(inferCommSpeed('2018-09-03', '高中生刷 Snapchat')).toBe('modern');
-
-    // 3. 实质文本变化判据：忽略标点空白，绝不误杀反义词
-    expect(isSubstantiveTextChange('在教室看书', '在教室看书。')).toBe(false);
-    expect(isSubstantiveTextChange('点头答应', '摇头拒绝')).toBe(true);
+    const batch = { world_baseline_fragment: '手机与飞鸽', initial_story_time: '2018-09-03',
+      regions: [], factions: [], npcs: [], initial_metrics: [], initial_relations: [], initial_threads: [], initial_rumors: [] };
+    expect(mergeBootstrapOutputs([batch]).commSpeed).toBeUndefined();
+    for (const comm_speed of ['ancient', 'early_modern', 'modern'] as const) {
+      expect(mergeBootstrapOutputs([{ ...batch, comm_speed }]).commSpeed).toBe(comm_speed);
+    }
 
     // 4. 暗线账本空串保护 + 跨地传信依据闸 + 停滞计数
     const regA = {
@@ -1201,7 +1198,7 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
       ],
       knowledge_propagations: [
         {
-          memory_hint: '税银账册缺页',
+          memory_id: memA.memory_id,
           from_name: '林婉',
           to_name: '赵远',
           medium: '密信',

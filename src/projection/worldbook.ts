@@ -4,7 +4,11 @@ import {
   computeDisplayAge,
   collectReachablePublicRumors as reachableRumorsAt,
   formatPromiseTime,
+  formatResources,
+  formatThreadContent,
   hashText,
+  isNarrativeRecord,
+  isUncertainMemory,
   isEntityRecentlyRevealed,
   isEntityRomanceActive,
   resolveRegionChain,
@@ -281,7 +285,17 @@ export function buildSnapshotRecallCandidates(
     });
   }
 
-  for (const t of recallThreads) {
+  const safe = buildSecretNameFilter(rev.snapshot.entities);
+  const pending = rev.snapshot.threads.filter((t) => t.kind === 'promise' && t.status === 'active' &&
+    t.visibility === 'public' && (!t.owner_id || isPublicEntity(t.owner_id)) &&
+    t.counterparty_ids.every((id) => id === 'PLAYER' || isPublicEntity(id)) &&
+    safe([t.title, t.content, t.due_label, t.result].join(' ')));
+  for (const t of [...pending, ...recallThreads]) {
+    const promise = t.kind === 'promise';
+    const owner = t.owner_id ? entityById.get(t.owner_id)?.name : undefined;
+    const summary = promise
+      ? `未了约定·${owner || '主角'}「${t.title}」${formatThreadContent(t)}${formatPromiseTime(t)}`
+      : `${t.title}${t.due_label ? `（${t.due_label}）` : ''}：${t.content}`;
     const regName =
       t.location_region_id && isPublicEntity(t.location_region_id)
         ? entityById.get(t.location_region_id)?.name
@@ -302,13 +316,13 @@ export function buildSnapshotRecallCandidates(
       owner_ids: t.owner_id && isPublicEntity(t.owner_id) ? [t.owner_id] : [],
       entity_ids: entityIds,
       focal_entity_ids: entityIds.slice(0, 2),
-      concepts: [t.kind === 'schedule' ? '公开日程' : '世界动态', t.title],
+      concepts: [promise ? '未了约定' : t.kind === 'schedule' ? '公开日程' : '世界动态', t.title],
       open_hooks: t.catalyst ? [t.catalyst] : [],
       location: regName,
-      summary: `${t.title}${t.due_label ? `（${t.due_label}）` : ''}：${t.content}`,
+      summary,
       propagation_path: [],
       source_type: 'system',
-      source_detail: t.kind === 'schedule' ? '公开日程' : '公开世界事态',
+      source_detail: promise ? '进行中的约定，不代表已经履行' : t.kind === 'schedule' ? '公开日程' : '公开世界事态',
       visibility: 'public',
       salience: t.status === 'converging' ? 'high' : 'normal',
       pinned: false,
@@ -316,7 +330,7 @@ export function buildSnapshotRecallCandidates(
       reveal_order: rev.story_order,
       created_rev_id: rev.rev_id,
       invalidated_rev_ids: [],
-      content_hash: hashText(`thread:${t.thread_id}:${t.title}:${t.content}`),
+      content_hash: hashText(`thread:${t.thread_id}:${summary}`),
       story_time: t.last_progress_time || rev.story_time,
       story_day: rev.story_day,
       created_at: rev.created_at,
@@ -324,15 +338,6 @@ export function buildSnapshotRecallCandidates(
   }
 
   return out;
-}
-
-/** 过滤「队长（未具名）」「未知」「无」占位词，并屏蔽与 secret 实体同名的幕后主使，防蓝/绿灯剧透 */
-function cleanLeaderName(raw?: string, isSafe?: (text?: string) => boolean): string {
-  const s = String(raw ?? '').trim();
-  if (!s || s.length < 2) return '';
-  if (/(未具名|无具名|未知|不详|暂无|待定|空缺|^无$)/.test(s)) return '';
-  if (isSafe && !isSafe(s)) return '';
-  return s;
 }
 
 function visibleAliasesForEntity(
@@ -451,7 +456,7 @@ export function projectWorldbookEntries(
       ? proto.status
       : '';
   const hasProtagonistInfo = Boolean(
-    proto && (proto.identity || proto.outfit || activeProtoStatus || proto.resources),
+    proto && (proto.identity || proto.outfit || activeProtoStatus || formatResources(proto)),
   );
   const keyItems = snap.items ?? [];
   const activeSkills = opts?.skillsEnabled ? (snap.skills ?? []) : [];
@@ -520,7 +525,8 @@ export function projectWorldbookEntries(
         `- 状态：${activeProtoStatus}${proto.status_until_label ? `（预计${proto.status_until_label}恢复）` : ''}`,
       );
     }
-    if (proto.resources) pLines.push(`- 资源：${proto.resources}`);
+    const resources = formatResources(proto);
+    if (resources) pLines.push(`- 资源：${resources}`);
     overviewLines.push(pLines.join('\n'));
   }
   const visiblePlayerRegionChain = playerRegionChain
@@ -631,7 +637,7 @@ export function projectWorldbookEntries(
 
   // 全部公开组织名录（同属一地归组缩进 + 子派系挂母组织下；保密组织严禁泄出）
   emitGroupedTree('【已知组织】', publicFactions, (fac, pTag) => {
-    const leader = cleanLeaderName(fac.leader_name, isSafePublicName);
+    const leader = isSafePublicName(fac.leader_name) ? fac.leader_name : '';
     const meta = [pTag, leader, fac.territory || ''].filter(Boolean).join('｜');
     const head = meta ? `${fac.name}（${meta}）` : fac.name;
     const tail = fac.state.doing || fac.faction_goal || fac.identity_anchor;
@@ -817,7 +823,7 @@ export function projectWorldbookEntries(
           : `生理：${npc.physiology.phase}`
         : '',
       publicPromises.length > 0
-        ? `未了约定：${publicPromises.map((p) => p.content + formatPromiseTime(p)).join('；')}`
+        ? `未了约定：${publicPromises.map((p) => formatThreadContent(p) + formatPromiseTime(p)).join('；')}`
         : '',
     ].filter(Boolean);
 
@@ -1029,7 +1035,7 @@ export function projectWorldbookEntries(
   if (pinnedRows.length > 0) {
     const pinnedLines = pinnedRows.map((m) => {
       const timeTag = m.story_time ? `[${m.story_time}${m.location ? `｜${m.location}` : ''}] ` : '';
-      const body = formatMemoryBody(m);
+      const body = (isUncertainMemory(m) ? '【未证实】' : m.source_type === 'told' ? '【转述】' : '') + formatMemoryBody(m);
       const quoteTag = m.key_dialogue?.trim() ? `\n  重要原话：「${m.key_dialogue.trim()}」` : '';
       return `- ${timeTag}${body}${quoteTag}`;
     });
@@ -1039,7 +1045,7 @@ export function projectWorldbookEntries(
       keys: [],
       constant: true,
       content: [
-        '以下为不可遗忘的铭刻记忆与核心里程碑（永久有效事实，叙事须始终牢记并严格遵守）：',
+        '以下为铭刻记忆与核心里程碑。保留原有依据，未证实的内容只代表当事人当时的认知。',
         ...pinnedLines,
       ].join('\n'),
       role: 'chronicle_index',
@@ -1050,7 +1056,7 @@ export function projectWorldbookEntries(
   const chronicleRows = (opts?.chronicleIndex ?? [])
     .filter(
       (m) =>
-        m.kind === 'chronicle' &&
+        isNarrativeRecord(m) &&
         m.visibility !== 'secret' &&
         !pinnedIdSet.has(m.memory_id) &&
         m.reveal_order <= rev.story_order,
@@ -1067,7 +1073,7 @@ export function projectWorldbookEntries(
       keys: [],
       constant: true,
       content: [
-        '以下为已发生的剧情时间线目录（格式：[时刻｜地点] 概要；均为过往既成事实，供承接前情，切勿重复演绎）：',
+        '以下为已发生的剧情时间线目录（格式：[时刻｜地点] 概要；仅供承接前情，传闻与推测仅代表当时认知，切勿重复演绎）：',
         ...indexLines,
       ].join('\n'),
       role: 'chronicle_index',
@@ -1083,11 +1089,7 @@ export function projectWorldbookEntries(
       !pinnedIdSet.has(m.memory_id),
   );
   if (recalled.length > 0) {
-    const isUncertain = (m: MemoryRecord) =>
-      m.is_fallible ||
-      m.kind === 'rumor' ||
-      m.source_type === 'rumor' ||
-      (m.source_type === 'system' && /公开日程/.test(m.source_detail));
+    const isUncertain = (m: MemoryRecord) => isUncertainMemory(m) || m.source_type === 'told' || m.memory_id.startsWith('vthr:');
     const formatLine = (m: MemoryRecord) => {
       const timeTag = m.story_time ? `[${m.story_time}${m.location ? `｜${m.location}` : ''}] ` : '';
       const body = formatMemoryBody(m);
@@ -1104,10 +1106,10 @@ export function projectWorldbookEntries(
       constant: true,
       content: [
         factLines.length > 0
-          ? ['以下为与当前语境相关的过往历史记忆与原话回溯（均为已发生事实，供衔接细节，切勿重演）：', ...factLines].join('\n')
+          ? ['以下为与当前语境相关的过往历史记忆与原话回溯（请尊重各人的知情范围，切勿重演）：', ...factLines].join('\n')
           : '',
         uncertainLines.length > 0
-          ? ['以下为尚未证实、传闻或待发生的公开信息。只能按传闻或计划处理，不能当作已经发生：', ...uncertainLines].join('\n')
+          ? ['以下为尚未证实的推测、转述、传闻或计划。听过某种说法不等于内容已获证实。', ...uncertainLines].join('\n')
           : '',
       ].filter(Boolean).join('\n\n'),
       role: 'memory',

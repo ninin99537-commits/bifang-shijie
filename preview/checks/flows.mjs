@@ -70,6 +70,75 @@ try {
   }), '地区目录切换后详情与选中项一致');
   await tab('组织势力');
   ok(await page.eval(() => !!document.querySelector('.ew-dir-detail')), '组织显示详情');
+  await tab('暗线与约定');
+  const editPromise = () => click('.ew-card:last-child .ew-soft-box button', '编辑');
+  const setDeadline = async (type, value) => page.eval(([kind, val]) => {
+    const field = document.querySelector(`form.ew-edit-box input[type="${kind}"]`);
+    field.value = val;
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  }, [type, value]);
+  const deadlineText = () => page.eval(() => document.querySelector('.ew-card:last-child .ew-soft-box')?.textContent);
+  await editPromise();
+  await setDeadline('number', '7');
+  await setDeadline('time', '16:05');
+  await click('form.ew-edit-box button', '保存');
+  ok((await deadlineText()).includes('第7天 16:05'), '改期保存到明确的剧情日和分钟');
+  await editPromise();
+  await click('form.ew-edit-box button', '清除日期和时间');
+  ok(await page.eval(() => document.querySelector('form.ew-edit-box input[type=time]').disabled), '清除日期后不能残留单独钟点');
+  await click('form.ew-edit-box button', '取消');
+  ok((await deadlineText()).includes('第7天 16:05'), '取消清除保留旧期限');
+  await editPromise();
+  await click('form.ew-edit-box button', '清除日期和时间');
+  await click('form.ew-edit-box button', '保存');
+  const cleared = await deadlineText();
+  ok(!cleared.includes('16:05') && cleared.includes('第5天'), '清除判定日期后仍显示立约原话');
+  await page.goto(base + '?tab=world&open=1&immersive=0&calendar=1', { settleMs: 450 });
+  await tab('暗线与约定');
+  await editPromise();
+  await setDeadline('date', '2028-02-29');
+  await setDeadline('time', '00:00');
+  await click('form.ew-edit-box button', '保存');
+  ok((await deadlineText()).includes('2028-02-29 00:00'), '截止日期支持公历闰日和零点');
+
+  await navigate('now');
+  await tab('主角近况');
+  await click('.ew-main button', '改近况');
+  const variables = '.ew-edit-box details';
+  ok(await page.eval(sel => !document.querySelector(sel), variables), '没有楼层变量时不显示关联入口');
+  await page.goto(base + '?tab=now&open=1&immersive=0&variables=1', { settleMs: 450 });
+  await tab('主角近况');
+  const toggleField = async () => {
+    await click('.ew-main button', '改近况');
+    await click(variables + ' summary', '关联楼层变量');
+    await click(variables + ' input[type=checkbox]');
+  };
+  const saveProfile = async () => {
+    await click('.ew-main button', '保存主角近况');
+    return page.eval(() => document.querySelector('.ew-main')?.textContent ?? '');
+  };
+  await toggleField();
+  const linked = await saveProfile();
+  ok(linked.includes('行囊 / 银两') && !linked.includes('行囊 / 干粮'), '只展示所选变量，保留零值');
+  await toggleField();
+  ok(!(await saveProfile()).includes('行囊 / 银两'), '解除关联后去掉变量');
+  await toggleField();
+  await page.eval(() => {
+    TavernHelper.getVariables = () => ({ display_data: { 行囊: { 银两: [84], 干粮: [50] } } });
+  });
+  await saveProfile();
+  ok(await page.eval(() => [...document.querySelectorAll('.ew-main .ew-kv-row')].some(row =>
+    row.textContent.includes('行囊 / 银两') && row.querySelector('.ew-kv-v')?.textContent === '84')),
+  '变量晚于编辑框到达时，保存最新值');
+  await toggleField();
+  await page.eval(() => {
+    SillyTavern.getContext().chat[14].swipe_id = 1;
+    __pv.emit('message_swiped', 14);
+    [...document.querySelectorAll('.ew-main button')].find(b => b.textContent.includes('保存主角近况')).click();
+  });
+  await sleep(400);
+  ok(await page.eval(() => document.querySelector('.ew-status-text')?.textContent.includes('未保存')),
+    '切换前一楼回复与保存同时发生，旧表单不能写入分支');
 
   await navigate('graph');
   ok(await page.eval(() => document.querySelectorAll('.ew-rel-node').length > 1 &&

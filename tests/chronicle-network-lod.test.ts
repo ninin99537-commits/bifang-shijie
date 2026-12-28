@@ -267,11 +267,11 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
       stanceEnabled: true, existingMemories: [origin], factionTurnEnabled: false,
       allowedOffscreenIds: new Set(snap.entities.map((e) => e.entity_id)),
     };
-    const relay = { memory_hint: '缺页的旧账本', from_name: a.name, to_name: b.name, medium: '当面' };
+    const relay = { memory_id: origin.memory_id, from_name: a.name, to_name: b.name, medium: '当面' };
     return { snap, a, b, c, origin, ctx, relay };
   }
 
-  it.each(['原文', '编号'])('同地知情人按%s接力传话，走样后继续如实转述也保留完整路径与失真标记', (source) => {
+  it('同地知情人按编号接力传话，走样后继续如实转述也保留完整路径与失真标记', () => {
     const { snap, origin, ctx, relay } = relayScene();
     const d = mkNpc('npc_d', '赵远');
     d.state.location_detail = '药铺后堂';
@@ -281,18 +281,15 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
       knowledge_propagations: [
         relay,
         {
-          memory_hint: '缺页的旧账本',
+          memory_id: origin.memory_id,
           from_name: '周珩',
           to_name: '陈默',
           medium: '耳语',
           distorted_summary: '听说有人烧毁了全部账本准备卷款跑路',
         },
-        { memory_hint: '烧毁了全部账本', from_name: '陈默', to_name: '赵远', medium: '当面' },
+        { memory_id: origin.memory_id, from_name: '陈默', to_name: '赵远', medium: '当面' },
       ],
     });
-    if (source === '编号') {
-      for (const step of delta.knowledge_propagations) step.memory_hint = origin.memory_id;
-    }
     const res = applyWorldDelta(snap, delta, ctx);
     expect(res.memories.find((m) => m.memory_id === origin.memory_id)).toBeUndefined();
     expect(origin.owner_ids).toEqual(['npc_a']);
@@ -398,10 +395,11 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
     a.merged_from_ids = ['old_a'];
     const other = { ...origin, memory_id: 'mem_other', owner_ids: ['old_a'], summary: '缺页的旧账本已被取走' };
     ctx.existingMemories.push(other);
-    const send = (memory_hint: string) => applyWorldDelta(snap, WorldDeltaSchema.parse({
-      knowledge_propagations: [{ ...relay, is_public: true, memory_hint }],
+    const send = (memory_id: string) => applyWorldDelta(snap, WorldDeltaSchema.parse({
+      knowledge_propagations: [{ ...relay, is_public: true, memory_id }],
     }), ctx).memories;
-    expect(send(relay.memory_hint)).toEqual([]);
+    expect(send('缺页的旧账本')).toEqual([]);
+    expect(send(origin.summary)).toEqual([]);
     expect(send(other.memory_id)).toMatchObject([{ summary: other.summary, visibility: 'secret' }]);
   });
 

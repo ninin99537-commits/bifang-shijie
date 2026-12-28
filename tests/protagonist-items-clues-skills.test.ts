@@ -38,12 +38,13 @@ describe('续接点、主角动态、重要物品、未解线索与可选技能�
     const s1 = Stage1OutputSchema.parse({
       story_time: '2026-03-10 10:00',
       player_location: '旧城区 / 当铺',
-      continuation_points: ['老板正等你回答是否典当怀表', '无'],
+      continuation_ops: [{ op: 'add', text: '老板正等你回答是否典当怀表' }],
       protagonist_update: {
         identity: '见习调查员',
         outfit: '深灰风衣、黑色皮靴',
         status: '左肩擦伤',
         status_until_label: '2天后',
+        status_until_day: day10 + 2,
         resources: '银币:45',
       },
       item_ops: [
@@ -105,7 +106,7 @@ describe('续接点、主角动态、重要物品、未解线索与可选技能�
     const s2 = Stage1OutputSchema.parse({
       story_time: '2026-03-12 09:00',
       player_location: '旧城区 / 街口',
-      continuation_points: [],
+      continuation_ops: [{ op: 'completed', point_id: 'C1', evidence: '主角已答复' }],
       item_ops: [{ op: 'remove', name: '铜钥匙' }],
     });
     const applied2 = applyStage1Output(applied1.snapshot, s2, {

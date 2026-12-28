@@ -88,7 +88,7 @@ describe('三视角深度审计修复回归集', () => {
 
     const s1Out = Stage1OutputSchema.parse({
       story_time: '2018-09-03 08:10',
-      player_location: '未知',
+      player_location: '',
       new_entities: [
         { name: 'Lim', kind: 'npc', identity_anchor: '玩家本人' },
         { name: '露娜', kind: 'npc', identity_anchor: '同桌女生' },
@@ -471,13 +471,13 @@ describe('三视角深度审计修复回归集', () => {
     expect(sRels[0].stance_value!).toBeLessThan(initVal);
   });
 
-  it('6. JSON提取屏蔽思考块花括号、Stage2中断不落盘降级、supersedesHint优先于去重', () => {
+  it('6. JSON提取屏蔽思考块花括号、Stage2中断不落盘降级、supersedesId优先于去重', () => {
     const raw = '<think>这里讨论 { "fake": 1 } 的草稿</think>\n```json\n{"story_time":"2018-09-03","ok":true}\n```';
     const parsed = extractJsonObject(raw);
     expect(parsed.ok).toBe(true);
     expect(parsed.fake).toBeUndefined();
 
-    // supersedesHint 优先于去重
+    // supersedesId 优先于去重
     const oldMem: MemoryRecord = {
       memory_id: 'm_old',
       chat_id: 'c1',
@@ -511,7 +511,7 @@ describe('三视角深度审计修复回归集', () => {
     };
     const rec = reconcileIncomingMemories(
       [oldMem],
-      [{ record: newMem, supersedesHint: '准备参加返校节' }],
+      [{ record: newMem, supersedesId: oldMem.memory_id }],
       'r2',
     );
     expect(rec.toUpsert.find((m) => m.memory_id === 'm_old')?.invalidated_rev_ids).toContain('r2');
@@ -833,7 +833,7 @@ describe('三视角深度审计修复回归集', () => {
       story_time: '2026-04-10 10:00',
       player_location: '老码头仓库',
       on_scene_updates: [{ name: '老码头仓库', controller: '黑曜影社' }],
-      protagonist_update: { status: '轻度发烧', status_until_label: '明天' },
+      protagonist_update: { status: '轻度发烧', status_until_label: '明天', status_until_day: 11 },
       item_ops: [
         { op: 'upsert', name: '解毒丹', owner: '主角', brief: '急救丸', quantity: 1 },
         { op: 'upsert', name: '信纸', owner: '主角', brief: '密信', status: '未烧毁' },

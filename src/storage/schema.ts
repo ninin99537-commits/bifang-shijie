@@ -15,7 +15,7 @@ export const SimTierSchema = z.enum(['focus', 'peripheral', 'background']);
 export const MemorySourceTypeSchema = z.enum(['witnessed', 'told', 'inferred', 'rumor', 'system']);
 export const ThreadKindSchema = z.enum(['promise', 'personal_plot', 'world_plot', 'schedule']);
 export const ThreadStatusSchema = z.enum(['active', 'incubating', 'converging', 'completed', 'missed', 'cancelled']);
-export const PROMISE_ACTIONS = ['completed', 'cancelled', 'rescheduled'] as const;
+export const PROMISE_ACTIONS = ['completed', 'cancelled', 'rescheduled', 'progressed'] as const;
 export const VisibilitySchema = z.enum(['public', 'secret']);
 export const RumorStatusSchema = z.enum(['latent', 'ripe', 'adopted', 'dead']);
 export const RUMOR_SCOPES = ['local', 'regional', 'global'] as const;
@@ -63,7 +63,7 @@ export const ChatMetaSchema = z.object({
   cleared_after_floor: z.number().int().nullable().default(null),
   /** 冷启动提炼的固定常驻世界观基线（后续每轮稳定复用以命中前缀缓存） */
   world_baseline: z.string().default(''),
-  /** 传讯速度（古代/近代/现代）：决定远方公开传闻的传播时滞，冷启动自动按年份/年号推断 */
+  /** 冷启动明确报告的传讯速度。手工设置优先。 */
   comm_speed: CommSpeedSchema.optional(),
   bootstrapped_at: z.number().nullable().default(null),
   switches: ChatSwitchesSchema.default(() => ChatSwitchesSchema.parse({})),
@@ -217,6 +217,7 @@ export const WorldMetricSchema = z.object({
 
 export const ThreadRecordSchema = z.object({
   thread_id: z.string(),
+  source_memory_id: z.string().optional(),
   kind: ThreadKindSchema,
   owner_id: z.string().nullable().default(null),
   counterparty_ids: z.array(z.string()).default([]),
@@ -268,6 +269,8 @@ export const RelationModifierSchema = z.object({
 });
 
 export const RelationEdgeSchema = z.object({
+  /** 组织明确授予个人的代表权限；范围原话交给模型核对。 */
+  mandate: z.string().optional(),
   from_id: z.string(),
   to_id: z.string(),
   /** 有向关系定位（如 闺蜜 / 死对头 / 隶属 / 首领 / 同班 / 暗恋 / 敌对势力） */
@@ -344,7 +347,12 @@ export const DisclosureEdgeSchema = z.object({
 });
 
 /** 主角动态状态（不重复抄写酒馆静态 Persona，只追踪随剧情变化的衣着/伤病异常/资源/身份） */
+export const ResourceFieldSchema = z.object({ path: z.array(z.string()).min(1), value: z.number() });
+export type ResourceField = z.infer<typeof ResourceFieldSchema>;
+export const resourceFieldKey = (field: ResourceField) => JSON.stringify(field.path);
+
 export const ProtagonistStateSchema = z.object({
+  resource_fields: z.array(ResourceFieldSchema).min(1).optional(),
   identity: z.string().default(''),
   outfit: z.string().default(''),
   status: z.string().default(''),
@@ -406,8 +414,10 @@ export const WorldSnapshotSchema = z.object({
   relations: z.array(RelationEdgeSchema).default([]),
   rumors: z.array(RumorRecordSchema).default([]),
   disclosure_edges: z.array(DisclosureEdgeSchema).default([]),
-  /** 当前场景尚未回应的话茬、悬而未决的问题或待接动作（每轮重算，答完即清） */
+  /** 本轮只对下发清单中的编号作增量处理。 */
   continuation_points: z.array(z.string()).default([]),
+  /** 这一批待接续的起始编号。删除或改写后不把旧编号发给别的事项。 */
+  continuation_start: z.number().int().positive().optional(),
   /** 主角动态状态（衣着、状态及自动恢复日、资源、当前身份） */
   protagonist: ProtagonistStateSchema.optional(),
   /** 重要物品活账本 */
@@ -472,6 +482,8 @@ export const MemoryRecordSchema = z.object({
   key_dialogue: z.string().optional(),
   /** 知情传播链（谁 → 经什么渠道 → 告诉了谁） */
   propagation_path: z.array(PropagationHopSchema).default([]),
+  origin_memory_id: z.string().optional(),
+  major_change: z.boolean().optional(),
   source_type: MemorySourceTypeSchema,
   source_detail: z.string().default(''),
   /** 公开性：幕后私密记忆、保密暗线结果标为 secret，严禁回流主 AI 与沉浸视角 */
@@ -744,47 +756,20 @@ function llmOptStr() {
 
 function llmStrArr() {
   return z.preprocess((v) => {
-    if (Array.isArray(v)) {
-      return v
-        .map((x) => (typeof x === 'string' ? x.trim() : x == null ? '' : String(x).trim()))
-        .filter(Boolean);
-    }
-    if (typeof v === 'string' && v.trim()) {
-      return v
-        .split(/[,，;；、]/)
-        .map((x) => x.trim())
-        .filter(Boolean);
-    }
-    return [];
+    const values = Array.isArray(v) ? v : typeof v === 'string' ? [v] : [];
+    return values.flatMap((s) => typeof s === 'string' && s.trim() ? [s.trim()] : []);
   }, z.array(z.string()));
 }
 
 function llmOptStrArr() {
-  return z.preprocess((v) => {
-    if (v === null || v === undefined) return undefined;
-    if (Array.isArray(v)) {
-      return v
-        .map((x) => (typeof x === 'string' ? x.trim() : x == null ? '' : String(x).trim()))
-        .filter(Boolean);
-    }
-    if (typeof v === 'string') {
-      const t = v.trim();
-      if (!t) return undefined;
-      return t
-        .split(/[,，;；、]/)
-        .map((x) => x.trim())
-        .filter(Boolean);
-    }
-    return undefined;
-  }, z.array(z.string()).optional());
+  return z.preprocess((v) => v == null ? undefined : v, llmStrArr().optional());
 }
 
 function parseLooseNumber(v: unknown): number | undefined {
   if (typeof v === 'number') return Number.isFinite(v) ? v : undefined;
   if (typeof v === 'string') {
-    const m = v.trim().match(/-?\d+(?:\.\d+)?/);
-    if (!m) return undefined;
-    const n = Number(m[0]);
+    if (!/^[+-]?\d+(?:\.\d+)?$/.test(v.trim())) return undefined;
+    const n = Number(v);
     return Number.isFinite(n) ? n : undefined;
   }
   return undefined;
@@ -869,7 +854,10 @@ function llmDay() {
   return z.preprocess((v) => {
     if (typeof v === 'number') return Number.isFinite(v) ? Math.trunc(v) : null;
     if (typeof v !== 'string') return null;
-    if (!/^-?\d+$/.test(v.trim())) return parseStoryDay(v);
+    if (!/^-?\d+$/.test(v.trim())) {
+      return /^(?:\d{3,6}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|第\d+[天日]|day\s*\d+)$/i.test(v.trim())
+        ? parseStoryDay(v.trim()) : null;
+    }
     return Number.isSafeInteger(Number(v)) ? Number(v) : null;
   }, z.number().nullable());
 }
@@ -1167,18 +1155,26 @@ export const PhysiologyEventInputSchema = z.object({
   evidence: llmStr(),
 });
 
+const deadlineInput = {
+  due_day: llmDay().optional(),
+  due_minute: z.number().int().min(0).max(1439).nullish().catch(null),
+  due_label: llmOptStr(),
+};
+
 const PromiseInputSchema = z.preprocess(
   normalizeDueObject,
   z.object({
     owner_name: llmStr(),
     title: llmStr(),
     content: llmStr(),
-    due_day: llmDay().optional().default(null),
-    due_label: llmOptStr(),
+    ...deadlineInput,
   }),
 );
 
 export const SocialRelationOpInputSchema = z.object({
+  delegation: z.object({
+    action: z.enum(['grant', 'revoke']), evidence: z.string().trim().min(1),
+  }).optional().catch(undefined),
   from_name: llmStr(),
   to_name: llmStr(),
   relation_type: llmOptStr(),
@@ -1206,7 +1202,7 @@ export const SocialRelationOpInputSchema = z.object({
 });
 
 export const KnowledgePropagationInputSchema = z.object({
-  memory_hint: llmStr(),
+  memory_id: z.string().trim().min(1),
   from_name: llmStr(),
   to_name: llmStr(),
   medium: llmStr('口头转述'),
@@ -1215,6 +1211,7 @@ export const KnowledgePropagationInputSchema = z.object({
 });
 
 export const ChronicleEntryInputSchema = z.object({
+  major_change: llmOptBool(),
   location: llmOptStr(),
   summary: llmStr(),
   detail: llmOptStr(),
@@ -1239,6 +1236,7 @@ const CLUE_KIND_ALIASES: Record<string, z.infer<typeof ClueKindSchema>> = {
 export const ProtagonistUpdateInputSchema = z.object({
   identity: llmOptStr(),
   outfit: llmOptStr(),
+  clear_status: llmOptBool(),
   status: llmOptStr(),
   status_until_day: llmDay().optional(),
   status_until_label: llmOptStr(),
@@ -1318,13 +1316,41 @@ const rumorLocationInput = {
   external_sign: llmOptStr(),
 };
 
+export const GoalOutcomeSchema = z.object({
+  target: z.enum(['current_goal', 'secret_scheme']),
+  result: z.enum(['advanced', 'setback', 'redirected']),
+  change: z.enum(['resources', 'current_goal', 'secret_scheme']),
+  evidence: z.string().trim().min(1),
+});
+
+const actorUpdate = {
+  name: llmStr(),
+  doing: llmOptStr(),
+  mood_state: llmOptStr(),
+  next_intent: llmOptStr(),
+  current_goal: llmOptStr(),
+  goal_outcome: GoalOutcomeSchema.optional().catch(undefined),
+  inner_burden: llmOptStr(),
+  anomaly_trace: llmOptStr(),
+  resources: llmOptStr(),
+  location_detail: llmOptStr(),
+  afterglow_note: llmOptStr(),
+  add_scar: llmOptStr(),
+};
+
 export const Stage1OutputSchema = z.object({
   story_time: llmStr(),
   time_span_hours: llmOptNum(0),
   weather: llmOptStr(),
   player_location: llmStr(),
-  /** 当前场景尚未回应的话茬/未解问题（每轮重算；无则空数组） */
-  continuation_points: llmStrArr().optional(),
+  player_gender: EntityGenderSchema.optional().catch(undefined),
+  continuation_ops: llmSafeArray(z.object({
+    op: z.enum(['add', 'keep', 'wait', 'completed', 'invalidated']),
+    point_id: llmOptStr(),
+    text: llmOptStr(),
+    condition: llmOptStr(),
+    evidence: z.string().trim().optional().catch(undefined),
+  })),
   /** 主角动态变化（仅发生变化时填写对应字段，未变省略） */
   protagonist_update: z.preprocess(
     (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : undefined),
@@ -1388,18 +1414,11 @@ export const Stage1OutputSchema = z.object({
   ),
   on_scene_updates: llmSafeArray(
     z.object({
-      name: llmStr(),
-      doing: llmOptStr(),
-      mood_state: llmOptStr(),
-      next_intent: llmOptStr(),
-      current_goal: llmOptStr(),
-      inner_burden: llmOptStr(),
-      anomaly_trace: llmOptStr(),
-      resources: llmOptStr(),
-      location_detail: llmOptStr(),
+      ...actorUpdate,
+      at_player_location: llmOptBool(),
+      region_name: llmOptStr(),
       attire_items: llmOptStr(),
       injury_stamina: llmOptStr(),
-      afterglow_note: llmOptStr(),
       // 游玩中随剧情逐步揭晓的静态档案与自然简称增量补全（正文新透露才填）
       aliases: llmStrArr().optional(),
       gender: llmOptEnum(['female', 'male', 'other'] as const, GENDER_ALIASES),
@@ -1410,7 +1429,6 @@ export const Stage1OutputSchema = z.object({
       background: llmOptStr(),
       speech_habit: llmOptStr(),
       core_boundary: llmOptStr(),
-      add_scar: llmOptStr(),
       attachment_style: llmOptEnum(
         ['secure', 'anxious', 'avoidant', 'disorganized'] as const,
         ATTACHMENT_ALIASES,
@@ -1441,7 +1459,7 @@ export const Stage1OutputSchema = z.object({
         已完成: 'completed', 履约: 'completed', 已作废: 'cancelled', 取消: 'cancelled',
         改期: 'rescheduled', 延期: 'rescheduled',
       }),
-      due_label: llmOptStr(),
+      ...deadlineInput,
       result: llmStr(),
     }),
   ),
@@ -1452,20 +1470,20 @@ export const Stage1OutputSchema = z.object({
   physiology_events: llmSafeArray(PhysiologyEventInputSchema),
   memory_events: llmSafeArray(
     z.object({
+      major_change: llmOptBool(),
       owner_names: llmStrArr(),
+      speaker_name: llmOptStr(),
+      medium: llmOptStr(),
       entity_names: llmStrArr(),
       focal_names: llmStrArr().optional(),
       concepts: llmStrArr().optional(),
       open_hooks: llmStrArr().optional(),
       summary: llmStr(),
-      source_type: llmEnum(
-        ['witnessed', 'told', 'inferred', 'rumor', 'system'] as const,
-        'witnessed',
-        SOURCE_TYPE_ALIASES,
-      ),
+      source_type: llmOptEnum(['witnessed', 'told', 'inferred', 'rumor', 'system'] as const, SOURCE_TYPE_ALIASES)
+        .pipe(MemorySourceTypeSchema),
       source_detail: llmStr(),
       salience: llmEnum(['milestone', 'high', 'normal', 'low'] as const, 'normal', SALIENCE_ALIASES),
-      supersedes_hint: llmOptStr(),
+      supersedes_id: llmOptStr(),
     }),
   ),
   world_ripples: llmSafeArray(
@@ -1488,6 +1506,11 @@ export const Stage1OutputSchema = z.object({
 });
 
 // ── Stage 2 commit_world_delta 参数契约（物理隔离） ───────────
+const optionalReference = z.preprocess(
+  v => v === null ? null : typeof v === 'string' ? v.trim() || undefined : undefined,
+  z.string().nullish(),
+);
+
 const ThreadOpInputSchema = z.preprocess(
   normalizeDueObject,
   z.object({
@@ -1500,18 +1523,8 @@ const ThreadOpInputSchema = z.preprocess(
     }),
     thread_id: llmOptStr(),
     kind: llmOptEnum(['promise', 'personal_plot', 'world_plot', 'schedule'] as const, THREAD_KIND_ALIASES),
-    owner_id: z
-      .preprocess(
-        (v) => (v === null ? null : typeof v === 'string' && v.trim() ? v.trim() : undefined),
-        z.string().nullable().optional(),
-      )
-      .optional(),
-    location_region_id: z
-      .preprocess(
-        (v) => (v === null ? null : typeof v === 'string' && v.trim() ? v.trim() : undefined),
-        z.string().nullable().optional(),
-      )
-      .optional(),
+    owner_id: optionalReference,
+    location_region_id: optionalReference,
     title: llmOptStr(),
     content: llmOptStr(),
     visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
@@ -1527,7 +1540,14 @@ const ThreadOpInputSchema = z.preprocess(
   }),
 );
 
+export const FactionDecisionSchema = z.object({
+  faction_id: z.string().trim().min(1),
+  actor_id: z.string().trim().min(1),
+  evidence: z.string().trim().min(1),
+});
+
 export const WorldDeltaSchema = z.object({
+  faction_decisions: llmSafeArray(FactionDecisionSchema).optional(),
   narrative_note: llmStr(),
   focal_highlights: llmStrArr(),
   voice_snippets: llmSafeArray(
@@ -1536,24 +1556,10 @@ export const WorldDeltaSchema = z.object({
   entity_updates: llmSafeArray(
     z.object({
       entity_id: llmOptStr(),
-      name: llmStr(),
-      doing: llmOptStr(),
-      mood_state: llmOptStr(),
-      next_intent: llmOptStr(),
-      current_goal: llmOptStr(),
-      inner_burden: llmOptStr(),
+      ...actorUpdate,
       secret_scheme: llmOptStr(),
-      anomaly_trace: llmOptStr(),
-      resources: llmOptStr(),
-      location_detail: llmOptStr(),
-      location_region_id: z
-        .preprocess(
-          (v) => (v === null ? null : typeof v === 'string' && v.trim() ? v.trim() : undefined),
-          z.string().nullable().optional(),
-        )
-        .optional(),
-      afterglow_note: llmOptStr(),
-      add_scar: llmOptStr(),
+      clear_secret_scheme: llmOptBool(),
+      location_region_id: optionalReference,
       doctrine: llmOptStr(),
       leverage: llmOptStr(),
       faction_goal: llmOptStr(),
@@ -1583,23 +1589,14 @@ export const WorldDeltaSchema = z.object({
   metric_ops: llmSafeArray(
     z.object({
       metric_id: llmOptStr(),
+      personal_owner: llmOptStr(),
       name: llmStr(),
       kind: llmEnum(['pressure', 'growth'] as const, 'pressure', { 压力: 'pressure', 积累: 'growth' }),
       delta: llmOptNum(),
       value: llmOptNum(0, 100),
       trend: llmOptEnum(['rising', 'stable', 'falling'] as const, TREND_ALIASES),
-      region_id: z
-        .preprocess(
-          (v) => (v === null ? null : typeof v === 'string' && v.trim() ? v.trim() : undefined),
-          z.string().nullable().optional(),
-        )
-        .optional(),
-      faction_id: z
-        .preprocess(
-          (v) => (v === null ? null : typeof v === 'string' && v.trim() ? v.trim() : undefined),
-          z.string().nullable().optional(),
-        )
-        .optional(),
+      region_id: optionalReference,
+      faction_id: optionalReference,
       visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
       rationale: llmStr(),
     }),
@@ -1627,6 +1624,7 @@ export const WorldDeltaSchema = z.object({
   ),
   memory_appends: llmSafeArray(
     z.object({
+      major_change: llmOptBool(),
       owner_ids: llmStrArr(),
       entity_ids: llmStrArr(),
       focal_entity_ids: llmStrArr().optional(),
@@ -1643,7 +1641,7 @@ export const WorldDeltaSchema = z.object({
       visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
       is_fallible: llmOptBool(),
       salience: llmEnum(['milestone', 'high', 'normal', 'low'] as const, 'normal', SALIENCE_ALIASES),
-      supersedes_hint: llmOptStr(),
+      supersedes_id: llmOptStr(),
     }),
   ),
   reflections: llmSafeArray(
@@ -1663,6 +1661,7 @@ export const WorldDeltaSchema = z.object({
 // ── 世界冷启动（Bootstrap）输出契约 ───────────────────────────
 export const BootstrapBatchOutputSchema = z.object({
   world_baseline_fragment: llmStr(),
+  comm_speed: CommSpeedSchema.optional().catch(undefined),
   initial_story_time: llmOptStr(),
   player_location: llmOptStr(),
   regions: llmSafeArray(
@@ -1746,7 +1745,7 @@ export const BootstrapBatchOutputSchema = z.object({
       content: llmStr(),
       visibility: llmEnum(['public', 'secret'] as const, 'public', VISIBILITY_ALIASES),
       catalyst: llmOptStr(),
-      due_label: llmOptStr(),
+      ...deadlineInput,
       clock_steps: llmOptInt(2, 12),
       clock_progress: llmOptInt(0, 12),
       external_sign: llmOptStr(),
@@ -1754,6 +1753,7 @@ export const BootstrapBatchOutputSchema = z.object({
   ),
   initial_metrics: llmSafeArray(
     z.object({
+      personal_owner: llmOptStr(),
       name: llmStr(),
       kind: llmEnum(['pressure', 'growth'] as const, 'pressure', { 压力: 'pressure', 积累: 'growth' }),
       value: llmOptNum(0, 100),
@@ -1871,6 +1871,14 @@ export function extractRevisionHeader(rev: Revision): RevisionHeader {
 }
 export type PropagationHop = z.infer<typeof PropagationHopSchema>;
 export type MemoryRecord = z.infer<typeof MemoryRecordSchema>;
+
+/** 整楼纪要供叙事回顾。人物知识只来自单项记录或玩家明确授权的手动补录。 */
+export function isNarrativeRecord(m: MemoryRecord): boolean {
+  return m.kind === 'chronicle' && m.source_type !== 'told' && !m.propagation_path.length;
+}
+export function isUncertainMemory(m: MemoryRecord): boolean {
+  return !!m.is_fallible || m.kind === 'rumor' || m.source_type === 'rumor' || m.source_type === 'inferred';
+}
 export type MemoryVector = z.infer<typeof MemoryVectorSchema>;
 export type SceneRecord = z.infer<typeof SceneRecordSchema>;
 export type TokenUsage = z.infer<typeof TokenUsageSchema>;
@@ -2008,16 +2016,44 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
 
+/** 进行中约定的 result 表示本次确认的进展，完成后由最终结果替换。 */
+export function formatThreadContent(t: ThreadRecord): string {
+  return t.kind === 'promise' && t.status === 'active' && t.result
+    ? '原约「' + t.content + '」｜当前进展（以此为准）' + t.result
+    : t.content;
+}
+
+/** 仅接受 24 小时制时间。说明文字与相对日期一律由模型结合剧情判定。 */
+export function parseClockMinutes(text: string): number | null {
+  const clock = text.trim().match(/(?:^|[T\s])([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/);
+  return clock ? Number(clock[1]) * 60 + Number(clock[2]) : null;
+}
+
+/** 关联时用所选原值替代可能混有旧数值的整段备注，解除后恢复原文。 */
+export function formatResources(p: ProtagonistState): string {
+  return p.resource_fields?.map(f => f.path.join(' / ') + ' ' + f.value).join('，') ?? p.resources;
+}
+
+export function deadlineFields(t: ThreadRecord, calendar: boolean) {
+  const day = t.due_day;
+  const date = day == null ? null : new Date(day * 86_400_000);
+  const minute = t.due_minute;
+  return {
+    day: calendar
+      ? date && Number.isFinite(date.getTime()) ? date.toISOString().split('T')[0] : ''
+      : String(day ?? ''),
+    clock: day == null || minute == null ? '' : `${pad2(Math.floor(minute / 60))}:${pad2(minute % 60)}`,
+  };
+}
+
 /** 同时给出原约和锚定的最终期限，避免次日把「明天」又往后推一天。 */
 export function formatPromiseTime(t: ThreadRecord): string {
   const label = t.due_label ? `「${t.due_label}」` : '';
   if (t.due_day === null) return label;
-  const date = new Date(t.due_day * 86_400_000);
-  const day = isCalendarDayMode(t.last_progress_time, t.due_day) && Number.isFinite(date.getTime())
-    ? date.toISOString().split('T')[0] : `第${t.due_day}天`;
-  const m = t.due_minute;
-  const deadline = day + (m == null ? '' : ` ${pad2(Math.floor(m / 60))}:${pad2(m % 60)}`);
-  return `${deadline === t.due_label ? '' : label}（截至${deadline}）`;
+  const calendar = isCalendarDayMode(t.last_progress_time, t.due_day);
+  const { day, clock } = deadlineFields(t, calendar);
+  const deadline = (calendar ? day : `第${day}天`) + (clock ? ' ' + clock : '');
+  return '（截至' + deadline + (label && deadline !== t.due_label ? '，立约时说' + label : '') + '）';
 }
 
 /**
@@ -2236,9 +2272,7 @@ export function evaluateRumorPropagation(
   } else if (playerRegionChain.some((reg) => originChain.some((origin) =>
     reg.entity_id === origin.entity_id ||
     reg.adjacent_region_ids?.includes(origin.entity_id) ||
-    origin.adjacent_region_ids?.includes(reg.entity_id) ||
-    reg.external_relations?.includes(origin.name) ||
-    origin.external_relations?.includes(reg.name),
+    origin.adjacent_region_ids?.includes(reg.entity_id),
   ))) {
     // 兄弟地区共享祖先，只按邻区传播。
     relation = 'adjacent';

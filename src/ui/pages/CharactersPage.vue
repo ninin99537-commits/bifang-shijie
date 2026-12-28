@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { publicKnowledge } from '@/storage/visibility';
-import { computeBirthdayReminder, computeDisplayAge, formatPromiseTime, isEntityRecentlyRevealed } from '@/storage/schema';
+import { computeBirthdayReminder, computeDisplayAge, formatPromiseTime, formatThreadContent, isEntityRecentlyRevealed } from '@/storage/schema';
 import type {
   AttachmentStyle,
   CommSpeed,
@@ -788,7 +788,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
                 <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="emit('update-thread', t.thread_id, { status: 'completed', result: '玩家手动结案' })">结案</button>
                 <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="emit('delete-thread', t.thread_id)">删</button>
               </div>
-              <p class="ew-note">{{ t.content }} {{ t.kind === 'promise' ? formatPromiseTime(t) : '' }}</p>
+              <p class="ew-note">{{ formatThreadContent(t) }} {{ t.kind === 'promise' ? formatPromiseTime(t) : '' }}</p>
             </div>
           </div>
 

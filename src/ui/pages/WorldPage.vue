@@ -1,8 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import {
+  deadlineFields,
   formatPromiseTime,
+  isCalendarDayMode,
   isEntityRecentlyRevealed,
+  parseClockMinutes,
+  parseStoryDay,
   type ClueRecord,
   type CommSpeed,
   type EntityRecord,
@@ -115,9 +119,17 @@ const clueDraft = ref<{
 }>({ title: '', kind: 'clue', question: '', knowersText: '', misinformedText: '', confirmedText: '', next_step: '' });
 
 const editingThreadId = ref<string | null>(null);
-const threadDraft = ref<{ title: string; content: string; status: ThreadRecord['status']; due_label: string; result: string }>({
-  title: '', content: '', status: 'active', due_label: '', result: '',
+const threadDraft = ref({
+  title: '', content: '', status: 'active' as ThreadRecord['status'], due_label: '', result: '', day: '' as string | number, clock: '',
 });
+const calendar = computed(() => isCalendarDayMode(props.revision?.story_time, props.revision?.story_day ?? null));
+const deadlineDay = computed(() => {
+  const { day } = threadDraft.value;
+  if (day === '') return null;
+  if (calendar.value) return parseStoryDay(String(day));
+  return Number.isSafeInteger(Number(day)) && Number(day) >= 0 ? Number(day) : null;
+});
+watch(deadlineDay, day => { if (day === null) threadDraft.value.clock = ''; });
 
 watch(
   () => props.revision?.chat_id,
@@ -472,7 +484,13 @@ function saveClueEdit(): void {
 }
 function openThreadEdit(t: ThreadRecord): void {
   editingThreadId.value = t.thread_id;
-  threadDraft.value = { title: t.title, content: t.content, status: t.status, due_label: t.due_label ?? '', result: t.result ?? '' };
+  threadDraft.value = {
+    title: t.title, content: t.content, status: t.status, due_label: t.due_label ?? '', result: t.result ?? '',
+    ...deadlineFields(t, calendar.value),
+  };
+}
+function clearDeadline(): void {
+  Object.assign(threadDraft.value, { day: '', clock: '' });
 }
 function saveThreadEdit(t: ThreadRecord): void {
   emit('update-thread', t.thread_id, {
@@ -480,6 +498,7 @@ function saveThreadEdit(t: ThreadRecord): void {
     content: threadDraft.value.content.trim() || t.content,
     status: threadDraft.value.status,
     due_label: threadDraft.value.due_label.trim() || undefined,
+    ...(t.kind === 'promise' ? { due_day: deadlineDay.value, due_minute: parseClockMinutes(threadDraft.value.clock) } : {}),
     result: threadDraft.value.result.trim() || undefined,
   });
   editingThreadId.value = null;
@@ -1043,7 +1062,7 @@ function threadClass(status: string): string {
 
       <p v-if="worldThreads.length === 0" class="ew-empty">暂无约定、日程或世界暗线。</p>
       <div v-for="t in worldThreads" :key="t.thread_id" class="ew-soft-box" :class="{ 'is-secret': t.visibility === 'secret' }">
-        <div v-if="editingThreadId === t.thread_id" class="ew-edit-box">
+        <form v-if="editingThreadId === t.thread_id" class="ew-edit-box" @submit.prevent="saveThreadEdit(t)">
           <div class="ew-fields">
             <div class="ew-field"><label>标题<input v-model="threadDraft.title" class="ew-input" /></label></div>
             <div class="ew-field">
@@ -1058,15 +1077,30 @@ function threadClass(status: string): string {
                 </select>
               </label>
             </div>
-            <div class="ew-field"><label>期限<input v-model="threadDraft.due_label" class="ew-input" /></label></div>
+            <div class="ew-field"><label>期限原话<input v-model="threadDraft.due_label" class="ew-input" /></label></div>
           </div>
+          <template v-if="t.kind === 'promise'">
+            <div class="ew-fields">
+              <div v-if="calendar" class="ew-field">
+                <label>截止日期<input v-model="threadDraft.day" type="date" class="ew-input" /></label>
+              </div>
+              <div v-else class="ew-field">
+                <label>截止剧情日（第几天）<input v-model="threadDraft.day" type="number" min="0" step="1" class="ew-input" /></label>
+              </div>
+              <div class="ew-field">
+                <label>截止时间（选填）<input v-model="threadDraft.clock" type="time" class="ew-input" :disabled="deadlineDay === null" /></label>
+              </div>
+              <button type="button" class="ew-btn ew-btn-sm" :disabled="threadDraft.day === ''" @click="clearDeadline">清除日期和时间</button>
+            </div>
+            <p class="ew-note">只按填写的日期和时间判断是否错过。日期留空时仅保留原话。</p>
+          </template>
           <div class="ew-field"><label>内容<input v-model="threadDraft.content" class="ew-input" /></label></div>
-          <div class="ew-field"><label>结果（选填）<input v-model="threadDraft.result" class="ew-input" /></label></div>
+          <div class="ew-field"><label>进展或结果（选填）<input v-model="threadDraft.result" class="ew-input" /></label></div>
           <div class="ew-row">
-            <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveThreadEdit(t)">保存</button>
+            <button type="submit" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy || (threadDraft.day !== '' && deadlineDay === null)">保存</button>
             <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingThreadId = null">取消</button>
           </div>
-        </div>
+        </form>
         <template v-else>
           <div class="ew-row" style="margin-bottom:6px;">
             <span class="ew-pill" :class="t.visibility === 'secret' ? 'is-bad' : 'is-sky'">{{ THREAD_KIND_LABEL[t.kind] }}</span>
@@ -1100,7 +1134,7 @@ function threadClass(status: string): string {
             </div>
           </div>
           <p class="ew-note">{{ t.content }}</p>
-          <p v-if="t.result" class="ew-note" style="margin-top:4px;">结果：{{ t.result }}</p>
+          <p v-if="t.result" class="ew-note" style="margin-top:4px;">{{ t.kind === 'promise' && t.status === 'active' ? '当前进展' : '结果' }} · {{ t.result }}</p>
         </template>
       </div>
     </section>

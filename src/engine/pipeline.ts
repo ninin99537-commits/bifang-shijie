@@ -14,7 +14,9 @@ import {
   createDefaultChatMeta,
   createEmptySnapshot,
   hashText,
+  isNarrativeRecord,
   makeId,
+  resourceFieldKey,
   type BootstrapBatchOutput,
   type BootstrapLoreCandidate,
   type ChatMeta,
@@ -22,6 +24,7 @@ import {
   type MemoryMode,
   type MemoryRecord,
   type ProtagonistState,
+  type ResourceField,
   type RelationEdge,
   type Revision,
   type RumorRecord,
@@ -48,11 +51,12 @@ import {
   detectCoLocationCollisions,
   detectMetricCrises,
   findEntity,
-  inferCommSpeed,
   parseStoryDay,
   pickConsequenceEchoes,
+  replaceContinuations,
   resolveConflict,
   rollResistance,
+  selectResourceFields,
 } from '@/rules/world-rules';
 import { filterVisibleMemories, resolveQueryEntityIds, searchMemoriesL1 } from '@/memory/retrieval';
 import {
@@ -125,6 +129,7 @@ export interface RunRoundResult {
 }
 
 export interface WorldEngineOptions {
+  readMessageResources?: (chatId: string, floor: number, swipeId: number, hash: string) => ResourceField[];
   repo: WorldRepository;
   llm: LlmCaller;
   /** 可选独立幕后推演模型调用器（Stage 2 主脑）；不传则与 Stage 1 共用 llm */
@@ -167,14 +172,7 @@ export interface RecallQueryBundle {
   scanText: string;
 }
 
-const SHORT_LATEST_MSG_CHARS = 25;
-
-/**
- * 纯函数：从最近连续完整消息（通常最多 4 条，已剥离标签且绝不截断单条正文）构建分层召回查询：
- * - L1 / L2：取最后 2 条完整消息（最新一条极短 <25 字时自动顺带前 1 条凑成最后 3 条补足指代）；
- * - L3 Decisions：保留全部最多 4 条完整消息，并用分段标注区分「此前近期对话」与「本轮最新消息」；
- * - 绿灯扫描：使用全部最多 4 条完整消息（与酒馆原生 scan_depth=4 对齐）。
- */
+/** 本地与向量检索只用最新一条完整消息。语义判断和世界书激活另读最近四条。 */
 export function buildRecallQueriesFromMessages(
   messages: ReadonlyArray<{ isUser: boolean; text: string }>,
 ): RecallQueryBundle {
@@ -186,10 +184,7 @@ export function buildRecallQueriesFromMessages(
     return { focusedQuery: '', fullContextQuery: '', scanText: '' };
   }
   const latest = clean[clean.length - 1];
-  const focusCount =
-    clean.length >= 3 && latest.text.length < SHORT_LATEST_MSG_CHARS ? 3 : 2;
-  const focusedSlice = clean.slice(-focusCount);
-  const focusedQuery = focusedSlice.map((m) => m.text).join('\n');
+  const focusedQuery = latest.text;
   const scanText = clean.map((m) => m.text).join('\n');
 
   const formatLabeled = (m: { isUser: boolean; text: string }) =>
@@ -200,7 +195,7 @@ export function buildRecallQueriesFromMessages(
       : [
           '【近期承接剧情（含上一轮正文埋下的线头、日程与互动）】',
           clean.slice(0, -1).map(formatLabeled).join('\n\n'),
-          '【本轮玩家行动与推进意图】',
+          latest.isUser ? '【本轮玩家行动与推进意图】' : '【最新正文，尚无新的玩家行动】',
           formatLabeled(latest),
         ].join('\n\n');
 
@@ -333,26 +328,13 @@ function selectRecentChronicleBounds(
   const skipCount = Math.max(0, Math.round(skipRecentChronicles ?? 1));
   const skipped = skipCount > 0 ? visibleChronicles.slice(-skipCount) : [];
   const skippedIds = new Set(skipped.map((m) => m.memory_id));
-  const skippedRevIds = new Set(skipped.map((m) => m.created_rev_id));
   const eligible = visibleChronicles.filter((m) => !pinnedIds.has(m.memory_id) && !skippedIds.has(m.memory_id));
   const allChroniclesDirect = eligible.length <= detailLimit;
   const fixedDetail = allChroniclesDirect ? eligible : recentDetailFixed > 0 ? eligible.slice(-recentDetailFixed) : [];
   const fixedDetailIds = new Set(fixedDetail.map((m) => m.memory_id));
   const recallQuota = allChroniclesDirect ? Math.min(6, detailLimit) : Math.max(0, detailLimit - fixedDetail.length);
-  const salienceRank = (m: MemoryRecord) => (m.salience === 'milestone' ? 2 : m.salience === 'high' ? 1 : 0);
-  const fillFallbackToLimit = (ranked: MemoryRecord[]) => {
-    if (allChroniclesDirect || ranked.length >= recallQuota) return ranked;
-    const picked = new Set([...fixedDetailIds, ...ranked.map((m) => m.memory_id)]);
-    const extra = eligible
-      .filter((m) => !picked.has(m.memory_id))
-      .sort((a, b) => salienceRank(b) - salienceRank(a) || b.reveal_order - a.reveal_order || b.created_at - a.created_at)
-      .slice(0, recallQuota - ranked.length);
-    return [...ranked, ...extra];
-  };
-  const isInVisibleWindow = (m: MemoryRecord) =>
-    skippedIds.has(m.memory_id) ||
-    (skippedRevIds.has(m.created_rev_id) && !m.pinned && m.kind === 'episodic' && m.source_type === 'witnessed' && m.source_detail.startsWith('第 '));
-  return { allChroniclesDirect, fixedDetail, fixedDetailIds, recallQuota, isInVisibleWindow, fillFallbackToLimit };
+  const isInVisibleWindow = (m: MemoryRecord) => skippedIds.has(m.memory_id);
+  return { allChroniclesDirect, fixedDetail, fixedDetailIds, recallQuota, isInVisibleWindow };
 }
 
 export class WorldEngine {
@@ -370,6 +352,7 @@ export class WorldEngine {
   ) => Promise<void> | void;
   private rng: () => number;
   private fetchFn?: typeof fetch;
+  private readonly readMessageResources?: WorldEngineOptions['readMessageResources'];
   /** 按 chatId 串行化写入/开关/实体微调与回合落盘，防后台推演期间并发覆写 */
   private chatLocks = new Map<string, Promise<unknown>>();
   /** 按 chatId 串行化长链路执行（runRound），防并发推演互踩 head_rev_id */
@@ -504,6 +487,7 @@ export class WorldEngine {
     this.onWorldCommitted = opts.onWorldCommitted;
     this.rng = opts.rng ?? Math.random;
     this.fetchFn = opts.fetchFn;
+    this.readMessageResources = opts.readMessageResources;
   }
 
   setLlmCaller(caller: LlmCaller): void {
@@ -620,9 +604,7 @@ export class WorldEngine {
       if (this.getChatEpoch(req.chatId) !== bootEpoch || req.signal?.aborted) return;
       const latestChat = (await this.repo.getChat(req.chatId)) ?? chat;
       latestChat.world_baseline = result.worldBaseline;
-      if (!latestChat.comm_speed) {
-        latestChat.comm_speed = inferCommSpeed(result.storyTime, result.worldBaseline);
-      }
+      if (!latestChat.comm_speed && result.commSpeed) latestChat.comm_speed = result.commSpeed;
       latestChat.bootstrapped_at = Date.now();
       latestChat.cleared_after_floor = null;
       latestChat.head_rev_id = revId;
@@ -757,7 +739,7 @@ export class WorldEngine {
     const pinnedIdSet = new Set(pinnedMemories.map((m) => m.memory_id));
 
     // 轨道 A：正面剧情纪要目录索引（<=250 全量；>250 时最近 50 条保底 + 200 条早年混合精选）
-    const visibleChronicles = visibleAll.filter((m) => m.kind === 'chronicle' && m.visibility !== 'secret').sort(
+    const visibleChronicles = visibleAll.filter((m) => isNarrativeRecord(m) && m.visibility !== 'secret').sort(
       (a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at,
     );
     let chronicleIndex: MemoryRecord[];
@@ -815,10 +797,14 @@ export class WorldEngine {
     }
 
     // 轨道 B：详情原貌回溯（跳过可见正文窗口内最近 N 条纪要与常驻铭刻；未满上限直接全送，超限时保底紧接可见窗口外）
-    const { allChroniclesDirect, fixedDetail, fixedDetailIds, recallQuota, isInVisibleWindow, fillFallbackToLimit } =
+    const { allChroniclesDirect, fixedDetail, fixedDetailIds, recallQuota, isInVisibleWindow } =
       selectRecentChronicleBounds(visibleChronicles, pinnedIdSet, detailLimit, recentDetailFixed, options?.skipRecentChronicles);
+    const pendingIds = new Set(virtualSnapshotCandidates.flatMap((m) => {
+      const thread = head.snapshot.threads.find((t) => t.kind === 'promise' && m.memory_id === 'vthr:' + t.thread_id);
+      return thread?.source_memory_id ? [m.memory_id, thread.source_memory_id] : thread ? [m.memory_id] : [];
+    }));
     const recallPool = [
-      ...allMemories.filter((m) => m.visibility !== 'secret' && !pinnedIdSet.has(m.memory_id) && !fixedDetailIds.has(m.memory_id) && !isInVisibleWindow(m)),
+      ...visibleAll.filter((m) => m.visibility !== 'secret' && !pinnedIdSet.has(m.memory_id) && !fixedDetailIds.has(m.memory_id) && !isInVisibleWindow(m)),
       ...virtualSnapshotCandidates,
     ];
 
@@ -842,6 +828,7 @@ export class WorldEngine {
               ancestor_rev_ids: ancestorIds,
             },
             config: this.memoryConfig,
+            pendingIds,
             l3Query: l3Query || undefined,
             l2TimeoutMs: options?.l2TimeoutMs,
             l3TimeoutMs: options?.l3TimeoutMs,
@@ -878,9 +865,6 @@ export class WorldEngine {
         .filter((m) => !fixedDetailIds.has(m.memory_id) && !pinnedIdSet.has(m.memory_id))
         .slice(0, recallQuota);
     }
-    if (mode === 'degraded_no_l3' || mode === 'fallback_local') {
-      rankedDetail = fillFallbackToLimit(rankedDetail);
-    }
     semanticGreenlightHits = greenlightRes.hits;
     if (greenlightRes.degradeReason) degradeReasons.push(greenlightRes.degradeReason);
     const recalledMemories = [...fixedDetail, ...rankedDetail].sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
@@ -907,14 +891,16 @@ export class WorldEngine {
       .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
     const pinnedIds = new Set(pinnedMemories.map((m) => m.memory_id));
     const visibleChronicles = visibleAll
-      .filter((m) => m.kind === 'chronicle' && m.visibility !== 'secret')
+      .filter((m) => isNarrativeRecord(m) && m.visibility !== 'secret')
       .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
     const chronicleIndex = visibleChronicles.slice(-CHRONICLE_INDEX_LIMIT);
-    const { allChroniclesDirect, fixedDetail, fixedDetailIds: fixedIds, recallQuota, isInVisibleWindow, fillFallbackToLimit } =
+    const { allChroniclesDirect, fixedDetail, fixedDetailIds: fixedIds, recallQuota, isInVisibleWindow } =
       selectRecentChronicleBounds(visibleChronicles, pinnedIds, detailLimit, 2, skipRecentChronicles);
     const l1Pool = visibleAll.filter(
       (m) => m.visibility !== 'secret' && !pinnedIds.has(m.memory_id) && !fixedIds.has(m.memory_id) && !isInVisibleWindow(m) && m.kind !== 'reflection',
     );
+    const chat = await this.repo.getChat(chatId).catch(() => null);
+    l1Pool.push(...buildSnapshotRecallCandidates(rev, chat?.comm_speed));
     const l1Hits =
       focusedQuery && recallQuota > 0
         ? searchMemoriesL1(l1Pool, rev.snapshot.disclosure_edges, {
@@ -926,11 +912,10 @@ export class WorldEngine {
             ancestor_rev_ids: anc,
           }).hits.map((h) => h.memory).filter((m) => !fixedIds.has(m.memory_id)).slice(0, recallQuota)
         : [];
-    const filledL1 = fillFallbackToLimit(l1Hits);
     return {
       pinnedMemories,
       chronicleIndex,
-      recalledMemories: [...fixedDetail, ...filledL1].sort(
+      recalledMemories: [...fixedDetail, ...l1Hits].sort(
         (a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at,
       ),
       semanticGreenlightHits: [],
@@ -1077,9 +1062,11 @@ export class WorldEngine {
       const stage1Messages = buildStage1Messages({
         chat,
         baseSnapshot,
+        priorMemories: existingVisibleMemories.filter((m) => m.visibility !== 'secret' && !isNarrativeRecord(m) &&
+          m.kind !== 'reflection' && !isMemoryInvalidatedInBranch(m, parentAncestors)).slice(-12),
         previousStoryTime: parentRev?.story_time ?? '',
         previousStoryDay: parentRev?.story_day ?? null,
-        latestReply: cleanedReply || req.latestReply,
+        latestReply: cleanedReply,
         userInput: cleanedUserInput,
         isMultiFloorBatch: req.isMultiFloorBatch,
         playerName: req.playerName,
@@ -1139,7 +1126,11 @@ export class WorldEngine {
           ? s1Parsed.time_span_hours
           : null;
 
+      // MVU 在正文生成后落入楼层变量。现场提取结束再读，补录合批也只认末楼原文。
+      const floorHash = hashText(req.latestFloorRawText ?? req.latestReply);
       const applyCtx = {
+        resourceFields: baseSnapshot.protagonist?.resource_fields
+          ? this.readMessageResources?.(req.chatId, req.floor, req.swipeId, floorHash) : undefined,
         chatId: req.chatId,
         revId,
         floor: req.floor,
@@ -1153,7 +1144,6 @@ export class WorldEngine {
         romanceAuto: chat.switches.romance_auto,
         romanceTargetGender: chat.switches.romance_target_gender,
         playerName: req.playerName,
-        playerPersona: req.playerPersona,
         ancestorRevIds: parentAncestors,
         existingMemories: existingVisibleMemories,
         rng: this.rng,
@@ -1210,7 +1200,7 @@ export class WorldEngine {
         }
         return true;
       });
-      const metricCrises = detectMetricCrises(s1Applied.snapshot.metrics, storyDay, chat.switches.autonomy);
+      const metricCrises = detectMetricCrises(s1Applied.snapshot.metrics.filter(m => factionTurnActive || !m.faction_id), storyDay, chat.switches.autonomy);
       const hasUrgentThread = activeNonPromiseThreads.some(
         (t) => t.status === 'converging' || (t.due_day !== null && storyDay !== null && t.due_day <= storyDay),
       );
@@ -1247,8 +1237,8 @@ export class WorldEngine {
         story_time: clampedTime.storyTime,
         story_day: storyDay,
         story_order: storyOrder,
-        floor_content_hash: hashText(req.latestFloorRawText ?? req.latestReply),
-        player_region_id: s1Applied.playerRegionId,
+        floor_content_hash: floorHash,
+        player_region_id: s1Applied.playerRegionId ?? parentRev?.player_region_id ?? null,
         stage1_ok: true,
         stage2_status: 'skipped',
         created_at: Date.now(),
@@ -1325,7 +1315,7 @@ export class WorldEngine {
           const backstageEntities = s1Applied.snapshot.entities.filter((e) => isBackstageEntity(e, scope));
           const participants = new Set(backstageEntities.map((e) => e.entity_id));
           const owners = new Set(backstageEntities.flatMap((e) => [e.entity_id, ...(e.merged_from_ids ?? [])]));
-          const allMemories = rawBranchMemories.filter((m) => !isMemoryInvalidatedInBranch(m, ancestorIds) &&
+          const allMemories = rawBranchMemories.filter((m) => !isNarrativeRecord(m) && !isMemoryInvalidatedInBranch(m, ancestorIds) &&
             (m.owner_ids.some((id) => owners.has(id)) || (m.created_rev_id !== revId && isOpenFact(m))));
           const focusSet = new Set(lod.focusNpcIds);
           const focusNpcs = offscreenNpcs.filter((e) => focusSet.has(e.entity_id));
@@ -1619,6 +1609,7 @@ export class WorldEngine {
                       from_id: r.from_id,
                       to_id: r.to_id,
                       relation_type: r.relation_type,
+                      mandate: r.mandate,
                       summary: r.summary,
                       stance_stage: chat.switches.stance ? r.stance_stage : undefined,
                       affection_stage: r.affection_stage,
@@ -2067,6 +2058,10 @@ export class WorldEngine {
     });
   }
 
+  private messageResources(rev: Revision): ResourceField[] {
+    return this.readMessageResources?.(rev.chat_id, rev.floor, rev.swipe_id, rev.floor_content_hash) ?? [];
+  }
+
   async syncWorldbookForChat(
     chatId: string,
     options?: { runRecall?: boolean; skipRecentChronicles?: number },
@@ -2076,7 +2071,13 @@ export class WorldEngine {
       await this.onWorldCommitted?.(null, chatId, options);
       return;
     }
-    const head = await this.repo.getRevision(chat.head_rev_id);
+    let head = await this.repo.getRevision(chat.head_rev_id);
+    // 本楼变量可能晚于现场快照到达。只刷新这次生成使用的副本，历史快照保持原样。
+    const p = head?.snapshot.protagonist;
+    if (options?.runRecall && head && p?.resource_fields) {
+      const resource_fields = selectResourceFields(p.resource_fields, this.messageResources(head));
+      head = { ...head, snapshot: { ...head.snapshot, protagonist: { ...p, resource_fields } } };
+    }
     await this.onWorldCommitted?.(head, chatId, options);
   }
 
@@ -2173,8 +2174,17 @@ export class WorldEngine {
   async updateProtagonist(
     chatId: string,
     patch: Partial<ProtagonistState>,
+    expectedRevId?: string,
   ): Promise<Revision | null> {
-    return this.mutateHeadRevision(chatId, (head) => applyManualProtagonistPatch(head, patch));
+    return this.mutateHeadRevision(chatId, (head) => {
+      if (expectedRevId && head.rev_id !== expectedRevId) return null;
+      if (!patch.resource_fields) return applyManualProtagonistPatch(head, patch);
+      const keys = patch.resource_fields.map(resourceFieldKey);
+      const saved = head.snapshot.protagonist?.resource_fields ?? [];
+      const resource_fields = selectResourceFields(saved, this.messageResources(head), keys);
+      if (resource_fields.length !== keys.length) return null;
+      return applyManualProtagonistPatch(head, { ...patch, resource_fields });
+    });
   }
 
   async updateContinuationPoints(chatId: string, points: string[]): Promise<Revision | null> {
@@ -2182,7 +2192,7 @@ export class WorldEngine {
       ...head,
       snapshot: {
         ...head.snapshot,
-        continuation_points: points.map((p) => p.trim()).filter(Boolean),
+        ...replaceContinuations(head.snapshot, points),
       },
     }));
   }
@@ -2238,6 +2248,8 @@ export class WorldEngine {
         | 'status'
         | 'visibility'
         | 'due_label'
+        | 'due_day'
+        | 'due_minute'
         | 'clock_progress'
         | 'clock_steps'
         | 'result'
@@ -2462,13 +2474,13 @@ export class WorldEngine {
       const fullText = draft.full_text?.trim() || undefined;
       const keyDialogue = draft.key_dialogue?.trim() || undefined;
       const explicitOwners = [...new Set((draft.owner_ids ?? []).filter(Boolean))];
-      // 自动从文本匹配已建档实体并归并显式知情人物，避免手动补录记忆沦为无主孤岛
+      // 文字命中只作检索关联，不能赋予知情权。
       const matchedEntities = resolveQueryEntityIds(
         explicitOwners,
         `${summary} ${fullText ?? ''} ${keyDialogue ?? ''}`,
         head.snapshot.entities,
       );
-      const ownerIds = explicitOwners.length > 0 ? explicitOwners : matchedEntities.filter((id) => id !== 'PLAYER');
+      const ownerIds = explicitOwners;
       const entityIds = [...new Set([...ownerIds, ...matchedEntities])];
       const record: MemoryRecord = {
         memory_id: makeId('mem'),

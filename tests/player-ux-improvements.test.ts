@@ -703,20 +703,22 @@ describe('玩家体验核心修复回归验证', () => {
     expect(bundleNormal.scanText).toContain('结尾标记A。');
     expect(bundleNormal.scanText).toContain('结尾标记B。');
     expect(bundleNormal.fullContextQuery).toContain('【近期承接剧情（含上一轮正文埋下的线头、日程与互动）】');
-    expect(bundleNormal.fullContextQuery).toContain('【本轮玩家行动与推进意图】');
+    expect(bundleNormal.fullContextQuery).toContain('【最新正文，尚无新的玩家行动】');
     expect(bundleNormal.fullContextQuery).toContain('结尾标记A。');
-    // L1/L2 聚焦最后 2 条完整消息（不夹带更早的 longBodyA）
+    // 最近一条正文没有新输入，不冒充玩家要求。
     expect(bundleNormal.focusedQuery).toContain('结尾标记B。');
     expect(bundleNormal.focusedQuery).not.toContain('结尾标记A。');
 
-    // 最新一条为极短消息（<25字）时，focusedQuery 自动带上前 1 条凑成最后 3 条补指代
+    // 短消息也独立检索，指代交由带完整前情的语义判断。
     const bundleShort = buildRecallQueriesFromMessages([
       { isUser: true, text: '前前楼话题' },
       { isUser: false, text: '上一轮的关键线索：老王藏在后山破庙。' },
       { isUser: false, text: '她轻轻点头，没有多言。' },
       { isUser: true, text: '好，那我现在就去找他。' },
     ]);
-    expect(bundleShort.focusedQuery).toContain('老王藏在后山破庙');
+    expect(bundleShort.fullContextQuery).toContain('老王藏在后山破庙');
+    expect(bundleShort.fullContextQuery).toContain('【本轮玩家行动与推进意图】');
+    expect(bundleShort.focusedQuery).not.toContain('老王藏在后山破庙');
     expect(bundleShort.focusedQuery).toContain('好，那我现在就去找他。');
     expect(bundleShort.focusedQuery).not.toContain('前前楼话题');
   });
@@ -807,7 +809,7 @@ describe('玩家体验核心修复回归验证', () => {
     const recalledEntry = wb.find((e) => e.id === 'recalled_memories');
     expect(recalledEntry?.content).not.toContain('林薇与主角立下生死同盟');
 
-    // 同楼 chronicle 与同义 witnessed episodic 自动去重防双写
+    // 文字相似不能抹掉个人亲历，只有同轮完全相同的重复提交才合并
     const chr = mkMem({
       memory_id: 'm_c',
       kind: 'chronicle',
@@ -821,8 +823,8 @@ describe('玩家体验核心修复回归验证', () => {
       summary: '林薇在医馆后院将古镜交给主角',
       created_rev_id: 'rev_same',
     });
-    const rec = reconcileIncomingMemories([], [{ record: chr }, { record: dupEp }], 'rev_same');
-    expect(rec.toUpsert.map((m) => m.memory_id)).toEqual(['m_c']);
+    const rec = reconcileIncomingMemories([], [{ record: chr }, { record: dupEp }, { record: { ...dupEp, memory_id: 'dup' } }], 'rev_same');
+    expect(rec.toUpsert.map((m) => m.memory_id)).toEqual(['m_c', 'm_e']);
   });
 
   it('幕后纪要默认保密防沉浸剧透，Stage 1 先发刷新事件，手动补录记忆自动匹配实体并支持向量预热', async () => {
@@ -922,12 +924,12 @@ describe('玩家体验核心修复回归验证', () => {
     expect(round.scene?.kind).toBe('round_note');
     expect(round.scene?.visibility).toBe('secret');
 
-    // 手动补录记忆：未传 owner_ids 时自动匹配实体名「林薇」
+    // 手动补录提到一个人只关联检索，不能判定她知情
     const manual = await engine.addManualMemory('c_s1s2', {
       summary: '林薇悄悄把医馆后门钥匙留给了主角',
       pinned: true,
     });
-    expect(manual?.owner_ids).toContain('npc_1');
+    expect(manual?.owner_ids).toEqual([]);
     expect(manual?.entity_ids).toContain('npc_1');
 
     // 显式调用后台预热：再次预热同一批记忆时命中缓存（0 新增）
@@ -1118,14 +1120,18 @@ describe('玩家体验核心修复回归验证', () => {
     });
     const heavyMems = [
       ...memPool,
-      mkOldMem('m_heavy', 11, '某人正式破局离开', { concepts: ['主动离开'] }),
+      mkOldMem('m_heavy', 11, '某人正式破局离开', { major_change: true, concepts: ['主动离开'] }),
     ];
+    expect(assessNarrativePacing(rev.snapshot, [{ ...heavyMems.at(-1)!, major_change: false }],
+      { storyDay: 10, storyOrder: 12 }).phase).toBe('steady');
     const pacingHot = assessNarrativePacing(rev.snapshot, heavyMems, { storyDay: 10, storyOrder: 12 });
     expect(pacingHot.phase).toBe('respite');
 
     // Stage 2 Turn 0 正确收到组织风评边、因果回声与节奏定调
+    const factionChat = createDefaultChatMeta('c_living', '测试');
+    factionChat.switches.faction_turn = true;
     const s2Msgs = buildStage2Turn0Messages({
-      chat: createDefaultChatMeta('c_living', '测试'),
+      chat: factionChat,
       snapshot: rev.snapshot,
       storyTime: '第10天',
       storyDay: 10,

@@ -18,8 +18,6 @@ import {
 } from '@/rules/world-rules';
 import {
   applyRomanceEvents,
-  inferEntityGender,
-  inferPlayerGender,
   matchesRomanceGenderGate,
 } from '@/rules/relation-rules';
 import { formatMessagesForModel } from '@/engine/llm-client';
@@ -58,8 +56,6 @@ function makeNpc(id: string, name: string, extra?: Partial<EntityRecord>): Entit
 
 describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩容', () => {
   it('1. 性别定向护栏：男主角默认 opposite 绝不把同性兄弟/公事女性误升恋爱，异性私聊满3轮自然激活', () => {
-    const malePersona = '姓名: Lim\n性别: 男\n身高: 172';
-    expect(inferPlayerGender(malePersona)).toBe('male');
 
     let snap = createEmptySnapshot();
     const kevin = makeNpc('npc_kevin', '凯文', { gender: 'male', identity_anchor: '男同学、死党' });
@@ -103,12 +99,13 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
       },
     );
 
-    expect(matchesRomanceGenderGate(kevin, 'opposite', malePersona)).toBe(false);
-    expect(matchesRomanceGenderGate(luna, 'opposite', malePersona)).toBe(true);
+    expect(matchesRomanceGenderGate(kevin, 'opposite', 'male')).toBe(false);
+    expect(matchesRomanceGenderGate(luna, 'opposite', 'male')).toBe(true);
 
     // 连续 4 轮：凯文天天私聊+甚至误报暧昧信号、露娜先走公事再走私聊、琳达被屏蔽
     for (let floor = 1; floor <= 4; floor++) {
       const out = Stage1OutputSchema.parse({
+        player_gender: 'male',
         story_time: `第${100 + floor}天`,
         presence_map: [
           { name: '凯文', mode: 'on_scene', interaction_kind: floor === 4 ? 'romantic_signal' : 'private' },
@@ -128,7 +125,6 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
         romanceAuto: true,
         romanceTargetGender: 'opposite',
         playerName: 'Lim',
-        playerPersona: malePersona,
       });
       snap = res.snapshot;
       if (floor < 4) {
@@ -459,10 +455,10 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
   });
 
   it('5. 隐性漏洞回归：性别抗干扰、破局防绕过、情绪态防当轮误减与静默死锁、Stage2屏蔽护栏与来信未读自增', () => {
-    // 5a. 性别推断不被关系词/穿着词穿透，且识别中英文常见人设写法
-    expect(inferPlayerGender('Gender: Male, 18yo student')).toBe('male');
-    expect(inferPlayerGender('男，18岁，高三学生，正在追女生')).toBe('male');
-    expect(inferPlayerGender('20岁女性，不是男生，有个男友')).toBe('female');
+    // 自由文本不能穿透性别限制。
+    for (const player_gender of ['Gender: Male', '男，18岁，高三学生', '20岁女性，不是男生，有个男友']) {
+      expect(Stage1OutputSchema.parse({ player_gender }).player_gender).toBeUndefined();
+    }
     const maleChasingCheerleader = makeNpc('npc_chase', '杰克', {
       identity_anchor: '高三生，正在追求拉拉队队长',
       state: {
@@ -476,7 +472,7 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
         changed_fields: [],
       },
     });
-    expect(inferEntityGender(maleChasingCheerleader)).toBeNull();
+    expect(matchesRomanceGenderGate(maleChasingCheerleader, 'male')).toBe(false);
     const girlInBoyfriendHoodie = makeNpc('npc_hoodie', '艾米', {
       identity_anchor: '艺术社社员，爱穿男友风卫衣',
       state: {
@@ -490,7 +486,7 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
         changed_fields: [],
       },
     });
-    expect(inferEntityGender(girlInBoyfriendHoodie)).toBeNull();
+    expect(matchesRomanceGenderGate(girlInBoyfriendHoodie, 'female')).toBe(false);
 
     // 5b. 破局冻结态不可被同轮正向/情绪或跨轮 boundary 覆写；情绪态触发当轮不缩水、静默轮次自然期满
     const snap = createEmptySnapshot();
@@ -808,7 +804,7 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
           doing: '擦拭高脚杯',
           birth_date: '10-15',
           speech_habit: '开口前习惯先轻笑一声',
-          background: '未知', // 占位词必须被拦截，不得覆盖已有来历
+          background: null, // 未提供时保留已有来历
         },
       ],
     });

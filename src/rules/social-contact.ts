@@ -1,20 +1,65 @@
-import type { EntityRecord, MemoryRecord, RelationEdge, WorldSnapshot } from '@/storage/schema';
+import { isNarrativeRecord, isUncertainMemory, type EntityRecord, type MemoryRecord, type RelationEdge, type WorldDelta, type WorldSnapshot } from '@/storage/schema';
+
+export function findEntity(
+  entities: EntityRecord[],
+  idOrName?: string | null,
+  includeArchived = false,
+): EntityRecord | undefined {
+  if (!idOrName) return undefined;
+  const q = idOrName.trim();
+  if (!q) return undefined;
+  const low = q.toLowerCase();
+  const pool = includeArchived ? entities : entities.filter((e) => e.status !== 'archived');
+  const exact = pool.find((e) => e.entity_id === q);
+  if (exact) return exact;
+  const named = pool.filter((e) => e.name.toLowerCase() === low);
+  const hits = named.length ? named : pool.filter((e) => e.aliases.some((a) => a.toLowerCase() === low));
+  return hits.length === 1 ? hits[0] : undefined;
+}
 
 interface BackstageScope {
   allowedOffscreenIds?: ReadonlySet<string>;
   factionTurnEnabled?: boolean;
+  authorizedFactions?: ReadonlySet<string>;
 }
 
 export function isBackstageEntity(e: EntityRecord, scope: BackstageScope): boolean {
   if (e.status !== 'active' || e.sim_tier === 'background') return false;
   if (e.kind === 'npc') return !scope.allowedOffscreenIds || scope.allowedOffscreenIds.has(e.entity_id);
-  return e.kind !== 'faction' || scope.factionTurnEnabled !== false;
+  return e.kind !== 'faction' || (scope.factionTurnEnabled !== false &&
+    (!scope.authorizedFactions || scope.authorizedFactions.has(e.entity_id)));
+}
+
+/** 提示与结算共用同一份离场代表名单。先在完整名册消歧，再核对离场资格。 */
+export function factionRepresentatives(base: WorldSnapshot, group: EntityRecord, scope: BackstageScope) {
+  const reps = new Map<string, { name: string; mandate?: string }>();
+  if (group.kind !== 'faction' || !isBackstageEntity(group, scope)) return reps;
+  const npcs = base.entities.filter(e => e.kind === 'npc');
+  const leader = findEntity(npcs, group.leader_name);
+  if (leader && isBackstageEntity(leader, scope)) reps.set(leader.entity_id, { name: leader.name });
+  for (const edge of base.relations) {
+    if (edge.from_id !== group.entity_id || !edge.mandate?.trim()) continue;
+    const actor = npcs.find(e => e.entity_id === edge.to_id);
+    if (actor && isBackstageEntity(actor, scope)) reps.set(actor.entity_id, { name: actor.name, mandate: edge.mandate });
+  }
+  return reps;
+}
+
+export function authorizeFactionDecisions(
+  base: WorldSnapshot, decisions: WorldDelta['faction_decisions'], scope: BackstageScope,
+): Set<string> {
+  const allowed = new Set<string>();
+  for (const d of decisions ?? []) {
+    const group = base.entities.find(e => e.entity_id === d.faction_id && e.kind === 'faction');
+    if (group && factionRepresentatives(base, group, scope).has(d.actor_id)) allowed.add(group.entity_id);
+  }
+  return allowed;
 }
 
 /** 主角可见不等于人人皆知。街头传闻须按地区与时间判断，不能从个人记忆推断传播范围。 */
 export function isOpenFact(m: MemoryRecord): boolean {
-  return !m.owner_ids.length && m.visibility !== 'secret' && m.kind !== 'chronicle' &&
-    m.kind !== 'reflection' && m.kind !== 'rumor' && m.source_type !== 'rumor' && !m.propagation_path.length;
+  return !m.owner_ids.length && m.visibility !== 'secret' && m.kind === 'episodic' &&
+    m.source_type === 'witnessed' && !isUncertainMemory(m) && !m.propagation_path.length;
 }
 
 function matchesEntity(e: EntityRecord, id: string): boolean {
@@ -22,11 +67,12 @@ function matchesEntity(e: EntityRecord, id: string): boolean {
 }
 
 export function ownsMemory(e: EntityRecord, m: MemoryRecord): boolean {
-  return m.owner_ids.some((id) => matchesEntity(e, id));
+  return !isNarrativeRecord(m) && m.owner_ids.some((id) => matchesEntity(e, id));
 }
 
-export function alreadyKnows(e: EntityRecord, summary: string, memories: readonly MemoryRecord[]): boolean {
-  return memories.some((m) => m.summary === summary && m.kind !== 'reflection' && ownsMemory(e, m));
+export function alreadyKnows(e: EntityRecord, source: MemoryRecord, memories: readonly MemoryRecord[]): boolean {
+  return memories.some((m) => (m.origin_memory_id ?? m.memory_id) === (source.origin_memory_id ?? source.memory_id)
+    && m.kind !== 'reflection' && ownsMemory(e, m));
 }
 
 /** 用推演前的地点和关系确认接触机会。关系有方向，联络渠道可双向使用。 */
@@ -49,8 +95,8 @@ export function buildSocialContacts(
   const broad = new Set(entities.filter((e) => parents.has(e.entity_id)).map((e) => e.name));
   const places = new Map(actors.map((e) => {
     // 保留场所层级，不能把南北两个校区的办公室当作同一间。
-    const place = e.state.location_detail.split(/[；;]/)[0].trim().replace(/\s*[/｜|、,，]\s*/g, '/');
-    return [e.entity_id, broad.has(place) || /^(未知|不明|无|待定|—)$/.test(place) ? '' : place];
+    const place = e.state.location_detail.trim();
+    return [e.entity_id, broad.has(place) ? '' : place];
   }));
 
   function between(a: string, b: string) {
@@ -59,7 +105,7 @@ export function buildSocialContacts(
     if (!left || !right || a === b) return;
     const region = left.state.location_region_id;
     const other = right.state.location_region_id;
-    const place = (!region || !other || region === other) && places.get(a) === places.get(b) ? places.get(a) : '';
+    const place = (region === other) && places.get(a) === places.get(b) ? places.get(a) : '';
     const edges = links.get(a)!.get(b) ?? [];
     if (place || edges.length) return { place: place || '已有往来，可尝试联络', edges };
     for (const id of links.get(a)!.keys()) {
@@ -118,8 +164,8 @@ export function detectCoLocationCollisions(
         ['active', 'incubating', 'converging'].includes(t.status) &&
         ((t.owner_id === left && t.counterparty_ids.includes(right)) ||
          (t.owner_id === right && t.counterparty_ids.includes(left))));
-      if (shared || (a.state.current_goal && a.state.current_goal === b.state.current_goal)) {
-        reasons.push(shared ? `共同牵涉${shared.thread_id}` : '目标一致');
+      if (shared) {
+        reasons.push(`共同牵涉${shared.thread_id}`);
         priority += 4;
       }
       if (context) {
@@ -128,7 +174,7 @@ export function detectCoLocationCollisions(
           const [source, other] = ownsMemory(a, m) ? [a, b] : [b, a];
           if (![...m.entity_ids, ...m.focal_entity_ids].some((id) => matchesEntity(other, id))) continue;
           if (m.propagation_path.some((hop) => matchesEntity(other, hop.from_id) || matchesEntity(other, hop.to_id))) continue;
-          if (alreadyKnows(other, m.summary, context.knownMemories)) continue;
+          if (alreadyKnows(other, m, context.knownMemories)) continue;
           reasons.push(`${source.name}知悉${m.memory_id}，涉及${other.name}，权衡告知或保密`);
           priority += 6;
           break;

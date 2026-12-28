@@ -17,6 +17,8 @@ import '../src/ui/styles.css';
 import App from '../src/ui/App.vue';
 import { MemoryWorldRepository } from '@/storage/repository';
 import { WorldEngine } from '@/engine/pipeline';
+import { hashText, parseStoryDay } from '@/storage/schema';
+import { readMessageResources } from '@/host/st-host';
 import { createOpenAiCaller } from '@/engine/llm-client';
 import { buildSeed, PREVIEW_CHAT_ID } from './seed';
 
@@ -94,6 +96,7 @@ const stContext = {
 // ── 假宿主：TavernHelper（世界书） ────────────────────────────
 const books = new Map<string, Array<Record<string, unknown>>>([['preview_wb', []]]);
 (globalThis as Record<string, unknown>).TavernHelper = {
+  getVariables: () => q.has('variables') ? { display_data: { 行囊: { 银两: [0, '示例'], 干粮: [6] } } } : {},
   getChatWorldbookName: () => 'preview_wb',
   getOrCreateChatWorldbook: async () => 'preview_wb',
   getCharWorldbookNames: () => ({ primary: 'preview_card_wb', additional: [] }),
@@ -260,6 +263,15 @@ const settings = JSON.parse(localStorage.getItem('elsewhere_world_settings_v2') 
 
 if (!empty) {
   const seed = buildSeed();
+  const current = seed.revisions.find(r => r.rev_id === seed.chat.head_rev_id)!;
+  current.floor_content_hash = hashText(chatMessages[current.floor].mes);
+  if (q.has('calendar')) {
+    current.story_time = '2028-02-28 09:00';
+    current.story_day = parseStoryDay(current.story_time);
+    current.snapshot.threads = current.snapshot.threads.map(t => ({
+      ...t, due_day: current.story_day, last_progress_time: current.story_time,
+    }));
+  }
   if (crowd > 0) addCrowd(seed, crowd);
   await repo.saveChat(seed.chat);
   for (const rev of seed.revisions) await repo.saveRevision(rev, rev.rev_id === seed.chat.head_rev_id);
@@ -314,6 +326,7 @@ function addCrowd(seed: ReturnType<typeof buildSeed>, n: number): void {
 }
 
 const engine = new WorldEngine({
+  readMessageResources,
   repo,
   llm: createOpenAiCaller(settings.llm ?? { baseUrl: '', apiKey: '', model: '' }),
   modelName: settings.llm?.model ?? '',

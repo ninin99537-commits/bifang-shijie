@@ -674,7 +674,7 @@ describe('Batch 3-6 核心回归测试', () => {
       {
         story_time: '第2天 15:00',
         player_location: '青石镇',
-        continuation_points: [],
+        continuation_ops: [],
         item_ops: [],
         clue_ops: [],
         skill_ops: [],
@@ -850,7 +850,7 @@ describe('Batch 3-6 核心回归测试', () => {
         voice_snippets: [],
         entity_updates: [],
         thread_ops: [
-          { op: 'add', kind: 'world_plot', title: '漕运封渡！', content: '再次封渡' },
+          { op: 'add', kind: 'world_plot', title: '漕运封渡', content: '再次封渡' },
           { op: 'add', kind: 'world_plot', title: '新税风波', content: '全新事件' },
         ],
         metric_ops: [],
@@ -1286,15 +1286,18 @@ describe('Batch 3-6 核心回归测试', () => {
     expect(recalledIds).not.toContain('chr_5');
     expect(recalledIds).not.toContain('chr_6');
 
-    // 5) 无精排降级（fallback_local）且超限时：即便本轮输入 0 关键词命中，也自动按重要度+由近及远补满 detailLimit（仍跳过可见窗口内 chr_5/chr_6）
-    const ctxFallbackFull = await engine.prepareMainAiContext('c_vis_win', '行，早点睡了', {
+    expect(recalledIds).toHaveLength(3);
+    expect(recalledIds.some(id => id === 'chr_1' || id === 'chr_2')).toBe(true);
+
+    // 5) 超限且本地查找没有命中时，只保留窗口之外的两条近况，不能用无关旧事凑数。
+    const ctxFallback = await engine.prepareMainAiContext('c_vis_win', '行，早点睡了', {
       detailLimit: 3,
       recentDetailFixed: 2,
       skipRecentChronicles: 2,
     });
-    expect(ctxFallbackFull.mode).toBe('fallback_local');
-    expect(ctxFallbackFull.fixedIds).toEqual(['chr_3', 'chr_4']);
-    expect(ctxFallbackFull.recalledMemories.map((m) => m.memory_id)).toEqual(['chr_2', 'chr_3', 'chr_4']);
+    expect(ctxFallback.mode).toBe('fallback_local');
+    expect(ctxFallback.fixedIds).toEqual(['chr_3', 'chr_4']);
+    expect(ctxFallback.recalledMemories.map((m) => m.memory_id)).toEqual(['chr_3', 'chr_4']);
   });
 
   it('过期余波自动清理：跨天、大跨度或角色推进新场景且未写新余波时清除旧 afterglow_note，绝不出现大白天挂昨晚睡裙', () => {
@@ -1334,7 +1337,7 @@ describe('Batch 3-6 核心回归测试', () => {
       {
         story_time: '2018-09-04 07:40',
         player_location: '李高中 / 走廊',
-        continuation_points: [],
+        continuation_ops: [],
         item_ops: [],
         clue_ops: [],
         skill_ops: [],
@@ -1441,7 +1444,7 @@ describe('Batch 3-6 核心回归测试', () => {
         story_time: '2018-09-03 07:42',
         time_span_hours: 0.03,
         player_location: '李高中 / 英语教室',
-        continuation_points: [],
+        continuation_ops: [],
         item_ops: [],
         clue_ops: [],
         skill_ops: [],
@@ -1627,11 +1630,11 @@ describe('Batch 3-6 核心回归测试', () => {
         story_time: '2018-09-03 11:51',
         time_span_hours: 0.15,
         player_location: '李高中 / 食堂',
-        continuation_points: [],
+        continuation_ops: [],
         item_ops: [],
         clue_ops: [],
         skill_ops: [],
-        presence_map: [{ name: '卡西·霍华德', mode: 'on_scene', interaction_kind: 'private' }],
+        presence_map: [{ name: '卡西·霍华德', mode: 'on_scene', interaction_kind: 'private' }, { name: '汉娜', mode: 'remote' }],
         new_entities: [],
         entity_renames: [],
         on_scene_updates: [],
@@ -1669,13 +1672,12 @@ describe('Batch 3-6 核心回归测试', () => {
         romance_events: [],
         physiology_events: [],
         social_relation_ops: [],
-        knowledge_propagations: [
-          // 1) 对已经在场的卡西重复传播同楼正面纪要 -> 应跳过不复制
-          { memory_hint: '音乐社招新传闻', from_name: 'Lim', to_name: '卡西·霍华德', medium: '当面' },
-          // 2) 对未在场的汉娜转述同楼正面纪要 -> 派生为 episodic，绝不产生第二条 chronicle
-          { memory_hint: '音乐社招新传闻', from_name: 'Lim', to_name: '汉娜', medium: '短信' },
-        ],
-        memory_events: [],
+        knowledge_propagations: [],
+        memory_events: ['卡西·霍华德', '汉娜'].map((name) => ({
+          owner_names: [name], entity_names: [name], speaker_name: 'Lim',
+          medium: name === '汉娜' ? '短信' : '当面', summary: '音乐社正在招新',
+          source_type: 'told' as const, source_detail: '主角转告', salience: 'normal' as const,
+        })),
         world_ripples: [],
         deceased_reports: [],
       },
@@ -1694,17 +1696,19 @@ describe('Batch 3-6 核心回归测试', () => {
       },
     );
 
-    // 1) 主角自己立的承诺保留下来并自动关联到卡西
+    // 1) 主角自己的计划不因文字出现他人姓名而绑定给对方
     const promise = res.snapshot.threads.find((t) => t.title === '周三中午陪卡西看音乐社排练');
     expect(promise).toBeDefined();
-    expect(promise?.owner_id).toBe('npc_cassie');
+    expect(promise?.owner_id).toBeNull();
 
     // 2) 正面纪要只有 1 条，绝不因知情传播复制出重复 chronicle；给汉娜的转述为 episodic
     const chronicles = res.memories.filter((m) => m.kind === 'chronicle');
     expect(chronicles.length).toBe(1);
     const toldHannah = res.memories.find((m) => m.kind === 'episodic' && m.owner_ids.includes('npc_hannah'));
     expect(toldHannah?.source_type).toBe('told');
-    expect(res.memories.some((m) => m.kind === 'episodic' && m.owner_ids.includes('npc_cassie'))).toBe(false);
+    expect(chronicles[0].owner_ids).toEqual([]);
+    expect(toldHannah?.propagation_path[0]).toMatchObject({ from_id: 'PLAYER', to_id: 'npc_hannah', medium: '短信' });
+    expect(res.memories.find((m) => m.owner_ids.includes('npc_cassie'))?.propagation_path[0].medium).toBe('当面');
 
     // 3) 关系变动自动补齐 summary，不再留空显示「暂无往来记录」
     const cassieRel = res.snapshot.relations.find((r) => r.from_id === 'npc_cassie' && r.to_id === 'PLAYER');

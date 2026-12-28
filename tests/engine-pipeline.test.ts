@@ -21,7 +21,7 @@ describe('约定在正文与幕后之间的衔接', () => {
   const meeting = {
     new_entities: [{ name, kind: 'npc', identity_anchor: '班主任' }],
     presence_map: [{ name, mode: 'on_scene' }],
-    new_promises: [{ title: '面谈', content: '到办公室面谈', owner_name: name, due_label: '明天下午四点' }],
+    new_promises: [{ title: '面谈', content: '到办公室面谈', owner_name: name, due_day: '2018-09-04', due_minute: 960, due_label: '明天下午四点' }],
   };
 
   it('手改期限同步改判定与人物档案，次日再保存相同的原话不会滚动顺延，清空后不残留', async () => {
@@ -37,7 +37,7 @@ describe('约定在正文与幕后之间的衔接', () => {
       },
     });
     await engine.runRound({ chatId, floor: 1, swipeId: 0, latestReply: '约好面谈' });
-    const patch = { due_label: '明天下午五点半' };
+    const patch = { due_label: '明天下午五点半', due_day: 17778, due_minute: 1050 };
     const moved = await engine.updateThread(chatId, 'T1', patch);
     expect(moved!.snapshot.threads[0].due_minute).toBe(1050);
     const text = projectWorldbookEntries(moved!).map((e) => e.content).join('\n');
@@ -46,6 +46,16 @@ describe('约定在正文与幕后之间的衔接', () => {
     expect(requests[1]).toContain('2018-09-04 17:30');
     const saved = await engine.updateThread(chatId, 'T1', { ...patch, title: '办公室面谈' });
     expect(saved!.snapshot.threads[0]).toMatchObject({ status: 'active', due_day: moved!.snapshot.threads[0].due_day });
+    const clock = await engine.updateThread(chatId, 'T1', { due_minute: 0 });
+    expect(clock!.snapshot.threads[0]).toMatchObject({ due_day: 17778, due_minute: 0 });
+    expect(projectWorldbookEntries(clock!).map(e => e.content).join()).toContain('2018-09-04 00:00');
+    const invalid = await engine.updateThread(chatId, 'T1', { due_minute: 1440 });
+    expect(invalid!.snapshot.threads[0].due_minute).toBe(0);
+    const dayOnly = await engine.updateThread(chatId, 'T1', { due_day: 17779 });
+    expect(dayOnly!.snapshot.threads[0]).toMatchObject({ due_day: 17779, due_minute: null });
+    const unbound = await engine.updateThread(chatId, 'T1', { due_day: null, due_minute: 600 });
+    expect(unbound!.snapshot.threads[0]).toMatchObject({ due_day: null, due_minute: null, due_label: patch.due_label });
+    await engine.updateThread(chatId, 'T1', patch);
     const cleared = await engine.updateThread(chatId, 'T1', { due_label: undefined });
     expect(cleared!.snapshot.threads[0]).toMatchObject({ due_day: null, due_minute: null });
   });
@@ -107,7 +117,7 @@ describe('约定在正文与幕后之间的衔接', () => {
     let facts: object = {
       ...meeting, story_time: '2018-09-03 15:59', time_span_hours: 0,
       new_entities: [...meeting.new_entities, { name: '王教练', kind: 'npc', identity_anchor: '校队教练' }],
-      new_promises: [{ ...meeting.new_promises[0], due_label: '今天16:00' }],
+      new_promises: [{ ...meeting.new_promises[0], due_label: '今天16:00', due_day: '2018-09-03' }],
     };
     const engine = new WorldEngine({
       repo: new MemoryWorldRepository(),
@@ -138,6 +148,7 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
         if (outcome === 'error') throw new Error('模拟幕后超时');
         return { usage, tool_calls: [], content: JSON.stringify({
           narrative_note: { focus, empty: '林淼去了教室', quiet: '无实质变动', invalid: '' }[outcome],
+          entity_updates: ['focus', 'empty'].includes(outcome) ? [{ name: '林淼', doing: '进教室' }] : [],
           focal_highlights: outcome === 'empty' ? [] : ['  ', focus + '（npc_lin）'],
         }) };
       },
@@ -326,7 +337,7 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
         const source = opening.split('\n').find((line) => line.includes(news))?.match(/mem_notice/)?.[0];
         return { usage, tool_calls: [], content: JSON.stringify(pair && source ? {
           narrative_note: '林婉向周杭发短信确认换班，周杭更信任林婉。',
-          knowledge_propagations: [{ memory_hint: source, from_name: '林婉', to_name: '周杭', medium: '短信' }],
+          knowledge_propagations: [{ memory_id: source, from_name: '林婉', to_name: '周杭', medium: '短信' }],
           social_relation_ops: [{ from_name: '周杭', to_name: '林婉', trust_delta: 5 }],
         } : { narrative_note: '无实质变动' }) };
       },

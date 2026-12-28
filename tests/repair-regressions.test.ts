@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { advanceBackstageClock, reconcileIncomingMemories } from '@/rules/world-rules';
+import { advanceBackstageClock, applyKnowledgePropagations, applyStage1Output, applyWorldDelta, reconcileIncomingMemories } from '@/rules/world-rules';
 import { filterVisibleMemories } from '@/memory/retrieval';
 import { projectWorldbookEntries } from '@/projection/worldbook';
-import { createDefaultChatMeta, createEmptySnapshot, hashText, type MemoryRecord, type Revision } from '@/storage/schema';
+import { RevisionSchema, Stage1OutputSchema, WorldDeltaSchema, createDefaultChatMeta, createEmptySnapshot, hashText, type MemoryRecord, type Revision } from '@/storage/schema';
 import { MemoryWorldRepository } from '@/storage/repository';
-import { WorldEngine } from '@/engine/pipeline';
+import { WorldEngine, buildRecallQueriesFromMessages } from '@/engine/pipeline';
+import { FULL_COARSE_LIMIT } from '@/memory/hybrid-retriever';
 
 function memory(overrides: Partial<MemoryRecord> = {}): MemoryRecord {
   const summary = overrides.summary ?? '旧事实';
@@ -128,5 +129,315 @@ describe('幕后与记忆修复回归', () => {
     };
     const entries = projectWorldbookEntries(revision, { recalledMemories: visible });
     expect(entries.find((entry) => entry.role === 'memory')?.content).toContain('旧事实');
+  });
+});
+
+describe('剧情纪要、人物知情与约定进展', () => {
+  const usage = { prompt: 1, completion: 1, cached: 0 };
+  const chatId = 'chat';
+  const scene = ['同桌', '前排同学', '老师'];
+  const present = (name: string) => ({ name, mode: 'on_scene' });
+  const actors = scene.map(name => ({ name, kind: 'npc', identity_anchor: name }));
+  const ctx = { chatId, revId: 'r2', storyDay: 2, storyTime: '第2天 11:00', storyOrder: 2, floor: 2, stanceEnabled: false };
+  const first = {
+    story_time: '2018-09-04 10:00', time_span_hours: 0.1, new_entities: actors, presence_map: scene.map(present),
+    chronicle_entry: { summary: '课堂上私聊核验细节', detail: '老师在讲台，前排同学在看书。', focal_names: ['同桌'] },
+    memory_events: [
+      { summary: '曾有一次电话核验', owner_names: ['PLAYER'], speaker_name: '同桌', medium: '耳语',
+        source_type: 'told', source_detail: '同桌转述' },
+      { summary: '我猜明天也会核验', owner_names: ['PLAYER'], source_type: 'inferred', source_detail: '主角猜测' },
+      { summary: '全班须交表', owner_names: ['PLAYER', ...scene], source_type: 'witnessed', source_detail: '老师宣布' },
+    ],
+    clue_ops: [{ op: 'upsert', title: '申办手续', question: '谁能代办手续？', visibility: 'secret', knowers: ['PLAYER'] }],
+  };
+
+  it('同场不授权私聊，旧整楼纪要也不能给前排同学作传话依据；课堂通知可保留', async () => {
+    const repo = new MemoryWorldRepository();
+    let facts: object = first;
+    let prompt = '';
+    const engine = new WorldEngine({
+      repo, llm: async () => ({ content: JSON.stringify(facts), usage, tool_calls: [] }),
+      backstageLlm: async ({ messages }) => {
+        prompt = JSON.stringify(messages);
+        return { content: JSON.stringify({ narrative_note: '无实质变动' }), usage, tool_calls: [] };
+      },
+    });
+    const { revision } = await engine.runRound({ chatId, floor: 1, swipeId: 0, latestReply: '上课' });
+    const all = await repo.listMemories(chatId);
+    const whole = all.find(m => m.kind === 'chronicle')!;
+    const privateMsg = all.find(m => m.source_type === 'told')!;
+    const id = (name: string) => revision.snapshot.entities.find(e => e.name === name)!.entity_id;
+    expect(whole.owner_ids).toEqual([]);
+    expect(whole.entity_ids).toContain(id('前排同学'));
+    expect(privateMsg.owner_ids).toEqual([id('同桌'), 'PLAYER']);
+    expect(privateMsg.propagation_path).toMatchObject([{ from_id: id('同桌'), to_id: 'PLAYER', medium: '耳语' }]);
+    expect(projectWorldbookEntries(revision).find(e => e.id === 'clues')?.content).toContain('谁能代办手续');
+    const historical = { ...whole, owner_ids: [id('前排同学')] };
+    await repo.upsertMemories([historical]);
+    const result = applyKnowledgePropagations([historical, privateMsg], [], revision.snapshot.entities,
+      [whole.memory_id, privateMsg.memory_id].map(memory_id => ({
+        memory_id, from_name: '前排同学', to_name: '老师', medium: '口头',
+      })), { chatId, revId: 'next', storyDay: 1, storyTime: '11:00', storyOrder: 2 });
+    expect(result.mutatedOrAdded).toEqual([]);
+    facts = { story_time: '2018-09-04 11:00', time_span_hours: 1, presence_map: ['同桌', '老师'].map(present) };
+    await engine.runRound({ chatId, floor: 2, swipeId: 0, latestReply: '离开教室' });
+    expect(prompt).toContain('全班须交表');
+    expect(prompt).not.toMatch(/私聊核验细节|曾有一次电话核验|我猜明天也会核验|谁能代办手续/);
+  });
+
+  it('只按编号更正同一知情人的旧认知，不误伤另一个证人、锁定项或别的分支', () => {
+    const old = memory({ kind: 'episodic', owner_ids: ['a'], summary: '周五前可以报名' });
+    const other = { ...old, memory_id: 'other', owner_ids: ['b'] };
+    const next = { ...old, memory_id: 'next', created_rev_id: 'r2', summary: '周五前不可以报名' };
+    const replace = (supersedesId: string, lock = false) => reconcileIncomingMemories(
+      [{ ...old, locked: lock }, other], [{ record: next, supersedesId }], 'r2', new Set(['r1'])).toUpsert;
+    for (const ref of [old.summary, 'other', 'unknown']) expect(replace(ref)).toEqual([next]);
+    expect(replace(old.memory_id, true)).toEqual([next]);
+    const out = replace(old.memory_id);
+    expect(filterVisibleMemories(out, new Set(['r1','r2']), 2)).toEqual([next]);
+    expect(filterVisibleMemories(out, new Set(['r1']), 1)).toEqual([old]);
+    expect(old.invalidated_rev_ids).toEqual([]);
+  });
+
+  it('同一通知可分头更正，剩下的人仍信旧说，主角收到更正后不再从旧副本召回，回滚复原', () => {
+    const old = memory({ kind: 'episodic', owner_ids: ['a', 'b', 'PLAYER'], entity_ids: ['a', 'b', 'PLAYER'],
+      focal_entity_ids: ['PLAYER'], visibility: 'public', summary: '周一集合' });
+    const reports = ['a', 'PLAYER'].map(id => ({
+      supersedesId: old.memory_id,
+      record: { ...old, memory_id: 'new_' + id, created_rev_id: 'r2', owner_ids: [id], summary: '集合改周二' },
+    }));
+    for (const changes of [reports, [...reports].reverse()]) {
+      const result = reconcileIncomingMemories([old], changes, 'r2', new Set(['r1']));
+      const current = filterVisibleMemories(result.toUpsert, new Set(['r1','r2']), 2);
+      const stale = current.filter(m => m.summary === old.summary);
+      expect(stale).toMatchObject([{ owner_ids: ['b'], visibility: 'secret', origin_memory_id: old.memory_id }]);
+      expect(current.filter(m => m.visibility !== 'secret').map(m => m.summary)).toEqual(['集合改周二','集合改周二']);
+      expect(filterVisibleMemories(result.toUpsert, new Set(['r1']), 1)).toEqual([old]);
+    }
+  });
+
+  it('不授予未登场、仅提到或已故者新记忆，转述限有渠道的单个听者，实体别名冲突不能冒领', () => {
+    const base = createEmptySnapshot();
+    const declared = [...actors, { name: '远方同学', kind: 'npc' }];
+    const snap = applyStage1Output(base, Stage1OutputSchema.parse({ new_entities: declared }), ctx).snapshot;
+    snap.entities[2].status = 'unintroduced';
+    snap.entities[3].status = 'deceased';
+    snap.entities[0].aliases = ['同学'];
+    snap.entities[1].aliases = ['同学'];
+    const sent = { summary: '交表前核验', owner_names: ['同桌'], speaker_name: 'PLAYER',
+      medium: '电话', source_type: 'told', source_detail: '通话' };
+    const result = applyStage1Output(snap, Stage1OutputSchema.parse({
+      presence_map: [{ name: '同桌', mode: 'remote' }, { name: '前排同学', mode: 'mentioned' }],
+      memory_events: [
+        sent, { ...sent, speaker_name: '' }, { ...sent, source_detail: '' }, { ...sent, medium: '' },
+        { ...sent, owner_names: ['同桌','PLAYER'] }, { ...sent, speaker_name: '前排同学' }, { ...sent, owner_names: ['同学'] },
+        ...declared.slice(1).map(({name}) => ({ ...sent, owner_names: [name], source_type: 'witnessed' })),
+      ],
+    }), ctx);
+    expect(result.memories).toMatchObject([{ summary: sent.summary, propagation_path: [{ medium: '电话' }] }]);
+  });
+
+  it('公开新问题不继承旧秘密的答案、知情人或下一步，幕后无权改写公开问题', () => {
+    const secret = { op: 'upsert', title: '失踪的凭证', question: '柜中有副本吗？', visibility: 'secret',
+      confirmed_facts: ['副本在锁柜'], knowers: ['保管人'], next_step: '去开柜门' };
+    const snap = applyStage1Output(createEmptySnapshot(), Stage1OutputSchema.parse({ clue_ops: [secret] }), ctx).snapshot;
+    const open = { op: 'upsert', title: '缺少凭证', question: '凭证在哪？', knowers: ['PLAYER'], clue_id: snap.clues[0].clue_id };
+    const learned = applyStage1Output(snap, Stage1OutputSchema.parse({ clue_ops: [open] }), ctx).snapshot;
+    expect(learned.clues).toMatchObject([snap.clues[0], { visibility: 'public', confirmed_facts: [], knowers: ['PLAYER'] }]);
+    const after = applyWorldDelta(learned, WorldDeltaSchema.parse({ clue_ops: [
+      { ...secret, clue_id: learned.clues[1].clue_id }, { op: 'resolve', clue_id: learned.clues[1].clue_id },
+    ] }), ctx).snapshot;
+    expect(after.clues).toEqual(learned.clues);
+    const rev = RevisionSchema.parse({ rev_id: 'r2', chat_id: chatId, story_order: 2, floor: 2, created_at: 1, snapshot: after });
+    const visible = projectWorldbookEntries(rev).map(e => e.content).join();
+    expect(visible).toContain(open.question);
+    expect(visible).not.toMatch(/保管人|副本|锁柜|柜门/);
+  });
+
+  it('待接续同时完成、等待、换课和手动修改后旧编号均不可误删，空报与冲突保留原项', async () => {
+    const repo = new MemoryWorldRepository();
+    let facts: object = {};
+    let prompt = '';
+    const engine = new WorldEngine({ repo, llm: async req => {
+      prompt = req.messages.map(m => m.content).join('\n');
+      return { usage, tool_calls: [], content: JSON.stringify(facts) };
+    } });
+    const run = async (floor: number, ops: object[]) => {
+      facts = { continuation_ops: ops };
+      return (await engine.runRound({ chatId, floor, swipeId: 0, latestReply: '换课' })).revision.snapshot.continuation_points;
+    };
+    const done = (point_id: string) => ({ op: 'completed', point_id, evidence: '已作答' });
+    const listedId = (text: string) => prompt.match(new RegExp('(C[0-9]+) ' + text))![1];
+    const all = await run(1, [{ op: 'add', text: '自我介绍' }, { op: 'add', text: '走廊碰头', condition: '下课铃响' }]);
+    expect(await run(2, [])).toEqual(all);
+    expect(await run(3, [done('C9'), { ...done('C1'), evidence: ' ' }, done('C2'), { op: 'wait', point_id: 'C2' }])).toEqual(all);
+    const waiting = await run(4, [done('C1'), { op: 'wait', point_id: 'C2' }]);
+    expect(waiting).toEqual(['走廊碰头（条件：下课铃响）']);
+    expect(await run(5, [done('C1')])).toEqual(waiting);
+    const id = listedId('走廊碰头');
+    await engine.updateContinuationPoints(chatId, ['等候下一次点名']);
+    expect(await run(6, [done(id)])).toEqual(['等候下一次点名']);
+    expect(await run(7, [{ op: 'invalidated', point_id: listedId('等候下一次点名'), evidence: '老师取消点名' }])).toEqual([]);
+    expect(await run(8, [{ op: 'add', text: '还书', point_id: 'C1' }])).toEqual([]);
+  });
+
+  it('主角和明确同行者转到二楼，远程、转述提及的人不被搬到教室，换地区不沿用旧房号', () => {
+    const before = applyStage1Output(createEmptySnapshot(), Stage1OutputSchema.parse({
+      player_location: '学校 / 一楼', new_entities: [actors[0], { kind: 'region', name: '车站' }],
+      on_scene_updates: [{ name: '同桌', at_player_location: true }],
+    }), ctx).snapshot;
+    const place = '学校 / 二楼 / 实验室';
+    const next = applyStage1Output(before, Stage1OutputSchema.parse({
+      player_location: place, new_entities: actors.slice(1), presence_map: [present('同桌'),
+        { name: '前排同学', mode: 'mentioned' }, { name: '老师', mode: 'remote' }],
+      on_scene_updates: [{ name: '同桌', at_player_location: true, location_detail: '旧位置' }],
+    }), ctx).snapshot;
+    const state = (name: string) => next.entities.find(e => e.name === name)!.state;
+    expect(state('学校').location_detail).toBe(place);
+    expect(state('同桌').location_detail).toBe(place);
+    for (const name of ['前排同学','老师']) expect(state(name)).toMatchObject({ location_detail: '', location_region_id: null });
+    const moved = applyWorldDelta(next, WorldDeltaSchema.parse({ entity_updates: [{ name: '同桌', location_region_id: '车站' }] }), ctx);
+    expect(moved.snapshot.entities.find(e => e.name === '同桌')!.state.location_detail).toBe('');
+    expect(state('同桌').location_detail).toBe(place);
+  });
+
+  it('推测即使铭刻也不升级成事实，转述仍保留不确定性', () => {
+    const guess = memory({ kind: 'episodic', owner_ids: ['PLAYER'], source_type: 'inferred', summary: '可能延后' });
+    const rev = RevisionSchema.parse({ rev_id: 'r1', chat_id: chatId, floor: 1, story_order: 1,
+      created_at: 1, snapshot: { entities: [{ entity_id: 'one', kind: 'npc', name: '同桌' }] } });
+    const recalled = projectWorldbookEntries(rev, { recalledMemories: [guess] }).find(e => e.id === 'recalled_memories')!;
+    expect(recalled.content).toContain('尚未证实');
+    expect(recalled.content).not.toContain('均为已发生事实');
+    const pinned = projectWorldbookEntries(rev, { pinnedMemories: [{ ...guess, pinned: true }] }).find(e => e.id === 'pinned_memories')!;
+    expect(pinned.content).toContain('【未证实】可能延后');
+    const pass = applyKnowledgePropagations([guess], [], rev.snapshot.entities,
+      [{ memory_id: guess.memory_id, from_name: 'PLAYER', to_name: '同桌', medium: '当面' }],
+      {chatId, revId: 'r2', storyDay: 1, storyTime: '12:00', storyOrder: 2});
+    expect(pass.mutatedOrAdded[0].is_fallible).toBe(true);
+  });
+
+  it('本地无匹配时只给固定近况，常规和超时两条路径都不强塞无关全文', async () => {
+    const repo = new MemoryWorldRepository();
+    const engine = new WorldEngine({ repo, llm: async () => { throw Error('不调用模型'); } });
+    const rev = RevisionSchema.parse({ rev_id: 'r1', chat_id: chatId, floor: 6, story_order: 6, created_at: 1, snapshot: {} });
+    const records = Array.from({length: 6}, (_, i) => memory({
+      memory_id: 'note' + i, summary: '舞台排练' + i, reveal_order: i+1, created_at: i,
+    }));
+    await repo.commitRound({ revision: rev, memories: records });
+    for (const result of [await engine.prepareMainAiContext(chatId, '嗯。', { detailLimit: 4 }),
+      await engine.prepareMainAiContextLocalFallback(chatId, rev, '嗯。', '模拟超时', 4)]) {
+      expect(result.chronicleIndex).toHaveLength(6);
+      expect(result.recalledMemories.map(m => m.memory_id)).toEqual(['note3', 'note4']);
+    }
+  });
+
+  it('原约、部分履行、剩余义务与最终履约沿一个编号演进，回退不会带回后来的结果', async () => {
+    const repo = new MemoryWorldRepository();
+    const messages: string[] = [];
+    let facts: object = { story_time: '2018-09-04 10:00', continuation_ops: [{ op: 'add', text: '铃响后找同桌' }], new_entities: [actors[0]], presence_map: [present('同桌')],
+      new_promises: [{ owner_name: '同桌', title: '还款', content: '共还十八元', due_label: '明天下午四点', due_day: '2018-09-05', due_minute: 960 }] };
+    const engine = new WorldEngine({ repo, llm: async req => {
+      messages.push(JSON.stringify(req.messages));
+      return { usage, tool_calls: [], content: JSON.stringify(facts) };
+    } });
+    const run = async (floor: number) => (await engine.runRound({chatId, floor, swipeId: 0, latestReply: '第' + floor + '轮'})).revision;
+    const start = await run(1);
+    const tid = start.snapshot.threads[0].thread_id;
+    const update = (status: string, result: string) => ({ presence_map: [present('同桌')], story_time: '2018-09-05 11:00',
+      resolved_promise_ids: [{ thread_id: tid, status, result }] });
+    facts = update('progressed', '已还十元，仍欠八元');
+    const mid = await run(2);
+    expect(mid.snapshot.threads).toMatchObject([{ status: 'active', thread_id: tid, content: '共还十八元',
+      result: '已还十元，仍欠八元', due_day: start.snapshot.threads[0].due_day, due_minute: 960 }]);
+    expect(projectWorldbookEntries(mid).map(e => e.content).join()).toContain('仍欠八元');
+    facts = update('completed', '已付清');
+    const end = await run(3);
+    expect(messages[1]).toContain('铃响后找同桌');
+    expect(messages[2]).toContain('仍欠八元');
+    expect(end.snapshot.threads).toMatchObject([{ thread_id: tid, status: 'completed', result: '已付清' }]);
+    expect((await engine.checkoutRevision(chatId, start.rev_id))?.snapshot.threads[0].result).toBeUndefined();
+    expect((await engine.checkoutRevision(chatId, mid.rev_id))?.snapshot.threads[0].result).toContain('仍欠八元');
+  });
+
+  it('长正文换场与超过筛选上限时，开放旧约及立约原话供模型评分，不向主角直接塞入低分或过期记录', async () => {
+    const repo = new MemoryWorldRepository();
+    const quote = '“下午四点来找我，记得带上学生证。”';
+    const source = memory({ memory_id: 'origin', summary: '约在办公室见面', key_dialogue: quote });
+    const records = Array.from({length: 300}, (_, i) => memory({
+      memory_id: 'lecture' + i, summary: '例题讲解' + i, created_at: 10 + i, reveal_order: i + 2,
+    }));
+    const oldRelay = memory({ source_type: 'told', owner_ids: ['PLAYER'], summary: '旧的转述', memory_id: 'relay' });
+    const terms = ['办公室面谈', '归还十八元', '赌约冰水', ...Array.from({ length: 35 }, (_, i) => '排练' + i)];
+    const threads = terms.map((title, i) => ({
+      thread_id: 'T' + i, kind: 'promise', title, content: title, frozen: true,
+      ...(i === 0 ? { due_day: 2, due_minute: 960, source_memory_id: source.memory_id } : {}),
+      ...(i === 2 ? { result: '胜负已定，放学请客' } : {}),
+    }));
+    const rev = RevisionSchema.parse({ rev_id: 'r1', chat_id: chatId, floor: 310, story_order: 310, created_at: 1, snapshot: { threads } });
+    await repo.commitRound({ revision: rev, memories: [source, oldRelay, ...records,
+      memory({ memory_id: 'secret', summary: '幕后隐情', visibility: 'secret' }),
+      memory({ memory_id: 'future', summary: '未来的事', reveal_order: 311 }),
+    ] });
+    const long = '老师分发量筒，讲台上摆着一套实验装置。'.repeat(100);
+    const queries = buildRecallQueriesFromMessages([{ isUser: false, text: long }, { isUser: true, text: '去赴四点的约' }]);
+    expect(queries.focusedQuery).toBe('去赴四点的约');
+    const coarse: string[] = [];
+    const fine: string[] = [];
+    const engine = new WorldEngine({ repo, llm: async () => { throw Error('不可请求外部模型'); },
+      memoryConfig: { decisions: { baseUrl: 'https://mock.invalid', model: 'sim', keysRaw: 'mock', minScore: 1.8 } },
+      fetchFn: async (_, init) => {
+        const { input, questions } = JSON.parse(String(init?.body)) as { input: string; questions: Record<string, unknown> };
+        if (!input.includes(long) || !input.includes('去赴四点的约')) throw Error('缺少完整上下文');
+        const lines = input.split('\n');
+        const answers = Object.fromEntries(Object.keys(questions).map((key, i) => {
+          const line = lines.find(s => s.startsWith('#' + i + '｜')) ?? '';
+          (key.startsWith('c') ? coarse : fine).push(line);
+          return [key, { score: line.includes(source.summary) || line.includes(terms[0]) ? 3 : 0, confidence: 1 }];
+        }));
+        return new Response(JSON.stringify({ answers }));
+      },
+    });
+    const result = await engine.prepareMainAiContext(chatId, queries.focusedQuery, { l3Query: queries.fullContextQuery });
+    expect(coarse).toHaveLength(FULL_COARSE_LIMIT);
+    for (const text of [source.summary, '16:00', '归还十八元', '胜负已定，放学请客']) expect(coarse.join()).toContain(text);
+    expect(coarse.join()).not.toMatch(/幕后隐情|未来的事/);
+    expect(fine.join()).toContain(quote);
+    expect(result.recalledMemories.map(m => m.memory_id)).toEqual(expect.arrayContaining(['origin','vthr:T0']));
+    expect(result.recalledMemories.map(m => m.summary).join()).not.toMatch(/十八元|放学请客/);
+    expect(result.chronicleIndex).toHaveLength(250);
+    const local = await engine.prepareMainAiContextLocalFallback(chatId, rev, '旧的转述', '超时');
+    expect(local.recalledMemories.find(m => m.memory_id === 'relay')?.kind).toBe('episodic');
+    for (const track of [result, local]) expect(track.chronicleIndex.some(m => m.memory_id === 'relay')).toBe(false);
+    expect((await repo.listMemories(chatId)).find(m => m.memory_id === 'relay')?.kind).toBe('chronicle');
+  });
+
+  it('赌约从一比零到胜负已定仍等放学请客，结清后才撤下，旧分支保留原话与进度', async () => {
+    const repo = new MemoryWorldRepository();
+    const quote = '“谁输了，放学就请对方喝冰水。”';
+    const prompts: string[] = [];
+    const base = { new_entities: [actors[0]], chronicle_entry: { summary: '体育课打赌', key_dialogue: quote },
+      new_promises: [{ owner_name: '同桌', title: '冰水赌约', content: quote, due_label: '放学' }] };
+    const progress = (result: string, status = 'progressed') => ({ resolved_promise_ids: [{ thread_id: 'T1', status, result }] });
+    const rounds = [base, progress('一比零，胜负未定'), progress('同桌胜，等放学由主角请客'), {}, progress('已交付冰水','completed')];
+    const engine = new WorldEngine({ repo, llm: async req => {
+      prompts.push(JSON.stringify(req.messages));
+      return { usage, tool_calls: [], content: JSON.stringify({ presence_map: [present('同桌')], ...rounds.shift() }) };
+    } });
+    const run = async (floor: number) => (await engine.runRound({ chatId, floor, swipeId: 0, latestReply: '模拟赛程' })).revision;
+    const start = await run(1);
+    const first = await run(2);
+    await run(3);
+    const after = await run(4);
+    expect(prompts[2]).toContain('一比零');
+    expect(prompts[3]).toContain('等放学由主角请客');
+    expect(prompts[3]).not.toContain('一比零');
+    expect(after.snapshot.threads).toMatchObject([{ thread_id: 'T1', status: 'active', due_label: '放学',
+      result: '同桌胜，等放学由主角请客', content: quote, source_memory_id: start.snapshot.threads[0].source_memory_id }]);
+    const recall = async () => (await engine.prepareMainAiContext(chatId, '冰水赌约')).recalledMemories.map(m => m.memory_id);
+    expect(await recall()).toContain('vthr:T1');
+    expect((await run(5)).snapshot.threads[0].status).toBe('completed');
+    expect(await recall()).not.toContain('vthr:T1');
+    expect((await engine.checkoutRevision(chatId, first.rev_id))?.snapshot.threads[0].result).toContain('一比零');
+    expect((await repo.listMemories(chatId)).find(m => m.memory_id === first.snapshot.threads[0].source_memory_id)?.key_dialogue).toBe(quote);
   });
 });

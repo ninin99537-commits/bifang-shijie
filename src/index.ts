@@ -13,6 +13,7 @@ import {
   currentChatId,
   loadGlobalSettings,
   readCurrentChatContext,
+  readMessageResources,
 } from './host/st-host';
 
 const RECALL_TIMEOUT_MS = 15_000;
@@ -43,6 +44,7 @@ function bootstrap(): void {
     forceActivateIds?: Set<string>;
   } | null = null;
   const engine = new WorldEngine({
+    readMessageResources,
     repo,
     llm: createOpenAiCaller(initialSettings.llm),
     backstageLlm:

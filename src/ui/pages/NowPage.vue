@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { publicKnowledge, unreadReaches } from '@/storage/visibility';
+import { resourceFieldKey as fieldKey } from '@/storage/schema';
 import type {
   BootstrapLoreCandidate,
   BootstrapLoreCatalog,
@@ -8,6 +9,7 @@ import type {
   KeyItemRecord,
   ProtagonistSkill,
   ProtagonistState,
+  ResourceField,
   Revision,
   SceneRecord,
 } from '@/storage/schema';
@@ -22,6 +24,7 @@ const props = defineProps<{
   revision: Revision | null;
   scenes: SceneRecord[];
   immersive: boolean;
+  resourceOptions?: () => ResourceField[];
   commSpeed?: CommSpeed;
   busy: boolean;
   skillsEnabled: boolean;
@@ -87,6 +90,9 @@ watch(
 );
 
 const editingProto = ref(false);
+const fieldOptions = ref<ResourceField[]>([]);
+const selectedPaths = ref<string[]>([]);
+watch(() => [props.revision?.rev_id, props.immersive], () => { editingProto.value = false; });
 const protoDraft = ref<ProtagonistState>({ identity: '', outfit: '', status: '', resources: '' });
 const editingCont = ref(false);
 const contDraftText = ref('');
@@ -198,6 +204,11 @@ function toneClass(idx: number): string {
 
 function openProtoEdit(): void {
   const p = protagonist.value;
+  const linked = p?.resource_fields ?? [];
+  const fields = new Map(linked.map(f => [fieldKey(f), f]));
+  if (!props.immersive) for (const f of props.resourceOptions?.() ?? []) fields.set(fieldKey(f), f);
+  fieldOptions.value = [...fields.values()];
+  selectedPaths.value = linked.map(fieldKey);
   protoDraft.value = {
     identity: p?.identity ?? '',
     outfit: p?.outfit ?? '',
@@ -208,7 +219,11 @@ function openProtoEdit(): void {
 }
 
 function saveProtoEdit(): void {
-  emit('update-protagonist', { ...protoDraft.value });
+  const chosen = fieldOptions.value.filter(f => selectedPaths.value.includes(fieldKey(f)));
+  emit('update-protagonist', {
+    ...protoDraft.value,
+    ...(!props.immersive && { resource_fields: chosen.length ? chosen : undefined }),
+  });
   editingProto.value = false;
 }
 
@@ -735,16 +750,24 @@ function changedText(fields: string[]): string {
                 <input id="ew-proto-status" v-model="protoDraft.status" class="ew-input" placeholder="留空表示正常" />
               </div>
               <div class="ew-field">
-                <label for="ew-proto-resources">随身资源</label>
+                <label for="ew-proto-resources">{{ selectedPaths.length ? '原资源备注（暂停使用）' : '随身资源' }}</label>
                 <input id="ew-proto-resources" v-model="protoDraft.resources" class="ew-input" placeholder="如：碎银三两" />
               </div>
             </div>
+            <details v-if="!immersive && fieldOptions.length" class="ew-soft-box">
+              <summary>关联楼层变量（已选 {{ selectedPaths.length }} 项）</summary>
+              <p class="ew-note">只勾选主角知道的资源。所选数值会代替原备注发给 AI，缺值时保留上次记录。取消全部勾选可恢复备注。</p>
+              <label v-for="field in fieldOptions" :key="fieldKey(field)" class="ew-row">
+                <input v-model="selectedPaths" type="checkbox" :value="fieldKey(field)" />
+                {{ field.path.join(' / ') }} · {{ field.value }}
+              </label>
+            </details>
             <div class="ew-row">
               <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveProtoEdit">保存主角近况</button>
             </div>
           </div>
           <div
-            v-else-if="protagonist && (protagonist.identity || protagonist.outfit || protagonist.status || protagonist.resources)"
+            v-else-if="protagonist && (protagonist.identity || protagonist.outfit || protagonist.status || protagonist.resources || protagonist.resource_fields)"
             class="ew-kv-list"
           >
             <div v-if="protagonist.identity" class="ew-kv-row"><span class="ew-kv-k">身份</span><span class="ew-kv-v">{{ protagonist.identity }}</span></div>
@@ -756,7 +779,12 @@ function changedText(fields: string[]): string {
                 <span v-if="protagonist.status_until_label" class="ew-muted">（预计 {{ protagonist.status_until_label }} 恢复）</span>
               </span>
             </div>
-            <div v-if="protagonist.resources" class="ew-kv-row"><span class="ew-kv-k">资源</span><span class="ew-kv-v">{{ protagonist.resources }}</span></div>
+            <div v-for="field in protagonist.resource_fields" :key="fieldKey(field)" class="ew-kv-row">
+              <span class="ew-kv-k">{{ field.path.join(' / ') }}</span><span class="ew-kv-v">{{ field.value }}</span>
+            </div>
+            <div v-if="protagonist.resources && !protagonist.resource_fields" class="ew-kv-row">
+              <span class="ew-kv-k">资源</span><span class="ew-kv-v">{{ protagonist.resources }}</span>
+            </div>
           </div>
           <p v-else class="ew-empty">暂无主角近况记录，点右上角「改近况」可补充。</p>
         </template>

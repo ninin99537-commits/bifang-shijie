@@ -82,7 +82,7 @@ describe('Agent 级四大世界仿真机制与宏观刻度收口', () => {
     );
   });
 
-  it('冷启动宏观刻度收口：个人压力自动降格为 personal_plot 时钟，同义刻度去重合并且 ≤ 8 条', () => {
+  it('冷启动宏观刻度收口：个人压力自动降格为 personal_plot 时钟，仅同名同类同范围刻度合并且 ≤ 8 条', () => {
     const merged = mergeBootstrapOutputs([
       {
         world_baseline_fragment: '德州小镇高中',
@@ -97,11 +97,12 @@ describe('Agent 级四大世界仿真机制与宏观刻度收口', () => {
         initial_threads: [],
         initial_rumors: [],
         initial_metrics: [
-          { name: '麦克斯的房租红线', kind: 'pressure', value: 70, trend: 'rising', visibility: 'public', rationale: '快交不起房租' },
-          { name: '塞丽娜的话题热度', kind: 'growth', value: 81, trend: 'rising', visibility: 'public', rationale: '发了一条爆火Story' },
+          { name: '麦克斯的房租红线', personal_owner: '麦克斯', kind: 'pressure', value: 70, trend: 'rising', visibility: 'public', rationale: '快交不起房租' },
+          { name: '塞丽娜的话题热度', personal_owner: '塞丽娜', kind: 'growth', value: 81, trend: 'rising', visibility: 'public', rationale: '发了一条爆火Story' },
           { name: '异类暴露风险', kind: 'pressure', value: 32, trend: 'rising', visibility: 'secret', rationale: '狼人与异能线索' },
           { name: '超自然失控风险', kind: 'pressure', value: 40, trend: 'rising', visibility: 'secret', rationale: '念力波动' },
           { name: '魔法暴露风险', kind: 'pressure', value: 35, trend: 'rising', visibility: 'secret', rationale: '咒术风险' },
+          { name: '异类暴露风险', kind: 'pressure', value: 36, trend: 'rising', visibility: 'secret', rationale: '新目击' },
           { name: '校园违禁品流通活跃度', kind: 'pressure', value: 65, trend: 'rising', visibility: 'public', rationale: '电子烟泛滥' },
           { name: '驻校警巡查强度', kind: 'pressure', value: 50, trend: 'rising', visibility: 'public', rationale: '开学季抽查' },
         ],
@@ -115,11 +116,11 @@ describe('Agent 级四大世界仿真机制与宏观刻度收口', () => {
     expect(maxThread?.kind).toBe('personal_plot');
     expect(maxThread?.clock_steps).toBe(6);
 
-    // 三条超自然/异类/魔法暴露风险归并为 1 条，并保留最高值与合并理由
+    // 相似名称依然是不同的刻度，只有明确沿用同名同类同可见性的项才归并。
     const secretMetrics = merged.snapshot.metrics.filter((m) => m.visibility === 'secret');
-    expect(secretMetrics).toHaveLength(1);
-    expect(secretMetrics[0].value).toBe(40);
-    expect(secretMetrics[0].rationale).toContain('念力波动');
+    expect(secretMetrics).toHaveLength(3);
+    expect(secretMetrics.find((m) => m.name === '异类暴露风险')).toMatchObject({ value: 36, rationale: expect.stringContaining('新目击') });
+    expect(secretMetrics.find((m) => m.name === '超自然失控风险')?.rationale).toContain('念力波动');
     expect(merged.snapshot.metrics.length).toBeLessThanOrEqual(8);
   });
 
@@ -249,7 +250,7 @@ describe('Agent 级四大世界仿真机制与宏观刻度收口', () => {
       narrative_note: '全校突击搜查爆发，违禁品市场转入蛰伏',
       metric_ops: [
         { metric_id: 'met_drug', name: '校园违禁品流通活跃度', kind: 'pressure', delta: -30, rationale: '突击搜查后短暂降温' },
-        { name: '布莱尔的嫉妒值', kind: 'pressure', value: 75, rationale: '个人情绪不应进宏观大盘' },
+        { name: '布莱尔的嫉妒值', personal_owner: '布莱尔', kind: 'pressure', value: 75, rationale: '个人情绪不应进宏观大盘' },
       ],
     });
     const afterBurst = applyWorldDelta(snap, delta, {
@@ -304,9 +305,13 @@ describe('Agent 级四大世界仿真机制与宏观刻度收口', () => {
     const context = { focusNpcIds: [a.name], hotMemories: [notice], knownMemories: [notice] };
     const first = () => detectCoLocationCollisions(snap, [a.name, b.name, c.name], 1, false, context)[0];
     expect(first().tension).toContain('小乔知悉mem_roster');
-    context.knownMemories.push({ ...notice, memory_id: 'mem_heard', owner_ids: [c.name], source_type: 'told' });
-    a.state.current_goal = c.state.current_goal = '补齐周末排班';
-    expect(first().tension).toContain('目标一致');
+    context.knownMemories.push({ ...notice, memory_id: 'mem_heard', origin_memory_id: notice.memory_id, owner_ids: [c.name], source_type: 'told' });
+    snap.threads.push({
+      thread_id: 'T1', kind: 'personal_plot', owner_id: a.name, counterparty_ids: [c.name],
+      title: '补齐周末排班', content: '周末排班', frozen: false, location_region_id: null,
+      status: 'active', visibility: 'secret', due_day: null, last_progress_time: '第1天',
+    });
+    expect(first().tension).toContain('共同牵涉T1');
     expect(first().tension).not.toContain('mem_roster');
   });
 

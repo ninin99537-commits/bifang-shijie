@@ -12,7 +12,6 @@ import {
   type WorldMetric,
 } from '@/storage/schema';
 import { migrateMergedEntityRefs } from '@/rules/world-rules';
-import { promiseDeadline } from '@/rules/story-time';
 
 export type ManualEntityPatch = Partial<
   Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
@@ -287,6 +286,8 @@ export function applyManualThreadPatch(
       | 'status'
       | 'visibility'
       | 'due_label'
+      | 'due_day'
+      | 'due_minute'
       | 'clock_progress'
       | 'clock_steps'
       | 'result'
@@ -303,8 +304,12 @@ export function applyManualThreadPatch(
         const isEnded =
           nextStatus === 'completed' || nextStatus === 'missed' || nextStatus === 'cancelled';
         const next: ThreadRecord = { ...t, ...patch };
-        if (t.kind === 'promise' && next.due_label !== t.due_label) {
-          Object.assign(next, promiseDeadline(next.due_label, head.story_day, head.story_time));
+        if (t.kind === 'promise' && (next.due_label !== t.due_label || next.due_day !== t.due_day || next.due_minute !== t.due_minute)) {
+          // 手填的是绝对日期/剧情日。只更换原话时清除旧锚点，不能把旧钟点移到新日期。
+          if (next.due_label !== t.due_label && patch.due_day === undefined) next.due_day = null;
+          if (next.due_day != null && !Number.isSafeInteger(next.due_day)) return t;
+          if (next.due_day == null || (next.due_day !== t.due_day && patch.due_minute === undefined)) next.due_minute = null;
+          if (next.due_minute != null && (!Number.isInteger(next.due_minute) || next.due_minute < 0 || next.due_minute >= 1440)) return t;
           next.last_progress_time = head.story_time;
         }
         if (isEnded) {

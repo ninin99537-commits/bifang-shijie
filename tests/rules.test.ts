@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import {
   applyStage1Output,
   applyWorldDelta,
-  isPlaceholderText,
   parseStoryDay,
   refreshRumors,
   rollResistance,
@@ -56,7 +55,7 @@ describe('玩家约定的时间与结算', () => {
   }
 
   it('周一约明天下午四点面谈，正点仍能赴约，17:30 已错过且只结算一次', () => {
-    const terms = { title: '面谈', content: '明天下午四点在办公室见', due_label: '明天下午四点' };
+    const terms = { title: '面谈', content: '明天下午四点在办公室见', due_label: '明天下午四点', due_day: 17778, due_minute: 960 };
     const mon = advance(createEmptySnapshot(), '2018-09-03 12:00', { new_promises: [terms] });
     const onTime = advance(mon.snapshot, '2018-09-04 16:00');
     const late = advance(onTime.snapshot, '2018-09-04 17:30');
@@ -69,7 +68,7 @@ describe('玩家约定的时间与结算', () => {
 
   it('今天下午留座只定到当天，不捏造截止钟点', () => {
     const tue = advance(createEmptySnapshot(), '2018-09-04 07:55', {
-      new_promises: [{ title: '留座', content: '给你留个位子', due_label: '今天下午' }],
+      new_promises: [{ title: '留座', content: '给你留个位子', due_label: '今天下午', due_day: '2018-09-04' }],
     });
     expect(tue.snapshot.threads[0].due_day).toBe(parseStoryDay('2018-09-04'));
     expect(advance(tue.snapshot, '2018-09-04 17:30').missedThreadIds).toEqual([]);
@@ -77,7 +76,7 @@ describe('玩家约定的时间与结算', () => {
   });
 
   it('周一说本周五或下周二还款，周五过后仍可还，跳过最后一天才算错过', () => {
-    const terms = { title: '还款', content: '还清借款', due_label: '本周五或下周二' };
+    const terms = { title: '还款', content: '还清借款', due_label: '本周五或下周二', due_day: 17785 };
     const mon = advance(createEmptySnapshot(), '2018-09-03 07:55', { new_promises: [terms] });
     expect(mon.snapshot.threads[0]).toMatchObject({ ...terms, due_day: parseStoryDay('2018-09-11') });
     const weekend = advance(mon.snapshot, '2018-09-08 09:00');
@@ -87,23 +86,23 @@ describe('玩家约定的时间与结算', () => {
   });
 
   it.each([
-    ['明晚八点，最晚九点', '2018-09-04 21:00', '2018-09-04 21:01'],
-    ['今晚十一点到明早一点', '2018-09-04 01:00', '2018-09-04 01:01'],
-    ['今晚七点或八点', '2018-09-03 20:00', '2018-09-03 20:01'],
-    ['9月4日下午四点半', '2018-09-04 16:30', '2018-09-04 16:31'],
-    ['2018年9月4日16:00，宽限半小时', '2018-09-04 16:30', '2018-09-04 16:31'],
-    ['明天下午四点，最晚五点半', '2018-09-04 17:30', '2018-09-04 17:31'],
-    ['明天23:50，宽限20分钟', '2018-09-05 00:10', '2018-09-05 00:11'],
-    ['本周五16:00或下周二', '2018-09-11 21:00', '2018-09-12 00:01'],
-    ['本周五，最迟下周二上午十点', '2018-09-11 10:00', '2018-09-11 10:01'],
-    ['明天下午四点到五点', '2018-09-04 17:00', '2018-09-04 17:01'],
-    ['明天16:00，宽限一小时，最晚17:00', '2018-09-04 17:00', '2018-09-04 17:01'],
-    ['2018-09-04 16:00–17:30', '2018-09-04 17:30', '2018-09-04 17:31'],
-    ['本周五至下周二下午四点', '2018-09-11 16:00', '2018-09-11 16:01'],
-    ['明天下午四点或五点', '2018-09-04 17:00', '2018-09-04 17:01'],
-  ])('以明确的最后期限为准，保留原话「%s」', (due_label, onTime, late) => {
+    ['明晚八点，最晚九点', '2018-09-04 21:00', '2018-09-04 21:01', 1260],
+    ['今晚十一点到明早一点', '2018-09-04 01:00', '2018-09-04 01:01', 60],
+    ['今晚七点或八点', '2018-09-03 20:00', '2018-09-03 20:01', 1200],
+    ['9月4日下午四点半', '2018-09-04 16:30', '2018-09-04 16:31', 990],
+    ['2018年9月4日16:00，宽限半小时', '2018-09-04 16:30', '2018-09-04 16:31', 990],
+    ['明天下午四点，最晚五点半', '2018-09-04 17:30', '2018-09-04 17:31', 1050],
+    ['明天23:50，宽限20分钟', '2018-09-05 00:10', '2018-09-05 00:11', 10],
+    ['本周五16:00或下周二', '2018-09-11 21:00', '2018-09-12 00:01', null],
+    ['本周五，最迟下周二上午十点', '2018-09-11 10:00', '2018-09-11 10:01', 600],
+    ['明天下午四点到五点', '2018-09-04 17:00', '2018-09-04 17:01', 1020],
+    ['明天16:00，宽限一小时，最晚17:00', '2018-09-04 17:00', '2018-09-04 17:01', 1020],
+    ['2018-09-04 16:00–17:30', '2018-09-04 17:30', '2018-09-04 17:31', 1050],
+    ['本周五至下周二下午四点', '2018-09-11 16:00', '2018-09-11 16:01', 960],
+    ['明天下午四点或五点', '2018-09-04 17:00', '2018-09-04 17:01', 1020],
+  ])('模型标好最后期限后按数值结算，保留原话「%s」', (due_label, onTime, late, due_minute) => {
     const mon = advance(createEmptySnapshot(), '2018-09-03 08:00', {
-      new_promises: [{ title: '还款', content: '还款', due_label }],
+      new_promises: [{ title: '还款', content: '还款', due_label, due_day: onTime.split(' ')[0], due_minute }],
     });
     expect(mon.snapshot.threads[0]).toMatchObject({ due_label, due_day: parseStoryDay(onTime) });
     expect(advance(mon.snapshot, onTime).missedThreadIds).toEqual([]);
@@ -112,8 +111,8 @@ describe('玩家约定的时间与结算', () => {
 
   it('模糊时段和无效日期都不凑出精确时限，周期安排不当作一次性约定', () => {
     const mon = advance(createEmptySnapshot(), '2018-09-03 08:00', {
-      new_promises: ['今天下午四点左右', '明天四点以后', '每周五', '2018-09-31', '下周再定'].map((due_label) => ({
-        title: '见面', content: due_label, due_label,
+      new_promises: ['今天下午四点左右', '明天四点以后', '每周五', '2018-09-31', '下周再定'].map((due_label, i) => ({
+        title: '见面', content: due_label, due_label, due_day: [17777, 17778, null, '2018-09-31', null][i],
       })),
     });
     expect(mon.snapshot.threads.map((t) => [t.due_day, t.due_minute])).toEqual([
@@ -123,10 +122,10 @@ describe('玩家约定的时间与结算', () => {
   });
 
   it('正文已赴约或双方改期优先于扫过期，改期沿用原约且不改写已结案的分支', () => {
-    const terms = { title: '面谈', content: '明天下午四点来办公室', due_label: '明天下午四点' };
+    const terms = { title: '面谈', content: '明天下午四点来办公室', due_label: '明天下午四点', due_day: 17778, due_minute: 960 };
     const mon = advance(createEmptySnapshot(), '2018-09-03 08:00', { new_promises: [terms] });
     const report = (status: string, result: string, due_label?: string) => ({
-      resolved_promise_ids: [{ thread_id: 'T1', status, result, due_label }],
+      resolved_promise_ids: [{ thread_id: 'T1', status, result, due_label, due_day: '2018-09-05', due_minute: 540 }],
     });
     const done = report('completed', '面谈已结束');
     const unknown = advance(mon.snapshot, '2018-09-04 15:55', report('待确认', '尚未见面'));
@@ -152,24 +151,24 @@ describe('玩家约定的时间与结算', () => {
     expect(mon.snapshot.threads[0]).toMatchObject(terms);
   });
 
-  it('未记钟点的旧约按立约时刻算，不挪到读取当天，也不修改原快照', () => {
+  it('旧约只认已记录的日序，不从旧原话臆测钟点或补写日期', () => {
     const base = createEmptySnapshot();
     base.threads = ['明天下午四点', '今天下午', '本周五或下周二'].map((due_label, i) => ThreadRecordSchema.parse({
       thread_id: 'T' + i, kind: 'promise', frozen: true, title: '旧约', content: due_label, due_label,
       due_day: i === 0 ? 17778 : null, last_progress_time: i === 1 ? '2018-09-04 07:55' : '2018-09-03 12:00',
     }));
     const tue = advance(base, '2018-09-04 17:30');
-    expect(tue.missedThreadIds).toEqual(['T0']);
-    expect(tue.snapshot.threads.map((t) => t.due_day)).toEqual([17778, 17778, 17785]);
-    expect(tue.memories[0].summary).toContain('2018-09-04 16:00');
-    expect(advance(tue.snapshot, '2018-09-05 07:55').missedThreadIds).toEqual(['T1']);
+    expect(tue.missedThreadIds).toEqual([]);
+    expect(tue.snapshot.threads.map((t) => t.due_day)).toEqual([17778, null, null]);
+    expect(tue.memories).toHaveLength(0);
+    expect(advance(tue.snapshot, '2018-09-05 07:55').missedThreadIds).toEqual(['T0']);
     expect(base.threads.every((t) => t.due_minute === undefined && t.status === 'active')).toBe(true);
   });
 
   it('不替没有公历的世界推算星期，保留第几天与相对天数，缺少时刻不提前判迟到', () => {
     const initial = advance(createEmptySnapshot(), '第3天 10:00', {
-      new_promises: ['本周五或下周二', '第5天', '明天下午四点', '两天后'].map((due_label) => ({
-        title: '见面', content: due_label, due_label,
+      new_promises: ['本周五或下周二', '第5天', '明天下午四点', '两天后'].map((due_label, i) => ({
+        title: '见面', content: due_label, due_label, due_day: [null, 5, 4, 5][i], due_minute: i === 2 ? 960 : null,
       })),
     });
     expect(initial.snapshot.threads.map((t) => t.due_day)).toEqual([null, 5, 4, 5]);
@@ -181,7 +180,7 @@ describe('玩家约定的时间与结算', () => {
   it('开局已有约定也冻结，幕后不能改时间、取消或替玩家履约', () => {
     const opening = mergeBootstrapOutputs([BootstrapBatchOutputSchema.parse({
       initial_story_time: '2018-09-03 12:00',
-      initial_threads: [{ kind: 'promise', title: '交还钥匙', content: '到前台交钥匙', due_label: '明早九点' }],
+      initial_threads: [{ kind: 'promise', title: '交还钥匙', content: '到前台交钥匙', due_label: '明早九点', due_day: 17778, due_minute: 540 }],
     })]);
     const promise = opening.snapshot.threads[0];
     expect(promise).toMatchObject({ kind: 'promise', frozen: true, due_day: 17778, due_minute: 540 });
@@ -215,7 +214,8 @@ describe('确定性规则引擎', () => {
     expect(snap.entities[0].state).toMatchObject({ doing: '擦玻璃', core_stagnant_rounds: 6 });
     expect(snap.entities[0].state.afterglow_note).toBeUndefined();
     const changed = WorldDeltaSchema.parse({
-      entity_updates: [{ name: '店长', current_goal: '暂停招工，改为与邻店合用晚班人手' }],
+      entity_updates: [{ name: '店长', current_goal: '暂停招工，改为与邻店合用晚班人手',
+        goal_outcome: { target: 'current_goal', change: 'current_goal', result: 'redirected', evidence: '邻店已同意合用' } }],
     });
     expect(applyWorldDelta(snap, changed, ctx).snapshot.entities[0].state.core_stagnant_rounds).toBe(0);
     expect(snap.entities[0].state.core_stagnant_rounds).toBe(6);
@@ -236,8 +236,10 @@ describe('确定性规则引擎', () => {
     expect(returned.afterglow_note).toBeUndefined();
     expect(returned.core_stagnant_rounds).toBe(4);
     expect(apply({ current_goal: '筹办义诊。' }).core_stagnant_rounds).toBe(4);
-    expect(apply({ current_goal: '结束义诊，赴外地学医' }).core_stagnant_rounds).toBe(0);
-    expect(apply({ resources: '掌柜收回药库钥匙' }).core_stagnant_rounds).toBe(0);
+    expect(apply({ current_goal: '结束义诊，赴外地学医',
+      goal_outcome: { target: 'current_goal', change: 'current_goal', result: 'redirected', evidence: '已拜师' } }).core_stagnant_rounds).toBe(0);
+    expect(apply({ resources: '掌柜收回药库钥匙',
+      goal_outcome: { target: 'current_goal', change: 'resources', result: 'setback', evidence: '药库被封' } }).core_stagnant_rounds).toBe(0);
   });
 
   it('暗线推进、受挫和结案只重置当事人，拦截和重复上报不算进展', () => {
@@ -264,7 +266,8 @@ describe('确定性规则引擎', () => {
     expect(run([step])).toEqual([0, 5, 4]);
     expect(run([{ ...step, clock_delta: -1 }], [], 0)).toEqual([0, 4, 4]);
     expect(run([{ op: 'complete', thread_id: 'T1', result: '药材已到' }])).toEqual([0, 5, 4]);
-    expect(run([], [{ name: '林婉', secret_scheme: '改从水路运药' }])).toEqual([0, 5, 4]);
+    expect(run([], [{ name: '林婉', secret_scheme: '改从水路运药',
+      goal_outcome: { target: 'current_goal', change: 'secret_scheme', result: 'advanced', evidence: '谈妥水路' } }])).toEqual([0, 5, 4]);
     expect(run([step, { ...step, clock_delta: -1 }])).toEqual([5, 5, 4]);
     base.threads[0].frozen = true;
     expect(run([step], [
@@ -523,7 +526,7 @@ describe('确定性规则引擎', () => {
   it('LLM 边界契约宽容解析：due_day 文本、null 字段、中文枚举、数字字符串与单条脏项', () => {
     const s1 = Stage1OutputSchema.parse({
       story_time: '第3天 傍晚',
-      time_span_hours: '约2小时',
+      time_span_hours: '2',
       player_location: null,
       presence_map: [
         { name: '林薇', mode: '在场' },
@@ -700,11 +703,10 @@ describe('确定性规则引擎', () => {
     expect(relations.find((r) => r.from_id === 'n_empty')).toBeUndefined();
   });
 
-  it('冷启动传闻按 storyDay 锚定防首轮团灭；未在正文显露占位词不洗白心事；角色死亡清暗线落里程碑；绿灯过滤占位负责人', () => {
-    // 1. 占位词拦截
-    expect(isPlaceholderText('未在正文显露')).toBe(true);
-    expect(isPlaceholderText('暂未提及')).toBe(true);
-    expect(isPlaceholderText('真正的新心事')).toBe(false);
+  it('冷启动传闻锚定，未上报心事则保留，角色死亡清暗线，未建档的负责人不作激活词', () => {
+    expect(Stage1OutputSchema.parse({ time_span_hours: '约2小时' }).time_span_hours).toBeUndefined();
+    expect(Stage1OutputSchema.parse({ on_scene_updates: [{ name: '无', doing: '未在正文显露' }] })
+      .on_scene_updates[0].doing).toBe('未在正文显露');
 
     // 2. 冷启动初始传闻按 2018-09-03 (17777) 锚定，不会在第一轮 refreshRumors 被误杀为 dead
     const merged = mergeBootstrapOutputs([
@@ -764,7 +766,7 @@ describe('确定性规则引擎', () => {
     );
     expect(legacyRefreshed[0].status).toBe('ripe');
 
-    // 3. Stage 1 输出「未在正文显露」不得覆盖已有 inner_burden；同时测试死亡结算（清暗线+里程碑记忆+保留承诺）
+    // 未上报的字段保留，死亡结算清理暗线并保留承诺。
     const snapWithPromise = structuredClone(merged.snapshot);
     const enid = snapWithPromise.entities.find((e) => e.name === '伊妮德')!;
     snapWithPromise.threads.push({
@@ -787,7 +789,7 @@ describe('确定性规则引擎', () => {
         story_time: '2018-09-03 09:18',
         player_location: '罗伯特·E·李高中',
         presence_map: [{ name: '伊妮德', mode: 'on_scene' }],
-        on_scene_updates: [{ name: '伊妮德', doing: '说话', inner_burden: '未在正文显露' }],
+        on_scene_updates: [{ name: '伊妮德', doing: '说话' }],
       }),
       {
         chatId: 'c_test',

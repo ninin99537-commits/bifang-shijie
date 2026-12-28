@@ -1,6 +1,8 @@
 import { renderMemoryPrompt, type WorldbookEntrySpec } from '@/projection/worldbook';
 import {
+  hashText,
   GlobalSettingsSchema,
+  type ResourceField,
   type BootstrapLoreCandidate,
   type BootstrapLoreCatalog,
   type BootstrapLoreSourceKind,
@@ -132,26 +134,16 @@ export interface HostEvents {
   onChatChanged?: (chatId: string | null) => void;
 }
 
-interface SillyTavernCharacter {
+interface CharacterFields {
   name?: string;
-  avatar?: string;
   description?: string;
   scenario?: string;
   personality?: string;
   first_mes?: string;
-  data?: {
-    name?: string;
-    description?: string;
-    scenario?: string;
-    personality?: string;
-    first_mes?: string;
-    extensions?: {
-      world?: string;
-      depth_prompt?: {
-        prompt?: string;
-      };
-    };
-  };
+}
+interface SillyTavernCharacter extends CharacterFields {
+  avatar?: string;
+  data?: CharacterFields & { extensions?: { world?: string; depth_prompt?: { prompt?: string } } };
 }
 
 interface SillyTavernGlobal {
@@ -161,14 +153,8 @@ interface SillyTavernGlobal {
     name2?: string;
     characterId?: string | number;
     groupId?: string | null;
-    groups?: Array<{
-      id?: string;
-      name?: string;
-      members?: string[];
-    }>;
-    powerUserSettings?: {
-      persona_description?: string;
-    };
+    groups?: Array<{ id?: string; name?: string; members?: string[] }>;
+    powerUserSettings?: { persona_description?: string };
     characters?: Record<string | number, SillyTavernCharacter> | SillyTavernCharacter[];
     chat?: Array<{ is_user?: boolean; is_system?: boolean; mes?: string; swipe_id?: number; swipes?: string[] }>;
     eventSource?: {
@@ -178,18 +164,12 @@ interface SillyTavernGlobal {
     };
     event_types?: Record<string, string>;
     getRequestHeaders?: () => Record<string, string>;
-    setExtensionPrompt?: (
-      key: string,
-      value: string,
-      position: number,
-      depth: number,
-      scan?: boolean,
-      role?: number,
-    ) => void;
+    setExtensionPrompt?: (key: string, value: string, position: number, depth: number, scan?: boolean, role?: number) => void;
   };
 }
 
 interface TavernHelperGlobal {
+  getVariables?: (scope: { type: 'message'; message_id: number }) => { display_data?: unknown };
   getCurrentCharPrimaryLorebook?: () => string | null;
   getCharWorldbookNames?: (charName: string) => { primary: string | null; additional: string[] };
   getChatWorldbookName?: (chatName: 'current') => string | null;
@@ -410,6 +390,26 @@ function getAllCharactersList(
 ): SillyTavernCharacter[] {
   if (!raw) return [];
   return Array.isArray(raw) ? raw : Object.values(raw);
+}
+
+/** 只取指定楼层当前回复的 MVU 展示数据，不解析或执行正文。 */
+export function readMessageResources(chatId: string, floor: number, swipeId: number, hash: string): ResourceField[] {
+  const ctx = getSt()?.getContext?.();
+  const msg = ctx?.chat?.[floor];
+  if (ctx?.chatId !== chatId || !msg || msg.is_user || msg.is_system ||
+      (msg.swipe_id ?? 0) !== swipeId || hashText(msg.mes ?? '') !== hash) return [];
+  const fields: ResourceField[] = [];
+  function visit(node: unknown, path: string[]) {
+    const value = Array.isArray(node) ? node[0] : node;
+    if (path.length && typeof value === 'number' && Number.isFinite(value)) fields.push({ path, value });
+    else if (node && typeof node === 'object' && !Array.isArray(node)) {
+      for (const [key, child] of Object.entries(node)) visit(child, [...path, key]);
+    }
+  }
+  try {
+    visit(getTh()?.getVariables?.({ type: 'message', message_id: floor })?.display_data, []);
+    return fields;
+  } catch { return []; }
 }
 
 export function readCurrentChatContext(): HostChatContext | null {

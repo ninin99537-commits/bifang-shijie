@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
-import type { EntityRecord, MemoryKind, MemoryRecord, RelationEdge, Revision } from '@/storage/schema';
+import { isNarrativeRecord, isUncertainMemory, type EntityRecord, type MemoryKind, type MemoryRecord, type RelationEdge, type Revision } from '@/storage/schema';
 import {
   ENTITY_STATUS_LABEL,
   MEMORY_KIND_LABEL,
@@ -218,7 +218,7 @@ const nodePositions = computed(() => {
 
 function edgeTone(r: RelationEdge): 'rose' | 'accent' | 'sky' | 'gold' {
   if (r.emotion_state === 'crisis' || r.emotion_state === 'cold_war' || r.visibility === 'secret') return 'gold';
-  if ((r.affection_value ?? 0) >= 40 || /恋|爱|羁绊|挚/.test(r.relation_type ?? '')) return 'rose';
+  if ((r.affection_value ?? 0) >= 40) return 'rose';
   if ((r.stance_value ?? 50) >= 60 || (r.trust_value ?? 50) >= 65) return 'accent';
   return 'sky';
 }
@@ -424,7 +424,8 @@ function entityIdSet(e: EntityRecord): Set<string> { return new Set([e.entity_id
 function knowOf(npc: EntityRecord, mem: MemoryRecord | null): Know {
   if (!mem) return 'none';
   const ids = entityIdSet(npc);
-  if (mem.owner_ids.some((id) => ids.has(id))) return mem.is_fallible ? 'fallible' : 'owner';
+  if (isNarrativeRecord(mem)) return mem.entity_ids.some((id) => ids.has(id)) ? 'mentioned' : 'none';
+  if (mem.owner_ids.some((id) => ids.has(id))) return isUncertainMemory(mem) ? 'fallible' : 'owner';
   if (mem.entity_ids.some((id) => ids.has(id))) return 'mentioned';
   return 'none';
 }
@@ -445,14 +446,14 @@ const focusedOwned = computed(() => {
   const me = focused.value;
   if (!me) return [];
   const ids = entityIdSet(me);
-  return props.memories.filter((m) => playerCanSee(m) && m.owner_ids.some((id) => ids.has(id))).slice().reverse().slice(0, 8);
+  return props.memories.filter((m) => playerCanSee(m) && !isNarrativeRecord(m) && m.owner_ids.some((id) => ids.has(id))).slice().reverse().slice(0, 8);
 });
 const focusedMentioned = computed(() => {
   const me = focused.value;
   if (!me) return [];
   const ids = entityIdSet(me);
   return props.memories
-    .filter((m) => playerCanSee(m) && !m.owner_ids.some((id) => ids.has(id)) && m.entity_ids.some((id) => ids.has(id)))
+    .filter((m) => playerCanSee(m) && (isNarrativeRecord(m) || !m.owner_ids.some((id) => ids.has(id))) && m.entity_ids.some((id) => ids.has(id)))
     .slice()
     .reverse()
     .slice(0, 8);
@@ -793,7 +794,8 @@ function inspectMemoryInKnow(id: string): void {
           <div class="ew-row" style="margin-top:7px;">
             <span class="ew-pill">{{ MEMORY_SOURCE_LABEL[activeMemory.source_type] }}</span>
             <span v-if="activeMemory.location" class="ew-pill is-sky">{{ activeMemory.location }}</span>
-            <span v-if="!immersive && activeMemory.is_fallible" class="ew-pill is-warn">可能带偏见</span>
+            <span v-if="isUncertainMemory(activeMemory)" class="ew-pill is-warn">未证实</span>
+            <span v-if="isNarrativeRecord(activeMemory)" class="ew-muted">整楼纪要只列涉及人物，具体知情范围见单项记忆。</span>
             <span class="ew-muted">{{ activeMemory.story_time }}</span>
           </div>
         </div>
@@ -916,7 +918,7 @@ function inspectMemoryInKnow(id: string): void {
               <span class="ew-pill" :class="m.pinned ? 'is-accent' : 'is-ok'">{{ MEMORY_KIND_LABEL[m.kind] }}</span>
               <span class="ew-pill">{{ MEMORY_SOURCE_LABEL[m.source_type] }}</span>
               <span v-if="isInvalidatedMem(m)" class="ew-pill is-warn">已失效</span>
-              <span v-if="!immersive && m.is_fallible" class="ew-pill is-warn">偏见</span>
+              <span v-if="isUncertainMemory(m)" class="ew-pill is-warn">未证实</span>
               <span class="ew-muted">{{ m.story_time }}</span>
             </div>
             <div class="ew-row">

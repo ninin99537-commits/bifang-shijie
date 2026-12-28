@@ -183,11 +183,11 @@ describe('全维度深度审计回归测试集', () => {
       [a, b, c],
       [
         // 无知者 b 试图传播 a 的秘密 → 必须拦截
-        { memory_hint: '伪造印章', from_name: '周珩', to_name: '陈默', medium: '口头' },
+        { memory_id: secretMem.memory_id, from_name: '周珩', to_name: '陈默', medium: '口头' },
         // 知情者 a 试图传播本轮刚标失效的 staleMem → 必须拦截不复活
-        { memory_hint: '南门接头', from_name: '林婉', to_name: '周珩', medium: '密信' },
+        { memory_id: staleMem.memory_id, from_name: '林婉', to_name: '周珩', medium: '密信' },
         // 知情者 a 如实告知主角 → 派生 visibility=public 且不改写 m_sec
-        { memory_hint: '伪造印章', from_name: '林婉', to_name: '主角', medium: '当面坦白' },
+        { memory_id: secretMem.memory_id, from_name: '林婉', to_name: '主角', medium: '当面坦白' },
       ],
       {
         chatId: 'c_reg',
@@ -994,7 +994,7 @@ describe('全维度深度审计回归测试集', () => {
       [secretRef],
       [],
       snap.entities,
-      [{ memory_hint: '密室毁账本', from_name: '主角', to_name: '商会', medium: '当面' }],
+      [{ memory_id: secretRef.memory_id, from_name: '主角', to_name: '商会', medium: '当面' }],
       { chatId: 'c_sec', revId: 'r2', storyTime: '第2天', storyDay: 2, storyOrder: 3 },
     );
     expect(p1.mutatedOrAdded).toHaveLength(0);
@@ -1002,7 +1002,7 @@ describe('全维度深度审计回归测试集', () => {
       [secretRef],
       [],
       snap.entities,
-      [{ memory_hint: '密室毁账本', from_name: '管家', to_name: '主角', medium: '密信' }],
+      [{ memory_id: secretRef.memory_id, from_name: '管家', to_name: '主角', medium: '密信' }],
       {
         chatId: 'c_sec',
         revId: 'r2',
@@ -1014,7 +1014,7 @@ describe('全维度深度审计回归测试集', () => {
     );
     expect(p2.mutatedOrAdded).toHaveLength(0);
 
-    // 3. reconcileIncomingMemories 禁止 secret 记忆或 supersedes_hint 失效正面 chronicle
+    // 3. reconcileIncomingMemories 禁止 secret 记忆或 supersedes_id 失效正面 chronicle
     const pubChronicle: MemoryRecord = {
       ...secretRef,
       memory_id: 'm_chr_1',
@@ -1033,7 +1033,7 @@ describe('全维度深度审计回归测试集', () => {
             visibility: 'secret',
             summary: '管家暗中折返学院地窖',
           },
-          supersedesHint: '离开学院',
+          supersedesId: pubChronicle.memory_id,
         },
       ],
       'r2',

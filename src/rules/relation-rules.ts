@@ -15,7 +15,7 @@ import {
   type WorldSnapshot,
 } from '@/storage/schema';
 
-import { isBackstageEntity } from './social-contact';
+import { findEntity, isBackstageEntity } from './social-contact';
 
 // ── 立场单轴（非恋爱 NPC 对主角的距离） ────────────────────
 const STANCE_STAGES = [
@@ -117,9 +117,10 @@ export interface RelationSettlementContext {
   storyTime: string;
   storyDay: number | null;
   playerName?: string;
-  playerPersona?: string;
+  playerGender?: EntityGender;
   stanceEnabled?: boolean;
   factionTurnEnabled?: boolean;
+  authorizedFactions?: ReadonlySet<string>;
   romanceAuto?: boolean;
   romanceTargetGender?: RomanceTargetGender;
   /** Stage 2 幕后结算置 true，避免幕后单方面变动误刷新 NPC 与玩家的互动日 */
@@ -143,73 +144,16 @@ export function isRomanceActive(entity: EntityRecord): boolean {
   return isEntityRomanceActive(entity);
 }
 
-const RELATIONAL_GENDER_NOISE_RE =
-  /(?:前|现|新|老|他|她|我|你|的|给|向|追|恋|暗恋|喜欢|和|与)?(?:女朋友|女友|男朋友|男友|妻子|老婆|丈夫|老公|闺蜜|兄弟|拉拉队|学姐|学长|学妹|学弟|四分卫)/g;
-const NEGATED_GENDER_NOISE_RE = /(?:不是|并非|非)(?:女性|女生|女|男性|男生|男)/g;
-
-/** 从玩家人设文本中安全识别主角性别（供 romance_target_gender='opposite' 自动匹配异性） */
-export function inferPlayerGender(playerPersona?: string): EntityGender | null {
-  const s = String(playerPersona ?? '').trim();
-  if (!s) return null;
-  const explicit = s.match(
-    /(?:性\s*别|\bgender|\bsex)\s*[:：是为=]?\s*(女性|女生|女|female|woman|f\b|男性|男生|男|male|man|m\b)/i,
-  );
-  if (explicit) {
-    return /女|female|woman|^f$/i.test(explicit[1]) ? 'female' : 'male';
-  }
-  const cleaned = s.replace(NEGATED_GENDER_NOISE_RE, ' ').replace(RELATIONAL_GENDER_NOISE_RE, ' ');
-  const hasFemale =
-    /(?:^|[\s，,。；;：:、/(\[【])(女|女性|女生|少女|女孩|女高中生|女大学生|女主)(?=$|[\s，,。；;、/)\]】]|[0-9一二三四五六七八九十]+岁)/.test(
-      cleaned,
-    ) ||
-    /(?:[0-9一二三四五六七八九十]+岁|一名|一位|是个|身为)(女性|女生|少女|女孩|女高中生|女大学生)/.test(
-      cleaned,
-    );
-  const hasMale =
-    /(?:^|[\s，,。；;：:、/(\[【])(男|男性|男生|少年|男孩|男高中生|男大学生|男主)(?=$|[\s，,。；;、/)\]】]|[0-9一二三四五六七八九十]+岁)/.test(
-      cleaned,
-    ) ||
-    /(?:[0-9一二三四五六七八九十]+岁|一名|一位|是个|身为)(男性|男生|少年|男孩|男高中生|男大学生)/.test(
-      cleaned,
-    );
-  if (hasFemale && !hasMale) return 'female';
-  if (hasMale && !hasFemale) return 'male';
-  return null;
-}
-
-/** 识别 NPC 性别（优先读显式 gender；兼容旧档从生理标记或无歧义身份词安全推断，排除穿着与他称关系词） */
-export function inferEntityGender(entity: EntityRecord): EntityGender | null {
-  if (entity.gender) return entity.gender;
-  if (entity.physiology?.applicable) return 'female';
-  const cleaned = String(entity.identity_anchor ?? '')
-    .replace(NEGATED_GENDER_NOISE_RE, ' ')
-    .replace(RELATIONAL_GENDER_NOISE_RE, ' ');
-  const femaleHit =
-    /(女性|女生|少女|女孩|女士|小姐|魔女|巫女|女警|女教|女高中生|女大学生|女仆|修女|女王|公主)/.test(
-      cleaned,
-    );
-  const maleHit =
-    /(男性|男生|少年|男孩|男士|先生|男警|男教|男高中生|男大学生|王子|骑士|少爷|公子)/.test(
-      cleaned,
-    );
-  if (femaleHit && !maleHit) return 'female';
-  if (maleHit && !femaleHit) return 'male';
-  return null;
-}
-
-/** 严格校验性别定向护栏：防止同性兄弟/普通男性配角在自然私聊中误触发恋爱线 */
 export function matchesRomanceGenderGate(
   entity: EntityRecord,
   targetGender: RomanceTargetGender = 'opposite',
-  playerPersona?: string,
+  playerGender?: EntityGender,
 ): boolean {
   if (targetGender === 'any') return true;
-  const npcGender = inferEntityGender(entity);
+  const npcGender = entity.gender;
   if (!npcGender) return false;
   if (targetGender === 'female') return npcGender === 'female';
   if (targetGender === 'male') return npcGender === 'male';
-  // opposite 模式：自动识别主角性别，只允许异性自然晋升；主角性别未明时不盲目猜测
-  const playerGender = inferPlayerGender(playerPersona);
   if (playerGender === 'male') return npcGender === 'female';
   if (playerGender === 'female') return npcGender === 'male';
   return false;
@@ -281,7 +225,7 @@ export function processAutonomousInteractions(
 
     // 仅在真正发生私人互动或暧昧信号时累计计数；先验性别定向护栏，避免给永不可晋升的同性 NPC 创建空关系边
     if (kind === 'private' || kind === 'romantic_signal') {
-      const genderOk = matchesRomanceGenderGate(entity, targetGender, ctx.playerPersona);
+      const genderOk = matchesRomanceGenderGate(entity, targetGender, ctx.playerGender);
       if (!genderOk) continue;
 
       const targetEdge = edge ?? getOrCreateRelation(relations, entity.entity_id, 'PLAYER');
@@ -621,7 +565,7 @@ export function applyRomanceEvents(
       if (ev.attachment_style && !entity.attachment_style) {
         entity.attachment_style = ev.attachment_style;
       }
-      if (ev.core_boundary?.trim() && !SOCIAL_PLACEHOLDER_RE.test(ev.core_boundary.trim()) && !entity.core_boundary) {
+      if (ev.core_boundary?.trim() && !entity.core_boundary) {
         entity.core_boundary = ev.core_boundary.trim();
       }
     }
@@ -786,7 +730,6 @@ export function applyRomanceEvents(
       // 仅在非破局且非负向轴上沉淀具名卡点（拦截占位词）
       if (
         ev.milestone?.trim() &&
-        !SOCIAL_PLACEHOLDER_RE.test(ev.milestone.trim()) &&
         !isRupturedNow() &&
         ev.axis !== 'boundary'
       ) {
@@ -1073,20 +1016,10 @@ function resolveParticipantId(
   ) {
     return 'PLAYER';
   }
-  const hit = entities.find(
-    (e) =>
-      e.status !== 'unintroduced' &&
-      e.status !== 'archived' &&
-      e.status !== 'deceased' &&
-      (e.entity_id === clean ||
-        e.name.toLowerCase() === low ||
-        e.aliases.some((a) => a.toLowerCase() === low)),
-  );
-  return hit ? hit.entity_id : null;
+  const hit = findEntity(entities, clean);
+  return hit && hit.status !== 'unintroduced' && hit.status !== 'deceased' ? hit.entity_id : null;
 }
 
-const SOCIAL_PLACEHOLDER_RE =
-  /^(未知|不明|不详|待定|未提及|无|没有|暂无|无变化|不变|同上|略|—|none|null)[。．.!！\s]*$/i;
 
 /**
  * 非对称全实体关系网结算（NPC↔NPC / NPC↔组织 / 组织↔组织 / NPC↔玩家）：
@@ -1127,13 +1060,19 @@ export function applySocialRelationOps(
       notes.push(`关系拦截:${op.from_name}→${op.to_name}`);
       continue;
     }
-    if (isBlockedInOffscreen(fromId) || isBlockedInOffscreen(toId)) {
+    if (isBlockedInOffscreen(fromId) || isBlockedInOffscreen(toId) ||
+        (ctx.isOffscreen && (fromId === 'PLAYER' || (op.bidirectional && toId === 'PLAYER')))) {
       notes.push(`幕后隔离拦截关系:${op.from_name}→${op.to_name}`);
       continue;
     }
 
     const existedBefore = relations.some((r) => r.from_id === fromId && r.to_id === toId);
     const edge = getOrCreateRelation(relations, fromId, toId);
+    if (op.delegation && !ctx.isOffscreen && ctx.factionTurnEnabled &&
+        entityById.get(fromId)?.kind === 'faction' && entityById.get(toId)?.kind === 'npc') {
+      if (op.delegation.action === 'grant') edge.mandate = op.delegation.evidence;
+      else delete edge.mandate;
+    }
     if (!existedBefore && ctx.isOffscreen) {
       // 幕后新建的秘密勾结/联盟边强制标 secret，严禁泄露进主 AI 世界书
       edge.visibility = 'secret';
@@ -1141,11 +1080,11 @@ export function applySocialRelationOps(
     // 幕后仅允许写入新建/原本即 secret 的关系边定位与摘要；已公开关系边禁止被幕后覆写表面文案防剧透
     const canWriteSurfaceText = !ctx.isOffscreen || edge.visibility === 'secret';
     if (canWriteSurfaceText) {
-      if (op.relation_type?.trim() && !SOCIAL_PLACEHOLDER_RE.test(op.relation_type.trim())) {
+      if (op.relation_type?.trim()) {
         edge.relation_type = op.relation_type.trim();
         if (!ctx.isOffscreen) edge.visibility = 'public';
       }
-      if (op.summary?.trim() && !SOCIAL_PLACEHOLDER_RE.test(op.summary.trim())) {
+      if (op.summary?.trim()) {
         edge.summary = op.summary.trim();
         if (!ctx.isOffscreen) edge.visibility = 'public';
       }
@@ -1188,7 +1127,7 @@ export function applySocialRelationOps(
     if (op.resolve_modifier_label?.trim()) {
       const targetLabel = op.resolve_modifier_label.trim();
       const hit = edge.modifiers.find(
-        (m) => m.unresolved && (m.label === targetLabel || m.label.includes(targetLabel)),
+        (m) => m.unresolved && m.label === targetLabel,
       );
       if (hit) {
         hit.unresolved = false;
@@ -1210,13 +1149,12 @@ export function applySocialRelationOps(
       if (canWriteRevSurface) {
         if (
           op.relation_type?.trim() &&
-          !SOCIAL_PLACEHOLDER_RE.test(op.relation_type.trim()) &&
           !rev.relation_type
         ) {
           rev.relation_type = op.relation_type.trim();
           if (!ctx.isOffscreen) rev.visibility = 'public';
         }
-        if (op.summary?.trim() && !SOCIAL_PLACEHOLDER_RE.test(op.summary.trim()) && !rev.summary) {
+        if (op.summary?.trim() && !rev.summary) {
           rev.summary = op.summary.trim();
           if (!ctx.isOffscreen) rev.visibility = 'public';
         }
@@ -1257,7 +1195,7 @@ export function applySocialRelationOps(
       if (op.resolve_modifier_label?.trim()) {
         const targetLabel = op.resolve_modifier_label.trim();
         const hitRev = rev.modifiers.find(
-          (m) => m.unresolved && (m.label === targetLabel || m.label.includes(targetLabel)),
+          (m) => m.unresolved && m.label === targetLabel,
         );
         if (hitRev) hitRev.unresolved = false;
       }
@@ -1387,7 +1325,7 @@ export function applyAutonomousStage2RelationOps(
     if (!edge || !eligible) continue;
 
     if (op.attachment_style && !npc.attachment_style) npc.attachment_style = op.attachment_style;
-    if (op.core_boundary?.trim() && !SOCIAL_PLACEHOLDER_RE.test(op.core_boundary.trim()) && !npc.core_boundary) {
+    if (op.core_boundary?.trim() && !npc.core_boundary) {
       npc.core_boundary = op.core_boundary.trim();
     }
 

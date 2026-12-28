@@ -1,4 +1,5 @@
 import {
+  isNarrativeRecord,
   expandMergedEntityIds,
   type DisclosureEdge,
   type EntityRecord,
@@ -80,13 +81,13 @@ export function filterVisibleMemories(
   maxOrder: number,
   kinds?: readonly MemoryKind[],
 ): MemoryRecord[] {
-  return allMemories.filter((m) => {
-    if (m.created_rev_id && !ancestorRevIds.has(m.created_rev_id)) return false;
-    if (isMemoryInvalidatedInBranch(m, ancestorRevIds)) return false;
-    if (m.reveal_order > maxOrder) return false;
-    if (kinds?.length && !kinds.includes(m.kind)) return false;
-    return true;
-  }).map((m) => ({ ...m, invalidated_rev_ids: [] }));
+  return allMemories.flatMap((m): MemoryRecord[] => {
+    if (m.created_rev_id && !ancestorRevIds.has(m.created_rev_id)) return [];
+    if (isMemoryInvalidatedInBranch(m, ancestorRevIds) || m.reveal_order > maxOrder) return [];
+    const kind = m.kind === 'chronicle' && !isNarrativeRecord(m) ? 'episodic' : m.kind;
+    if (kinds?.length && !kinds.includes(kind)) return [];
+    return [{ ...m, kind, invalidated_rev_ids: [] }];
+  });
 }
 
 /** 中英文轻量分词（英文/数字按词、中文按 2-gram 滑动窗口，双侧去停用词且无 3~4 字长度偏置） */
