@@ -469,20 +469,23 @@ export function detectCoLocationCollisions(
     }
   }
 
-  const findTension = (group: EntityRecord[]): string => {
+  const isRelationTense = (rel: RelationEdge): boolean =>
+    Boolean((rel.modifiers ?? []).some((m) => m.unresolved && m.polarity !== 'positive')) ||
+    (rel.trust_value !== undefined && rel.trust_value < 35) ||
+    (rel.stance_value !== undefined && rel.stance_value < 35);
+
+  const findTension = (group: EntityRecord[]): { text: string; tense: boolean } => {
     const ids = new Set(group.map((e) => e.entity_id));
     for (const rel of snapshot.relations) {
       if (!ids.has(rel.from_id) || !ids.has(rel.to_id)) continue;
       const negMod = (rel.modifiers ?? []).find((m) => m.unresolved && m.polarity !== 'positive');
-      if (negMod) return `存在未解心结「${negMod.label}」`;
-      if (rel.relation_type && /(对立|敌|死对头|竞争|利用|戒备|监视|调查|庇护)/.test(rel.relation_type)) {
-        return `关系张力：${rel.relation_type}${rel.summary ? `（${rel.summary}）` : ''}`;
+      if (negMod) return { text: `存在未解心结「${negMod.label}」`, tense: true };
+      if (isRelationTense(rel)) {
+        return { text: `关系紧张：${rel.relation_type || '低信任'}${rel.summary ? `（${rel.summary}）` : ''}`, tense: true };
       }
-      if (rel.relation_type) {
-        return `既有关系：${rel.relation_type}`;
-      }
+      if (rel.relation_type) return { text: `既有关系：${rel.relation_type}`, tense: false };
     }
-    return '同处一地，存在幕后偶遇、听闻风声或利益摩擦机会';
+    return { text: '同处一地，存在幕后偶遇、听闻风声或利益摩擦机会', tense: false };
   };
 
   const results: Array<CoLocationCollision & { priority: number }> = [];
@@ -491,30 +494,24 @@ export function detectCoLocationCollisions(
   for (const [place, group] of byPlace.entries()) {
     if (group.length < 2) continue;
     const picked = group.slice(0, 3);
-    const pairKey = picked
-      .map((e) => e.entity_id)
-      .sort()
-      .join('|');
+    const pairKey = picked.map((e) => e.entity_id).sort().join('|');
     if (seenPairs.has(pairKey)) continue;
     seenPairs.add(pairKey);
-    const tension = findTension(picked);
-    const hasTension = /(心结|张力|对立|敌|竞争|利用)/.test(tension);
+    const { text: tension, tense } = findTension(picked);
     results.push({
       place,
       actors: picked.map((e) => ({ id: e.entity_id, name: e.name, kind: e.kind })),
       tension,
-      priority: (hasTension ? 10 : 0) + picked.length,
+      priority: (tense ? 10 : 0) + picked.length,
     });
   }
 
-  // 补充：即使不在完全同一具体房间，若两个活跃幕后方存在强烈对立/未解负向心结，也列入碰撞雷达
+  // 补充：即使不在完全同一具体房间，若两个活跃幕后方存在未解负向心结或低信任/低立场数值，也列入碰撞雷达
   for (const rel of snapshot.relations) {
     const a = actors.find((e) => e.entity_id === rel.from_id);
     const b = actors.find((e) => e.entity_id === rel.to_id);
-    if (!a || !b) continue;
+    if (!a || !b || !isRelationTense(rel)) continue;
     const negMod = (rel.modifiers ?? []).find((m) => m.unresolved && m.polarity === 'negative');
-    const hostile = Boolean(rel.relation_type && /(对立|敌|死对头|竞争|冲突|调查)/.test(rel.relation_type));
-    if (!negMod && !hostile) continue;
     const pairKey = [a.entity_id, b.entity_id].sort().join('|');
     if (seenPairs.has(pairKey)) continue;
     seenPairs.add(pairKey);
@@ -526,7 +523,7 @@ export function detectCoLocationCollisions(
       ],
       tension: negMod
         ? `未解负向心结「${negMod.label}」`
-        : `${rel.relation_type}${rel.summary ? `：${rel.summary}` : ''}`,
+        : `${rel.relation_type || '低信任关系'}${rel.summary ? `：${rel.summary}` : ''}`,
       priority: 12,
     });
   }
@@ -944,12 +941,10 @@ function bigramJaccard(a: string, b: string): number {
   return inter / (sa.size + sb.size - inter);
 }
 
-const NEGATION_RE = /(不|未|没|并非|否认|取消|中止|失败|死了|已故|离开|决裂|拒绝)/;
-
 /**
  * 记忆写入演化（对齐 Mem0 去重/覆写 + Graphiti 双时态失效边）：
  * - 若新记录携带 supersedes_hint，优先匹配旧记忆标为 invalidated_rev_id = revId（不硬删，回滚自动恢复）；
- * - 与当前有效历史记忆高度重复（完全同 hash 或 Jaccard >= 0.86 且极性一致、无 supersedes_hint）的新记录跳过（NOOP）。
+ * - 与当前有效历史记忆高度重复（完全同 hash 或同类型 Jaccard >= 0.86、无 supersedes_hint）的新记录跳过（NOOP），绝不靠单字词表猜自然语言语义极性。
  */
 export function reconcileIncomingMemories(
   existingVisible: readonly MemoryRecord[],
@@ -1015,7 +1010,6 @@ export function reconcileIncomingMemories(
       }
     }
 
-    const recNeg = NEGATION_RE.test(rec.summary);
     const isDup =
       !hasSupersedes &&
       activePool.some((old) => {
@@ -1027,8 +1021,6 @@ export function reconcileIncomingMemories(
           old.entity_ids.some((id) => rec.entity_ids.includes(id));
         if (!shareEntity) return false;
         if (old.content_hash === rec.content_hash) return true;
-        const samePolarity = NEGATION_RE.test(old.summary) === recNeg;
-        if (!samePolarity) return false;
         if (old.kind === rec.kind && bigramJaccard(old.summary, rec.summary) >= 0.86) {
           return true;
         }
@@ -1177,7 +1169,7 @@ export function applyKnowledgePropagations(
       notes.push(`传播拦截:${prop.from_name}→${prop.to_name}`);
       continue;
     }
-    const isPublicChannel = /(传闻|谣言|公开|公告|群聊|社交媒体|广播|新闻|八卦)/i.test(prop.medium);
+    const isPublicChannel = Boolean(prop.is_public);
     // Stage 2 幕后物理隔离：严禁从幕后直接向主角传信注入公开记忆或冒用主角发信（须走 proactive_reach/传闻）
     if (ctx.enforceRemoteRelationGate && (from.id === 'PLAYER' || to.id === 'PLAYER')) {
       notes.push(`幕后传播隔离拦截:${from.label}→${to.label}（幕后不得直接向主角注入记忆）`);
@@ -1627,31 +1619,16 @@ function findItemLoose(items: KeyItemRecord[], name: string, aliases?: readonly 
   });
 }
 
-const TERMINAL_ITEM_NEGATION_RE = /(?:未|没|非|尚未|险些|差点|并未|还没)/;
-const TERMINAL_ITEM_STATUS_RE =
-  /(?:已|已被|彻底)?(?:消耗|用尽|用完|耗尽|销毁|摧毁|彻底损毁|毁坏|丢弃|扔掉|抛弃|作废|失效|烧毁|吃掉|喝完|使用完毕)/;
-
-function isTerminalItemStatus(raw?: string): boolean {
-  const s = String(raw ?? '').trim();
-  if (!s || TERMINAL_ITEM_NEGATION_RE.test(s)) return false;
-  return TERMINAL_ITEM_STATUS_RE.test(s);
-}
-
 function applyItemOps(snap: WorldSnapshot, ops: readonly KeyItemOpInput[], notes: string[]): void {
   if (!Array.isArray(snap.items)) snap.items = [];
   for (const op of ops) {
     const cleanName = op.name.trim();
     if (!cleanName || isPlaceholderText(cleanName)) continue;
     const idx = findItemLoose(snap.items, cleanName, op.aliases);
-    const isTerminal = isTerminalItemStatus(op.status) || op.quantity === 0;
-    if (op.op === 'remove' || isTerminal) {
+    if (op.op === 'remove' || op.quantity === 0) {
       if (idx >= 0) {
         const removed = snap.items.splice(idx, 1)[0];
-        notes.push(
-          isTerminal && op.op !== 'remove'
-            ? `终态自动移除物品:${removed.name}(${op.quantity === 0 ? '数量归零' : op.status!.trim()})`
-            : `移除物品:${removed.name}`,
-        );
+        notes.push(op.quantity === 0 && op.op !== 'remove' ? `数量归零移除物品:${removed.name}` : `移除物品:${removed.name}`);
       }
       continue;
     }

@@ -35,8 +35,8 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
     stage1Prompt: () =>
       [
         '【恋爱与自主情感事件（仅已开启恋爱线或本轮明确触发情感转折的 NPC）】',
-        '只报事实：romance_events 每项含 entity_name、axis("init"|"affection"|"desire"|"title"|"tags"|"boundary"|"mood"|"rupture"|"reconcile")、type、strength("微"|"小"|"中"|"大")、milestone(达成关系卡点如"倾吐心事"/"危机相护"/"双向告白"时填)、attachment_style("secure"|"anxious"|"avoidant"|"disorganized"，首次明确可填)、core_boundary(1句核心底线，首次明确可填)、init_affection_stage("陌生"|"认识"|"熟悉"|"朋友"|"暧昧"|"倾心"|"挚爱")、init_desire_stage("无感"|"有性趣"|"想要"|"饥渴")、init_title、tags、evidence(名分/破局/和解必填原文依据)。',
-        '铁律：好感下降用"冷落爽约"|"言语伤人"|"失信欺骗"|"越界"；情欲回落用"性行为"|"自慰"|"冷静收场"；越界强行/踩底线/轻浮广撒网用 axis="boundary"；吃醋/冷战/独处缓冲用 axis="mood"；正文出现双方明确分手/死心决裂用 axis="rupture"（单次小争吵严禁报 rupture）；重大弥补重开或破冰用 axis="reconcile"；名分用"确认关系"|"婚约"|"结婚"|"无恋爱的性关系"|"分手"|"离婚"；tags 仅限"青梅竹马"|"主仆"|"单恋"|"冷战"|"心结"|"猜忌"|"占有欲"|"依赖"|"口是心非"|"敌意"|"恐惧"|"厌恶"。严禁输出数字。',
+        '只报事实：romance_events 每项含 entity_name、axis("init"|"affection"|"desire"|"title"|"tags"|"boundary"|"mood"|"rupture"|"reconcile")、direction("up"|"down"，affection/desire 增减方向)、type、strength("微"|"小"|"中"|"大")、milestone(达成关系卡点如"倾吐心事"/"危机相护"/"双向告白"时填)、attachment_style("secure"|"anxious"|"avoidant"|"disorganized"，首次明确可填)、core_boundary(1句核心底线，首次明确可填)、init_affection_stage("陌生"|"认识"|"熟悉"|"朋友"|"暧昧"|"倾心"|"挚爱")、init_desire_stage("无感"|"有性趣"|"想要"|"饥渴")、init_title、tags、evidence(名分/破局/和解必填原文依据)。',
+        '铁律：好感下降填 direction="down"（或 type="冷落爽约"|"言语伤人"|"失信欺骗"|"越界"）；情欲回落填 direction="down" 且 type="性行为"|"自慰"|"冷静收场"；axis="boundary" 时 type 严格选 "越界强行"|"踩底线"|"轻浮广撒网"；axis="mood" 时 type 严格选 "吃醋"|"独处"|"冷战"；正文出现双方明确分手/死心决裂用 axis="rupture"（单次小争吵严禁报 rupture）；重大弥补重开或破冰用 axis="reconcile"；名分用"确认关系"|"婚约"|"结婚"|"无恋爱的性关系"|"分手"|"离婚"；tags 仅限"青梅竹马"|"主仆"|"单恋"|"冷战"|"心结"|"猜忌"|"占有欲"|"依赖"|"口是心非"|"敌意"|"恐惧"|"厌恶"。严禁输出数字。',
       ].join('\n'),
   },
   {

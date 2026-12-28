@@ -447,7 +447,7 @@ describe('三视角深度审计修复回归集', () => {
     applyRomanceEvents(
       rels,
       [npc],
-      [{ entity_name: '克洛伊', axis: 'affection', type: '激烈争吵', strength: '大', evidence: '吵了一架' }],
+      [{ entity_name: '克洛伊', axis: 'affection', direction: 'down', type: '激烈争吵', strength: '大', evidence: '吵了一架' }],
       { revId: 'r1', floor: 1, storyTime: 'Day 105', storyDay: 105 },
     );
     expect(rels[0].affection_value!).toBeLessThan(60);
@@ -920,14 +920,14 @@ describe('三视角深度审计修复回归集', () => {
     expect(fullWb).not.toContain('黑曜影社');
     expect(fullWb).not.toContain('幕后密谋');
 
-    // 同日主角换新异常状态「右臂骨折」且未填恢复期 → 清掉旧发烧的明天过期日；解毒丹 quantity=0 与信纸「已被烧毁（毁灭证据）」自动移除
+    // 同日主角换新异常状态「右臂骨折」且未填恢复期 → 清掉旧发烧的明天过期日；解毒丹 quantity=0 与信纸显式 op="remove" 正常移除
     const s2 = Stage1OutputSchema.parse({
       story_time: '2026-04-10 15:00',
       player_location: '老码头仓库',
       protagonist_update: { status: '右臂骨折' },
       item_ops: [
         { op: 'upsert', name: '解毒丹', quantity: 0 },
-        { op: 'upsert', name: '信纸', status: '已被烧毁（毁灭证据）' },
+        { op: 'remove', name: '信纸' },
       ],
     });
     const r3 = applyStage1Output(r2.snapshot, s2, {

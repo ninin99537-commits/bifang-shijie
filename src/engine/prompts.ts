@@ -235,7 +235,7 @@ export function buildStage1Messages(input: {
       ...(romanceOn ? ['  "romance_events": [],'] : []),
       ...(input.chat.switches.physiology ? ['  "physiology_events": [],'] : []),
       '  "social_relation_ops": [{"from_name":"","to_name":"","relation_type":"","summary":"","trust_delta":0,"bidirectional":false,"add_modifier":{"label":"具名心结或恩情","polarity":"positive|negative|complex","intensity":"微|小|中|大","ttl_days":30},"resolve_modifier_label":""}],',
-      '  "knowledge_propagations": [{"memory_hint":"源事件关键词","from_name":"转述者","to_name":"听者","medium":"当面/短信/传闻","distorted_summary":"若传歪则填走样版本，如实转述省略"}],',
+      '  "knowledge_propagations": [{"memory_hint":"源事件关键词","from_name":"转述者","to_name":"听者","medium":"当面/短信/传闻","is_public":false,"distorted_summary":"若传歪则填走样版本，如实转述省略"}],',
       '  "memory_events": [{"owner_names":[],"entity_names":[],"focal_names":[],"concepts":[],"open_hooks":[],"summary":"","source_type":"witnessed|told|inferred|rumor","source_detail":"","salience":"milestone|high|normal|low","supersedes_hint":""}],',
       '  "world_ripples": [{"title":"","content":"","visibility":"public|secret","channels":[],"mutated_text":""}],',
       '  "deceased_reports": [{"name":"","deceased_at":"","reason":""}]',
@@ -1014,11 +1014,8 @@ export function buildStage2Tools(options?: {
             items: {
               type: 'object',
               properties: {
-                memory_hint: { type: 'string' },
-                from_name: { type: 'string' },
-                to_name: { type: 'string' },
-                medium: { type: 'string' },
-                distorted_summary: { type: 'string' },
+                memory_hint: { type: 'string' }, from_name: { type: 'string' }, to_name: { type: 'string' },
+                medium: { type: 'string' }, is_public: { type: 'boolean', description: '是否公开渠道传播' }, distorted_summary: { type: 'string' },
               },
               required: ['memory_hint', 'from_name', 'to_name'],
             },

@@ -1498,4 +1498,58 @@ describe('Batch 3-6 核心回归测试', () => {
     expect(calls).toBe(2);
     expect(resp.usage.prompt).toBe(100);
   });
+
+  it('零自然语言猜判守卫：正向互动含“没有拒绝/一点都不轻浮”绝不误扣好感或锁信，物品中文状态不擅自删除', async () => {
+    const { applyRomanceEvents } = await import('@/rules/relation-rules');
+    const npc = makeNpc('npc_r', '卡西', { romance_mode: 'on', gender: 'female' });
+    const rels: import('@/storage/schema').RelationEdge[] = [
+      {
+        from_id: 'npc_r',
+        to_id: 'PLAYER',
+        summary: '相熟',
+        affection_value: 50,
+        affection_stage: '熟悉',
+        trust_value: 50,
+        tags: [],
+        modifiers: [],
+        history_points: [],
+      },
+    ];
+    applyRomanceEvents(
+      rels,
+      [npc],
+      [
+        {
+          entity_name: '卡西',
+          axis: 'affection',
+          direction: 'up',
+          type: '没有拒绝反而靠近',
+          strength: '中',
+          evidence: '她并没有拒绝你，反而觉得你一点都不轻浮',
+        },
+      ],
+      { revId: 'r1', floor: 10, storyTime: 'Day 1', storyDay: 1 },
+    );
+    expect(rels[0].affection_value).toBeGreaterThan(50);
+    expect(rels[0].trust_locked).not.toBe(true);
+
+    // 显式 direction="down" 才扣分
+    const beforeDrop = rels[0].affection_value!;
+    applyRomanceEvents(
+      rels,
+      [npc],
+      [
+        {
+          entity_name: '卡西',
+          axis: 'affection',
+          direction: 'down',
+          type: '语气生硬',
+          strength: '小',
+          evidence: '说话太冲让她不开心',
+        },
+      ],
+      { revId: 'r2', floor: 11, storyTime: 'Day 1', storyDay: 1 },
+    );
+    expect(rels[0].affection_value!).toBeLessThan(beforeDrop);
+  });
 });

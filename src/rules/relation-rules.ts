@@ -539,10 +539,13 @@ const DESIRE_DROP_TABLE: Record<string, Record<string, number>> = {
   冷静收场: { 微: 5, 小: 10, 中: 15, 大: 20 },
 };
 const AFFECTION_DROP_TYPES = new Set(['冷落爽约', '言语伤人', '失信欺骗', '越界']);
-const AFFECTION_DROP_RE = /(冷落|爽约|伤人|伤害|争吵|吵架|背叛|失信|欺骗|越界|拒绝|疏远|冷战|羞辱|讨厌|反感)/;
-const H3_BOUNDARY_RE = /(强行|越界|逼迫|死缠|强吻|推拒仍|踩底线|绝对底线|无视抗拒)/;
-const SLEAZY_FLIRT_RE = /(轻浮|油腻|谄媚|广撒网|脚踏两条船|花言巧语|敷衍调情)/;
-const DESIRE_DROP_RE = /(性行为|做爱|交合|亲热结束|高潮|发泄|自慰|冷静|退烧|扫兴|打断)/;
+const SEVERE_BOUNDARY_TYPES = new Set(['越界强行', '踩底线']);
+const MOOD_TYPE_MAP: Record<string, { state: 'jealous' | 'solitude' | 'cold_war'; turns: number; label: string }> = {
+  吃醋: { state: 'jealous', turns: 3, label: '吃醋态' },
+  独处: { state: 'solitude', turns: 3, label: '独处缓冲' },
+  独处缓冲: { state: 'solitude', turns: 3, label: '独处缓冲' },
+  冷战: { state: 'cold_war', turns: 5, label: '冷战' },
+};
 const TITLE_EVENT_MAP: Record<string, string> = {
   确认关系: '恋人',
   婚约: '订婚',
@@ -794,16 +797,17 @@ export function applyRomanceEvents(
       }
 
       if (ev.axis === 'boundary') {
-        // H3 跨阶越界 / 踩底线 / 轻浮油腻反制（已破局时不覆写回 cold_war）
+        // 越界 / 踩底线 / 轻浮广撒网（仅按明确枚举类型结算，绝不扫描自然语言证据猜语义）
         hadNegativeThisRound = true;
         const pts = Object.hasOwn(AFFECTION_PTS, ev.strength ?? '中')
           ? AFFECTION_PTS[ev.strength ?? '中']
           : 3;
         affDrop += pts * 1.2 * factor.sens;
         affTouched = true;
-        const trustPenalty = H3_BOUNDARY_RE.test(`${ev.type} ${ev.evidence}`) ? 12 : 7;
+        const cleanType = ev.type.trim();
+        const trustPenalty = SEVERE_BOUNDARY_TYPES.has(cleanType) ? 12 : 7;
         edge.trust_value = clamp100((edge.trust_value ?? 45) - trustPenalty);
-        if (SLEAZY_FLIRT_RE.test(`${ev.type} ${ev.evidence}`)) {
+        if (cleanType === '轻浮广撒网') {
           edge.trust_locked = true;
           edge.trust_unlock_progress = 0;
           notes.push(`${entity.name}因轻浮讨好锁信`);
@@ -817,32 +821,18 @@ export function applyRomanceEvents(
         }
         if (ev.evidence.trim()) reasons.push(`越界(${ev.evidence.trim()})`);
       } else if (ev.axis === 'mood' && !isRupturedNow()) {
-        const t = `${ev.type} ${ev.evidence}`;
-        if (/吃醋|嫉妒|醋意|偏心/.test(t)) {
-          if (edge.emotion_state !== 'jealous') {
-            edge.emotion_state = 'jealous';
-            edge.emotion_turns_left = 3;
-            emotionTriggeredThisRound = true;
-            notes.push(`${entity.name}进入吃醋态(3轮)`);
-          }
-        } else if (/独处|静一静|回避|退缩/.test(t)) {
-          edge.emotion_state = 'solitude';
-          edge.emotion_turns_left = 3;
+        const moodSpec = MOOD_TYPE_MAP[ev.type.trim()];
+        if (moodSpec && (moodSpec.state !== 'jealous' || edge.emotion_state !== 'jealous')) {
+          edge.emotion_state = moodSpec.state;
+          edge.emotion_turns_left = moodSpec.turns;
           emotionTriggeredThisRound = true;
-          notes.push(`${entity.name}进入独处缓冲(3轮)`);
-        } else if (/冷战|冷处理|赌气/.test(t)) {
-          edge.emotion_state = 'cold_war';
-          edge.emotion_turns_left = 5;
-          emotionTriggeredThisRound = true;
-          notes.push(`${entity.name}进入冷战(5轮)`);
+          notes.push(`${entity.name}进入${moodSpec.label}(${moodSpec.turns}轮)`);
         }
       } else if (ev.axis === 'affection' && ev.strength) {
         const base = Object.hasOwn(AFFECTION_PTS, ev.strength) ? AFFECTION_PTS[ev.strength] : 0;
         if (base > 0) {
-          const isDrop =
-            AFFECTION_DROP_TYPES.has(ev.type) ||
-            AFFECTION_DROP_RE.test(ev.type) ||
-            H3_BOUNDARY_RE.test(ev.type);
+          const cleanType = ev.type.trim();
+          const isDrop = ev.direction === 'down' || AFFECTION_DROP_TYPES.has(cleanType);
           if (isDrop) {
             affTouched = true;
             hadNegativeThisRound = true;
@@ -853,7 +843,7 @@ export function applyRomanceEvents(
             affTouched = true;
             hadSincerePositiveThisRound = true;
             // 同质套路边际递减（连续 ≥3 轮同类日常套路正向加分折半）
-            const normType = ev.type.trim() || '日常互动';
+            const normType = cleanType || '日常互动';
             if (edge.last_affection_type === normType) {
               edge.repeat_affection_streak = (edge.repeat_affection_streak ?? 1) + 1;
             } else {
@@ -869,20 +859,16 @@ export function applyRomanceEvents(
           if (ev.evidence.trim()) reasons.push(ev.evidence.trim());
         }
       } else if (ev.axis === 'desire' && ev.strength) {
-        if (Object.hasOwn(DESIRE_DROP_TABLE, ev.type)) {
-          const base = DESIRE_DROP_TABLE[ev.type][ev.strength] ?? 0;
+        const cleanType = ev.type.trim();
+        if (Object.hasOwn(DESIRE_DROP_TABLE, cleanType)) {
+          const base = DESIRE_DROP_TABLE[cleanType][ev.strength] ?? 0;
           if (base > 0) {
             desTouched = true;
             // 情欲回落只乘粘性，不乘敏感度
             desDrop += base * factor.sticky;
           }
-        } else if (DESIRE_DROP_RE.test(ev.type)) {
-          const fallbackTable = /(自慰)/.test(ev.type)
-            ? DESIRE_DROP_TABLE.自慰
-            : /(冷静|退烧|扫兴|打断)/.test(ev.type)
-              ? DESIRE_DROP_TABLE.冷静收场
-              : DESIRE_DROP_TABLE.性行为;
-          const base = fallbackTable[ev.strength] ?? 0;
+        } else if (ev.direction === 'down') {
+          const base = DESIRE_DROP_TABLE.冷静收场[ev.strength] ?? 0;
           if (base > 0) {
             desTouched = true;
             desDrop += base * factor.sticky;
@@ -938,7 +924,7 @@ export function applyRomanceEvents(
 
     // 2.5 轻浮锁信解锁进度 + 有限周期情绪态自然推进与期满清除（每轮自然递减防静默死锁，跳过本轮新触发）
     if (edge.trust_locked && hadSincerePositiveThisRound && !hadNegativeThisRound) {
-      const isCrisisRescue = list.some((e) => /危机|相救|护住|解围/.test(`${e.type} ${e.evidence}`));
+      const isCrisisRescue = list.some((e) => e.milestone?.trim() === '危机相护' || e.type.trim() === '危机相救');
       edge.trust_unlock_progress = (edge.trust_unlock_progress ?? 0) + (isCrisisRescue ? 3 : 1);
       if (edge.trust_unlock_progress >= 3) {
         edge.trust_locked = false;

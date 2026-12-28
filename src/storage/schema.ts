@@ -1125,6 +1125,7 @@ export const RomanceEventInputSchema = z.object({
     },
   ),
   type: llmStr(),
+  direction: llmOptEnum(['up', 'down'] as const, { 上升: 'up', 增加: 'up', 升温: 'up', 拉近: 'up', 下降: 'down', 减少: 'down', 降温: 'down', 疏远: 'down', 回落: 'down' }),
   strength: llmOptEnum(['微', '小', '中', '大'] as const, STRENGTH_ALIASES),
   init_affection_stage: llmOptStr(),
   init_desire_stage: llmOptStr(),
@@ -1219,6 +1220,7 @@ export const KnowledgePropagationInputSchema = z.object({
   from_name: llmStr(),
   to_name: llmStr(),
   medium: llmStr('口头转述'),
+  is_public: llmOptBool(),
   distorted_summary: llmOptStr(),
 });
 
