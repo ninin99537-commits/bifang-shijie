@@ -4,6 +4,7 @@ import {
   normalizeMemoryRecord,
   normalizeRevision,
   pruneInvalidatedRevs,
+  syncStamp,
   type GcResult,
   type RoundCommitPayload,
   type SyncPullCommitPayload,
@@ -604,6 +605,10 @@ export class IndexedDbWorldRepository implements WorldRepository {
   async exportChatBundle(chatId: string): Promise<ChatBackup | null> {
     const db = await this.open();
     const tx = db.transaction(['chats', 'revisions', 'memories', 'scenes'], 'readonly');
+    return this.readBundle(tx, chatId);
+  }
+
+  private async readBundle(tx: IDBTransaction, chatId: string): Promise<ChatBackup | null> {
     const rawChat = (await reqToPromise(tx.objectStore('chats').get(chatId))) as
       | ChatMeta
       | undefined;
@@ -712,14 +717,25 @@ export class IndexedDbWorldRepository implements WorldRepository {
     this.invalidateHeaderCache(chatId);
   }
 
-  async commitSyncPull(payload: SyncPullCommitPayload): Promise<void> {
+  async saveSyncCursor(chatId: string, cursor: ChatMeta['sync_cursor']): Promise<void> {
+    await this.withWriteTx('chats', async (tx) => {
+      const store = tx.objectStore('chats');
+      const latest: ChatMeta | undefined = await reqToPromise(store.get(chatId));
+      if (latest?.head_rev_id) store.put({ ...latest, sync_cursor: cursor });
+    });
+  }
+
+  async commitSyncPull(payload: SyncPullCommitPayload): Promise<boolean> {
     const chatId = payload.chat.chat_id;
     const allRevs = payload.headRev
       ? [...payload.revisions, payload.headRev]
       : payload.revisions;
-    await this.withWriteTx(
+    const committed = await this.withWriteTx(
       ['chats', 'revisions', 'memories', 'memory_vectors', 'scenes'],
       async (tx) => {
+        if (payload.expectedLocal !== undefined && syncStamp(await this.readBundle(tx, chatId)) !== payload.expectedLocal) {
+          return false;
+        }
         await this.assertNoCrossChatConflict(
           tx,
           chatId,
@@ -754,8 +770,10 @@ export class IndexedDbWorldRepository implements WorldRepository {
           sceneStore.put(s);
         }
         tx.objectStore('chats').put(normalizeChatMeta(payload.chat));
+        return true;
       },
     );
-    this.invalidateHeaderCache(chatId);
+    if (committed) this.invalidateHeaderCache(chatId);
+    return committed;
   }
 }

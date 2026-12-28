@@ -980,7 +980,7 @@ function stage2Class(t: RunTrace): string {
               <span class="ew-muted">{{ syncStatusText || '尚未同步' }}</span>
             </div>
             <div v-if="syncConflict" class="ew-notice">
-              两端各自离线改过，远端已经不是本地这条线上的快照。为防静默覆盖，已停止推送。
+              本地或远端存档有新变化。为防静默覆盖，已停止同步，请先确认要保留哪一份。
               <div class="ew-row">
                 <button type="button" class="ew-btn ew-btn-sm" @click="emit('sync-pull', true)">以远端为准</button>
                 <button

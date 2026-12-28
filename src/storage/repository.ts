@@ -3,6 +3,7 @@ import {
   ChatSwitchesSchema,
   createDefaultChatMeta,
   extractRevisionHeader,
+  hashText,
 } from './schema';
 import type {
   ChatBackup,
@@ -23,7 +24,16 @@ export interface GcResult {
   deletedScenes: number;
 }
 
+/** 只比较落盘内容，导出时间不会使同一份存档发生冲突。 */
+export function syncStamp(bundle: ChatBackup | null): string {
+  if (!bundle) return '';
+  const { chat, revisions, memories, scenes } = bundle;
+  const digest = (record: unknown) => hashText(JSON.stringify(record));
+  return JSON.stringify([digest(chat), revisions.map(digest), memories.map(digest), scenes.map(digest)]);
+}
+
 export interface SyncPullCommitPayload {
+  expectedLocal?: string;
   chat: ChatMeta;
   revisions: Revision[];
   headRev: Revision | null;
@@ -81,7 +91,8 @@ export interface WorldRepository {
   exportChatBundle(chatId: string): Promise<ChatBackup | null>;
   importChatBundle(bundle: ChatBackup): Promise<void>;
   /** 单事务原子提交跨端同步拉取结果（含跨聊天主键冲突校验与删除对账） */
-  commitSyncPull(payload: SyncPullCommitPayload): Promise<void>;
+  saveSyncCursor(chatId: string, cursor: ChatMeta['sync_cursor']): Promise<void>;
+  commitSyncPull(payload: SyncPullCommitPayload): Promise<boolean>;
 }
 
 export function normalizeChatMeta(meta: ChatMeta): ChatMeta {
@@ -516,20 +527,22 @@ export class MemoryWorldRepository implements WorldRepository {
     }
   }
 
-  async exportChatBundle(chatId: string): Promise<ChatBackup | null> {
-    const chat = await this.getChat(chatId);
+  private bundle(chatId: string): ChatBackup | null {
+    const chat = this.chats.get(chatId);
     if (!chat) return null;
-    const revisions = await this.listRevisions(chatId);
-    const memories = await this.listMemories(chatId);
-    const scenes = await this.listScenes(chatId);
+    const belongs = (row: { chat_id: string }) => row.chat_id === chatId;
     return {
-      version: 1,
-      exported_at: Date.now(),
-      chat,
-      revisions,
-      memories,
-      scenes,
+      version: 1, exported_at: Date.now(), chat: normalizeChatMeta(chat),
+      revisions: [...this.revisions.values()].filter(belongs).map(normalizeRevision)
+        .sort((a, b) => a.floor - b.floor || a.created_at - b.created_at),
+      memories: [...this.memories.values()].filter(belongs).map(normalizeMemoryRecord)
+        .sort((a, b) => a.created_at - b.created_at),
+      scenes: [...this.scenes.values()].filter(belongs).sort((a, b) => b.created_at - a.created_at),
     };
+  }
+
+  async exportChatBundle(chatId: string): Promise<ChatBackup | null> {
+    return structuredClone(this.bundle(chatId));
   }
 
   async importChatBundle(bundle: ChatBackup): Promise<void> {
@@ -565,8 +578,14 @@ export class MemoryWorldRepository implements WorldRepository {
     for (const s of valid.scenes) this.scenes.set(s.scene_id, structuredClone(s));
   }
 
-  async commitSyncPull(payload: SyncPullCommitPayload): Promise<void> {
+  async saveSyncCursor(chatId: string, cursor: ChatMeta['sync_cursor']): Promise<void> {
+    const chat = this.chats.get(chatId);
+    if (chat?.head_rev_id) chat.sync_cursor = { ...cursor };
+  }
+
+  async commitSyncPull(payload: SyncPullCommitPayload): Promise<boolean> {
     const chatId = payload.chat.chat_id;
+    if (payload.expectedLocal !== undefined && syncStamp(this.bundle(chatId)) !== payload.expectedLocal) return false;
     // 跨聊天主键冲突校验，防止篡改同步包覆写本地其他聊天
     const allRevs = payload.headRev
       ? [...payload.revisions, payload.headRev]
@@ -611,5 +630,6 @@ export class MemoryWorldRepository implements WorldRepository {
       this.scenes.set(s.scene_id, structuredClone(s));
     }
     this.chats.set(chatId, normalizeChatMeta(structuredClone(payload.chat)));
+    return true;
   }
 }

@@ -402,7 +402,7 @@ const api = {
     files: () => [...remoteFiles.keys()],
     read: (rel: string) => remoteFiles.get(rel) ?? null,
     diverge(): boolean {
-      const key = [...remoteFiles.keys()].find((k) => k.endsWith('/manifest.json'));
+      const key = [...remoteFiles.keys()].find((k) => k.endsWith('__manifest.json'));
       if (!key) return false;
       const manifest = JSON.parse(remoteFiles.get(key) as string);
       manifest.head_rev_id = 'rev_from_other_device';

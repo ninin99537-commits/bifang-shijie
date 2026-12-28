@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { h } from 'vue';
 import { renderToString } from 'vue/server-renderer';
 import NowPage from '@/ui/pages/NowPage.vue';
+import CharactersPage from '@/ui/pages/CharactersPage.vue';
+import { applyManualSnapshotUpsert } from '@/engine/manual-ops';
+import { createWorldReadAPI } from '@/director-bridge/api';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
@@ -221,7 +224,23 @@ function makeSeedRev(chatId = 'c1'): Revision {
 }
 
 describe('玩家体验核心修复回归验证', () => {
-  it('公开人物的近况、重逢和来信不重复保密材料，异地风声要等传到当地', () => {
+  it('手改保密线索、物品数量、技能等级时保留未编辑字段与别名唤醒', () => {
+    const rev = makeSeedRev();
+    const clue = { clue_id: 'c', kind: 'clue' as const, title: '密道', question: '密道通向哪里', knowers: [], misinformed: [], confirmed_facts: [] };
+    rev.snapshot.clues = [{ ...clue, visibility: 'secret', related_names: ['林薇'] }];
+    rev.snapshot.items = [{ item_id: 'i', name: '铜钥匙', owner: '主角', location: '', brief: '开门', detail: '打开铁门', aliases: ['开门铜片'] }];
+    rev.snapshot.skills = [{ skill_id: 's', name: '轻功', brief: '夜行', effect: '脚步无声', aliases: ['无声步'] }];
+    const edited = applyManualSnapshotUpsert(rev, 'clue', { ...clue, title: '密道走向' })!;
+    const items = applyManualSnapshotUpsert(edited, 'item', { item_id: 'i', name: '铜钥匙', quantity: 2 })!;
+    const result = applyManualSnapshotUpsert(items, 'skill', { skill_id: 's', name: '轻功', level: '熟练' })!;
+    expect(result.snapshot.clues[0]).toMatchObject({ title: '密道走向', visibility: 'secret', related_names: ['林薇'] });
+    const entries = projectWorldbookEntries(result, { skillsEnabled: true });
+    expect(entries.map((e) => e.content).join('')).not.toContain(clue.question);
+    expect(entries.flatMap((e) => e.keys)).toEqual(expect.arrayContaining(['开门铜片', '无声步']));
+    expect(rev.snapshot.clues[0].title).toBe('密道');
+  });
+
+  it('公开人物的近况、重逢和来信不重复保密材料，异地风声要等传到当地', async () => {
     const rev = makeSeedRev();
     rev.floor = 20;
     const npc = rev.snapshot.entities.find((e) => e.entity_id === 'npc_1')!;
@@ -250,7 +269,19 @@ describe('玩家体验核心修复回归验证', () => {
     rev.player_region_id = 'reg_1';
     expect.soft(readout()).toContain(rumor);
     expect.soft(readout()).not.toContain('行会打算封河');
+    const view = (immersive: boolean) => renderToString(h(CharactersPage, {
+      revision: rev, immersive, memories: [], physiologyEnabled: false, focusEntityId: 'npc_1',
+    }));
+    expect(await view(true)).not.toMatch(/北巷地窖|夹层|七号库|销毁账页|暗中监视/);
+    expect(await view(false)).toContain(secret);
     expect(npc.state.next_intent).toBe(secret);
+    const repo = new MemoryWorldRepository();
+    await repo.saveRevision(rev);
+    const api = createWorldReadAPI(repo);
+    const publicRumors = await api.getReachableRumors(rev.chat_id, undefined, { scope: 'public' });
+    expect(publicRumors).toEqual((await api.getCurrentRevision(rev.chat_id, { scope: 'public' }))?.snapshot.rumors);
+    expect(publicRumors.find((r) => r.rumor_id === 'fare')?.core_fact).toBe('');
+    expect((await api.getReachableRumors(rev.chat_id)).find((r) => r.rumor_id === 'fare')?.core_fact).toBe('行会打算封河');
   });
 
   it('此刻页只在上帝视角展示当前分支本楼的幕后焦点，旧档的公开标记和残留焦点不作见闻', async () => {

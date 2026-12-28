@@ -210,7 +210,9 @@ export function applyManualSnapshotUpsert(
 ): Revision | null {
   const snap = { ...head.snapshot };
   if (kind === 'item') {
-    const rec = record as Partial<KeyItemRecord> & { name: string };
+    const patch = record as Partial<KeyItemRecord> & { name: string };
+    const current = snap.items.find((row) => row.item_id === patch.item_id);
+    const rec = { ...current, ...patch };
     const name = rec.name.trim();
     if (!name) return null;
     const itemId = rec.item_id || makeId('itm');
@@ -225,12 +227,13 @@ export function applyManualSnapshotUpsert(
       ...(rec.status?.trim() ? { status: rec.status.trim() } : {}),
       ...(rec.quantity !== undefined ? { quantity: Math.max(0, Math.round(rec.quantity)) } : {}),
     };
-    const exists = (snap.items ?? []).some((x) => x.item_id === itemId);
-    snap.items = exists
-      ? (snap.items ?? []).map((x) => (x.item_id === itemId ? nextItem : x))
-      : [...(snap.items ?? []), nextItem];
+    snap.items = current
+      ? snap.items.map((x) => (x.item_id === itemId ? nextItem : x))
+      : [...snap.items, nextItem];
   } else if (kind === 'skill') {
-    const rec = record as Partial<ProtagonistSkill> & { name: string };
+    const patch = record as Partial<ProtagonistSkill> & { name: string };
+    const current = snap.skills.find((row) => row.skill_id === patch.skill_id);
+    const rec = { ...current, ...patch };
     const name = rec.name.trim();
     if (!name) return null;
     const skillId = rec.skill_id || makeId('skl');
@@ -243,12 +246,13 @@ export function applyManualSnapshotUpsert(
       brief: (rec.brief ?? '').trim(),
       ...(rec.effect?.trim() ? { effect: rec.effect.trim() } : {}),
     };
-    const exists = (snap.skills ?? []).some((x) => x.skill_id === skillId);
-    snap.skills = exists
-      ? (snap.skills ?? []).map((x) => (x.skill_id === skillId ? nextSkill : x))
-      : [...(snap.skills ?? []), nextSkill];
+    snap.skills = current
+      ? snap.skills.map((x) => (x.skill_id === skillId ? nextSkill : x))
+      : [...snap.skills, nextSkill];
   } else {
-    const rec = record as Partial<ClueRecord> & { title: string; question: string };
+    const patch = record as Partial<ClueRecord> & { title: string; question: string };
+    const current = snap.clues.find((row) => row.clue_id === patch.clue_id);
+    const rec = { ...current, ...patch };
     const title = rec.title.trim();
     const question = rec.question.trim();
     if (!title || !question) return null;
@@ -265,10 +269,9 @@ export function applyManualSnapshotUpsert(
       confirmed_facts: (rec.confirmed_facts ?? []).map((s) => s.trim()).filter(Boolean),
       ...(rec.next_step?.trim() ? { next_step: rec.next_step.trim() } : {}),
     };
-    const exists = (snap.clues ?? []).some((x) => x.clue_id === clueId);
-    snap.clues = exists
-      ? (snap.clues ?? []).map((x) => (x.clue_id === clueId ? nextClue : x))
-      : [...(snap.clues ?? []), nextClue];
+    snap.clues = current
+      ? snap.clues.map((x) => (x.clue_id === clueId ? nextClue : x))
+      : [...snap.clues, nextClue];
   }
   return { ...head, snapshot: snap };
 }

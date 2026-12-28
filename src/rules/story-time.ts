@@ -74,12 +74,12 @@ export function promiseDeadline(
   label: string | undefined, day: number | null, time: string, numericDay: number | null = null,
 ): Pick<ThreadRecord, 'due_day' | 'due_minute' | 'due_label'> {
   const options = (label ?? '').split(/或者?/).map((part, index, parts) => {
-    const terms = part.split(/最晚|最迟|宽限到|宽限至|截止到?|[至到](?=\s*(?:本|下|周|星期|今天|明天|后天|第|\d+[-年月/]))/);
+    const terms = part.split(/最晚|最迟|宽限到|宽限至|截止到?|[至到](?=\s*(?:本|下|周|星期|[今明][天日早晚]|次日|后天|第|\d+[-年月/]))/);
     const end = terms.pop()!;
     let date = parseDueDay(end, day, time);
     // 「下午四点或五点」只省略了第二个钟点所属的日期和时段。
     const prior = terms.join(' ') || (index > 0 && parseClockMinutes(end) !== null ? parts[index - 1] : '');
-    const period = date === null ? prior.match(/下午|傍晚|晚上|中午/)?.[0] : undefined;
+    const period = date === null ? prior.match(/凌晨|清晨|早上?|上午|中午|下午|傍晚|晚上?/g)?.at(-1) : undefined;
     date ??= parseDueDay(prior, day, time) ?? numericDay;
     let minute = /左右|前后|以后|之后|大约|大概/.test(end) ? null : parseClockMinutes(end, period);
     // 只给最后一项加明示宽限，避免「四点，宽限一小时，最晚五点」重复加一小时。

@@ -2220,7 +2220,7 @@ onUnmounted(() => {
             <CharactersPage
               v-else-if="activeTab === 'characters'"
               :revision="revision" :memories="memories" :immersive="immersive"
-              :physiology-enabled="Boolean(chat?.switches.physiology)" :busy="busy" :focus-entity-id="focusCharacterId"
+              :comm-speed="chat?.comm_speed" :physiology-enabled="Boolean(chat?.switches.physiology)" :busy="busy" :focus-entity-id="focusCharacterId"
               @update-entity="onUpdateEntity" @merge-entities="onMergeEntities" @delete-entity="onDeleteEntity"
               @update-thread="onUpdateThread" @delete-thread="onDeleteThread"
             />

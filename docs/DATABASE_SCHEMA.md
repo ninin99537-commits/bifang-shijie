@@ -84,8 +84,9 @@ rev_a (floor 10, swipe 0)
 
 远端文件采用平铺命名存储在酒馆 `user/files/` 下：`elsewhere_world__<chat_slug>_<hash>__<file>`（固定名覆盖 `chat-meta.json` / `memories.json` / `manifest.json`，单修订版增量分片 `revs/<rev_id>.json`，按 `scene_id` 去重 `scene_<id>.json`——彻底零历史垃圾文件堆积）。ST Files 传输适配器（`createStFilesTransport`）位于 Layer 3 `src/host/st-host.ts`，保持 Layer 0 零宿主依赖。
 
-1. **拉取（Pull）**：先校验 `manifest.json`（Zod `SyncManifestSchema`）并比对 `etag`；若本地基于 `synced_digest` 检测到未推送修改且未指定 `force`，返回 `conflict` 交由用户决定；增量只下载缺失或哈希变化的 `revs/<rev_id>.json`、`memories.json`（缺失直接报错中止，绝不清空本地记忆）与新 `scenes`，全部校验通过后单事务 `commitSyncPull` 落盘（带跨聊主键碰撞硬拦截）。同时向后兼容读取旧版全量同步包。
-2. **推送（Push）**：先探测远端 `manifest.json`，若存在未拉取过的远端新版本且未指定 `force` 返回 `conflict`；若 `computeSyncDigest` 与 `synced_digest` 一致且远端未变则直接 `noop`；仅上传新增/变更的 `revs/<rev_id>.json`、变化时的 `memories.json` 与新 `scenes`，最后写 `manifest.json` 作为原子提交点。
+1. **拉取**先读取本地存档，再校验 `manifest.json`。有未上传的修改或分支分叉时返回 `conflict`。下载时复用内容一致的版本文件和已有的幕后纪要，核对聊天资料、版本和记忆与清单是否相符。`commitSyncPull` 在同一事务内再次比对本地存档、检查跨聊主键冲突并写入。即使指定 `force`，也不能绕过文件校验或覆盖下载期间产生的修改。
+2. **推送**从同一次读取中取出当前分支的完整数据。远端有未拉取的变化时，普通推送返回 `conflict`。双方均未变化时跳过写入。推送只传新增或改动的版本、记忆文件与新纪要，另写入聊天资料，最后更新清单。`saveSyncCursor` 只更新本机的同步标记。中断后若文件与清单不符，需在原设备重新推送成功再拉取。
+3. **记忆比对**以 `MemoryRecordSchema` 统一字段顺序，按记忆编号排序后计算整批内容指纹。新写入的 `memories_hash`、`etag` 和 `synced_digest` 带有 `full:` 前缀。此前没有前缀的标记只覆盖部分字段。首次普通拉取还会逐条核对本机已有记忆，发现差异就保留本机数据并提示冲突。
 
 ---
 
@@ -95,4 +96,4 @@ rev_a (floor 10, swipe 0)
 
 - **会话与版本树**：`getChat` / `saveChat` / `getRevision` / `findRevisionByFloorSwipe` / `listRevisions` / `listRevisionHeaders` / `saveRevision` / `commitRound`（单事务原子写 `revision + chat.head_rev_id + memories + scene`）
 - **记忆与向量**：`getMemory` / `listMemories` / `upsertMemories` / `deleteMemory` / `getVectorsByModel` / `upsertVectors`
-- **冷表与维护**：`saveScene` / `listScenes` / `saveRunTrace` / `listRunTraces` / `clearRunTraces` / `gcOrphans` / `resetChatData` / `exportChatBundle` / `importChatBundle` / `commitSyncPull`（单事务原子提交跨端拉取与删除对账）
+- **冷表与维护**包含 `saveScene` / `listScenes` / `saveRunTrace` / `listRunTraces` / `clearRunTraces` / `gcOrphans` / `resetChatData` / `exportChatBundle` / `importChatBundle` / `saveSyncCursor`（只更新同步标记）/ `commitSyncPull`（单事务提交跨端拉取与删除对账）

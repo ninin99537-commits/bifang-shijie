@@ -2,6 +2,7 @@ import {
   collectAncestorRevIds,
   normalizeMemoryRecord,
   normalizeRevision,
+  syncStamp,
   type WorldRepository,
 } from '@/storage/repository';
 import {
@@ -13,6 +14,7 @@ import {
   SyncManifestSchema,
   createDefaultChatMeta,
   hashText,
+  type ChatBackup,
   type ChatMeta,
   type MemoryRecord,
   type Revision,
@@ -24,6 +26,7 @@ import { z } from 'zod';
 export type { SyncManifest };
 
 const RemoteChatMetaSchema = ChatMetaSchema.partial();
+const FULL_DIGEST_PREFIX = 'full:';
 
 function assertSafeRelPath(rel: string): string {
   if (!rel || rel.includes('..') || /^[/\\]/.test(rel) || rel.includes('\\')) {
@@ -47,12 +50,27 @@ function safeChatDir(chatId: string): string {
   return `elsewhere_world/${slug}_${hashText(chatId)}`;
 }
 
-function hashRevisionContent(rev: Revision): string {
-  const s = JSON.stringify(rev);
+function contentDigest(data: unknown): string {
+  const s = JSON.stringify(data);
   return `${hashText(s)}_${s.length}`;
 }
 
-function hashMemoriesContent(memories: readonly MemoryRecord[]): string {
+/** 两端按同一份存储契约排列字段，整条记录参与比对，顺序不受设备语言影响。 */
+function memoryPart(rows: unknown, files?: SyncManifest['files']) {
+  const memories = z.array(MemoryRecordSchema).parse(rows).map(normalizeMemoryRecord);
+  const ordered = [...memories].sort((a, b) =>
+    a.memory_id < b.memory_id ? -1 : a.memory_id > b.memory_id ? 1 : 0,
+  );
+  const memoriesHash = FULL_DIGEST_PREFIX + contentDigest(ordered);
+  if (files?.memories_hash !== undefined) {
+    const actual = files.memories_hash.startsWith(FULL_DIGEST_PREFIX) ? memoriesHash : untaggedMemoryHash(memories);
+    checkPart(files.memories, files.memories_hash, actual);
+  }
+  return { memories, memoriesHash };
+}
+
+/** 仅用于核验已写入的无前缀清单和本地同步标记，字段和顺序由文件格式固定。 */
+function untaggedMemoryHash(memories: readonly MemoryRecord[]): string {
   const sorted = [...memories]
     .sort((a, b) => a.memory_id.localeCompare(b.memory_id))
     .map((m) => ({
@@ -77,8 +95,7 @@ function hashMemoriesContent(memories: readonly MemoryRecord[]): string {
       o: m.owner_ids,
       inv: m.invalidated_rev_ids ?? [],
     }));
-  const raw = JSON.stringify(sorted);
-  return `${hashText(raw)}_${raw.length}`;
+  return contentDigest(sorted);
 }
 
 /** 确定性本地状态指纹（不含时间戳）：用于检测原地编辑冲突与跳过零改动推送 */
@@ -103,7 +120,7 @@ function computeSyncDigest(
     a.localeCompare(b),
   );
   const avatarHash = hashText(JSON.stringify(avatarEntries));
-  const payload = JSON.stringify({
+  const digest = contentDigest({
     head: chat.head_rev_id,
     title: chat.title,
     baseline: chat.world_baseline,
@@ -112,33 +129,31 @@ function computeSyncDigest(
     clear: chat.cleared_after_floor ?? null,
     sw: chat.switches,
     av: avatarHash,
-    headHash: headRev ? hashRevisionContent(headRev) : null,
+    headHash: headRev ? contentDigest(headRev) : null,
     memHash: memoriesHash,
     anc: ancestorCount,
     scenes: [...sceneIds].sort(),
   });
-  return `${hashText(payload)}_${payload.length}`;
+  return memoriesHash.startsWith(FULL_DIGEST_PREFIX) ? FULL_DIGEST_PREFIX + digest : digest;
 }
 
-async function computeCurrentLocalDigest(
-  repo: WorldRepository,
-  chat: ChatMeta,
-): Promise<string | null> {
-  if (!chat.head_rev_id) return null;
-  const headers = await repo.listRevisionHeaders(chat.chat_id);
-  const ancestors = collectAncestorRevIds(headers, chat.head_rev_id);
-  const [headRev, mems, scenes] = await Promise.all([
-    repo.getRevision(chat.head_rev_id),
-    repo.listMemories(chat.chat_id, { revIds: ancestors }),
-    repo.listScenes(chat.chat_id, undefined, undefined, ancestors),
-  ]);
-  return computeSyncDigest(
-    chat,
-    headRev,
-    hashMemoriesContent(mems),
-    ancestors.size,
-    scenes.map((s) => s.scene_id),
-  );
+/** 一次读取同一时刻的存档，避免网络等待期间把不同进度的分片拼在一起。 */
+function currentBranch(bundle: ChatBackup) {
+  const { chat, revisions } = bundle;
+  const head = revisions.find((r) => r.rev_id === chat.head_rev_id);
+  if (!head) return null;
+  const ids = collectAncestorRevIds(revisions, head.rev_id);
+  const { memories, memoriesHash } = memoryPart(bundle.memories.filter((m) => ids.has(m.created_rev_id)));
+  const scenes = bundle.scenes.filter((s) => ids.has(s.rev_id));
+  const sceneIds = scenes.map((s) => s.scene_id);
+  const digest = (hash = memoriesHash) => computeSyncDigest(chat, head, hash, ids.size, sceneIds);
+  return { head, ids, memories, scenes, memoriesHash, digest };
+}
+
+function checkPart(path: string, expected: string | undefined, actual: string) {
+  if (expected !== undefined && expected !== actual) {
+    throw new Error(`远端分片与同步清单不一致：${path}。请在原设备重新推送后再拉取。`);
+  }
 }
 
 /**
@@ -154,6 +169,8 @@ export async function syncChatPull(
   chatId: string,
   opts?: { force?: boolean },
 ): Promise<SyncResult> {
+  const local = await repo.exportChatBundle(chatId);
+  const expectedLocal = syncStamp(local);
   const dir = safeChatDir(chatId);
   const rawManifest = await transport.readJson<unknown>(`${dir}/manifest.json`);
   if (!rawManifest) return { status: 'noop' };
@@ -165,30 +182,26 @@ export async function syncChatPull(
     throw new Error(`不支持的远端同步协议版本: v${manifest.schema_ver}`);
   }
 
-  const chat = (await repo.getChat(chatId)) ?? createDefaultChatMeta(chatId);
-  const localDigest = await computeCurrentLocalDigest(repo, chat);
-  const localHasUnpushedEdits = Boolean(
-    chat.sync_cursor.synced_digest &&
-      localDigest &&
-      localDigest !== chat.sync_cursor.synced_digest,
-  );
+  const chat = local?.chat ?? createDefaultChatMeta(chatId);
+  const branch = !opts?.force && local ? currentBranch(local) : null;
+  const synced = chat.sync_cursor.synced_digest;
+  const verifyRows = branch && synced && !synced.startsWith(FULL_DIGEST_PREFIX);
+  const conflict: SyncResult = {
+    status: 'conflict', local_head: chat.head_rev_id, remote_head: manifest.head_rev_id,
+  };
 
+  // 按存档记录的格式比对。无前缀标记只能证明部分字段未变，还需逐条核对本机记忆。
+  if (branch && synced) {
+    const hash = verifyRows ? untaggedMemoryHash(branch.memories) : branch.memoriesHash;
+    if (branch.digest(hash) !== synced) return conflict;
+  }
   if (
     !opts?.force &&
-    !localHasUnpushedEdits &&
+    !verifyRows &&
     chat.sync_cursor.remote_manifest_etag === manifest.etag &&
     chat.head_rev_id === manifest.head_rev_id
   ) {
     return { status: 'noop' };
-  }
-
-  // 若本设备在上次同步后有未推送的原地修改（改人物/改记忆/改开关/新楼层），提前拦截防吞改动
-  if (!opts?.force && localHasUnpushedEdits) {
-    return {
-      status: 'conflict',
-      local_head: chat.head_rev_id,
-      remote_head: manifest.head_rev_id,
-    };
   }
 
   // 1. 严格拉取远端数据分片（任一缺失/损坏立刻抛错，绝不半写入或静默置空）
@@ -201,16 +214,17 @@ export async function syncChatPull(
     if (raw === null) {
       throw new Error(`远端聊天元信息分片缺失: ${manifest.files.chat_meta}`);
     }
-    if (typeof raw === 'object') {
-      remoteMeta = RemoteChatMetaSchema.parse(raw);
-      count++;
+    checkPart(manifest.files.chat_meta, manifest.files.chat_meta_hash, contentDigest(raw));
+    remoteMeta = RemoteChatMetaSchema.parse(raw);
+    if (remoteMeta.head_rev_id !== undefined && remoteMeta.head_rev_id !== manifest.head_rev_id) {
+      throw new Error('远端聊天进度与同步清单不一致');
     }
+    count++;
   }
 
   let remoteRevs: Revision[] = [];
   let headRev: Revision | null = null;
-  const localHeaders = await repo.listRevisionHeaders(chatId);
-  const localHeaderIds = new Set(localHeaders.map((h) => h.rev_id));
+  const localRevs = new Map(local?.revisions.map((r) => [r.rev_id, r]));
 
   if (Array.isArray(manifest.files.rev_files)) {
     // 新版真增量格式：每个修订版单独存于 revs/<rev_id>.json，仅下载本地缺失或哈希变更的修订版
@@ -220,9 +234,9 @@ export async function syncChatPull(
       const safeRel = assertSafeRelPath(rel);
       const revIdMatch = safeRel.match(/([^/]+)\.json$/)?.[1];
       const expectedHash = revIdMatch ? manifest.files.rev_hashes?.[revIdMatch] : undefined;
-      if (revIdMatch && localHeaderIds.has(revIdMatch) && expectedHash) {
-        const localRev = await repo.getRevision(revIdMatch);
-        if (localRev && hashRevisionContent(localRev) === expectedHash) {
+      if (revIdMatch && expectedHash) {
+        const localRev = localRevs.get(revIdMatch);
+        if (localRev && contentDigest(localRev) === expectedHash) {
           existingLocalRevs.push(localRev);
           if (revIdMatch === manifest.head_rev_id) headRev = localRev;
           continue;
@@ -232,7 +246,9 @@ export async function syncChatPull(
       if (!rawRev) {
         throw new Error(`远端修订分片缺失或损坏: ${safeRel}`);
       }
+      checkPart(safeRel, expectedHash, contentDigest(rawRev));
       const parsed = normalizeRevision(RevisionSchema.parse(rawRev));
+      if (parsed.rev_id !== revIdMatch) throw new Error('远端版本编号与清单不一致');
       if (parsed.chat_id !== chatId) {
         throw new Error(`远端修订 ${parsed.rev_id} 不属于当前聊天`);
       }
@@ -287,12 +303,15 @@ export async function syncChatPull(
   if (!Array.isArray(rawMemories)) {
     throw new Error(`远端记忆分片缺失或损坏: ${manifest.files.memories}`);
   }
-  const memories: MemoryRecord[] = z
-    .array(MemoryRecordSchema)
-    .parse(rawMemories)
-    .map(normalizeMemoryRecord);
+  const { memories, memoriesHash } = memoryPart(rawMemories, manifest.files);
   if (memories.some((m) => m.chat_id !== chatId)) {
     throw new Error('远端记忆分片包含不属于当前聊天的记录');
+  }
+  if (verifyRows) {
+    const incoming = new Map(memories.map((m) => [m.memory_id, m]));
+    if (branch.memories.some((m) => JSON.stringify(m) !== JSON.stringify(incoming.get(m.memory_id)))) {
+      return conflict;
+    }
   }
   count++;
 
@@ -316,7 +335,7 @@ export async function syncChatPull(
   }
 
   // 3. 仅增量拉取本地尚不存在的幕后纪要文件
-  const localScenes = await repo.listScenes(chatId);
+  const localScenes = local?.scenes ?? [];
   const localSceneIds = new Set(localScenes.map((s) => s.scene_id));
   const fetchedScenes: SceneRecord[] = [];
   const remoteSceneIds: string[] = [];
@@ -339,8 +358,8 @@ export async function syncChatPull(
 
   // 4. 计算被远端删除的祖先链记忆（防止设备 A 删除的记忆在设备 B 反向复活）
   const remoteMemIds = new Set(memories.map((m) => m.memory_id));
-  const localBranchMems = await repo.listMemories(chatId, { revIds: remoteAncestors });
-  const deleteMemoryIds = localBranchMems
+  const deleteMemoryIds = (local?.memories ?? [])
+    .filter((m) => m.created_rev_id && remoteAncestors.has(m.created_rev_id))
     .filter((m) => !remoteMemIds.has(m.memory_id))
     .map((m) => m.memory_id);
 
@@ -375,7 +394,7 @@ export async function syncChatPull(
   const syncedDigest = computeSyncDigest(
     chat,
     headRev,
-    hashMemoriesContent(memories),
+    memoriesHash,
     remoteAncestors.size,
     mergedSceneIds,
   );
@@ -385,7 +404,8 @@ export async function syncChatPull(
     last_synced_at: Date.now(),
   };
   chat.updated_at = Date.now();
-  await repo.commitSyncPull({
+  const committed = await repo.commitSyncPull({
+    expectedLocal,
     chat,
     revisions: remoteRevs,
     headRev,
@@ -393,6 +413,9 @@ export async function syncChatPull(
     deleteMemoryIds,
     scenes: fetchedScenes,
   });
+  if (!committed) {
+    return { status: 'conflict', local_head: (await repo.getChat(chatId))?.head_rev_id ?? null, remote_head: remoteHead };
+  }
   return {
     status: 'synced',
     direction: 'pull',
@@ -414,8 +437,13 @@ export async function syncChatPush(
   chatId: string,
   opts?: { force?: boolean },
 ): Promise<SyncResult> {
-  const chat = await repo.getChat(chatId);
-  if (!chat?.head_rev_id) return { status: 'noop' };
+  const local = await repo.exportChatBundle(chatId);
+  if (!local?.chat.head_rev_id) return { status: 'noop' };
+  const { chat } = local;
+  const branch = currentBranch(local);
+  if (!branch) throw new Error('本地当前版本缺失，已停止推送');
+  const { head: headRev, ids, memories, scenes, memoriesHash } = branch;
+  const etag = branch.digest();
 
   const dir = safeChatDir(chatId);
   const rawRemote = await transport.readJson<unknown>(`${dir}/manifest.json`);
@@ -436,19 +464,6 @@ export async function syncChatPush(
     };
   }
 
-  const headers = await repo.listRevisionHeaders(chatId);
-  const localAncestors = collectAncestorRevIds(headers, chat.head_rev_id);
-  const headRev = await repo.getRevision(chat.head_rev_id);
-  if (!headRev) return { status: 'noop' };
-
-  const [memories, scenes] = await Promise.all([
-    repo.listMemories(chatId, { revIds: localAncestors }),
-    repo.listScenes(chatId, undefined, undefined, localAncestors),
-  ]);
-  const memoriesHash = hashMemoriesContent(memories);
-  const sceneIds = scenes.map((s) => s.scene_id);
-  const etag = computeSyncDigest(chat, headRev, memoriesHash, localAncestors.size, sceneIds);
-
   if (
     !opts?.force &&
     remoteManifest &&
@@ -467,15 +482,13 @@ export async function syncChatPush(
   // 1. 仅上传远端缺失或内容哈希发生变化的修订版（旧楼层永不重复上传，head 不再传两遍）
   const revFiles: string[] = [];
   const revHashes: Record<string, string> = {};
-  const orderedAncestorHeaders = headers.filter((h) => localAncestors.has(h.rev_id));
-  for (const h of orderedAncestorHeaders) {
-    const rev = h.rev_id === headRev.rev_id ? headRev : await repo.getRevision(h.rev_id);
-    if (!rev) continue;
+  for (const rev of local.revisions) {
+    if (!ids.has(rev.rev_id)) continue;
     const rel = `revs/${rev.rev_id}.json`;
-    const revHash = hashRevisionContent(rev);
+    const revHash = contentDigest(rev);
     revFiles.push(rel);
     revHashes[rev.rev_id] = revHash;
-    if (!remoteRevFileSet.has(rel) || remoteRevHashes[rev.rev_id] !== revHash) {
+    if (opts?.force || !remoteRevFileSet.has(rel) || remoteRevHashes[rev.rev_id] !== revHash) {
       await transport.writeJson(`${dir}/${rel}`, rev);
       filesCount++;
     }
@@ -491,7 +504,7 @@ export async function syncChatPush(
   // 3. 固定名覆写 memories.json（哈希未变则跳过上传）
   const memoriesFile = 'memories.json';
   if (
-    remoteManifest?.files.memories !== memoriesFile ||
+    opts?.force || remoteManifest?.files.memories !== memoriesFile ||
     remoteManifest?.files.memories_hash !== memoriesHash
   ) {
     await transport.writeJson(`${dir}/${memoriesFile}`, memories);
@@ -518,6 +531,7 @@ export async function syncChatPush(
     updated_at: Date.now(),
     files: {
       chat_meta: chatMetaFile,
+      chat_meta_hash: contentDigest(chatMetaPayload),
       head_snapshot: `revs/${headRev.rev_id}.json`,
       rev_files: revFiles,
       rev_hashes: revHashes,
@@ -529,13 +543,11 @@ export async function syncChatPush(
   await transport.writeJson(`${dir}/manifest.json`, nextManifest);
   filesCount++;
 
-  chat.sync_cursor = {
+  await repo.saveSyncCursor(chatId, {
     remote_manifest_etag: etag,
     synced_digest: etag,
     last_synced_at: Date.now(),
-  };
-  chat.updated_at = Date.now();
-  await repo.saveChat(chat);
+  });
 
   return {
     status: 'synced',

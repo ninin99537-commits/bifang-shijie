@@ -68,6 +68,13 @@ describe('幕后与记忆修复回归', () => {
     const result = await engine.switchSwipe('chat', 2, 0, 'target');
     expect(result.matched).toBe(true);
     expect(result.revision?.rev_id).toBe('r2');
+
+    await repo.saveRevision(rev('old', 3, 1, 'r2', 'same', 4));
+    await repo.saveRevision(rev('new', 3, 0, 'r3', 'other', 5));
+    const switched = await engine.switchSwipe('chat', 3, 1, 'same');
+    expect(switched.matched).toBe(false);
+    expect(switched.revision?.rev_id).toBe('r3');
+    expect((await engine.rollbackFloorDelete('chat', 2))?.rev_id).toBe('r3');
   });
 
   it('跨日时尊重模型报告的真实分钟数', () => {

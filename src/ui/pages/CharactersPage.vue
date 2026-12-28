@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import { publicKnowledge } from '@/storage/visibility';
 import { computeBirthdayReminder, computeDisplayAge, formatPromiseTime, isEntityRecentlyRevealed } from '@/storage/schema';
 import type {
   AttachmentStyle,
+  CommSpeed,
   EntityGender,
   EntityRecord,
   MemoryRecord,
@@ -36,6 +38,7 @@ const props = defineProps<{
   revision: Revision | null;
   memories: MemoryRecord[];
   immersive: boolean;
+  commSpeed?: CommSpeed;
   physiologyEnabled: boolean;
   busy?: boolean;
   focusEntityId?: string | null;
@@ -99,14 +102,14 @@ function regionNameFor(regionId: string | null | undefined): string {
   return entityNameById.value.get(regionId) ?? '';
 }
 
-const allNpcs = computed(() =>
-  (props.revision?.snapshot.entities ?? [])
-    .filter(
-      (e): e is EntityRecord =>
-        e.kind === 'npc' && e.status !== 'archived' && (!props.immersive || e.visibility !== 'secret'),
-    )
-    .sort((a, b) => (STATUS_RANK[a.status] ?? 9) - (STATUS_RANK[b.status] ?? 9)),
-);
+const allNpcs = computed(() => {
+  if (!props.revision) return [];
+  const entities = props.immersive
+    ? publicKnowledge(props.revision, props.commSpeed).entities
+    : props.revision.snapshot.entities;
+  return entities.filter((e) => e.kind === 'npc' && e.status !== 'archived')
+    .sort((a, b) => (STATUS_RANK[a.status] ?? 9) - (STATUS_RANK[b.status] ?? 9));
+});
 
 const filteredNpcs = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
@@ -136,7 +139,7 @@ const selectedToneClass = computed(() =>
 );
 
 watch(
-  () => props.revision?.chat_id,
+  [() => props.revision?.chat_id, () => props.immersive],
   () => {
     searchQuery.value = '';
     mobileDetailOpen.value = false;
@@ -192,7 +195,7 @@ function toneClass(idx: number): string {
 }
 
 function relFor(npc: EntityRecord) {
-  return props.revision?.snapshot.relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
+  return props.revision?.snapshot.relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER' && (!props.immersive || r.visibility !== 'secret'));
 }
 function romanceModeOf(npc: EntityRecord): RomanceMode {
   return npc.romance_mode ?? 'auto';
@@ -323,6 +326,10 @@ function submitEditForm(npc: EntityRecord): void {
     resources: editDraft.value.resources.trim() || undefined,
   };
   if (!props.immersive) statePatch.secret_scheme = editDraft.value.secret_scheme.trim() || undefined;
+  // 只提交改动，避免把见闻视角中被隐藏的值写成空白。
+  for (const key of Object.keys(statePatch) as (keyof typeof statePatch)[]) {
+    if ((statePatch[key] ?? '') === (npc.state[key] ?? '')) delete statePatch[key];
+  }
   emit('update-entity', npc.entity_id, {
     name,
     aliases,

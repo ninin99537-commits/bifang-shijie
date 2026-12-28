@@ -1,8 +1,9 @@
 import 'fake-indexeddb/auto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import type { WorldEngine } from '@/engine/pipeline';
 import { IndexedDbWorldRepository } from '@/storage/indexeddb';
 import { MemoryWorldRepository } from '@/storage/repository';
-import { syncChatPull, syncChatPush, type SyncTransport } from '@/storage/sync';
+import { checkRemoteSyncUpdate, syncChatPull, syncChatPush, type SyncManifest, type SyncTransport } from '@/storage/sync';
 import {
   createDefaultChatMeta,
   createEmptySnapshot,
@@ -147,6 +148,71 @@ describe('ST Files 跨端真增量同步协议与安全护栏', () => {
     expect((await repoB.getChat('chat_sync'))?.head_rev_id).toBe('r2');
   });
 
+  it('只改记忆关联人物也会同步，拉取新楼层时保留本机尚未上传的关联修改', async () => {
+    const { transport } = createMemTransport();
+    const a = new MemoryWorldRepository(), b = new MemoryWorldRepository();
+    const id = 'chat_sync';
+    const memory = makeMem('m1', 'r1', '茶馆初遇');
+    await a.saveRevision(makeRev('r1', 1, null));
+    await a.upsertMemories([memory]);
+    await syncChatPush(a, transport, id);
+    await syncChatPull(b, transport, id);
+
+    await a.upsertMemories([{ ...memory, entity_ids: ['npc_a'] }]);
+    expect((await syncChatPush(a, transport, id)).status).toBe('synced');
+    expect((await checkRemoteSyncUpdate(b, transport, id)).hasUpdate).toBe(true);
+    expect((await syncChatPull(b, transport, id)).status).toBe('synced');
+    expect((await b.getMemory(id, 'm1'))?.entity_ids).toEqual(['npc_a']);
+
+    await b.upsertMemories([{ ...memory, entity_ids: ['npc_b'] }]);
+    await a.saveRevision(makeRev('r2', 2, 'r1'));
+    await syncChatPush(a, transport, id);
+    expect((await syncChatPull(b, transport, id)).status).toBe('conflict');
+    expect((await b.getMemory(id, 'm1'))?.entity_ids).toEqual(['npc_b']);
+  });
+
+  it('记忆正文不变但公开时机被提前时，即使确认拉取也不能写入错配的记忆', async () => {
+    const { transport, files } = createMemTransport();
+    const a = new MemoryWorldRepository(), b = new MemoryWorldRepository();
+    const id = 'chat_sync';
+    const memory = { ...makeMem('m1', 'r1', '封河'), reveal_order: 2 };
+    await a.saveRevision(makeRev('r1', 1, null));
+    await a.upsertMemories([memory]);
+    await syncChatPush(a, transport, id);
+    await syncChatPull(b, transport, id);
+    const path = [...files.keys()].find((key) => key.endsWith('/memories.json'))!;
+    files.set(path, [{ ...memory, reveal_order: 1 }]);
+    await expect(syncChatPull(b, transport, id, { force: true })).rejects.toThrow('与同步清单不一致');
+    expect((await b.getMemory(id, 'm1'))?.reveal_order).toBe(2);
+  });
+
+  it('已上传的 v1 清单仍能核对原记忆，文件被清空时拒绝拉取', async () => {
+    const { transport, files } = createMemTransport();
+    const a = new MemoryWorldRepository(), b = new MemoryWorldRepository();
+    const id = 'chat_sync';
+    await a.saveRevision(makeRev('r1', 1, null));
+    await a.upsertMemories([makeMem('m1', 'r1', 'meet')]);
+    await syncChatPush(a, transport, id);
+    const manifestPath = [...files.keys()].find((key) => key.endsWith('/manifest.json'))!;
+    const manifest = files.get(manifestPath) as SyncManifest;
+    // 5378b72 为上述记录写出的同步标记和记忆文件指纹。
+    manifest.etag = '37f0303a_463';
+    manifest.files.memories_hash = '0e10b0f4_209';
+    delete manifest.files.chat_meta_hash;
+    await a.saveSyncCursor(id, { remote_manifest_etag: manifest.etag, synced_digest: manifest.etag });
+    expect((await syncChatPull(b, transport, id)).status).toBe('synced');
+    expect((await syncChatPull(b, transport, id)).status).toBe('noop');
+    await a.upsertMemories([{ ...makeMem('m1', 'r1', 'meet'), entity_ids: ['npc_local'] }]);
+    expect((await syncChatPull(a, transport, id)).status).toBe('conflict');
+    expect((await a.getMemory(id, 'm1'))?.entity_ids).toEqual(['npc_local']);
+    await a.upsertMemories([makeMem('m1', 'r1', 'meet')]);
+    expect((await syncChatPull(a, transport, id)).status).toBe('synced');
+    expect((await syncChatPull(a, transport, id)).status).toBe('noop');
+    files.set(manifestPath.replace(/manifest\.json$/, 'memories.json'), []);
+    await expect(syncChatPull(b, transport, id, { force: true })).rejects.toThrow('与同步清单不一致');
+    expect((await b.getMemory(id, 'm1'))?.summary).toBe('meet');
+  });
+
   it('远端 memories 分片 404 时立刻报错中断，绝不静默清空本地全部记忆', async () => {
     const { transport, files } = createMemTransport();
     const repoA = new MemoryWorldRepository();
@@ -173,6 +239,63 @@ describe('ST Files 跨端真增量同步协议与安全护栏', () => {
     expect((await repoB.listMemories('chat_404')).map((m) => m.memory_id)).toEqual(['m_keep']);
   });
 
+  it.each(['memory', 'indexeddb'])('%s 同步只更新游标，拉取期间的本地改动不能被覆盖', async (storage) => {
+    const repo = storage === 'memory' ? new MemoryWorldRepository() : new IndexedDbWorldRepository('sync-race-' + crypto.randomUUID());
+    const { transport } = createMemTransport();
+    const id = 'chat_sync';
+    try {
+      await repo.saveRevision(makeRev('r1', 1, null));
+      await repo.upsertMemories([makeMem('m1', 'r1', '旧记忆')]);
+      const write = transport.writeJson;
+      transport.writeJson = async (path, data) => {
+        if (path.endsWith('/manifest.json')) {
+          await repo.saveRevision(makeRev('r2', 2, 'r1'));
+          await repo.saveChat({ ...(await repo.getChat(id))!, title: '新标题' });
+        }
+        await write(path, data);
+      };
+      await syncChatPush(repo, transport, id);
+      expect(await repo.getChat(id)).toMatchObject({ head_rev_id: 'r2', title: '新标题' });
+      transport.writeJson = write;
+      expect((await syncChatPush(repo, transport, id)).status).toBe('synced');
+      const read = transport.readJson;
+      transport.readJson = async <T>(path: string) => {
+        if (path.endsWith('/memories.json')) await repo.upsertMemories([makeMem('m1', 'r1', '本地编辑')]);
+        return read<T>(path);
+      };
+      expect((await syncChatPull(repo, transport, id, { force: true })).status).toBe('conflict');
+      expect((await repo.getMemory(id, 'm1'))?.summary).toBe('本地编辑');
+    } finally {
+      if (repo instanceof IndexedDbWorldRepository) await repo.close();
+    }
+  });
+
+  it('同楼层删除记忆后上传中断，旧清单不能提交新分片，重传后才可同步', async () => {
+    const { transport } = createMemTransport();
+    const a = new MemoryWorldRepository(), b = new MemoryWorldRepository();
+    const id = 'chat_sync';
+    await a.saveRevision(makeRev('r1', 1, null));
+    await a.upsertMemories([makeMem('m1', 'r1', '保留')]);
+    await syncChatPush(a, transport, id);
+    await syncChatPull(b, transport, id);
+    await a.saveRevision(makeRev('r2', 2, 'r1'));
+    await syncChatPush(a, transport, id);
+    await a.deleteMemory(id, 'm1');
+    const write = transport.writeJson;
+    transport.writeJson = async (path, data) => {
+      if (path.endsWith('/manifest.json')) throw new Error('断网');
+      await write(path, data);
+    };
+    await expect(syncChatPush(a, transport, id)).rejects.toThrow('断网');
+    await expect(syncChatPull(b, transport, id)).rejects.toThrow('与同步清单不一致');
+    expect((await b.getChat(id))?.head_rev_id).toBe('r1');
+    expect(await b.listMemories(id)).toHaveLength(1);
+    transport.writeJson = write;
+    await syncChatPush(a, transport, id);
+    expect((await syncChatPull(b, transport, id)).status).toBe('synced');
+    expect(await b.listMemories(id)).toHaveLength(0);
+  });
+
   it('真实 IndexedDB commitSyncPull 严格拦截跨聊天主键劫持', async () => {
     const repo = new IndexedDbWorldRepository(`ew_sync_sec_${Date.now()}`);
     try {
@@ -197,4 +320,63 @@ describe('ST Files 跨端真增量同步协议与安全护栏', () => {
       await repo.close();
     }
   });
+});
+
+it('查找期间切聊立即重投，手改或删除记忆后提示词不能沿用旧原文', async () => {
+  let engine!: WorldEngine;
+  let prompt = '';
+  const ctx = {
+    chatId: 'A', chat: [{ mes: '那次约定', is_user: true }],
+    setExtensionPrompt(_key: string, value: string) { prompt = value; },
+  };
+  vi.doMock('@/ui/App.vue', () => ({ default: {} }));
+  vi.doMock('vue', () => ({
+    createApp: (_app: unknown, props: { engine: WorldEngine }) => {
+      engine = props.engine;
+      return { mount() {} };
+    },
+  }));
+  vi.stubGlobal('document', { readyState: 'complete', getElementById: () => ({}) });
+  vi.stubGlobal('SillyTavern', { getContext: () => ctx });
+  vi.stubGlobal('ElsewhereWorld', undefined);
+  vi.stubGlobal('__elsewhereWorldMountedApp', undefined);
+  try {
+    await import('@/index');
+    const repo = engine.repo;
+    for (const id of ['A', 'B']) {
+      await repo.saveRevision({ ...makeRev(id, 2, null, id), story_time: '第2天 16:00 场景' + id });
+      await repo.upsertMemories([{ ...makeMem('m' + id, id, '那次约定', id), kind: 'chronicle', full_text: '原文' + id }]);
+    }
+    const recall = { runRecall: true, skipRecentChronicles: 0 };
+    await engine.syncWorldbookForChat('A', recall);
+    expect(prompt).toContain('原文A');
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const prepare = engine.prepareMainAiContext.bind(engine);
+    const pending = vi.spyOn(engine, 'prepareMainAiContext').mockImplementationOnce(async (...args) => {
+      await held;
+      return prepare(...args);
+    });
+    const a = engine.syncWorldbookForChat('A', recall);
+    await vi.waitFor(() => expect(pending).toHaveBeenCalled());
+    ctx.chatId = 'B';
+    await engine.syncWorldbookForChat('B');
+    release();
+    await a;
+    expect(prompt).toContain('场景B');
+    expect(prompt).not.toContain('原文A');
+    await engine.syncWorldbookForChat('B', recall);
+    expect(prompt).toContain('原文B');
+    await engine.updateMemory('B', 'mB', { full_text: '更正后的原文' });
+    expect(prompt).toContain('更正后的原文');
+    expect(prompt).not.toContain('原文B');
+    await engine.deleteMemory('B', 'mB');
+    expect(prompt).not.toContain('更正后的原文');
+  } finally {
+    if (engine?.repo instanceof IndexedDbWorldRepository) await engine.repo.close();
+    vi.doUnmock('vue');
+    vi.doUnmock('@/ui/App.vue');
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  }
 });

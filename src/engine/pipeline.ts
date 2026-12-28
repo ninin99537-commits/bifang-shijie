@@ -757,7 +757,7 @@ export class WorldEngine {
     const pinnedIdSet = new Set(pinnedMemories.map((m) => m.memory_id));
 
     // 轨道 A：正面剧情纪要目录索引（<=250 全量；>250 时最近 50 条保底 + 200 条早年混合精选）
-    const visibleChronicles = filterVisibleMemories(allMemories, ancestorIds, head.story_order, ['chronicle']).sort(
+    const visibleChronicles = visibleAll.filter((m) => m.kind === 'chronicle' && m.visibility !== 'secret').sort(
       (a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at,
     );
     let chronicleIndex: MemoryRecord[];
@@ -907,7 +907,7 @@ export class WorldEngine {
       .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
     const pinnedIds = new Set(pinnedMemories.map((m) => m.memory_id));
     const visibleChronicles = visibleAll
-      .filter((m) => m.kind === 'chronicle')
+      .filter((m) => m.kind === 'chronicle' && m.visibility !== 'secret')
       .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
     const chronicleIndex = visibleChronicles.slice(-CHRONICLE_INDEX_LIMIT);
     const { allChroniclesDirect, fixedDetail, fixedDetailIds: fixedIds, recallQuota, isInVisibleWindow, fillFallbackToLimit } =
@@ -1030,14 +1030,7 @@ export class WorldEngine {
       null;
 
     // 平行 swipe 时挂回上一楼祖先，否则挂当前 head
-    let parentHeader = prevHeader;
-    if (prevHeader && prevHeader.floor >= req.floor) {
-      const chain = collectAncestorRevIds(allHeaders, prevHeader.rev_id);
-      const older = allHeaders
-        .filter((r) => chain.has(r.rev_id) && r.floor < req.floor)
-        .sort((a, b) => b.floor - a.floor);
-      parentHeader = older[0] ?? null;
-    }
+    const parentHeader = resolveRollbackOnDelete(allHeaders, prevHeader?.rev_id ?? null, req.floor - 1);
     const prevRev = prevHeader ? await this.repo.getRevision(prevHeader.rev_id) : null;
     const parentRev =
       parentHeader && parentHeader.rev_id === prevRev?.rev_id
@@ -1988,24 +1981,13 @@ export class WorldEngine {
       const headHeader = chat.head_rev_id
         ? (headers.find((r) => r.rev_id === chat.head_rev_id) ?? null)
         : null;
-      const headChain = headHeader
-        ? collectAncestorRevIds(headers, headHeader.rev_id)
-        : new Set<string>();
-      const sameFloorSwipe = headers
-        .filter(
-          (r) =>
-            r.floor === floor &&
-            r.swipe_id === swipeId &&
-            r.stage1_ok &&
-            (!floorContentHash || r.floor_content_hash === floorContentHash),
-        )
-        .sort((a, b) => b.created_at - a.created_at);
-      // 同楼同 swipe 多分支并存时，按最新重算优先命中当前分支祖先链下的修订版
-      const targetHeader =
-        sameFloorSwipe.find(
-          (r) => headChain.has(r.rev_id) || (r.parent_rev_id !== null && headChain.has(r.parent_rev_id)),
-        ) ??
-        (floorContentHash ? sameFloorSwipe[0] : null);
+      // 只有前情一致的同楼回复才可复用，正文相同也不能跨分支。
+      const parent = resolveRollbackOnDelete(headers, chat.head_rev_id, floor - 1);
+      const targetHeader = headers
+        .filter((r) => r.floor === floor && r.swipe_id === swipeId && r.stage1_ok &&
+          r.parent_rev_id === (parent?.rev_id ?? null) &&
+          (!floorContentHash || r.floor_content_hash === floorContentHash))
+        .sort((a, b) => b.created_at - a.created_at)[0];
       if (targetHeader) {
         const target = await this.repo.getRevision(targetHeader.rev_id);
         chat.head_rev_id = target?.rev_id ?? null;
@@ -2016,10 +1998,7 @@ export class WorldEngine {
       }
       // 切到了尚未推演的新 swipe：若当前 head 覆盖了该楼层，回退到上一楼祖先
       if (headHeader && headHeader.floor >= floor) {
-        const older = headers
-          .filter((r) => headChain.has(r.rev_id) && r.floor < floor)
-          .sort((a, b) => b.floor - a.floor);
-        const fallback = older[0] ? await this.repo.getRevision(older[0].rev_id) : null;
+        const fallback = parent ? await this.repo.getRevision(parent.rev_id) : null;
         chat.head_rev_id = fallback?.rev_id ?? null;
         chat.updated_at = Date.now();
         await this.repo.saveChat(chat);

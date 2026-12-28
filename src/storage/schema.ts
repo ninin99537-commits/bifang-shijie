@@ -705,6 +705,7 @@ export const SyncManifestSchema = z.object({
   updated_at: z.number(),
   files: z.object({
     chat_meta: z.string().optional(),
+    chat_meta_hash: z.string().optional(),
     /** 旧版兼容或新版指向 revs/<head_rev_id>.json */
     head_snapshot: z.string().optional(),
     /** 旧版全量修订包路径（仅拉取旧版远端时读取） */

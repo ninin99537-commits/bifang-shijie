@@ -29,7 +29,7 @@ export interface WorldReadAPI {
     opts?: { scope?: WorldReadScope },
   ): Promise<EntityRecord[]>;
   getActiveThreads(chatId: string, opts?: { scope?: WorldReadScope }): Promise<ThreadRecord[]>;
-  getReachableRumors(chatId: string, regionId?: string | null): Promise<RumorRecord[]>;
+  getReachableRumors(chatId: string, regionId?: string | null, opts?: { scope?: WorldReadScope }): Promise<RumorRecord[]>;
   getRelations(
     chatId: string,
     entityId?: string,
@@ -70,6 +70,10 @@ function sanitizeEntityForPublic(e: EntityRecord): EntityRecord {
   return next;
 }
 
+function publicRumor({ rumor, relation }: ReturnType<typeof collectReachableRumorsSSOT>[number]): RumorRecord {
+  return { ...rumor, core_fact: '', external_sign: relation === 'local' ? rumor.external_sign : undefined };
+}
+
 function sanitizeRevisionForPublic(rev: Revision, commSpeed?: CommSpeed): Revision {
   const { entities, reachable } = publicKnowledge(rev, commSpeed);
   const secretIds = new Set(
@@ -81,9 +85,7 @@ function sanitizeRevisionForPublic(rev: Revision, commSpeed?: CommSpeed): Revisi
       ...rev.snapshot,
       last_round_highlights: [],
       entities: entities.map(sanitizeEntityForPublic),
-      rumors: reachable.map(({ rumor, relation }) => ({
-        ...rumor, core_fact: '', external_sign: relation === 'local' ? rumor.external_sign : undefined,
-      })),
+      rumors: reachable.map(publicRumor),
       relations: rev.snapshot.relations
         .filter(
           (r) =>
@@ -134,7 +136,7 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
       ) ?? [];
     },
 
-    async getReachableRumors(chatId, regionId) {
+    async getReachableRumors(chatId, regionId, opts) {
       const chat = await repo.getChat(chatId);
       if (!chat?.head_rev_id) return [];
       const head = await repo.getRevision(chat.head_rev_id);
@@ -146,7 +148,7 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
         head.snapshot.entities,
         head.story_day,
         chat.comm_speed,
-      ).map((x) => x.rumor);
+      ).map((entry) => opts?.scope === 'public' ? publicRumor(entry) : entry.rumor);
     },
 
     async getRelations(chatId, entityId, opts) {
