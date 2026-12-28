@@ -1285,6 +1285,16 @@ describe('Batch 3-6 核心回归测试', () => {
     const recalledIds = ctx.recalledMemories.map((m) => m.memory_id);
     expect(recalledIds).not.toContain('chr_5');
     expect(recalledIds).not.toContain('chr_6');
+
+    // 5) 无精排降级（fallback_local）且超限时：即便本轮输入 0 关键词命中，也自动按重要度+由近及远补满 detailLimit（仍跳过可见窗口内 chr_5/chr_6）
+    const ctxFallbackFull = await engine.prepareMainAiContext('c_vis_win', '行，早点睡了', {
+      detailLimit: 3,
+      recentDetailFixed: 2,
+      skipRecentChronicles: 2,
+    });
+    expect(ctxFallbackFull.mode).toBe('fallback_local');
+    expect(ctxFallbackFull.fixedIds).toEqual(['chr_3', 'chr_4']);
+    expect(ctxFallbackFull.recalledMemories.map((m) => m.memory_id)).toEqual(['chr_2', 'chr_3', 'chr_4']);
   });
 
   it('移动端/平板兼容守卫：固定浮层显式视口高度且悬浮球拖拽绝不永久吞点击', async () => {
