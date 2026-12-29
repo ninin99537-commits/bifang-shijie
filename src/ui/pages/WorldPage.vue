@@ -17,6 +17,7 @@ import {
   type WorldMetric,
 } from '@/storage/schema';
 import { buildSecretNameFilter } from '@/storage/visibility';
+import { clueTitleKey } from '@/storage/clues';
 import { collectReachablePublicRumors } from '@/projection/worldbook';
 import {
   CLUE_KIND_LABEL,
@@ -132,7 +133,7 @@ const deadlineDay = computed(() => {
 watch(deadlineDay, day => { if (day === null) threadDraft.value.clock = ''; });
 
 watch(
-  () => props.revision?.chat_id,
+  [() => props.revision?.chat_id, () => props.immersive],
   () => {
     baselineEditing.value = false;
     baselineOpen.value = false;
@@ -437,11 +438,18 @@ const rumorGroups = computed(() =>
     status, label: RUMOR_STATUS_LABEL[status], items: rumors.value.filter((r) => r.status === status),
   })).filter((g) => g.items.length > 0),
 );
-const clues = computed(() => {
-  const list = (props.revision?.snapshot.clues ?? []).filter((c) => !props.immersive || c.visibility !== 'secret');
-  if (!props.immersive) return list;
+const clueGroups = computed(() => {
+  const groups = new Map<string, ClueRecord[]>();
   const safe = isSafePublicText.value;
-  return list.map((c) => ({ ...c, knowers: c.knowers.filter(safe), misinformed: c.misinformed.filter(safe) }));
+  for (const c of props.revision?.snapshot.clues ?? []) {
+    if (props.immersive && c.visibility === 'secret') continue;
+    const key = clueTitleKey(c.title);
+    const group = groups.get(key) ?? [];
+    if (c.visibility === 'secret') group.push(c);
+    else group.unshift(props.immersive ? { ...c, knowers: c.knowers.filter(safe), misinformed: c.misinformed.filter(safe) } : c);
+    groups.set(key, group);
+  }
+  return [...groups.values()];
 });
 const worldThreads = computed(() =>
   (props.revision?.snapshot.threads ?? []).filter((t) => {
@@ -1029,27 +1037,30 @@ function threadClass(status: string): string {
         </div>
       </template>
 
-      <div class="ew-soft-label" style="margin:12px 2px 6px;"><span>未解线索与信息差 ({{ clues.length }})</span><span>追查中</span></div>
-      <p v-if="clues.length === 0" class="ew-empty">暂无未解线索，点右上角「+ 线索」可记录。</p>
-      <div v-for="c in clues" :key="c.clue_id" class="ew-soft-box" :class="{ 'is-secret': c.visibility === 'secret' }">
-        <div class="ew-soft-label">
-          <div class="ew-row">
-            <span class="ew-pill" :class="c.visibility === 'secret' ? 'is-bad' : 'is-accent'">{{ CLUE_KIND_LABEL[c.kind] }}</span>
-            <span v-if="c.visibility === 'secret'" class="ew-pill is-warn">幕后保密</span>
-            <b>{{ c.title }}</b>
+      <div class="ew-soft-label" style="margin:12px 2px 6px;"><span>未解线索与信息差 ({{ clueGroups.length }})</span><span>追查中</span></div>
+      <p v-if="!clueGroups.length" class="ew-empty">暂无未解线索，点右上角「+ 线索」可记录。</p>
+      <div v-for="group in clueGroups" :key="group[0].clue_id" class="ew-soft-box ew-stack" :class="{ 'is-secret': group[0].visibility === 'secret' }">
+        <b>{{ group[0].title }}</b>
+        <section v-for="c in group" :key="c.clue_id" :aria-label="c.visibility === 'secret' ? '幕后保密' : '主角已知'">
+          <div class="ew-soft-label">
+            <div class="ew-row">
+              <span class="ew-pill" :class="c.visibility === 'secret' ? 'is-bad' : 'is-accent'">{{ CLUE_KIND_LABEL[c.kind] }}</span>
+              <span v-if="c.visibility === 'secret'" class="ew-pill is-warn">幕后保密</span>
+              <span v-else-if="group.length > 1" class="ew-pill is-ok">主角已知</span>
+            </div>
+            <div class="ew-row">
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="openClueEdit(c)">编辑</button>
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="emit('remove-clue', c.clue_id)">移除</button>
+            </div>
           </div>
-          <div class="ew-row">
-            <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="openClueEdit(c)">编辑</button>
-            <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="emit('remove-clue', c.clue_id)">移除</button>
+          <p style="margin:0 0 6px; font-size:12.5px;">{{ c.question }}</p>
+          <div v-if="c.knowers.length || c.misinformed.length || c.confirmed_facts.length || c.next_step" class="ew-kv-list">
+            <div v-if="c.knowers.length" class="ew-kv-row"><span class="ew-kv-k">知情者</span><span class="ew-kv-v">{{ c.knowers.join('、') }}</span></div>
+            <div v-if="c.misinformed.length" class="ew-kv-row"><span class="ew-kv-k">未知/误解</span><span class="ew-kv-v">{{ c.misinformed.join('、') }}</span></div>
+            <div v-if="c.confirmed_facts.length" class="ew-kv-row"><span class="ew-kv-k">已确认</span><span class="ew-kv-v">{{ c.confirmed_facts.join('；') }}</span></div>
+            <div v-if="c.next_step" class="ew-kv-row"><span class="ew-kv-k">待推进</span><span class="ew-kv-v">{{ c.next_step }}</span></div>
           </div>
-        </div>
-        <p style="margin:0 0 6px; font-size:12.5px;">{{ c.question }}</p>
-        <div v-if="c.knowers.length || c.misinformed.length || c.confirmed_facts.length || c.next_step" class="ew-kv-list">
-          <div v-if="c.knowers.length" class="ew-kv-row"><span class="ew-kv-k">知情者</span><span class="ew-kv-v">{{ c.knowers.join('、') }}</span></div>
-          <div v-if="c.misinformed.length" class="ew-kv-row"><span class="ew-kv-k">未知/误解</span><span class="ew-kv-v">{{ c.misinformed.join('、') }}</span></div>
-          <div v-if="c.confirmed_facts.length" class="ew-kv-row"><span class="ew-kv-k">已确认</span><span class="ew-kv-v">{{ c.confirmed_facts.join('；') }}</span></div>
-          <div v-if="c.next_step" class="ew-kv-row"><span class="ew-kv-k">待推进</span><span class="ew-kv-v">{{ c.next_step }}</span></div>
-        </div>
+        </section>
       </div>
     </section>
 

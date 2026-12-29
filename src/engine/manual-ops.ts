@@ -1,4 +1,5 @@
 import {
+  ClueRecordSchema,
   makeId,
   resourceFieldKey,
   resourceFieldName,
@@ -14,11 +15,12 @@ import {
   type ThreadRecord,
   type WorldMetric,
 } from '@/storage/schema';
-import { migrateMergedEntityRefs, selectResourceFields, updateStoryResources } from '@/rules/world-rules';
+import { migrateMergedEntityRefs, selectResourceFields, updateActivity, updateStoryResources } from '@/rules/world-rules';
+import { normalizeClues } from '@/storage/clues';
 
 export type ManualEntityPatch = Partial<
   Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
-    state?: Partial<EntityRecord['state']>;
+    state?: Partial<Omit<EntityRecord['state'], 'observed_fields'>>;
   }
 >;
 
@@ -54,6 +56,11 @@ export function applyManualEntityPatch(
         : {}),
       state: statePatch ? { ...e.state, ...statePatch } : { ...e.state },
     };
+    if (statePatch) {
+      const changed = Object.keys(statePatch).filter(key =>
+        statePatch[key as keyof typeof statePatch] !== e.state[key as keyof typeof statePatch]);
+      updateActivity(merged, statePatch, changed, 'manual');
+    }
     if (restPatch.status === 'deceased') {
       merged.deceased_at = restPatch.deceased_at?.trim() || head.story_time || merged.deceased_at;
       merged.state = { ...merged.state, proactive_reach: null };
@@ -273,21 +280,10 @@ export function applyManualSnapshotUpsert(
     const question = rec.question.trim();
     if (!title || !question) return null;
     const clueId = rec.clue_id || makeId('clu');
-    const nextClue: ClueRecord = {
-      clue_id: clueId,
-      title,
-      kind: rec.kind ?? 'clue',
-      visibility: rec.visibility ?? 'public',
-      question,
-      related_names: (rec.related_names ?? []).map((s) => s.trim()).filter(Boolean),
-      knowers: (rec.knowers ?? []).map((s) => s.trim()).filter(Boolean),
-      misinformed: (rec.misinformed ?? []).map((s) => s.trim()).filter(Boolean),
-      confirmed_facts: (rec.confirmed_facts ?? []).map((s) => s.trim()).filter(Boolean),
-      ...(rec.next_step?.trim() ? { next_step: rec.next_step.trim() } : {}),
-    };
-    snap.clues = current
+    const nextClue = ClueRecordSchema.parse({ ...rec, clue_id: clueId, title, question });
+    snap.clues = normalizeClues(current
       ? snap.clues.map((x) => (x.clue_id === clueId ? nextClue : x))
-      : [...snap.clues, nextClue];
+      : [...snap.clues, nextClue]);
   }
   return { ...head, snapshot: snap };
 }

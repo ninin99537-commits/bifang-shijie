@@ -193,6 +193,7 @@ function bootstrap(): void {
             `召回超时或异常已降级本地 L1: ${err instanceof Error ? err.message : String(err)}`,
             undefined,
             options?.skipRecentChronicles,
+            queryBundle.scanText,
           );
         } finally {
           clearTimeout(recallTimer);

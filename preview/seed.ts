@@ -67,6 +67,10 @@ function baseState(extra: Record<string, unknown> = {}): Record<string, unknown>
 
 function headSnapshot(): WorldSnapshot {
   return WorldSnapshotSchema.parse({
+    clues: [
+      { clue_id: 'cl_public', title: '渡口货单的缺页', question: '少掉的那页经谁的手？', confirmed_facts: ['少了第三页'] },
+      { clue_id: 'cl_private', title: '渡口货单的缺页', question: '残页藏在哪儿？', visibility: 'secret', confirmed_facts: ['夹在药方底册里'] },
+    ],
     entities: [
       {
         entity_id: 'npc_shen',
@@ -84,6 +88,7 @@ function headSnapshot(): WorldSnapshot {
         state: baseState({
           location_detail: '青石镇 / 渡口茶棚',
           doing: '核对被雨水泡皱的货单',
+          observed_fields: ['location_region_id', 'location_detail', 'doing'],
           mood_state: '表面平静，心里记挂旧案',
           next_intent: '雨停后去医馆接人',
           changed_fields: ['doing', 'mood_state'],

@@ -87,7 +87,14 @@ export const ProactiveReachSchema = z.object({
   unanswered_rounds: z.number().int().min(0).default(0),
 });
 
+/** 这些人物近况可由现场和幕后各自更新。只有当前值的公开来源经确认才允许投影。 */
+export const NpcObservationField = z.enum([
+  'location_region_id', 'location_detail', 'doing', 'next_intent', 'afterglow_note',
+  'mood_state', 'current_goal', 'inner_burden', 'resources',
+]);
+
 export const EntityStateSchema = z.object({
+  observed_fields: z.array(NpcObservationField).optional(),
   location_region_id: z.string().nullable().default(null),
   location_detail: z.string().default(''),
   doing: z.string().default(''),
@@ -95,7 +102,7 @@ export const EntityStateSchema = z.object({
   next_intent: z.string().default(''),
   /** 彼方驱动内核：这段时间真正在推进的目标（与下一步动作 next_intent 切分） */
   current_goal: z.string().optional(),
-  /** 彼方驱动内核：卡在心里的刺/纠结/执念（可注入主 AI，不抄工作进度） */
+  /** 彼方驱动内核：卡在心里的刺/纠结/执念，仅已知内容可注入主 AI */
   inner_burden: z.string().optional(),
   /** 彼方驱动内核：私下盘算与暗线计划账本（仅幕后模型与上帝视角可见，严禁入主 AI） */
   secret_scheme: z.string().optional(),

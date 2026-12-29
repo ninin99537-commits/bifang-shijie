@@ -392,6 +392,16 @@ describe('续接点、主角动态、重要物品、未解线索与可选技能�
     expect(withoutSkills.snapshot.clues).toHaveLength(1);
     expect(withoutSkills.snapshot.skills).toHaveLength(0);
 
+    const title = '匿名线人的真实身份';
+    const supplement = BootstrapBatchOutputSchema.parse({ initial_clues: [
+      { title, visibility: 'secret', question: '线人藏在哪里？', confirmed_facts: ['藏在港口'] },
+      { title, visibility: 'public', question: '如何联系线人？', confirmed_facts: ['收到存储卡'] },
+    ] });
+    expect(mergeBootstrapOutputs([batch, supplement]).snapshot.clues).toMatchObject([
+      { visibility: 'public', question: '如何联系线人？', knowers: ['线人'], confirmed_facts: ['收到存储卡'] },
+      { visibility: 'secret', question: '线人藏在哪里？', knowers: [], confirmed_facts: ['藏在港口'] },
+    ]);
+
     const withSkills = mergeBootstrapOutputs([batch], { skillsEnabled: true });
     expect(withSkills.snapshot.skills).toHaveLength(1);
     expect(withSkills.snapshot.skills[0].name).toBe('快速速记');

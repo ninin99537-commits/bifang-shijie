@@ -3,7 +3,9 @@ import { advanceBackstageClock, applyKnowledgePropagations, applyStage1Output, a
 import { filterVisibleMemories } from '@/memory/retrieval';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 import { RevisionSchema, Stage1OutputSchema, WorldDeltaSchema, createDefaultChatMeta, createEmptySnapshot, hashText, type MemoryRecord, type Revision } from '@/storage/schema';
-import { MemoryWorldRepository } from '@/storage/repository';
+import { MemoryWorldRepository, normalizeRevision } from '@/storage/repository';
+import { publicKnowledge } from '@/storage/visibility';
+import { applyManualEntityMerge, applyManualEntityPatch, applyManualSnapshotUpsert } from '@/engine/manual-ops';
 import { WorldEngine, buildRecallQueriesFromMessages } from '@/engine/pipeline';
 import { FULL_COARSE_LIMIT } from '@/memory/hybrid-retriever';
 
@@ -235,6 +237,135 @@ describe('剧情纪要、人物知情与约定进展', () => {
       ],
     }), ctx);
     expect(result.memories).toMatchObject([{ summary: sent.summary, propagation_path: [{ medium: '电话' }] }]);
+  });
+
+  it('同名签字线索换问法、漏编号时只更新同一份公开记录，幕后答案隔离', () => {
+    const title = '科学课安全承诺书的监护人签字';
+    const op = { op: 'upsert', title };
+    const initial = applyStage1Output(createEmptySnapshot(), Stage1OutputSchema.parse({ clue_ops: [
+      { ...op, visibility: 'secret', question: '监护人为何失联？', confirmed_facts: ['正在办移民'] },
+      { ...op, visibility: 'public', question: '谁能签字？', confirmed_facts: ['周五前交'] },
+    ] }), ctx).snapshot;
+    const updated = applyStage1Output(initial, Stage1OutputSchema.parse({ clue_ops: [
+      { ...op, visibility: 'public', question: '能否代签？', confirmed_facts: ['老师未收到回执'] },
+    ] }), ctx).snapshot;
+    const rev = RevisionSchema.parse({ rev_id: 'r2', chat_id: chatId, story_order: 2, floor: 2, created_at: 1, snapshot: updated });
+    const blue = projectWorldbookEntries(rev).find(e => e.id === 'clues')!.content;
+    expect(blue.split(title)).toHaveLength(2);
+    expect(blue).not.toMatch(/移民|监护人为何失联/);
+    expect(updated.clues).toMatchObject([initial.clues[0], {
+      clue_id: initial.clues[1].clue_id, question: '能否代签？', confirmed_facts: ['周五前交', '老师未收到回执'],
+    }]);
+  });
+
+  it('旧楼同名线索读出即合并，知情取代误解，编辑、结案和回退互不串账', () => {
+    const title = '科学课安全承诺书的监护人签字';
+    const rev = RevisionSchema.parse({ rev_id: 'r2', chat_id: chatId, story_order: 2, floor: 2, created_at: 1,
+      snapshot: { clues: [
+        { clue_id: 'private', title, visibility: 'secret', question: '为何躲避？', confirmed_facts: ['办理移民'], next_step: '藏好附件' },
+        { clue_id: 'first', title, question: '谁来签？', misinformed: ['老师'], confirmed_facts: ['周五前交'] },
+        { clue_id: 'extra', title: ' ' + title, question: '可以远程确认吗？', knowers: ['老师'],
+          confirmed_facts: ['周五前交', '已发邮件'], next_step: '等待回音' },
+      ] } });
+    const normalized = normalizeRevision(rev);
+    expect(normalizeRevision(normalized)).toEqual(normalized);
+    expect(normalized.snapshot.clues).toMatchObject([rev.snapshot.clues[0], {
+      clue_id: 'first', question: '可以远程确认吗？', knowers: ['老师'], misinformed: [],
+      confirmed_facts: ['周五前交', '已发邮件'], next_step: '等待回音',
+    }]);
+    const blue = projectWorldbookEntries(rev).find(e => e.id === 'clues')!.content;
+    expect(blue.split(title)).toHaveLength(2);
+    expect(blue).not.toMatch(/移民|附件|躲避/);
+    const edited = applyManualSnapshotUpsert(normalized, 'clue', { title, question: '何时能打通电话？' })!;
+    expect(edited.snapshot.clues).toMatchObject([rev.snapshot.clues[0], {
+      clue_id: 'first', confirmed_facts: ['周五前交', '已发邮件'], question: '何时能打通电话？',
+    }]);
+    const apply = (ops: object[]) => applyStage1Output(edited.snapshot, Stage1OutputSchema.parse({ clue_ops: ops }), ctx).snapshot;
+    expect(apply([{ op: 'resolve', title }, { op: 'upsert', clue_id: 'bad', title, question: '改错了' }]).clues).toEqual(edited.snapshot.clues);
+    expect(apply([{ op: 'resolve', clue_id: 'first' }]).clues).toEqual([rev.snapshot.clues[0]]);
+    expect(rev.snapshot.clues).toHaveLength(3);
+    expect(normalized.snapshot.clues[1].question).toBe('可以远程确认吗？');
+  });
+
+  it('公开人物的幕后动作和打算留在后台，不经蓝灯或绿灯泄露', () => {
+    const name = '克劳德·吴';
+    const base = applyStage1Output(createEmptySnapshot(), Stage1OutputSchema.parse({ new_entities: [{ name, kind: 'npc' }] }), ctx).snapshot;
+    const update = { name, doing: '复核移民附件', next_intent: '不回拨学校电话', location_detail: '移民中心',
+      afterglow_note: '藏好回执', current_goal: '悄悄离境', inner_burden: '害怕被追问', resources: '电汇底单' };
+    const snapshot = applyWorldDelta(base, WorldDeltaSchema.parse({ entity_updates: [update] }), ctx).snapshot;
+    expect(snapshot.entities[0].state).toMatchObject({ doing: update.doing, next_intent: update.next_intent });
+    const rev = RevisionSchema.parse({ rev_id: 'r2', chat_id: chatId, story_order: 2, floor: 2, created_at: 1, snapshot });
+    const visible = (s: typeof snapshot) => projectWorldbookEntries({ ...rev, floor: 19, snapshot: s }).map(e => e.content).join();
+    const hidden = /移民|不回拨|回执|离境|追问|电汇/;
+    expect(visible(snapshot)).toContain(name);
+    expect(visible(snapshot)).not.toMatch(hidden);
+    expect(JSON.stringify(publicKnowledge(rev).entities)).not.toMatch(hidden);
+    const next = applyStage1Output(snapshot, Stage1OutputSchema.parse({
+      player_location: '学校', new_entities: [{ name, kind: 'npc', region_name: '学校' }],
+      presence_map: [{ name, mode: 'mentioned' }], on_scene_updates: [{ name, mood_state: '平静' }],
+      clue_ops: [{ title: '签字', question: '何时回复？', confirmed_facts: ['邮件已发，尚无回信'] }],
+    }), ctx).snapshot;
+    expect(visible(next)).toContain('邮件已发，尚无回信');
+    expect(visible(next)).not.toMatch(hidden);
+    const disclosed = applyStage1Output(next, Stage1OutputSchema.parse({
+      on_scene_updates: [{ name, doing: update.doing }],
+    }), ctx).snapshot;
+    expect(visible(disclosed)).toContain(update.doing);
+    expect(visible(disclosed)).not.toMatch(/不回拨|回执|离境|追问|电汇/);
+    expect(visible(next)).not.toContain(update.doing);
+    const located = applyStage1Output(snapshot, Stage1OutputSchema.parse({
+      on_scene_updates: [{ name, location_detail: update.location_detail }],
+    }), ctx).snapshot;
+    expect(visible(located)).toContain('移民中心');
+    expect(visible(located)).not.toMatch(/移民附件|不回拨/);
+    // 升级前的存档没有来源记录，不能因为人物本身公开就默认公布历史动作。
+    const old = structuredClone(disclosed);
+    delete old.entities[0].state.observed_fields;
+    expect(visible(old)).not.toMatch(hidden);
+    expect(old.entities[0].state.doing).toBe(update.doing);
+  });
+
+  it.each(['现场', '幕后'])('%s换了动作，未交代新打算就清掉旧午饭计划', source => {
+    const name = '历史老师';
+    const base = applyStage1Output(createEmptySnapshot(), Stage1OutputSchema.parse({
+      new_entities: [{ name, kind: 'npc' }], on_scene_updates: [{ name, doing: '批卷', next_intent: '吃午饭' }],
+    }), ctx).snapshot;
+    const action = { name, doing: '刚结束下午第一节课' };
+    const updated = source === '现场'
+      ? applyStage1Output(base, Stage1OutputSchema.parse({ on_scene_updates: [action] }), ctx)
+      : applyWorldDelta(base, WorldDeltaSchema.parse({ entity_updates: [action] }), ctx);
+    expect(base.entities[0].state.next_intent).toBe('吃午饭');
+    expect(updated.snapshot.entities[0].state).toMatchObject({ doing: action.doing, next_intent: '' });
+    expect(updated.snapshot.entities[0].state.changed_fields).toContain('next_intent');
+  });
+
+  it('只改心情、原样复述、锁定动作或锁定计划不误清，手动换动作与合档不拼接旧打算', () => {
+    const name = '科学老师';
+    const base = applyStage1Output(createEmptySnapshot(), Stage1OutputSchema.parse({
+      new_entities: [{ name, kind: 'npc' }], on_scene_updates: [{ name, doing: '吃午饭', next_intent: '查信箱' }],
+    }), ctx).snapshot;
+    const change = (patch: object, locks: string[] = []) => {
+      const snap = structuredClone(base);
+      snap.entities[0].locked_fields = locks;
+      return applyWorldDelta(snap, WorldDeltaSchema.parse({ entity_updates: [{name, ...patch}] }), ctx).snapshot.entities[0].state;
+    };
+    const action = { doing: '查完信箱回到实验室' };
+    expect(change({mood_state: '好奇'}).next_intent).toBe('查信箱');
+    expect(change({doing: '吃午饭'}).next_intent).toBe('查信箱');
+    expect(change(action, ['doing'])).toMatchObject({doing: '吃午饭', next_intent: '查信箱'});
+    expect(change(action, ['next_intent']).next_intent).toBe('查信箱');
+    expect(change({...action, next_intent: '检查仪器'}).next_intent).toBe('检查仪器');
+    const rev = RevisionSchema.parse({ rev_id: 'r2', chat_id: chatId, story_order: 2, floor: 2, created_at: 1, snapshot: base });
+    const id = base.entities[0].entity_id;
+    const manual = applyManualEntityPatch(rev, id, { state: action });
+    expect(manual.snapshot.entities[0].state.next_intent).toBe('');
+    expect(projectWorldbookEntries(manual)[0].content).toContain(action.doing);
+    rev.snapshot.entities.push({ ...base.entities[0], entity_id: 'alias', name: '男老师', last_mentioned_floor: 8,
+      state: change(action) });
+    const merged = applyManualEntityMerge(rev, 'alias', id)!;
+    expect(merged.snapshot.entities[0].state).toMatchObject({...action, next_intent: ''});
+    expect(projectWorldbookEntries(merged)[0].content).not.toMatch(/查信箱|实验室/);
+    expect(projectWorldbookEntries(rev)[0].content).toContain('查信箱');
   });
 
   it('公开新问题不继承旧秘密的答案、知情人或下一步，幕后无权改写公开问题', () => {

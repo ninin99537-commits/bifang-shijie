@@ -237,6 +237,7 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
             name: '格温',
             aliases: ['白色幽灵', '格温'],
             doing: '调试鼓棒',
+            afterglow_note: '最近情绪明显放松',
           },
         ],
       }),
@@ -258,7 +259,6 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
     lin.status = 'sleeping_auto';
     lin.last_mentioned_floor = 1;
     gwen.last_mentioned_floor = 1;
-    gwen.state.afterglow_note = '最近情绪明显放松';
     const wb = projectWorldbookEntries(
       {
         rev_id: 'rev4',
@@ -339,6 +339,7 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
     const sleepingArchive = wb.find((e) => e.id === `archive:${lin.entity_id}`)!;
     expect(sleepingArchive.content).not.toContain('楼');
     const reunionEntry = wb.find((e) => e.id === `reunion:${gwen.entity_id}`)!;
+    expect(reunionEntry.content).toContain('最近情绪明显放松');
     expect(reunionEntry.content).not.toContain('楼');
     const chrIdx = wb.find((e) => e.id === 'chronicle_index')!;
     expect(chrIdx.content).toContain('已发生的剧情时间线目录');

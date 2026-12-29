@@ -1,3 +1,4 @@
+import { normalizeClues } from './clues';
 import {
   ChatBackupSchema,
   ChatSwitchesSchema,
@@ -179,7 +180,7 @@ export function normalizeRevision(rev: Revision): Revision {
       disclosure_edges: Array.isArray(s.disclosure_edges) ? s.disclosure_edges : [],
       continuation_points: Array.isArray(s.continuation_points) ? s.continuation_points : [],
       items: Array.isArray(s.items) ? s.items : [],
-      clues: Array.isArray(s.clues) ? s.clues : [],
+      clues: normalizeClues(Array.isArray(s.clues) ? s.clues : []),
       skills: Array.isArray(s.skills) ? s.skills : [],
       last_round_highlights: Array.isArray(s.last_round_highlights) ? s.last_round_highlights : [],
       last_faction_turn_day: s.last_faction_turn_day ?? null,

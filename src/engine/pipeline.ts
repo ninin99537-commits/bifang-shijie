@@ -73,6 +73,7 @@ import {
 } from './manual-ops';
 import {
   clearRetrieverCaches,
+  decisionsReady,
   prewarmMemoryVectors,
   searchMemoriesHybrid,
   selectSemanticGreenlightEntries,
@@ -318,12 +319,15 @@ function mergeMemoryMode(
 
 /** 常规召回和超时本地检索使用同一份可见范围、保底与独立限额。 */
 function planMainRecall(
-  visible: MemoryRecord[],
+  rev: Revision,
+  ancestors: Set<string>,
+  memories: MemoryRecord[],
   virtual: MemoryRecord[],
   detailLimit: number,
   recentDetailFixed: number,
   skipRecentChronicles = 1,
 ) {
+  const visible = filterVisibleMemories(memories, ancestors, rev.story_order);
   const byTime = (a: MemoryRecord, b: MemoryRecord) => a.reveal_order - b.reveal_order || a.created_at - b.created_at;
   const rows = visible.filter(m => m.visibility !== 'secret' && m.kind !== 'reflection').sort(byTime);
   const pinnedMemories = rows.filter(m => m.pinned);
@@ -348,15 +352,36 @@ function planMainRecall(
   const direct = [...fixed, ...pinnedMemories.filter(isNarrativeRecord)];
   const supplements = rows.filter(m => !m.pinned && !isNarrativeRecord(m) && !covered(m, direct)).concat(virtual);
   const reserve = { chronicles, others: Math.min(EXTRA_RECALL_LIMIT, supplements.length) };
-  const pool = [...(chronicles ? eligible.slice(0, split) : []), ...supplements];
+  const earlier = chronicles ? eligible.slice(0, split) : [];
+  const pool = [...earlier, ...supplements];
+  // 只有通过公开性与可达性检查的进行中约定才能带出立约原文。
+  const pendingIds = new Set(virtual.flatMap(m => {
+    const promise = rev.snapshot.threads.find(t => t.kind === 'promise' && m.memory_id === 'vthr:' + t.thread_id);
+    return promise?.source_memory_id ? [m.memory_id, promise.source_memory_id] : promise ? [m.memory_id] : [];
+  }));
 
-  function select(ranked: MemoryRecord[]) {
+  function select(ranked: MemoryRecord[], recoveryContext?: string) {
     const details = ranked.filter(isNarrativeRecord).slice(0, chronicles);
+    // 仅精排完全不可用时补查。本轮已有命中优先，其次是有效约定的原话和与公开线索、前文相关的纪要。
+    if (recoveryContext !== undefined && details.length < chronicles) {
+      const append = (m: MemoryRecord) => {
+        if (details.length < chronicles && !details.some(d => d.memory_id === m.memory_id)) details.push(m);
+      };
+      earlier.filter(m => pendingIds.has(m.memory_id)).reverse().forEach(append);
+      const query = [recoveryContext, ...rev.snapshot.clues.filter(c => c.visibility === 'public').map(c => c.title)]
+        .join('\n').trim();
+      if (query && details.length < chronicles) {
+        const extra = searchMemoriesL1(earlier, rev.snapshot.disclosure_edges, {
+          query, entities: rev.snapshot.entities, limit: chronicles, max_order: rev.story_order, ancestor_rev_ids: ancestors,
+        });
+        for (const hit of extra.hits) append(hit.memory);
+      }
+    }
     const others = ranked.filter(m => !isNarrativeRecord(m) && !covered(m, details)).slice(0, EXTRA_RECALL_LIMIT);
     return [...fixed, ...details, ...others].sort(byTime);
   }
   const request = { reserve, limit: reserve.chronicles + reserve.others };
-  return { visibleChronicles, pinnedMemories, fixedIds, pool, request, select };
+  return { visibleChronicles, pinnedMemories, fixedIds, pool, request, pendingIds, select };
 }
 
 export class WorldEngine {
@@ -753,7 +778,7 @@ export class WorldEngine {
     const detailLimit = Math.max(1, options?.detailLimit ?? this.memoryConfig?.detailLimit ?? 20);
     const recentDetailFixed = Math.max(0, Math.min(detailLimit, options?.recentDetailFixed ?? 2));
 
-    const plan = planMainRecall(filterVisibleMemories(allMemories, ancestorIds, head.story_order),
+    const plan = planMainRecall(head, ancestorIds, allMemories,
       virtualSnapshotCandidates, detailLimit, recentDetailFixed, options?.skipRecentChronicles);
     const { pinnedMemories, visibleChronicles, fixedIds } = plan;
 
@@ -813,10 +838,6 @@ export class WorldEngine {
     }
 
     // 轨道 B：详细纪要和其他相关内容共用一次检索，分别留位。
-    const pendingIds = new Set(virtualSnapshotCandidates.flatMap((m) => {
-      const thread = head.snapshot.threads.find((t) => t.kind === 'promise' && m.memory_id === 'vthr:' + t.thread_id);
-      return thread?.source_memory_id ? [m.memory_id, thread.source_memory_id] : thread ? [m.memory_id] : [];
-    }));
     let rankedDetail: MemoryRecord[] = [];
     let semanticGreenlightHits: SemanticGreenlightHit[] = [];
     let mode: MemoryMode = 'fallback_local';
@@ -836,7 +857,7 @@ export class WorldEngine {
               ancestor_rev_ids: ancestorIds,
             },
             config: this.memoryConfig,
-            pendingIds,
+            pendingIds: plan.pendingIds,
             l3Query: l3Query || undefined,
             l2TimeoutMs: options?.l2TimeoutMs,
             l3TimeoutMs: options?.l3TimeoutMs,
@@ -872,7 +893,9 @@ export class WorldEngine {
     }
     semanticGreenlightHits = greenlightRes.hits;
     if (greenlightRes.degradeReason) degradeReasons.push(greenlightRes.degradeReason);
-    const recalledMemories = plan.select(rankedDetail);
+    const recover = detailRes && l3Query && decisionsReady(this.memoryConfig?.decisions) &&
+      (mode === 'fallback_local' || mode === 'degraded_no_l3');
+    const recalledMemories = plan.select(rankedDetail, recover ? (scanText === query ? '' : scanText) : undefined);
     return { pinnedMemories, chronicleIndex, recalledMemories, semanticGreenlightHits, mode, degradeReasons, fixedIds };
   }
 
@@ -886,12 +909,13 @@ export class WorldEngine {
     reason: string,
     detailLimit = this.memoryConfig?.detailLimit ?? 20,
     skipRecentChronicles?: number,
+    scanText = focusedQuery,
   ): Promise<Awaited<ReturnType<WorldEngine['prepareMainAiContext']>>> {
     const allHeaders = await this.repo.listRevisionHeaders(chatId).catch(() => []);
     const anc = collectAncestorRevIds(allHeaders, rev.rev_id);
     const allMems = await this.repo.listMemories(chatId, { revIds: anc, maxRevealOrder: rev.story_order }).catch(() => []);
     const chat = await this.repo.getChat(chatId).catch(() => null);
-    const plan = planMainRecall(filterVisibleMemories(allMems, anc, rev.story_order),
+    const plan = planMainRecall(rev, anc, allMems,
       buildSnapshotRecallCandidates(rev, chat?.comm_speed), Math.max(1, detailLimit), 2, skipRecentChronicles);
     const hits = focusedQuery && plan.pool.length
       ? searchMemoriesL1(plan.pool, rev.snapshot.disclosure_edges, {
@@ -902,7 +926,8 @@ export class WorldEngine {
     return {
       pinnedMemories: plan.pinnedMemories,
       chronicleIndex: plan.visibleChronicles.slice(-CHRONICLE_INDEX_LIMIT),
-      recalledMemories: plan.select(hits),
+      recalledMemories: plan.select(hits, focusedQuery && decisionsReady(this.memoryConfig?.decisions)
+        ? (scanText === focusedQuery ? '' : scanText) : undefined),
       semanticGreenlightHits: [],
       mode: 'fallback_local',
       degradeReasons: [reason],

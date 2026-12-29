@@ -1,4 +1,5 @@
 import { buildSecretNameFilter, publicKnowledge, unreadReaches } from '@/storage/visibility';
+import { normalizeClues } from '@/storage/clues';
 import {
   activeResourceNote,
   computeBirthdayReminder,
@@ -657,7 +658,7 @@ export function projectWorldbookEntries(
   });
 
   if (activeNpcs.length > 0) {
-    overviewLines.push('【活跃众人近况】以下是各人最近一次记录，可能来自不同时间和地点。不要当成本轮亲见，打算不代表已经发生。');
+    overviewLines.push('【活跃众人近况】只列最近已知情况，各人记录时间可能不同。仅列姓名时动向未知，打算不代表已经发生。');
     for (const npc of activeNpcs) {
       const revTag = recentRevealTag(npc);
       const parts = [
@@ -742,7 +743,7 @@ export function projectWorldbookEntries(
   }
 
   // 1.5 独立蓝灯：未解线索与信息差（严格过滤 secret 幕后秘密，仅输出公开/主角已察觉线索与知情边界）
-  const publicClues = (snap.clues ?? []).filter((c) => c.visibility !== 'secret');
+  const publicClues = normalizeClues((snap.clues ?? []).filter(c => c.visibility === 'public'));
   if (publicClues.length > 0) {
     const clueKindZh: Record<string, string> = {
       clue: '线索',

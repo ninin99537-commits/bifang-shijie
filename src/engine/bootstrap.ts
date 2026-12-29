@@ -10,6 +10,8 @@ import {
   type WorldSnapshot,
 } from '@/storage/schema';
 import { clampStoryTime, parseStoryDay, updateStoryResources } from '@/rules/world-rules';
+import { upsertClue } from '@/storage/clues';
+import { recordNpcObservation } from '@/storage/visibility';
 import { promiseDeadline } from '@/rules/story-time';
 import { extractJsonObject, type LlmCaller, type LlmMessage } from './llm-client';
 
@@ -489,24 +491,7 @@ export function mergeBootstrapOutputs(
       });
     }
 
-    for (const cl of b.initial_clues ?? []) {
-      const title = cl.title.trim();
-      const question = cl.question.trim();
-      if (!title || !question) continue;
-      if (snap.clues.some((x) => x.title.trim().toLowerCase() === title.toLowerCase())) continue;
-      snap.clues.push({
-        clue_id: makeId('clu'),
-        title,
-        kind: cl.kind ?? 'clue',
-        visibility: cl.visibility ?? 'public',
-        question,
-        related_names: (cl.related_names ?? []).map((x) => x.trim()).filter((x) => x),
-        knowers: (cl.knowers ?? []).map((x) => x.trim()).filter((x) => x),
-        misinformed: (cl.misinformed ?? []).map((x) => x.trim()).filter((x) => x),
-        confirmed_facts: (cl.confirmed_facts ?? []).map((x) => x.trim()).filter((x) => x),
-        ...(cl.next_step ? { next_step: cl.next_step.trim() } : {}),
-      });
-    }
+    for (const clue of b.initial_clues ?? []) upsertClue(snap.clues, clue);
 
     if (options?.skillsEnabled) {
       for (const sk of b.initial_skills ?? []) {
@@ -1016,6 +1001,7 @@ export function mergeBootstrapOutputs(
     if (e.kind === 'npc' && e.status === 'active' && !e.state.location_region_id && playerRegionId) {
       e.state.location_region_id = playerRegionId;
     }
+    recordNpcObservation(e, Object.keys(e.state));
   }
 
   const regCount = snap.entities.filter((e) => e.kind === 'region').length;

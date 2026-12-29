@@ -226,7 +226,8 @@ export function buildStage1Messages(input: {
     '   - continuation_ops：仅照抄本次清单的 point_id，每项一次。keep 保留，wait 条件未到原样保留，completed 已回应或 invalidated 确定失效必须给出本轮依据 evidence。换场、换话题不算完成。新增用 add，省略 point_id，text 写待接动作，condition 写触发条件。不要重报旧项或重复承诺。',
     '   - protagonist_update：仅记主角动态衣着(outfit)、身体/异常状态(status，恢复用 clear_status=true，临时状态可填 status_until_label，自动恢复日另给 status_until_day)、身份(identity)。resource_changes 逐项报主角知情且确有变化的随身资源。沿用已有名称，区分不同存放处，每项只报一次。value 填变动后余量含单位（零有效），明确失去才填 null，未兑现的约定不入账。' + (proto?.resource_fields ? '已关联变量只读，不得用别名重复计入。若已有剧情项确定与关联项是同一笔，用原名和 null 移除重复的剧情项。其余资源照常更新。' : ''),
     '   - item_ops：仅收关键道具/信物/钥匙/证据/重要装备，绝不收常见日用品；物品被彻底消耗/损毁/丢弃时先写入本轮纪要再 op="remove"；',
-    '   - clue_ops：集中追踪未解谜团/伏笔/角色间信息差（明确写清 knowers 知情者 与 misinformed 未知/误解者，严禁填泛称）；主角已察觉的问题标 public，主角知情用 PLAYER。更新或关闭只用 clue_id。若只得知部分内容，用新的标题和问题建 public，禁止照搬旧秘密的标题、已知事实和答案。隐藏答案单独建 secret，不把转述、猜想写成 confirmed_facts。线索已解决、证伪或永久失效时，先把结果写进纪要再 op="resolve" 移出；',
+    '   - clue_ops：同一件事保留原题，用已有 clue_id 更新问题与进展，不因换问法另开一条。不同事件取能区分的标题。主角已察觉的问题标 public，隐藏答案单独记 secret。只揭开一部分时，公开面只写主角已知内容，标题也不得泄密。knowers 知情者和 misinformed 未知或误解者填具体名字，主角用 PLAYER。转述、猜想不写入 confirmed_facts。结案先记入纪要，再按对应 clue_id 执行 resolve。',
+    '   - on_scene_updates 的 doing 和 next_intent 只写正文已表现的动作和明确透露的打算。换动作后没报新打算会清空旧打算，原计划仍有效时请重报。只提及或没有回复不能推断对方私下的行动和动机。',
     '7. chronicle_entry 只记录整楼经过和原话，含传闻时明确是谁说的；待办写 open_hooks，保留时间与条件。整楼不给任何角色当作个人见闻。逐件用 memory_events 只记有后续影响的认知差异、需追踪或能传递的具体事实。仅主角自己做过的普通动作已入纪要就不再复述；不得因此省略其他人的知情范围、私下见闻或更正。owner_names 只填实际听到或看见该件事的人，主角用 PLAYER。同场、提及、被议论都不算知情；私聊、内心推断与公开规则务必分开。每项需注明 source_detail，推测用 inferred，传闻用 rumor。',
     '首次当面或远程告知用 told，双方须在 presence_map 标明在场或远程，speaker_name 填说话者，owner_names 仅填一名听者，medium 填渠道；summary 只写实际转述内容。其他来源省略说话者和渠道。听者的私人反应另记。旧事直接转述用 knowledge_propagations.memory_id，纠正本人旧认知用 supersedes_id，只照抄下列编号，缺编号不得用文字替代或重复登记。',
     '   - 只有确有可流传的风声或可见痕迹才写 world_ripples。origin_region_id 填实际发源地区名或编号，省略表示主角所在地。校内巡查这类仅影响当地的事用 local。已传开的说法写 public 的 mutated_text，需经人传开才填 channels。没有具体传播者就不要虚构渠道或提前公开。只有痕迹则填 secret，external_sign 只写当地可见表象。私聊不写成风声。' + rumorChannels,
@@ -500,7 +501,7 @@ export function buildStage2Turn0Messages(input: {
     '消息仅限知情者使用，提及≠知情。确实转述才写 knowledge_propagations，逐跳注明来源记忆、双方与渠道，私下告知不等于公开，传歪保留误传版本。只有形成风声或留下痕迹才写 rumor_ops 并注明发源地和范围，不要用 memory_appends 重复登记。新产生的个人后续事项在本人记忆里用 open_hooks 记录。',
     '结合已知旧事和本地见闻，核对未了事项是否已结清，再判断谁有理由改变路线、习惯、准备或计划。当地可见不等于已目击，听说不等于证实。不得凭表象猜出内情、把幕后账本当作常识或把过往打算当作结果。只写真实变化，允许无反应。',
     '6. 幕后纪要定位：commit_world_delta.narrative_note 只写冷峻客观的【幕后变动台账】（3~5 条要点，格式：主体 → 动作/决策 → 客观结果或痕迹；面向玩家阅读，只写中文名，严禁写出 npc_xxx / T_xxx 等内部 ID），严禁写成散文、心理描写或小说式正文；',
-    '7. 零剧透渗透与现场残迹：人物的 doing 与 next_intent 会直接展示给主 AI，凡涉及主角尚不知情的保密暗线或秘密筹划（如暗中跑路、密谋算计、隐藏身份行动），doing/next_intent 只能写外人可见的日常表面动作，秘密内容一律只写进 secret_scheme，绝不写进 doing/next_intent；保密暗线推进、完结(complete)或冲突裁决在当地留下旁人可见的反常表象或物理残迹时，请填 external_sign（只写表象/物证，绝不泄底牌；完结后仍会在当地保留数日供主角撞见）；人物因暗线露出的违和感填 anomaly_trace；被旁人撞见的风声进 rumor_ops；',
+    '7. 人物幕后更新的 doing 和 next_intent 留在幕后。换动作时只报仍有效的下一步，不报会清掉旧打算。秘密筹划写入 secret_scheme。保密暗线推进、完结或冲突在当地留下可见物证时填 external_sign，人物露出的违和感填 anomaly_trace，被撞见的风声进 rumor_ops。这些公开迹象只写可观察表象，不泄露动机或底牌。',
     GOAL_RULE + '私下计划明确收尾才用 clear_secret_scheme=true，不能由措辞推断完成。' + DEADLINE_RULE,
     '8. 严禁复活已故角色。玩家约定 promise 只读，未到最后期限不得判失约，严禁替主角行动、答复、改期或履约。某项状态未实质变化时省略，严禁换词润色。传话双方限离场名单，须同处具体地点或原有联络渠道，不可凭本轮新建关系、挪动位置或自称公开绕过。metric_ops 仅维护全图/地区/阵营级宏观刻度，个人困境用 personal_plot 时钟。',
   ]

@@ -972,6 +972,10 @@ export async function prewarmMemoryVectors(opts: {
   return embedded;
 }
 
+export function decisionsReady(cfg?: DecisionsConfig): boolean {
+  return Boolean(cfg?.baseUrl.trim() && cfg.model.trim() && parseDecisionKeys(cfg.keysRaw).length);
+}
+
 export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<MemorySearchResult> {
   const fetchFn = opts.fetchFn ?? fetch;
   const keyPool = opts.keyPool ?? defaultKeyPool;
@@ -980,13 +984,7 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
 
   const decCfg = opts.config?.decisions;
   const effectiveL3Query = (opts.l3Query ?? opts.request.query).trim();
-  const decReady = Boolean(
-    !opts.skipL3 &&
-      decCfg?.baseUrl?.trim() &&
-      decCfg.model.trim() &&
-      parseDecisionKeys(decCfg.keysRaw).length > 0 &&
-      effectiveL3Query,
-  );
+  const decReady = !opts.skipL3 && effectiveL3Query && decisionsReady(decCfg);
   const preFetchLimit = Math.min(300, Math.max(limit * 2, decReady ? 80 : 24));
 
   // 若调用方显式限定了 entity_ids（与 L1 同源口径），先过滤一次并直接复用，不再重复过滤第二遍

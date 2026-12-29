@@ -187,6 +187,45 @@ describe('三路满配记忆引擎与逐级降级', () => {
     expect(allFail.degrade_reasons.length).toBe(2);
   });
 
+  it('精排完全断线时按实际命中取到上限，留足近期两条，不能拿无关旧事或秘密凑数', async () => {
+    const repo = new MemoryWorldRepository();
+    const revision: Revision = {
+      rev_id: 'r1', chat_id: 'c1', floor: 60, swipe_id: 0, parent_rev_id: null, story_time: '13:37',
+      story_day: 1, story_order: 60, floor_content_hash: 'h', player_region_id: null,
+      stage1_ok: true, stage2_status: 'skipped', created_at: 60, snapshot: createEmptySnapshot(),
+    };
+    const events = [
+      ...['家长会', '办公室', '图书馆', '实验室', '辅导中心', '年级组'].flatMap(place =>
+        ['领表', '核对期限', '登记电话', '询问代办', '领取副本'].map(action => '科学课签字 ' + place + action)),
+      '信箱回执 退回地址错误', '信箱回执 核对收件人', '信箱回执 已经补发',
+      ...Array.from({ length: 6 }, (_, i) => '体育课集合' + i),
+    ];
+    const records = Array.from({ length: 60 }, (_, i) => ({
+      ...mkMem('chr_' + i, events[i] ?? '篮球训练' + i),
+      kind: 'chronicle' as const, created_at: i, reveal_order: i + 1,
+    }));
+    await repo.commitRound({ revision, memories: [...records,
+      { ...records[0], memory_id: 'secret', visibility: 'secret', summary: '科学课签字 信箱回执 监护人的秘密' },
+    ] });
+    let calls = 0;
+    const engine = new WorldEngine({
+      repo, llm: async () => { throw Error('无需生成'); },
+      memoryConfig: { decisions: { baseUrl: 'https://dec.local', keysRaw: 'offline', model: 'offline' } },
+      fetchFn: async () => { calls++; return new Response('down', { status: 503 }); },
+    });
+    for (const [query, expected] of [['科学课签字', 20], ['信箱回执', 5], ['体育课集合', 3], ['音乐会', 2]] as const) {
+      const result = await engine.prepareMainAiContext('c1', query);
+      expect(result.mode).toBe('fallback_local');
+      expect(result.degradeReasons.join()).toContain('L3');
+      expect(result.chronicleIndex).toHaveLength(60);
+      expect(result.fixedIds).toEqual(['chr_57', 'chr_58']);
+      expect(result.recalledMemories).toHaveLength(expected);
+      expect(result.recalledMemories.every(m => result.fixedIds.includes(m.memory_id) ||
+        (m.summary.includes(query) && m.visibility !== 'secret'))).toBe(true);
+    }
+    expect(calls).toBeGreaterThan(0);
+  });
+
   it('精排按用户设置给纪要留位，另取六条单项，保底包含在纪要内，低分不补位', async () => {
     const repo = new MemoryWorldRepository();
     const snapshot = createEmptySnapshot();

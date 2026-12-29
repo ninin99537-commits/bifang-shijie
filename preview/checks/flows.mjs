@@ -70,6 +70,19 @@ try {
   }), '地区目录切换后详情与选中项一致');
   await tab('组织势力');
   ok(await page.eval(() => !!document.querySelector('.ew-dir-detail')), '组织显示详情');
+  await tab('传闻线索');
+  ok(await page.eval(() => {
+    const text = document.querySelector('.ew-main').innerText;
+    return text.split('渡口货单的缺页').length === 2 && text.includes('少了第三页') && text.includes('夹在药方底册里');
+  }), '同名线索合为一个标题，上帝视角分开显示已知事实与秘密');
+  await click('.ew-main [aria-label="幕后保密"] button', '编辑');
+  ok(await page.eval(() => [...document.querySelectorAll('.ew-edit-box input')].some(el => el.value === '夹在药方底册里')), '保密部分可单独编辑');
+  await page.eval(() => __pv.immersive(true));
+  ok(await page.eval(() => {
+    const text = document.querySelector('.ew-main').innerText;
+    return text.includes('少了第三页') && !text.includes('夹在药方底册里') && !document.querySelector('.ew-edit-box');
+  }), '切换见闻后没有秘密正文或未关的保密编辑框');
+  await page.eval(() => __pv.immersive(false));
   await tab('暗线与约定');
   const editPromise = () => click('.ew-card:last-child .ew-soft-box button', '编辑');
   const setDeadline = async (type, value) => page.eval(([kind, val]) => {

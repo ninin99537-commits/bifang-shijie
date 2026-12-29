@@ -1,3 +1,5 @@
+import { normalizeClues, upsertClue } from '@/storage/clues';
+import { recordNpcObservation } from '@/storage/visibility';
 import { isMemoryInvalidatedInBranch } from '@/storage/repository';
 import {
   cloneSnapshot,
@@ -1026,14 +1028,6 @@ function cleanStringList(list: readonly string[] | undefined, maxCount = 8): str
   return out;
 }
 
-function mergeStringList(
-  prev: readonly string[] | undefined,
-  next: readonly string[] | undefined,
-  maxCount = 8,
-): string[] {
-  return cleanStringList([...(prev ?? []), ...(next ?? [])], maxCount);
-}
-
 /** 只按选中的完整路径取数。缺值可沿用该分支已保存的值，新增路径不采信表单里的旧数值。 */
 export function selectResourceFields(
   saved: ResourceField[], available: ResourceField[] = [], keys = saved.map(resourceFieldKey),
@@ -1180,78 +1174,28 @@ function applyClueOps(
   notes: string[],
   playerName?: string,
 ): void {
-  if (!Array.isArray(snap.clues)) snap.clues = [];
+  snap.clues = normalizeClues(snap.clues);
   for (const op of ops) {
-    const cleanTitle = op.title.trim();
-    const idx = op.clue_id ? snap.clues.findIndex((c) => c.clue_id === op.clue_id) : -1;
-    if (op.clue_id && idx < 0) continue;
-    const current = snap.clues[idx];
-    const playerAware = allowPublic && op.knowers?.some((ref) => isPlayerRef(ref, playerName));
-    if (op.op === 'resolve') {
-      if (idx >= 0) {
-        const target = snap.clues[idx];
-        // Stage 2 (allowPublic=false) 严禁越权删除玩家公开线索，保持物理隔离
-        if (!allowPublic && target.visibility === 'public') {
-          notes.push(`物理隔离拦截:幕后不可直接结案删除公开线索(${target.title})`);
-          continue;
-        }
-        const closed = snap.clues.splice(idx, 1)[0];
-        notes.push(`线索结案:${closed.title}${op.resolution ? `（${op.resolution.trim().slice(0, 24)}）` : ''}`);
-      }
+    const index = op.clue_id ? snap.clues.findIndex(c => c.clue_id === op.clue_id) : -1;
+    const current = snap.clues[index];
+    if (op.clue_id && !current) continue;
+    if (!allowPublic && current?.visibility === 'public') {
+      if (op.op === 'resolve') notes.push(`物理隔离拦截:幕后不可直接结案删除公开线索(${current.title})`);
       continue;
     }
-    // 公开问题与保密答案各自独立。不同可见范围只用本次明确提供的字段新建。
-    const visibility = !allowPublic ? 'secret' : playerAware ? 'public' : op.visibility ?? current?.visibility ?? 'public';
-    if (!allowPublic && current?.visibility === 'public') continue;
-    if (current && current.visibility === visibility) {
-      const cur = current;
-      if (op.kind) cur.kind = op.kind;
-      if (op.question) cur.question = op.question.trim();
-      if (op.related_names?.length) {
-        cur.related_names = mergeStringList(cur.related_names, op.related_names, 8);
-      }
-      if (op.knowers && op.knowers.length > 0) {
-        const mergedKnowers = mergeStringList(cur.knowers, op.knowers, 10);
-        if (mergedKnowers.length > 0) {
-          cur.knowers = mergedKnowers;
-          // 已掌握真相者自动从误判/不知情名单移除，保持互斥
-          const knowerSet = new Set(mergedKnowers);
-          cur.misinformed = (cur.misinformed ?? []).filter((n) => !knowerSet.has(n));
-        }
-      }
-      if (op.misinformed && op.misinformed.length > 0) {
-        const knowerSet = new Set(cur.knowers ?? []);
-        const nextMis = cleanStringList(op.misinformed, 10).filter((n) => !knowerSet.has(n));
-        if (nextMis.length > 0) {
-          cur.misinformed = mergeStringList(cur.misinformed, nextMis, 10);
-        }
-      }
-      if (op.confirmed_facts?.length) {
-        cur.confirmed_facts = mergeStringList(cur.confirmed_facts, op.confirmed_facts, 6);
-      }
-      if (op.next_step !== undefined) {
-        cur.next_step = op.next_step.trim() || undefined;
-      }
-    } else {
-      const question = op.question?.trim();
-      if (!question || !cleanTitle) continue;
-      if (snap.clues.some((c) => c.title === cleanTitle && c.visibility === visibility && c.question === question)) continue;
-      const knowers = cleanStringList(op.knowers, 10);
-      const knowerSet = new Set(knowers);
-      const misinformed = cleanStringList(op.misinformed, 10).filter((n) => !knowerSet.has(n));
-      snap.clues.push({
-        clue_id: makeId('clu'),
-        title: cleanTitle,
-        kind: op.kind ?? 'clue',
-        visibility,
-        question,
-        related_names: cleanStringList(op.related_names, 8),
-        knowers,
-        misinformed,
-        confirmed_facts: cleanStringList(op.confirmed_facts, 6),
-        ...(op.next_step ? { next_step: op.next_step.trim() } : {}),
-      });
+    // 结案必须指明原编号，不按标题猜测要删哪一面。
+    if (op.op === 'resolve') {
+      if (!current) continue;
+      snap.clues.splice(index, 1);
+      notes.push(`线索结案:${current.title}${op.resolution ? `（${op.resolution}）` : ''}`);
+      continue;
     }
+    const playerAware = op.knowers?.some(ref => isPlayerRef(ref, playerName));
+    const visibility = !allowPublic ? 'secret' : playerAware ? 'public' : op.visibility ?? current?.visibility ?? 'public';
+    // 由秘密转为部分知情时，只采信这次明确提供的公开问题，绝不继承秘密的编号或内容。
+    const same = current?.visibility === visibility;
+    if (current && !same && !op.question) continue;
+    upsertClue(snap.clues, { ...op, visibility, title: same ? current.title : op.title, clue_id: undefined });
   }
 }
 
@@ -1414,12 +1358,14 @@ export function migrateMergedEntityRefs(
   if (src.locked_fields.length) {
     dst.locked_fields = [...new Set([...dst.locked_fields, ...src.locked_fields])];
   }
+  const copied: string[] = [];
   if (
     src.state.location_region_id &&
     src.state.location_region_id !== dstId &&
     (!dst.state.location_region_id || srcIsFresher)
   ) {
     dst.state.location_region_id = src.state.location_region_id;
+    copied.push('location_region_id');
   }
   if (src.state.proactive_reach && (!dst.state.proactive_reach || srcIsFresher)) {
     dst.state.proactive_reach = structuredClone(src.state.proactive_reach);
@@ -1427,11 +1373,18 @@ export function migrateMergedEntityRefs(
   if (src.state.last_voice_snippet && (!dst.state.last_voice_snippet || srcIsFresher)) {
     dst.state.last_voice_snippet = src.state.last_voice_snippet;
   }
+  // 动作和计划来自同一份进度，不能把预载壳的旧计划接到新动作后面。
+  if (src.state.doing && (srcIsFresher || !dst.state.doing)) {
+    dst.state.doing = src.state.doing;
+    dst.state.next_intent = src.state.next_intent;
+    copied.push('doing', 'next_intent');
+  } else if (src.state.next_intent && src.state.doing === dst.state.doing && !dst.state.next_intent) {
+    dst.state.next_intent = src.state.next_intent;
+    copied.push('next_intent');
+  }
   for (const k of [
     'location_detail',
-    'doing',
     'mood_state',
-    'next_intent',
     'current_goal',
     'inner_burden',
     'secret_scheme',
@@ -1443,8 +1396,10 @@ export function migrateMergedEntityRefs(
   ] as const) {
     if (src.state[k] && (!dst.state[k] || srcIsFresher)) {
       dst.state[k] = src.state[k] as never;
+      copied.push(k);
     }
   }
+  recordNpcObservation(dst, copied, src.visibility === 'secret' ? [] : src.state.observed_fields ?? []);
 
   for (const e of snap.entities) {
     if (e.parent_id === srcId) e.parent_id = e.entity_id === dstId ? null : dstId;
@@ -1697,17 +1652,42 @@ function appendRevealPublicRumorIfMissing(
   });
 }
 
-function clearPreviousSceneNote(e: EntityRecord, changed: string[], newNote?: string): void {
-  if (newNote !== undefined || !e.state.afterglow_note || e.locked_fields.includes('afterglow_note')) return;
-  if (changed.some((key) => key === 'doing' || key === 'mood_state' || key === 'location_detail')) {
+/** 动作一旦实际改变，旧计划失效。锁定、未更新和重复上报均不算换动作。 */
+export function updateActivity(
+  e: EntityRecord, update: Partial<Omit<EntityRecord['state'], 'proactive_reach'>>,
+  changed: string[], source: 'scene' | 'backstage' | 'manual',
+) {
+  const known: string[] = [];
+  const set = <K extends keyof EntityRecord['state']>(key: K, value: EntityRecord['state'][K] | undefined) => {
+    if (value === undefined || (source !== 'manual' && e.locked_fields.includes(key))) return;
+    known.push(key);
+    if (e.state[key] === value) return;
+    e.state[key] = value;
+    changed.push(key);
+  };
+  set('doing', update.doing);
+  set('next_intent', update.next_intent ?? (changed.includes('doing') && !e.locked_fields.includes('next_intent') ? '' : undefined));
+  set('mood_state', update.mood_state);
+  set('current_goal', update.current_goal);
+  set('inner_burden', update.inner_burden);
+  set('anomaly_trace', update.anomaly_trace);
+  set('resources', update.resources);
+  set('attire_items', update.attire_items);
+  set('injury_stamina', update.injury_stamina);
+  set('afterglow_note', update.afterglow_note);
+  if (!update.afterglow_note && e.state.afterglow_note && !e.locked_fields.includes('afterglow_note') &&
+    changed.some(key => key === 'doing' || key === 'mood_state' || key === 'location_detail')) {
     delete e.state.afterglow_note;
+    changed.push('afterglow_note');
   }
+  if (source === 'backstage') recordNpcObservation(e, changed, []);
+  else recordNpcObservation(e, [...known, ...changed]);
 }
 
 /** 地区和细处一起迁移，未知地区与字段锁均不能造成新旧地址混搭。 */
 function moveEntity(
   e: EntityRecord, regions: EntityRecord[], regionRef: string | null | undefined,
-  detail: string | undefined, changed: string[],
+  detail: string | undefined, changed: string[], observed = false,
 ): void {
   const id = regionRef == null ? regionRef : findEntity(regions, regionRef)?.entity_id;
   if (regionRef && !id) return;
@@ -1722,6 +1702,12 @@ function moveEntity(
   if (next !== undefined && !e.locked_fields.includes('location_detail') && next !== e.state.location_detail) {
     e.state.location_detail = next;
     changed.push('location_detail');
+  }
+  if (observed) {
+    const confirmed: string[] = [];
+    if (id && id === e.state.location_region_id) confirmed.push('location_region_id');
+    if (detail && detail === e.state.location_detail) confirmed.push('location_detail');
+    recordNpcObservation(e, confirmed);
   }
 }
 
@@ -2005,7 +1991,10 @@ export function applyStage1Output(
         }
         if (ne.kind === 'npc') {
           for (const k of ['current_goal', 'inner_burden', 'resources'] as const) {
-            if (!locked.has(k) && !existingEnt.state[k] && ne[k]) existingEnt.state[k] = ne[k];
+            if (!locked.has(k) && !existingEnt.state[k] && ne[k]) {
+              existingEnt.state[k] = ne[k];
+              if (ne.visibility !== 'secret') recordNpcObservation(existingEnt, [k]);
+            }
           }
         }
         if (!locked.has('gender') && ne.gender && (!existingEnt.gender || existingEnt.gender === 'other')) {
@@ -2090,6 +2079,7 @@ export function applyStage1Output(
         changed_fields: ['新建'],
       },
     };
+    recordNpcObservation(createdEntity, Object.keys(createdEntity.state));
     snap.entities.push(createdEntity);
     if (createdEntity.visibility === 'secret') newlyCreatedSecretIds.add(createdEntity.entity_id);
     pendingEntityLinks.push({
@@ -2124,6 +2114,7 @@ export function applyStage1Output(
       const regEnt = findEntity(allRegionsNow, link.regionName);
       if (regEnt && regEnt.entity_id !== ent.entity_id) {
         ent.state.location_region_id = regEnt.entity_id;
+        recordNpcObservation(ent, ['location_region_id']);
       }
     } else if (!ent.state.location_region_id && ent.parent_id) {
       const parentEnt = snap.entities.find((e) => e.entity_id === ent.parent_id);
@@ -2211,32 +2202,15 @@ export function applyStage1Output(
       e.reveal_note = u.reveal_note.trim();
     }
     const changed: string[] = [];
-    const setField = <K extends keyof EntityRecord['state']>(
-      key: K,
-      val: EntityRecord['state'][K] | undefined,
-    ) => {
-      if (val === undefined || e.locked_fields.includes(key)) return;
-      if (e.state[key] === val) return;
-      e.state[key] = val;
-      changed.push(key);
-    };
-    setField('doing', u.doing);
-    setField('mood_state', u.mood_state);
-    setField('next_intent', u.next_intent);
-    setField('current_goal', u.current_goal);
-    setField('inner_burden', u.inner_burden);
-    setField('anomaly_trace', u.anomaly_trace);
-    setField('resources', u.resources);
+
+    const observed = u.visibility !== 'secret';
     if (u.at_player_location) {
-      if (playerRegionId && e.kind !== 'region') moveEntity(e, allRegionsNow, playerRegionId, out.player_location, changed);
+      if (playerRegionId && e.kind !== 'region') moveEntity(e, allRegionsNow, playerRegionId, out.player_location, changed, observed);
     } else {
-      moveEntity(e, allRegionsNow, u.region_name, u.location_detail, changed);
+      moveEntity(e, allRegionsNow, u.region_name, u.location_detail, changed, observed);
     }
+    updateActivity(e, u, changed, observed ? 'scene' : 'backstage');
     recordGoalOutcome(outcomes, e.entity_id, changed, u.goal_outcome?.target === 'current_goal' ? u.goal_outcome : undefined);
-    setField('attire_items', u.attire_items);
-    setField('injury_stamina', u.injury_stamina);
-    setField('afterglow_note', u.afterglow_note);
-    clearPreviousSceneNote(e, changed, u.afterglow_note);
 
     // 增量静态档案补全（核心外貌/性格/身世采用追加合并，绝不用单轮零碎细节抹除原设定；尊重 locked_fields）
     const setProfile = <K extends keyof EntityRecord>(
@@ -2864,21 +2838,13 @@ export function applyWorldDelta(
       e.state[key] = val;
       changed.push(key);
     };
-    setState('doing', u.doing);
-    setState('mood_state', u.mood_state);
-    setState('next_intent', u.next_intent);
-    setState('current_goal', u.current_goal);
-    setState('inner_burden', u.inner_burden);
+    moveEntity(e, activeRegions, u.location_region_id, u.location_detail, changed);
+    updateActivity(e, u, changed, 'backstage');
     if (u.clear_secret_scheme && !u.secret_scheme && e.state.secret_scheme && !e.locked_fields.includes('secret_scheme')) {
       delete e.state.secret_scheme;
       changed.push('secret_scheme');
     } else if (!u.clear_secret_scheme) setState('secret_scheme', u.secret_scheme);
-    setState('anomaly_trace', u.anomaly_trace);
-    setState('resources', u.resources);
     recordGoalOutcome(outcomes, e.entity_id, changed, u.goal_outcome);
-    moveEntity(e, activeRegions, u.location_region_id, u.location_detail, changed);
-    setState('afterglow_note', u.afterglow_note);
-    clearPreviousSceneNote(e, changed, u.afterglow_note);
 
     const isTier2Npc = Boolean(
       ctx.focusNpcIds && e.kind === 'npc' && !ctx.focusNpcIds.has(e.entity_id),
