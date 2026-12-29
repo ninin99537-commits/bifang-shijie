@@ -4,6 +4,7 @@ import {
   RelationEdgeSchema,
   Stage1OutputSchema,
   WorldDeltaSchema,
+  createDefaultChatMeta,
   createEmptySnapshot,
   hashText,
   type EntityRecord,
@@ -17,6 +18,7 @@ import {
 } from '@/rules/world-rules';
 import { mergeBootstrapOutputs } from '@/engine/bootstrap';
 import { WorldEngine } from '@/engine/pipeline';
+import { buildStage1Messages, buildStage2Tools, buildStage2Turn0Messages } from '@/engine/prompts';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 
 function mkNpc(
@@ -75,6 +77,125 @@ function mkChronicle(chatId: string, revId: string, order: number, summary: stri
     ...extra,
   };
 }
+
+describe('新人物的动机和署名对白', () => {
+  const chat = createDefaultChatMeta('c_script');
+  const ctx = { chatId: chat.chat_id, revId: 'r1', floor: 1, storyTime: '上午', storyDay: 1, storyOrder: 1, stanceEnabled: false };
+
+  it('一次交涉保留双方条件、反问和答复，原话进入详情及铭刻，不把整段授予在场人', async () => {
+    const repo = new MemoryWorldRepository();
+    const lines = [
+      { speaker_name: 'PLAYER', text: '我交押金，但要先验货。' },
+      { speaker_name: '柳掌柜', text: '要是货对不上呢？' },
+      { speaker_name: 'PLAYER', text: '退押金。运费我出。' },
+    ];
+    const engine = new WorldEngine({ repo, llm: async () => ({
+      usage: { prompt: 0, completion: 0, cached: 0 }, tool_calls: [],
+      content: JSON.stringify({
+        new_entities: [{ name: '柳青', kind: 'npc', aliases: ['柳掌柜'] }],
+        presence_map: [{ name: '柳青', mode: 'on_scene' }],
+        chronicle_entry: {
+          summary: '两人谈妥验货与退款条件', detail: '柳青听完条件，收下押金。',
+          key_dialogue: [...lines, null, { speaker_name: '柳青', text: '只在旧楼出现的台词' }, { text: '不明' }],
+        },
+      }),
+    }) });
+    const { revision } = await engine.runRound({
+      chatId: chat.chat_id, floor: 1, swipeId: 0, playerName: '秦川', userInput: lines[0].text,
+      latestReply: '柳掌柜问：“要是货对不上呢？”秦川回答：“退押金。运费我出。”',
+      recentContext: '只在旧楼出现的台词',
+    });
+    const recalled = await engine.prepareMainAiContext(chat.chat_id, '退押金', { skipRecentChronicles: 0 });
+    const [m] = recalled.recalledMemories;
+    const dialogue = '秦川：我交押金，但要先验货。\n柳青：要是货对不上呢？\n秦川：退押金。运费我出。';
+    expect(m.key_dialogue).toBe(dialogue);
+    expect(m.owner_ids).toEqual([]);
+    expect(m.entity_ids).toContain('PLAYER');
+    expect(m.content_hash).toBe(hashText(`${m.summary}|${m.full_text}|${dialogue}`));
+    const entries = projectWorldbookEntries(revision, recalled);
+    expect(entries.find(e => e.role === 'memory')?.content).toContain(dialogue);
+    expect(entries.find(e => e.role === 'chronicle_index')?.content).not.toContain('运费我出');
+    const pinned = projectWorldbookEntries(revision, { pinnedMemories: [{ ...m, pinned: true }] });
+    expect(pinned.find(e => e.id === 'pinned_memories')?.content).toContain(dialogue);
+  });
+
+  it('旧档能续补身份、说话方式和长期目标，重复证据只记一次，保护手动锁定项和原快照', () => {
+    const base = createEmptySnapshot();
+    const npc = mkNpc('npc_a', '柳青');
+    Object.assign(npc, { identity_anchor: '掌柜', speech_habit: '简短', locked_fields: ['core_boundary', 'resources'] });
+    base.entities.push(npc);
+    const detail = { name: '柳青', identity_anchor: '替商队保管寄售货物', speech_habit: '谈价时先反问对方的底线',
+      personality: '涉及赔付就逐项核实条款', current_goal: '凑齐货款赎回店契', resources: '不该写入', core_boundary: '不该写入' };
+    const update = Stage1OutputSchema.parse({ on_scene_updates: [detail] });
+    const next = applyStage1Output(base, update, ctx).snapshot;
+    const again = applyStage1Output(next, update, ctx).snapshot.entities[0];
+    expect(again.identity_anchor).toBe('掌柜；替商队保管寄售货物');
+    expect(again.speech_habit).toBe('简短；谈价时先反问对方的底线');
+    expect(again.state.current_goal).toBe(detail.current_goal);
+    expect(again.state.resources).toBeUndefined();
+    expect(again.core_boundary).toBeUndefined();
+    expect(again.state.changed_fields).toEqual([]);
+    expect(npc.identity_anchor).toBe('掌柜');
+    expect(npc.state.current_goal).toBeUndefined();
+    const duplicate = applyStage1Output(next, Stage1OutputSchema.parse({ new_entities: [detail] }), ctx);
+    expect(duplicate.snapshot.entities).toHaveLength(1);
+    expect(duplicate.snapshot.entities[0].core_boundary).toBeUndefined();
+  });
+
+  it('现场提示点出档案缺口，幕后焦点看得到处事方式和底线，传闻渠道限定为已建档实体', () => {
+    const snapshot = createEmptySnapshot();
+    const npc = mkNpc('npc_a', '柳青');
+    npc.identity_anchor = '';
+    npc.personality = '涉及赔付就逐项核实条款';
+    npc.core_boundary = '不替人作假账';
+    npc.state.secret_scheme = '另藏了一本账簿';
+    npc.locked_fields = ['resources'];
+    snapshot.entities.push(npc);
+    const s1 = buildStage1Messages({ chat, baseSnapshot: snapshot, previousStoryTime: '', previousStoryDay: null,
+      latestReply: '柳青又问了两次定金能否退回。', userInput: '' }).map(m => m.content).join('\n');
+    expect(s1).toMatch(/"key_dialogue":\s*\[\{.*"speaker_name".*"text"/);
+    expect(s1).not.toContain('一两句原话');
+    expect(s1).not.toContain(npc.state.secret_scheme);
+    const roster = s1.split('【已活跃实体】')[1].split('\n')[0];
+    expect(roster).toContain('identity_anchor');
+    expect(roster).toContain('speech_habit');
+    expect(roster).toContain('current_goal');
+    expect(roster).not.toContain('resources');
+    expect(roster).toContain(npc.personality);
+    const s2 = buildStage2Turn0Messages({ chat, snapshot, storyTime: '午后', storyDay: 1, storyOrder: 1,
+      timeSpanHours: 1, focusNpcIds: [npc.entity_id], hotMemories: [] }).map(m => m.content).join('\n');
+    expect(s2).toContain(npc.personality);
+    expect(s2).toContain(npc.core_boundary);
+    for (const spec of [s1, JSON.stringify(buildStage2Tools())]) expect(spec).toMatch(/channels.{0,120}已建档/);
+  });
+
+  it('再次遇到旧人时只参考当前分支中相关的公开纪要，不把旧对白当新事实或传话凭据', async () => {
+    const repo = new MemoryWorldRepository();
+    const requests: string[] = [];
+    const engine = new WorldEngine({ repo, llm: async ({ messages }) => {
+      requests.push(messages.map(m => m.content).join('\n'));
+      return { usage: { prompt: 0, completion: 0, cached: 0 }, tool_calls: [],
+        content: JSON.stringify({ presence_map: [{ name: '柳青', mode: 'on_scene' }],
+          new_entities: requests.length === 1 ? [{ name: '柳青', kind: 'npc', aliases: ['柳掌柜'] }] : [] }) };
+    } });
+    const run = (floor: number) => engine.runRound({ chatId: chat.chat_id, floor, swipeId: 0, latestReply: '柳掌柜请人验货。' });
+    const { revision } = await run(1);
+    const old = mkChronicle(chat.chat_id, revision.rev_id, 1, '柳青上次拒绝先付款', {
+      entity_ids: [revision.snapshot.entities[0].entity_id], key_dialogue: '没有署名的旧台词',
+    });
+    await repo.upsertMemories([old,
+      { ...old, memory_id: 'gone', summary: '柳青已撤回的说法', invalidated_rev_ids: [revision.rev_id] },
+      { ...old, memory_id: 'hidden', summary: '柳青的秘密', visibility: 'secret' },
+      { ...old, memory_id: 'other', summary: '柳青在别的分支', created_rev_id: 'side' },
+      { ...old, memory_id: 'future', summary: '柳青尚未揭晓', reveal_order: 100 },
+      { ...old, memory_id: 'hearsay', summary: '柳青的传言', source_type: 'rumor' },
+    ]);
+    await run(2);
+    expect(requests[1]).toContain(old.summary);
+    expect(requests[1]).not.toContain(old.memory_id);
+    expect(requests[1]).not.toMatch(/没有署名的旧台词|柳青已撤回|柳青的秘密|柳青在别的分支|柳青尚未揭晓|柳青的传言/);
+  });
+});
 
 describe('正面剧情纪要（250 索引）、非对称关系网、知情传播链、LOD 与进度时钟', () => {
   it('正面剧情纪要保留完整原话台词，<=250 全量注入目录，>250 按混合召回精选 250 条再按序排好', async () => {

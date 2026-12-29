@@ -495,7 +495,7 @@ function saveMemEdit(): void {
     emit('update-memory', editingMemId.value, {
       summary: memDraft.value.summary.trim(), full_text: memDraft.value.full_text.trim(),
       key_dialogue: memDraft.value.key_dialogue.trim(), location: memDraft.value.location.trim(),
-      story_time: memDraft.value.story_time.trim(), kind: memDraft.value.kind, owner_ids: [...memDraft.value.owner_ids],
+      story_time: memDraft.value.story_time.trim(),
     });
   }
   editingMemId.value = null;
@@ -790,7 +790,7 @@ function inspectMemoryInKnow(id: string): void {
             <span class="ew-pill is-ok">{{ MEMORY_KIND_LABEL[activeMemory.kind] }}</span>
           </div>
           <p v-if="activeMemory.full_text" class="ew-note">{{ activeMemory.full_text }}</p>
-          <p v-if="activeMemory.key_dialogue" class="ew-voice">“{{ activeMemory.key_dialogue }}”</p>
+          <p v-if="activeMemory.key_dialogue" class="ew-voice">{{ activeMemory.key_dialogue }}</p>
           <div class="ew-row" style="margin-top:7px;">
             <span class="ew-pill">{{ MEMORY_SOURCE_LABEL[activeMemory.source_type] }}</span>
             <span v-if="activeMemory.location" class="ew-pill is-sky">{{ activeMemory.location }}</span>
@@ -893,7 +893,7 @@ function inspectMemoryInKnow(id: string): void {
         </div>
         <div class="ew-field"><label>概要<input v-model="memDraft.summary" class="ew-input" placeholder="一句话概括发生了什么" /></label></div>
         <div class="ew-field"><label>完整经过（选填）<textarea v-model="memDraft.full_text" class="ew-textarea" rows="2" /></label></div>
-        <div class="ew-field"><label>重要原话（选填）<input v-model="memDraft.key_dialogue" class="ew-input" /></label></div>
+        <div class="ew-field"><label>重要原话（选填）<textarea v-model="memDraft.key_dialogue" class="ew-textarea" rows="3" placeholder="每行一句，写上说话人和原话" /></label></div>
         <div v-if="npcs.length > 0" class="ew-field">
           <span>知情人物</span>
           <div class="ew-row">
@@ -940,7 +940,7 @@ function inspectMemoryInKnow(id: string): void {
             </div>
             <div class="ew-field"><label>概要<input v-model="memDraft.summary" class="ew-input" /></label></div>
             <div class="ew-field"><label>完整经过<textarea v-model="memDraft.full_text" class="ew-textarea" rows="2" /></label></div>
-            <div class="ew-field"><label>重要原话<input v-model="memDraft.key_dialogue" class="ew-input" /></label></div>
+            <div class="ew-field"><label>重要原话<textarea v-model="memDraft.key_dialogue" class="ew-textarea" rows="3" placeholder="每行一句，写上说话人和原话" /></label></div>
             <div class="ew-row">
               <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveMemEdit">保存</button>
               <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="editingMemId = null">取消</button>
@@ -950,7 +950,7 @@ function inspectMemoryInKnow(id: string): void {
             <button type="button" class="ew-mem-toggle" @click="inspectMemoryInKnow(m.memory_id)">
               {{ m.summary }}
             </button>
-            <p v-if="m.key_dialogue" class="ew-voice">“{{ m.key_dialogue }}”</p>
+            <p v-if="m.key_dialogue" class="ew-voice">{{ m.key_dialogue }}</p>
             <div v-if="sourceText(m)" class="ew-mem-source">来源：{{ sourceText(m) }}</div>
           </template>
         </article>

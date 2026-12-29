@@ -1527,7 +1527,7 @@ function stage2Class(t: RunTrace): string {
             </summary>
             <div class="ew-preview-body">
               <p v-if="!lastRecall" class="ew-empty">
-                仅在你点击发送消息给主 AI 前会自动触发本轮混合召回并在此展示明细，也可点击上方「刷新本轮召回」立即试跑。
+                这里只显示当前页面最近一次主 AI 召回，重新加载后会清空。发送消息前会自动查找，也可以点「刷新本轮召回」试跑。下方逐楼记录显示的是幕后检索。
               </p>
               <template v-else>
                 <p class="ew-note">
@@ -1570,9 +1570,7 @@ function stage2Class(t: RunTrace): string {
                   <p class="ew-note" style="color:var(--ew-text); margin-top:4px;">
                     {{ m.full_text?.trim() ? `${m.summary} — ${m.full_text.trim()}` : m.summary }}
                   </p>
-                  <p v-if="m.key_dialogue?.trim()" class="ew-voice">
-                    重要原话：「{{ m.key_dialogue.trim() }}」
-                  </p>
+                  <p v-if="m.key_dialogue?.trim()" class="ew-voice">{{ m.key_dialogue.trim() }}</p>
                 </div>
               </template>
             </div>
@@ -1598,8 +1596,10 @@ function stage2Class(t: RunTrace): string {
               <b>第 {{ t.floor }} 楼</b>
               <span v-if="t.swipe_id" class="ew-muted">重 roll {{ t.swipe_id }}</span>
               <span class="ew-muted">{{ fmtDuration(t.duration_ms) }}</span>
-              <span class="ew-muted">主脑 {{ t.stage2_turns.length }} 轮</span>
-              <span class="ew-pill" :class="stage2Class(t)">{{ MEMORY_MODE_LABEL[t.memory_mode] }}</span>
+              <span class="ew-muted">幕后 {{ t.stage2_turns.length }} 轮</span>
+              <span v-if="t.stage2_turns.length || t.error" class="ew-pill" :class="stage2Class(t)">
+                {{ t.error ? '运行异常' : MEMORY_MODE_LABEL[t.memory_mode] }}
+              </span>
               <span class="ew-spacer"></span>
               <span class="ew-muted">缓存命中 {{ cacheRate(t) }}</span>
             </summary>

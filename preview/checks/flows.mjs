@@ -252,6 +252,28 @@ try {
   await click('[aria-label="清空搜索"]');
   await sleep(300);
   ok((await count()) === before, '清空搜索后恢复列表');
+  const dialogue = '柳青：要是货对不上呢？\n秦川：退押金。运费我出。';
+  const quoteField = '.ew-edit-box textarea[placeholder*="每行一句"]';
+  await click('.ew-slide-head button', '+ 补录');
+  await filter('.ew-edit-box input[placeholder="一句话概括发生了什么"]', '两人谈妥验货条件', 'input');
+  await filter(quoteField, dialogue, 'input');
+  await click('.ew-edit-box button', '保存补录');
+  await filter('[aria-label="搜索记忆"]', '秦川：退押金', 'input');
+  ok(await page.eval(text => {
+    const quote = document.querySelector('.ew-mem-card .ew-voice');
+    return quote?.textContent === text && getComputedStyle(quote).whiteSpace === 'pre-wrap';
+  }, dialogue), '按回答者查找手动补录的多句原话，保留分行');
+  await click('.ew-mem-act-btn', '改');
+  ok(await page.eval(sel => document.querySelector(sel)?.value, quoteField) === dialogue, '编辑时保留原话和换行');
+  const editedDialogue = dialogue + '\n柳青：成交。';
+  await filter(quoteField, editedDialogue, 'input');
+  await click('.ew-edit-box button', '保存');
+  await click('.ew-mem-toggle');
+  ok(await page.eval(text => document.querySelector('.ew-soft-box .ew-voice')?.textContent === text, editedDialogue),
+    '知情链显示编辑后的完整对话');
+  await tab('统一记忆库');
+  await click('[aria-label="清空搜索"]');
+  await sleep(300);
   const second = '.ew-mem-card:not(.is-active)';
   const wasPinned = await page.eval(() => document.querySelector('.ew-mem-card:not(.is-active) .ew-mem-act-btn')?.classList.contains('is-on'));
   await click(second + ' .ew-mem-act-btn');

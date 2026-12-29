@@ -1725,10 +1725,36 @@ function moveEntity(
   }
 }
 
+/** 逐句核对本轮原文。署名只建立检索关联，不能让说话者自动获悉整楼内容。 */
+function chronicleDialogue(
+  input: NonNullable<Stage1Output['chronicle_entry']>['key_dialogue'],
+  entities: EntityRecord[],
+  ctx: ApplyContext & { dialogueSources?: readonly string[] },
+  notes: string[],
+) {
+  const speakers = new Set<string>();
+  if (!Array.isArray(input)) return { speakers, text: input || undefined };
+  const lines: string[] = [];
+  for (const { speaker_name, text } of input) {
+    const player = isPlayerRef(speaker_name, ctx.playerName);
+    const npc = !player && findEntity(entities, speaker_name);
+    const named = npc && npc.kind === 'npc' && npc.status === 'active' && npc.visibility !== 'secret' ? npc : undefined;
+    const source = ctx.dialogueSources;
+    if (source && (!source.some(s => s.includes(text)) ||
+      (!player && !named && !source.some(s => s.includes(speaker_name))))) continue;
+    const name = player ? ctx.playerName?.trim() || '主角' : named?.name ?? speaker_name;
+    lines.push(`${name}：${text}`);
+    if (player) speakers.add('PLAYER');
+    else if (named) speakers.add(named.entity_id);
+  }
+  if (lines.length < input.length) notes.push(`未能核对原文或说话人，略过 ${input.length - lines.length} 句对白`);
+  return { speakers, text: lines.join('\n') || undefined };
+}
+
 export function applyStage1Output(
   base: WorldSnapshot,
   out: Stage1Output,
-  ctx: ApplyContext,
+  ctx: ApplyContext & { dialogueSources?: readonly string[] },
 ): {
   snapshot: WorldSnapshot;
   memories: MemoryRecord[];
@@ -1912,10 +1938,11 @@ export function applyStage1Output(
     if (existingEnt) {
       // 若同轮 Step 1 player_location 先建了同名地区空壳（或已有缺省旧档），无损补全本条新档案字段
       if (existingEnt.kind === ne.kind) {
-        if ((!existingEnt.identity_anchor || existingEnt.identity_anchor === existingEnt.name) && ne.identity_anchor) {
+        const locked = new Set(existingEnt.locked_fields);
+        if (!locked.has('identity_anchor') && (!existingEnt.identity_anchor || existingEnt.identity_anchor === existingEnt.name) && ne.identity_anchor) {
           existingEnt.identity_anchor = ne.identity_anchor.trim();
         }
-        if (ne.aliases?.length && !existingEnt.locked_fields.includes('aliases')) {
+        if (ne.aliases?.length && !locked.has('aliases')) {
           existingEnt.aliases = [
             ...new Set([...existingEnt.aliases, ...filterAliases(ne.aliases, existingEnt.name, existingEnt.kind)]),
           ];
@@ -1937,16 +1964,19 @@ export function applyStage1Output(
           'external_relations',
         ] as const) {
           const val = ne[k];
-          if (!existingEnt[k] && val) {
-            existingEnt[k] = val.trim() as never;
+          if (!locked.has(k) && !existingEnt[k] && val) existingEnt[k] = val.trim();
+        }
+        if (ne.kind === 'npc') {
+          for (const k of ['current_goal', 'inner_burden', 'resources'] as const) {
+            if (!locked.has(k) && !existingEnt.state[k] && ne[k]) existingEnt.state[k] = ne[k];
           }
         }
-        if (ne.gender && (!existingEnt.gender || existingEnt.gender === 'other')) {
+        if (!locked.has('gender') && ne.gender && (!existingEnt.gender || existingEnt.gender === 'other')) {
           existingEnt.gender = ne.gender;
         }
-        if (ne.kind === 'npc' && !existingEnt.birth_date) {
+        if (ne.kind === 'npc' && !locked.has('birth_date') && !existingEnt.birth_date) {
           const derived = deriveBirthDateFromAge(
-            ne.age ? ne.age : existingEnt.age,
+            existingEnt.age,
             ne.birth_date ? ne.birth_date : undefined,
             ctx.storyTime,
             `${ctx.chatId}:${existingEnt.name}`,
@@ -2182,8 +2212,8 @@ export function applyStage1Output(
         const trimmed = val.trim();
         if (!trimmed) return;
         const prev = typeof e[key] === 'string' ? (e[key] as string).trim() : '';
-        if (mode === 'append' && prev) {
-          if (prev === trimmed) return;
+        if (mode === 'append' && prev && !(key === 'identity_anchor' && prev === e.name)) {
+          if (prev.includes(trimmed)) return;
           const merged = `${prev}；${trimmed}`;
           if (merged.length > 320) return;
           e[key] = merged as EntityRecord[K];
@@ -2221,10 +2251,11 @@ export function applyStage1Output(
         changed.push('gender');
       }
       setProfile('age', u.age);
+      setProfile('identity_anchor', u.identity_anchor, 'append');
       setProfile('appearance', u.appearance, 'append');
       setProfile('personality', u.personality, 'append');
       setProfile('background', u.background, 'append');
-      setProfile('speech_habit', u.speech_habit, 'onlyWhenEmpty');
+      setProfile('speech_habit', u.speech_habit, 'append');
       setProfile('core_boundary', u.core_boundary, 'onlyWhenEmpty');
       setProfile('attachment_style', u.attachment_style, 'onlyWhenEmpty');
       if (u.add_scar && appendEntityScar(e, u.add_scar)) {
@@ -2402,6 +2433,7 @@ export function applyStage1Output(
   // 7a. 正面剧情纪要（kind: 'chronicle'，含重要原话台词，绝不二次压缩或截断；支持主角引用）
   if (chronicleId && out.chronicle_entry) {
     const ch = out.chronicle_entry;
+    const dialogue = chronicleDialogue(ch.key_dialogue, snap.entities, ctx, notes);
     const cleanSummary = ch.summary.trim();
     const focalIds = resolveEntityIdsStrict(snap.entities, ch.focal_names ?? [], ctx.playerName).ids;
     const entIds = resolveEntityIdsStrict(snap.entities, ch.entity_names ?? [], ctx.playerName).ids;
@@ -2416,14 +2448,14 @@ export function applyStage1Output(
         kind: 'chronicle',
         // 同场只建立检索关联，谁听见哪些内容由下方单项记录指定。
         owner_ids: [],
-        entity_ids: [...new Set([...onSceneIds, ...focalIds, ...entIds])],
+        entity_ids: [...new Set([...onSceneIds, ...focalIds, ...entIds, ...dialogue.speakers])],
         focal_entity_ids: focalIds.length > 0 ? focalIds : onSceneIds.slice(0, 3),
         concepts: ch.concepts ?? [],
         open_hooks: ch.open_hooks ?? [],
         location: ch.location?.trim() || out.player_location || undefined,
         summary: cleanSummary,
         full_text: ch.detail?.trim() || undefined,
-        key_dialogue: ch.key_dialogue?.trim() || undefined,
+        key_dialogue: dialogue.text,
         propagation_path: [],
         source_type: 'witnessed',
         source_detail: `第 ${ctx.floor} 楼正面剧情纪要`,
@@ -2435,7 +2467,7 @@ export function applyStage1Output(
         reveal_order: ctx.storyOrder,
         created_rev_id: ctx.revId,
         invalidated_rev_ids: [],
-        content_hash: hashText(`${cleanSummary}|${ch.detail ?? ''}|${ch.key_dialogue ?? ''}`),
+        content_hash: hashText(`${cleanSummary}|${ch.detail ?? ''}|${dialogue.text ?? ''}`),
         story_time: ctx.storyTime,
         story_day: ctx.storyDay,
         created_at: Date.now(),

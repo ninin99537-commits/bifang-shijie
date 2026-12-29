@@ -1218,12 +1218,17 @@ export const KnowledgePropagationInputSchema = z.object({
   distorted_summary: llmOptStr(),
 });
 
+export const DialogueLineSchema = z.object({
+  speaker_name: z.string().trim().min(1),
+  text: z.string().trim().min(1),
+});
+
 export const ChronicleEntryInputSchema = z.object({
   major_change: llmOptBool(),
   location: llmOptStr(),
   summary: llmStr(),
   detail: llmOptStr(),
-  key_dialogue: llmOptStr(),
+  key_dialogue: z.union([z.string().trim(), llmSafeArray(DialogueLineSchema)]).optional(),
   focal_names: llmStrArr().optional(),
   entity_names: llmStrArr().optional(),
   concepts: llmStrArr().optional(),
@@ -1334,6 +1339,19 @@ export const GoalOutcomeSchema = z.object({
   evidence: z.string().trim().min(1),
 });
 
+const profileFields = {
+  aliases: llmStrArr().optional(),
+  gender: llmOptEnum(['female', 'male', 'other'] as const, GENDER_ALIASES),
+  attachment_style: llmOptEnum(['secure', 'anxious', 'avoidant', 'disorganized'] as const, ATTACHMENT_ALIASES),
+  core_boundary: llmOptStr(),
+  appearance: llmOptStr(),
+  personality: llmOptStr(),
+  background: llmOptStr(),
+  age: llmOptStr(),
+  birth_date: llmOptStr(),
+  speech_habit: llmOptStr(),
+};
+
 const actorUpdate = {
   name: llmStr(),
   doing: llmOptStr(),
@@ -1381,21 +1399,10 @@ export const Stage1OutputSchema = z.object({
     z.object({
       name: llmStr(),
       kind: llmEnum(['npc', 'faction', 'region'] as const, 'npc', ENTITY_KIND_ALIASES),
-      gender: llmOptEnum(['female', 'male', 'other'] as const, GENDER_ALIASES),
-      attachment_style: llmOptEnum(
-        ['secure', 'anxious', 'avoidant', 'disorganized'] as const,
-        ATTACHMENT_ALIASES,
-      ),
-      core_boundary: llmOptStr(),
+      ...profileFields,
       identity_anchor: llmStr(),
-      appearance: llmOptStr(),
-      personality: llmOptStr(),
-      background: llmOptStr(),
-      age: llmOptStr(),
       parent_name: llmOptStr(),
       region_name: llmOptStr(),
-      speech_habit: llmOptStr(),
-      birth_date: llmOptStr(),
       location_detail: llmOptStr(),
       current_goal: llmOptStr(),
       inner_burden: llmOptStr(),
@@ -1410,7 +1417,6 @@ export const Stage1OutputSchema = z.object({
       external_relations: llmOptStr(),
       adjacent_names: llmStrArr().optional(),
       visibility: llmOptEnum(['public', 'secret'] as const, VISIBILITY_ALIASES),
-      aliases: llmStrArr().optional(),
       name_provisional: llmOptBool(),
     }),
   ),
@@ -1427,20 +1433,8 @@ export const Stage1OutputSchema = z.object({
       region_name: llmOptStr(),
       attire_items: llmOptStr(),
       injury_stamina: llmOptStr(),
-      // 游玩中随剧情逐步揭晓的静态档案与自然简称增量补全（正文新透露才填）
-      aliases: llmStrArr().optional(),
-      gender: llmOptEnum(['female', 'male', 'other'] as const, GENDER_ALIASES),
-      age: llmOptStr(),
-      birth_date: llmOptStr(),
-      appearance: llmOptStr(),
-      personality: llmOptStr(),
-      background: llmOptStr(),
-      speech_habit: llmOptStr(),
-      core_boundary: llmOptStr(),
-      attachment_style: llmOptEnum(
-        ['secure', 'anxious', 'avoidant', 'disorganized'] as const,
-        ATTACHMENT_ALIASES,
-      ),
+      ...profileFields,
+      identity_anchor: llmOptStr(),
       situation: llmOptStr(),
       controller: llmOptStr(),
       faction_goal: llmOptStr(),
@@ -1712,20 +1706,8 @@ export const BootstrapBatchOutputSchema = z.object({
   npcs: llmSafeArray(
     z.object({
       name: llmStr(),
-      aliases: llmStrArr().optional(),
-      gender: llmOptEnum(['female', 'male', 'other'] as const, GENDER_ALIASES),
-      attachment_style: llmOptEnum(
-        ['secure', 'anxious', 'avoidant', 'disorganized'] as const,
-        ATTACHMENT_ALIASES,
-      ),
-      core_boundary: llmOptStr(),
+      ...profileFields,
       identity_anchor: llmStr(),
-      appearance: llmOptStr(),
-      personality: llmOptStr(),
-      background: llmOptStr(),
-      age: llmOptStr(),
-      speech_habit: llmOptStr(),
-      birth_date: llmOptStr(),
       current_goal: llmOptStr(),
       inner_burden: llmOptStr(),
       secret_scheme: llmOptStr(),

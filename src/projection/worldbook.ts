@@ -1032,6 +1032,11 @@ export function projectWorldbookEntries(
     if (!sum || full.includes(sum)) return full;
     return `${sum} — ${full}`;
   };
+  const formatDialogue = (m: MemoryRecord) => {
+    const text = m.key_dialogue?.trim();
+    if (!text) return '';
+    return text.includes('\n') ? `\n  重要原话：\n${text}` : `\n  重要原话：「${text}」`;
+  };
 
   // 3.9 铭刻记忆（玩家手动铭刻或关系重大里程碑，直通主 AI 常驻槽位；自带失效检查）
   const pinnedRows = (opts?.pinnedMemories ?? []).filter(
@@ -1046,8 +1051,7 @@ export function projectWorldbookEntries(
     const pinnedLines = pinnedRows.map((m) => {
       const timeTag = m.story_time ? `[${m.story_time}${m.location ? `｜${m.location}` : ''}] ` : '';
       const body = (isUncertainMemory(m) ? '【未证实】' : m.source_type === 'told' ? '【转述】' : '') + formatMemoryBody(m);
-      const quoteTag = m.key_dialogue?.trim() ? `\n  重要原话：「${m.key_dialogue.trim()}」` : '';
-      return `- ${timeTag}${body}${quoteTag}`;
+      return `- ${timeTag}${body}${formatDialogue(m)}`;
     });
     entries.push({
       id: 'pinned_memories',
@@ -1103,9 +1107,8 @@ export function projectWorldbookEntries(
     const formatLine = (m: MemoryRecord) => {
       const timeTag = m.story_time ? `[${m.story_time}${m.location ? `｜${m.location}` : ''}] ` : '';
       const body = formatMemoryBody(m);
-      const quoteTag = m.key_dialogue?.trim() ? `\n  重要原话：「${m.key_dialogue.trim()}」` : '';
       const srcTag = m.source_detail.trim() ? `（依据：${m.source_detail.trim()}）` : '';
-      return `- ${timeTag}${body}${srcTag}${quoteTag}`;
+      return `- ${timeTag}${body}${srcTag}${formatDialogue(m)}`;
     };
     const factLines = recalled.filter((m) => !isUncertain(m)).map(formatLine);
     const uncertainLines = recalled.filter(isUncertain).map(formatLine);

@@ -1060,8 +1060,8 @@ export class WorldEngine {
       const stage1Messages = buildStage1Messages({
         chat,
         baseSnapshot,
-        priorMemories: existingVisibleMemories.filter((m) => m.visibility !== 'secret' && !isNarrativeRecord(m) &&
-          m.kind !== 'reflection' && !isMemoryInvalidatedInBranch(m, parentAncestors)).slice(-12),
+        priorMemories: existingVisibleMemories.filter(m => m.visibility !== 'secret' &&
+          m.kind !== 'reflection' && !isMemoryInvalidatedInBranch(m, parentAncestors)),
         previousStoryTime: parentRev?.story_time ?? '',
         previousStoryDay: parentRev?.story_day ?? null,
         latestReply: cleanedReply,
@@ -1146,7 +1146,9 @@ export class WorldEngine {
         existingMemories: existingVisibleMemories,
         rng: this.rng,
       };
-      const s1Applied = applyStage1Output(baseSnapshot, s1Parsed, applyCtx);
+      const s1Applied = applyStage1Output(baseSnapshot, s1Parsed, {
+        ...applyCtx, dialogueSources: [cleanedUserInput, cleanedReply],
+      });
       notes.push(...s1Applied.notes);
       if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
 

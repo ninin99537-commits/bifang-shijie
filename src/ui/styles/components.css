@@ -32,6 +32,8 @@
 #elsewhere-world-root .ew-lead { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.7; color: var(--ew-text); }
 #elsewhere-world-root .ew-prose { margin: 6px 0 0; font-size: 14px; line-height: 1.72; color: var(--ew-muted); white-space: pre-wrap; }
 #elsewhere-world-root .ew-voice {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   margin: 8px 0 0;
   padding: 8px 12px;
   border-left: 2.5px solid var(--ew-accent);
