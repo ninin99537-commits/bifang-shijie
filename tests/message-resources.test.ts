@@ -129,6 +129,66 @@ describe('读取本楼已经结算的 MVU 账目', () => {
     expect((await repo.getRevision(start.rev_id))!.snapshot.protagonist?.resource_fields).toEqual([{ path, value: 12 }]);
   });
 
+  it('主 AI 和现场书记员都用上轮迟到的余额，本楼余额只在现场提取后结算', async () => {
+    const { chatId, chat, byFloor, getVariables } = tavern();
+    const repo = new MemoryWorldRepository();
+    const path = ['存量', '银两'];
+    const prev = RevisionSchema.parse({ chat_id: chatId, rev_id: 'prev', floor: 2, swipe_id: 1,
+      floor_content_hash: hashText(chat[2].mes), story_order: 2, created_at: 1,
+      snapshot: { protagonist: { resource_fields: [{ path, value: 12 }] } } });
+    await repo.commitRound({ revision: prev, memories: [] });
+    let main = '';
+    const engine = new WorldEngine({ repo, readMessageResources,
+      onWorldCommitted: head => { main = projectWorldbookEntries(head!).map(e => e.content).join(); },
+      llm: async ({ messages }) => {
+        const clerk = messages.map(m => m.content).join();
+        expect(clerk.match(/存量 \/ 银两 [\d.]+/g)).toEqual(['存量 / 银两 7.5']);
+        expect(getVariables.mock.calls.map(([req]) => req.message_id)).toEqual([2, 2]);
+        return { usage: { prompt: 0, completion: 0, cached: 0 }, tool_calls: [], content: '{"protagonist_update":{}}' };
+      },
+    });
+    byFloor.set(2, { 银两: 7.5 });
+    await engine.syncWorldbookForChat(chatId, { runRecall: true });
+    expect(main).toContain('存量 / 银两 7.5');
+    byFloor.set(3, { 银两: 0 });
+    const { revision } = await engine.runRound({ chatId, floor: 3, swipeId: 0, latestReply: chat[3].mes });
+    expect(revision.parent_rev_id).toBe(prev.rev_id);
+    expect(revision.snapshot.protagonist?.resource_fields).toEqual([{ path, value: 0 }]);
+    expect((await repo.getRevision(prev.rev_id))!.snapshot.protagonist?.resource_fields).toEqual([{ path, value: 12 }]);
+  });
+
+  it('合批重算从父楼补读，末楼缺项沿用核对后的零值，不混入中间楼或同楼旧回复', async () => {
+    const { chatId, chat, getVariables } = tavern();
+    const repo = new MemoryWorldRepository();
+    const fields = (bag: number, store: number) => [
+      { path: ['背包', '余量'], value: bag }, { path: ['仓库', '余量'], value: store },
+    ];
+    const parent = RevisionSchema.parse({ chat_id: chatId, rev_id: 'parent', floor: 2, swipe_id: 1,
+      floor_content_hash: hashText(chat[2].mes), story_order: 2, created_at: 1,
+      snapshot: { protagonist: { resource_fields: fields(12, 9) } } });
+    await repo.saveRevision(parent);
+    await repo.saveRevision(RevisionSchema.parse({ chat_id: chatId, rev_id: 'other', parent_rev_id: parent.rev_id,
+      floor: 4, swipe_id: 0, floor_content_hash: hashText('旧回复'), story_order: 3, created_at: 2,
+      snapshot: { protagonist: { resource_fields: fields(45, 46) } } }));
+    chat.push({ mes: '返程', swipe_id: 1 });
+    getVariables.mockImplementation(({ message_id }) => message_id === 2 ? {
+      display_data: { 背包: { 余量: ['12->0 (补给)'] }, 货架: { 余量: 83 } },
+      stat_data: { 背包: { 余量: [0] }, 仓库: { 余量: 77 } },
+    } : { display_data: { 仓库: { 余量: 6 } } });
+    const engine = new WorldEngine({ repo, readMessageResources, llm: async ({ messages }) => {
+      const clerk = messages.map(m => m.content).join();
+      expect(clerk).toContain('背包 / 余量 0，仓库 / 余量 9');
+      expect(clerk).not.toContain('货架');
+      return { usage: { prompt: 0, completion: 0, cached: 0 }, tool_calls: [], content: '{"protagonist_update":{}}' };
+    } });
+    const { revision } = await engine.runRound({ chatId, floor: 4, swipeId: 1, isMultiFloorBatch: true,
+      latestReply: chat[3].mes + '\n' + chat[4].mes, latestFloorRawText: chat[4].mes });
+    expect(getVariables.mock.calls.map(([req]) => req.message_id)).toEqual([2, 4]);
+    expect(revision.parent_rev_id).toBe(parent.rev_id);
+    expect(revision.snapshot.protagonist?.resource_fields).toEqual(fields(0, 6));
+    expect((await repo.getRevision('other'))!.snapshot.protagonist?.resource_fields).toEqual(fields(45, 46));
+  });
+
   it('没有变量或未选择时不查询宿主，按剧情逐项更新，错误的整段备注不能重新接管', async () => {
     const { chatId, getVariables } = tavern();
     const rounds = [

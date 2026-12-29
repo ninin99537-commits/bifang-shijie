@@ -33,7 +33,6 @@ import {
   type TokenUsage,
   type WorldDelta,
   type WorldMetric,
-  type WorldSnapshot,
 } from '@/storage/schema';
 import { WorldEventBus } from '@/storage/events';
 import {
@@ -1023,7 +1022,6 @@ export class WorldEngine {
           ? await this.repo.getRevision(parentHeader.rev_id)
           : null;
 
-    const baseSnapshot: WorldSnapshot = parentRev?.snapshot ?? createEmptySnapshot();
     const effectiveWorldLore = req.worldLore ?? chat.world_baseline;
     const parentAncestors = collectAncestorRevIds(allHeaders, parentRev?.rev_id ?? null);
     const existingVisibleMemories = parentRev
@@ -1058,6 +1056,7 @@ export class WorldEngine {
       const cleanedReply = stripReplyTags(req.latestReply, stripTags);
       const cleanedRecent = req.recentContext ? stripReplyTags(req.recentContext, stripTags) : undefined;
       const cleanedUserInput = req.userInput ? stripReplyTags(req.userInput, stripTags) : '';
+      const baseSnapshot = this.withRefreshedResources(parentRev)?.snapshot ?? createEmptySnapshot();
       const stage1Messages = buildStage1Messages({
         chat,
         baseSnapshot,
@@ -2061,23 +2060,21 @@ export class WorldEngine {
     return this.readMessageResources?.(rev.chat_id, rev.floor, rev.swipe_id, rev.floor_content_hash) ?? [];
   }
 
+  /** 主 AI 和现场书记员都按各自的基准回复补读迟到的变量，不改写历史快照。 */
+  private withRefreshedResources(rev: Revision | null): Revision | null {
+    const p = rev?.snapshot.protagonist;
+    if (!rev || !p?.resource_fields) return rev;
+    const resource_fields = selectResourceFields(p.resource_fields, this.messageResources(rev));
+    return { ...rev, snapshot: { ...rev.snapshot, protagonist: { ...p, resource_fields } } };
+  }
+
   async syncWorldbookForChat(
     chatId: string,
     options?: { runRecall?: boolean; skipRecentChronicles?: number },
   ): Promise<void> {
     const chat = await this.repo.getChat(chatId);
-    if (!chat?.head_rev_id) {
-      await this.onWorldCommitted?.(null, chatId, options);
-      return;
-    }
-    let head = await this.repo.getRevision(chat.head_rev_id);
-    // 本楼变量可能晚于现场快照到达。只刷新这次生成使用的副本，历史快照保持原样。
-    const p = head?.snapshot.protagonist;
-    if (options?.runRecall && head && p?.resource_fields) {
-      const resource_fields = selectResourceFields(p.resource_fields, this.messageResources(head));
-      head = { ...head, snapshot: { ...head.snapshot, protagonist: { ...p, resource_fields } } };
-    }
-    await this.onWorldCommitted?.(head, chatId, options);
+    const head = chat?.head_rev_id ? await this.repo.getRevision(chat.head_rev_id) : null;
+    await this.onWorldCommitted?.(options?.runRecall ? this.withRefreshedResources(head) : head, chatId, options);
   }
 
   /** 内部统一原子修改当前 head 快照并同步投影（消除各手改接口的样板重复） */
