@@ -680,4 +680,51 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
     expect(r2.snapshot.threads[0].status).toBe('converging');
     expect(r2.notes.some((n) => n.includes('时钟满格'))).toBe(true);
   });
+
+  it('剧情纪要准确区分出场当事人与仅被提及人物，且幕后主动来信工具明确禁用当面渠道', () => {
+    const snap = createEmptySnapshot();
+    snap.entities.push(
+      mkNpc('npc_a', '林清'),
+      mkNpc('npc_b', '周明'),
+      mkNpc('npc_c', '陈姨'),
+    );
+    const out = Stage1OutputSchema.parse({
+      story_time: '第2天 08:00',
+      player_location: '老宅 / 客厅',
+      presence_map: [
+        { name: '林清', mode: 'on_scene', interaction_kind: 'private' },
+        { name: '周明', mode: 'on_scene', interaction_kind: 'private' },
+        { name: '陈姨', mode: 'mentioned' },
+      ],
+      chronicle_entry: {
+        summary: '林清和周明在客厅聊起陈姨一早出门买菜的事。',
+        detail: '林清先开口，周明在一旁附和，两人都提到陈姨已经去了镇口菜市。',
+        // 故意漏填同场的周明、误把仅提及的陈姨放进 focal_names，验证落盘按 presence_map 自动纠偏
+        focal_names: ['林清', '陈姨'],
+        entity_names: ['林清', '周明', '陈姨'],
+      },
+    });
+    const applied = applyStage1Output(snap, out, {
+      chatId: 'c1',
+      revId: 'r2',
+      floor: 2,
+      storyTime: '第2天 08:00',
+      storyDay: 2,
+      storyOrder: 2,
+      stanceEnabled: true,
+    });
+    const ch = applied.memories.find((m) => m.kind === 'chronicle')!;
+    expect(ch).toBeDefined();
+    expect(ch.owner_ids).toEqual([]);
+    expect(ch.focal_entity_ids).toContain('npc_a');
+    expect(ch.focal_entity_ids).toContain('npc_b');
+    expect(ch.focal_entity_ids).not.toContain('npc_c');
+    expect(ch.entity_ids).toEqual(expect.arrayContaining(['npc_a', 'npc_b', 'npc_c']));
+
+    const tools = buildStage2Tools();
+    const commitTool = tools.find((t) => t.function.name === 'commit_world_delta')!;
+    const toolJson = JSON.stringify(commitTool.function.parameters);
+    expect(toolJson).toContain('远程/异步渠道');
+    expect(toolJson).toContain('严禁填当面');
+  });
 });

@@ -2434,10 +2434,18 @@ export function applyStage1Output(
     const cleanSummary = ch.summary.trim();
     const focalIds = resolveEntityIdsStrict(snap.entities, ch.focal_names ?? [], ctx.playerName).ids;
     const entIds = resolveEntityIdsStrict(snap.entities, ch.entity_names ?? [], ctx.playerName).ids;
-    const onSceneIds = out.presence_map
-      .filter((p) => p.mode === 'on_scene')
+    const presentIds = out.presence_map
+      .filter((p) => p.mode === 'on_scene' || p.mode === 'remote')
       .map((p) => findEntity(snap.entities, p.name)?.entity_id)
       .filter((x): x is string => Boolean(x));
+    const mentionedOnlyIds = new Set(
+      out.presence_map
+        .filter((p) => p.mode === 'mentioned')
+        .map((p) => findEntity(snap.entities, p.name)?.entity_id)
+        .filter((x): x is string => Boolean(x)),
+    );
+    const participantIds = [...new Set([...presentIds, ...dialogue.speakers])];
+    const cleanFocalIds = [...new Set([...participantIds, ...focalIds.filter((id) => !mentionedOnlyIds.has(id))])];
     incomingMemories.push({
       record: {
         memory_id: chronicleId,
@@ -2445,8 +2453,8 @@ export function applyStage1Output(
         kind: 'chronicle',
         // 同场只建立检索关联，谁听见哪些内容由下方单项记录指定。
         owner_ids: [],
-        entity_ids: [...new Set([...onSceneIds, ...focalIds, ...entIds, ...dialogue.speakers])],
-        focal_entity_ids: focalIds.length > 0 ? focalIds : onSceneIds.slice(0, 3),
+        entity_ids: [...new Set([...presentIds, ...focalIds, ...entIds, ...dialogue.speakers])],
+        focal_entity_ids: cleanFocalIds,
         concepts: ch.concepts ?? [],
         open_hooks: ch.open_hooks ?? [],
         location: ch.location?.trim() || out.player_location || undefined,

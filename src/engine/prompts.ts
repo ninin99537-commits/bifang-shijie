@@ -266,7 +266,7 @@ export function buildStage1Messages(input: {
       `  "new_entities": [{"name":"","aliases":["常用简称/名字部分/外号/称号(外文全名拆出常用名，禁填泛词或多人共用姓，选填)"],"kind":"npc|faction|region","gender":"female|male|other(仅npc填)","age":"年龄或大致年纪如18岁/三十出头(仅npc，正文提及才填)","birth_date":"YYYY-MM-DD或MM-DD(仅正文明确提生日才填；代码会自动按年龄推导)","appearance":"固定外貌/地区风貌/组织标识风格(正文提及才填)","background":"公开身世来历或地区组织渊源1~2句(正文提及才填)","attachment_style":"secure|anxious|avoidant|disorganized(仅重要npc选填)","core_boundary":"1句绝对底线(选填)","parent_name":"子地区/子组织所属上级名(选填)","region_name":"常驻地区名(选填)",${profileContract},"location_detail":"","situation":"地区局势潜规则(仅region选填)","controller":"地区主事方(仅region选填)","adjacent_names":["邻近地区名(仅region选填)"],"leader_name":"组织负责人(仅faction选填)","faction_goal":"组织诉求(仅faction选填)","doctrine":"组织底线(仅faction选填)","leverage":"组织筹码(仅faction选填)","territory":"组织范围(仅faction选填)","external_relations":"外部关系(region/faction选填)","visibility":"public|secret(region/faction选填)","name_provisional":false}],`,
       '  "entity_renames": [{"from_name":"旧暂代名","to_name":"正式真名"}],',
       `  "on_scene_updates": [{"name":"","goal_outcome":${JSON.stringify(goalFields)},"region_name":"","at_player_location":false,"aliases":["正文新出现的常用简称或外号(选填，禁填泛词)"],"doing":"","mood_state":"","next_intent":"","location_detail":"","attire_items":"仅衣着或随身物变动时填当前完整穿着与关键随身物(保留未脱下衣物，禁只写新配件漏掉衣服；未变省略)","injury_stamina":"仅明显伤势或体力异常变化时填，否则省略","afterglow_note":"","add_scar":"仅角色经历不可逆重大创伤/丧失/顿悟留下长期习惯或性格印记时填≤25字短句，普通日常严禁填",${profileContract},"anomaly_trace":"仅明显异常时填，否则省略","gender":"仅首次明确性别时补填","age":"仅正文新透露年龄时补填","birth_date":"仅正文新透露真实生日时补填","appearance":"仅正文新补充固定外貌/风貌时填(增量补充勿抹原设定，未变省略)","background":"仅正文新透露重要长期身世/渊源时填(增量补充勿抹原设定，单场闲聊琐事禁填)","core_boundary":"仅首次明确绝对底线时补填","attachment_style":"仅首次明确依恋类型时补填","situation":"地区局势新变时填","controller":"地区主事方新变时填","adjacent_names":["新明确的邻近地区(选填)"],"leader_name":"组织负责人新揭晓时填","faction_goal":"组织诉求新变时填","doctrine":"组织底线新揭晓时填","leverage":"组织筹码新变时填","territory":"组织范围新变时填","external_relations":"外部关系新变时填","visibility":"仅当原标[保密]的人物/组织/地区在本轮正文露面或曝光时填public","reveal_note":"仅曝光转公开时填≤18字缘由(如当众现身/据点被撞破)"}],`,
-      `  "chronicle_entry": {"major_change":"仅重大变故填true","location":"","summary":"一句话纪要概要（供时间线目录）","detail":"完整客观事件经过","key_dialogue":[${JSON.stringify(dialogueLine)}],"focal_names":[],"entity_names":[],"concepts":[],"open_hooks":[],"salience":"milestone|high|normal|low"},`,
+      `  "chronicle_entry": {"major_change":"仅重大变故填true","location":"","summary":"一句话纪要概要（供时间线目录）","detail":"完整客观事件经过","key_dialogue":[${JSON.stringify(dialogueLine)}],"focal_names":["在场或远程互动的当事人"],"entity_names":["所有出场及被提及的实体"],"concepts":[],"open_hooks":[],"salience":"milestone|high|normal|low"},`,
       '  "new_promises": [{"owner_name":"","title":"","content":"","due_day":null,"due_minute":null,"due_label":"如明天下午四点、今天下午、本周五或下周二（选填）"}],',
       `  "resolved_promise_ids": [{"thread_id":"T1","status":"${PROMISE_ACTIONS.join('|')}","result":"正文依据","due_day":null,"due_minute":null,"due_label":"仅改期填新约时间"}],`,
       ...(stanceOn ? ['  "stance_events": [],'] : []),
@@ -503,7 +503,7 @@ export function buildStage2Turn0Messages(input: {
     '6. 幕后纪要定位：commit_world_delta.narrative_note 只写冷峻客观的【幕后变动台账】（3~5 条要点，格式：主体 → 动作/决策 → 客观结果或痕迹；面向玩家阅读，只写中文名，严禁写出 npc_xxx / T_xxx 等内部 ID），严禁写成散文、心理描写或小说式正文；',
     '7. 舞台近况与写手控场底牌：公开人物的近况（位置、正在做什么、打算、情绪等）会展示给主 AI 用于衔接舞台；换动作时只报仍有效的下一步，不报会清掉旧打算。私下筹划与暗线计划写入 secret_scheme（对玩家见闻视角隐藏，对已出场公开人物会以“写手控场底牌”标给主 AI 把控对手戏逻辑，严禁提前泄底）。保密暗线推进、完结或冲突在当地留下可见物证时填 external_sign，人物露出的违和感填 anomaly_trace，被撞见的风声进 rumor_ops，这些公开迹象只写可观察表象，不泄露底牌。',
     GOAL_RULE + '私下计划明确收尾才用 clear_secret_scheme=true，不能由措辞推断完成。' + DEADLINE_RULE,
-    '8. 严禁复活已故角色。玩家约定 promise 只读，未到最后期限不得判失约，严禁替主角行动、答复、改期或履约。某项状态未实质变化时省略，严禁换词润色。传话双方限离场名单，须同处具体地点或原有联络渠道，不可凭本轮新建关系、挪动位置或自称公开绕过。metric_ops 仅维护全图/地区/阵营级宏观刻度，个人困境用 personal_plot 时钟。',
+    '8. 严禁复活已故角色。玩家约定 promise 只读，未到最后期限不得判失约，严禁替主角行动、答复、改期或履约。某项状态未实质变化时省略，严禁换词润色。传话双方限离场名单，须同处具体地点或原有联络渠道，不可凭本轮新建关系、挪动位置或自称公开绕过。proactive_reach 仅限离场角色经远程或异步渠道（短信/留言/纸条/书信/托人带口信等）主动联络主角，严禁填“当面吩咐/面对面/现场”。metric_ops 仅维护全图/地区/阵营级宏观刻度，个人困境用 personal_plot 时钟。',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -810,8 +810,9 @@ export function buildStage2Tools(options?: {
                 },
                 proactive_reach: {
                   type: 'object',
+                  description: '仅离场角色经远程/异步渠道主动联络主角时填（短信/留言/纸条/书信/托人带口信等）；严禁填当面吩咐或面对面交谈',
                   properties: {
-                    medium: { type: 'string' },
+                    medium: { type: 'string', description: '远程或异步渠道（如短信/留言/纸条/书信/托人带话；禁填当面/面对面/现场）' },
                     message: { type: 'string' },
                   },
                   required: ['medium', 'message'],

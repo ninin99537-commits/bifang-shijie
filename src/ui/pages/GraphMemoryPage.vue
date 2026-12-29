@@ -427,9 +427,21 @@ function knowOf(npc: EntityRecord, mem: MemoryRecord | null): Know {
   if (mem.entity_ids.some((id) => ids.has(id))) return 'mentioned';
   return 'none';
 }
-const lanes = computed(() =>
-  KNOW_ORDER.map((key) => ({ key, label: KNOW_LABEL[key], people: npcs.value.filter((n) => knowOf(n, activeMemory.value) === key) })),
-);
+const lanes = computed(() => {
+  const mem = activeMemory.value;
+  if (mem && isNarrativeRecord(mem)) {
+    const inIds = (npc: EntityRecord, list: string[]) => {
+      const ids = entityIdSet(npc);
+      return list.some((id) => ids.has(id));
+    };
+    return [
+      { key: 'owner' as const, label: '出场 / 当事人', people: npcs.value.filter((n) => inIds(n, mem.focal_entity_ids)) },
+      { key: 'mentioned' as const, label: '仅被提及', people: npcs.value.filter((n) => !inIds(n, mem.focal_entity_ids) && inIds(n, mem.entity_ids)) },
+      { key: 'none' as const, label: '未涉及', people: npcs.value.filter((n) => !inIds(n, mem.focal_entity_ids) && !inIds(n, mem.entity_ids)) },
+    ];
+  }
+  return KNOW_ORDER.map((key) => ({ key, label: KNOW_LABEL[key], people: npcs.value.filter((n) => knowOf(n, mem) === key) }));
+});
 const visiblePropagationPath = computed(() => {
   const hops = activeMemory.value?.propagation_path ?? [];
   if (!props.immersive) return hops;
@@ -446,12 +458,26 @@ const focusedOwned = computed(() => {
   const ids = entityIdSet(me);
   return props.memories.filter((m) => playerCanSee(m) && !isNarrativeRecord(m) && m.owner_ids.some((id) => ids.has(id))).slice().reverse().slice(0, 8);
 });
+const focusedChronicles = computed(() => {
+  const me = focused.value;
+  if (!me) return [];
+  const ids = entityIdSet(me);
+  return props.memories
+    .filter((m) => playerCanSee(m) && isNarrativeRecord(m) && m.focal_entity_ids.some((id) => ids.has(id)))
+    .slice()
+    .reverse()
+    .slice(0, 8);
+});
 const focusedMentioned = computed(() => {
   const me = focused.value;
   if (!me) return [];
   const ids = entityIdSet(me);
   return props.memories
-    .filter((m) => playerCanSee(m) && (isNarrativeRecord(m) || !m.owner_ids.some((id) => ids.has(id))) && m.entity_ids.some((id) => ids.has(id)))
+    .filter((m) =>
+      playerCanSee(m) &&
+      m.entity_ids.some((id) => ids.has(id)) &&
+      (isNarrativeRecord(m) ? !m.focal_entity_ids.some((id) => ids.has(id)) : !m.owner_ids.some((id) => ids.has(id))),
+    )
     .slice()
     .reverse()
     .slice(0, 8);
@@ -737,6 +763,14 @@ function inspectMemoryInKnow(id: string): void {
             <div class="ew-block-title">他知道的事 ({{ focusedOwned.length }})</div>
             <div class="ew-row">
               <button v-for="m in focusedOwned" :key="m.memory_id" type="button" class="ew-pill ew-pill-btn" @click="inspectMemoryInKnow(m.memory_id)">
+                {{ m.summary.slice(0, 18) }}{{ m.summary.length > 18 ? '…' : '' }}
+              </button>
+            </div>
+          </div>
+          <div v-if="focusedChronicles.length > 0" style="margin-top:8px;">
+            <div class="ew-block-title">出场的纪要 ({{ focusedChronicles.length }})</div>
+            <div class="ew-row">
+              <button v-for="m in focusedChronicles" :key="m.memory_id" type="button" class="ew-pill ew-pill-btn" @click="inspectMemoryInKnow(m.memory_id)">
                 {{ m.summary.slice(0, 18) }}{{ m.summary.length > 18 ? '…' : '' }}
               </button>
             </div>
