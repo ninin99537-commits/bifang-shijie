@@ -385,30 +385,31 @@ export function mountHostMenuEntry(onOpen: () => void): () => void {
   };
 }
 
-function getAllCharactersList(
-  raw: Record<string | number, SillyTavernCharacter> | SillyTavernCharacter[] | undefined,
-): SillyTavernCharacter[] {
-  if (!raw) return [];
-  return Array.isArray(raw) ? raw : Object.values(raw);
-}
-
-/** 只读指定楼层的当前回复。展示数据存在时尊重其范围，不从状态数据补项。 */
+/** 只遍历当前回复展示的路径。数值变化须与同路径的状态数字相符。 */
 export function readMessageResources(chatId: string, floor: number, swipeId: number, hash: string): ResourceField[] {
   const ctx = getSt()?.getContext?.();
   const msg = ctx?.chat?.[floor];
   if (ctx?.chatId !== chatId || !msg || msg.is_user || msg.is_system ||
       (msg.swipe_id ?? 0) !== swipeId || hashText(msg.mes ?? '') !== hash) return [];
   const fields: ResourceField[] = [];
-  function visit(node: unknown, path: string[]) {
-    const value = Array.isArray(node) ? node[0] : node;
+  function visit(node: unknown, path: string[], state: unknown) {
+    let value: unknown = Array.isArray(node) ? node[0] : node;
+    if (typeof value === 'string' && state != null) {
+      const change = /^(-?\d+(?:\.\d+)?) *-> *(-?\d+(?:\.\d+)?)$/.exec(value);
+      value = Array.isArray(state) ? state[0] : state;
+      if (!change || !Number.isFinite(Number(change[1])) || value !== Number(change[2])) return;
+    }
     if (path.length && typeof value === 'number' && Number.isFinite(value)) fields.push({ path, value });
     else if (node && typeof node === 'object' && !Array.isArray(node)) {
-      for (const [key, child] of Object.entries(node)) visit(child, [...path, key]);
+      const states = state && typeof state === 'object' && !Array.isArray(state) ? state as Record<string, unknown> : null;
+      for (const [key, child] of Object.entries(node)) {
+        visit(child, [...path, key], states && Object.hasOwn(states, key) ? states[key] : undefined);
+      }
     }
   }
   try {
-    const variables = getTh()?.getVariables?.({ type: 'message', message_id: floor });
-    visit(variables?.display_data ?? variables?.stat_data, []);
+    const { display_data, stat_data } = getTh()?.getVariables?.({ type: 'message', message_id: floor }) ?? {};
+    visit(display_data ?? stat_data, [], display_data == null ? undefined : stat_data);
     return fields;
   } catch { return []; }
 }
@@ -479,7 +480,7 @@ export async function readWorldLoreCatalog(): Promise<BootstrapLoreCatalog | nul
     ctx.groupId && Array.isArray(ctx.groups)
       ? ctx.groups.find((g) => g.id === ctx.groupId)
       : undefined;
-  const allChars = getAllCharactersList(ctx.characters);
+  const allChars = Array.isArray(ctx.characters) ? ctx.characters : Object.values(ctx.characters ?? {});
   const groupMemberChars: SillyTavernCharacter[] =
     activeGroup && Array.isArray(activeGroup.members)
       ? activeGroup.members

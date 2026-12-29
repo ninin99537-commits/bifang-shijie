@@ -117,9 +117,11 @@ try {
     await click('.ew-main button', '保存主角近况');
     return page.eval(() => document.querySelector('.ew-main')?.textContent ?? '');
   };
+  const savedSilver = () => page.eval(() => [...document.querySelectorAll('.ew-main .ew-kv-row')]
+    .find(row => row.textContent.includes('行囊 / 银两'))?.querySelector('.ew-kv-v')?.textContent);
   await toggleField();
   const linked = await saveProfile();
-  ok(linked.includes('行囊 / 银两') && !linked.includes('行囊 / 干粮'), '只展示所选变量，保留零值');
+  ok(await savedSilver() === '0' && !linked.includes('行囊 / 干粮'), '只展示所选变量，保留零值');
   await toggleField();
   ok(!(await saveProfile()).includes('行囊 / 银两'), '解除关联后去掉变量');
   await page.eval(() => {
@@ -136,9 +138,25 @@ try {
     TavernHelper.getVariables = () => ({ display_data: { 行囊: { 银两: [84], 干粮: [50] } } });
   });
   await saveProfile();
-  ok(await page.eval(() => [...document.querySelectorAll('.ew-main .ew-kv-row')].some(row =>
-    row.textContent.includes('行囊 / 银两') && row.querySelector('.ew-kv-v')?.textContent === '84')),
-  '变量晚于编辑框到达时，保存最新值');
+  ok(await savedSilver() === '84', '变量晚于编辑框到达时，保存最新值');
+  await page.eval(() => {
+    TavernHelper.getVariables = () => ({
+      display_data: { 行囊: { 银两: ['84 -> 0'], 干粮: [50] } },
+      stat_data: { 行囊: { 银两: [0], 干粮: [50], 暗袋: [7] } },
+    });
+  });
+  await click('.ew-main button', '改近况');
+  await click(variables + ' summary', '关联楼层变量');
+  ok(await page.eval(sel => {
+    const list = document.querySelector(sel);
+    return list?.querySelector('input:checked')?.closest('label')?.textContent.trim() === '行囊 / 银两 · 0' &&
+      !list.textContent.includes('暗袋');
+  }, variables), '已选变量显示变化后的数值，不列出隐藏项');
+  await click('.ew-main button', '取消');
+  ok(await savedSilver() === '84', '取消编辑后仍显示已保存的数值');
+  await click('.ew-main button', '改近况');
+  const updated = await saveProfile();
+  ok(await savedSilver() === '0' && !updated.includes('行囊 / 干粮'), '保存后只更新已选变量');
   await toggleField();
   await page.eval(() => {
     SillyTavern.getContext().chat[14].swipe_id = 1;

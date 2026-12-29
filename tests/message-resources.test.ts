@@ -42,7 +42,7 @@ describe('读取本楼已经结算的 MVU 账目', () => {
     expect(read()).toEqual([]);
   });
 
-  it('只在本回复缺少展示数据时读取状态数据，不从状态数据补齐被隐藏的项', () => {
+  it('只在本回复缺少展示数据时使用整份状态数据，不补齐被隐藏的项', () => {
     const { chatId, getVariables } = tavern();
     const stat_data = { 行囊: { 水: [0, '瓶'], 药: 2.5, 备注: '3' }, 其他: [null, 8] };
     const read = (data: Record<string, unknown>) => {
@@ -56,6 +56,56 @@ describe('读取本楼已经结算的 MVU 账目', () => {
     expect(read({ stat_data, display_data: {} })).toEqual([]);
     expect(read({ stat_data, display_data: { 行囊: { 水: '未知' } } })).toEqual([]);
     expect(getVariables).toHaveBeenCalledTimes(5);
+  });
+
+  it('只核对完整的数值变化，不从说明、未知项、其他路径或不一致的状态中取数', () => {
+    const { chatId, getVariables } = tavern();
+    getVariables.mockReturnValueOnce({
+      display_data: {
+        '行囊.左': { 余量: ['0 -> -1.25'] }, 行囊: { 左: { 余量: ['0 -> -1.25'] } },
+        明示: [0], 变化: '-2 -> 3', 未知: ['未知'], 备注: ['余量 4 -> 2'], 单位: ['4 -> 2瓶'],
+        缺失: ['4 -> 2'], 错位: ['4 -> 2'], 文本: ['4 -> 2'], 无原值: [' -> 2'], 连写: ['4 -> 3 -> 2'],
+      },
+      stat_data: {
+        '行囊.左': { 余量: [-1.25] }, 行囊: { 左: { 余量: [8] } },
+        明示: [20], 变化: 3, 未知: 2, 备注: [2], 单位: 2, 其他: { 缺失: 2 },
+        错位: [null, 2], 文本: ['2'], 无原值: 2, 连写: 2,
+      },
+    });
+    expect(readMessageResources(chatId, 2, 1, hashText('到校'))).toEqual([
+      { path: ['行囊.左', '余量'], value: -1.25 }, { path: ['明示'], value: 0 }, { path: ['变化'], value: 3 },
+    ]);
+  });
+
+  it('展示数值变化时，结算和生成前都取本回复同路径的新值，补读不改历史', async () => {
+    const { chatId, chat, getVariables } = tavern();
+    const repo = new MemoryWorldRepository();
+    const path = ['背包', '余量'];
+    const start = RevisionSchema.parse({ chat_id: chatId, rev_id: 'start', floor: 0, story_order: 1, created_at: 1,
+      snapshot: { protagonist: { resource_fields: [{ path, value: 12 }] } } });
+    await repo.commitRound({ revision: start, memories: [] });
+    let prompt = '';
+    const engine = new WorldEngine({ repo, readMessageResources,
+      llm: async () => ({ usage: { prompt: 0, completion: 0, cached: 0 }, tool_calls: [],
+        content: JSON.stringify({ protagonist_update: { outfit: '外套' } }) }),
+      onWorldCommitted: head => { prompt = projectWorldbookEntries(head!).map(e => e.content).join(); },
+    });
+    getVariables.mockReturnValueOnce({
+      display_data: { 背包: { 余量: ['12 -> 7.5', '说明'] }, 仓库: { 余量: [81] } },
+      stat_data: { 背包: { 余量: [7.5], 隐藏: 55 }, 仓库: { 余量: [81] } },
+    });
+    const { revision } = await engine.runRound({ chatId, floor: 2, swipeId: 1, latestReply: chat[2].mes });
+    const settled = [{ path, value: 7.5 }];
+    expect.soft(revision.snapshot.protagonist?.resource_fields).toEqual(settled);
+    getVariables.mockReturnValueOnce({
+      display_data: { 背包: { 余量: ['7.5 -> 0'] }, 仓库: { 余量: ['81 -> 80'] } },
+      stat_data: { 背包: { 余量: [0], 隐藏: 55 }, 仓库: { 余量: [80] } },
+    });
+    await engine.syncWorldbookForChat(chatId, { runRecall: true });
+    expect(prompt).toContain('背包 / 余量 0');
+    expect(prompt).not.toMatch(/仓库|隐藏/);
+    expect((await repo.getRevision(revision.rev_id))!.snapshot.protagonist?.resource_fields).toEqual(settled);
+    expect((await repo.getRevision(start.rev_id))!.snapshot.protagonist?.resource_fields).toEqual([{ path, value: 12 }]);
   });
 
   it('没有变量或未选择时不查询宿主，继续记录原资源', async () => {
