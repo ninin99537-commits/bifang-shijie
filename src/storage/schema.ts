@@ -346,13 +346,21 @@ export const DisclosureEdgeSchema = z.object({
   locked: z.boolean().default(false),
 });
 
-/** 主角动态状态（不重复抄写酒馆静态 Persona，只追踪随剧情变化的衣着/伤病异常/资源/身份） */
 export const ResourceFieldSchema = z.object({ path: z.array(z.string()).min(1), value: z.number() });
 export type ResourceField = z.infer<typeof ResourceFieldSchema>;
 export const resourceFieldKey = (field: ResourceField) => JSON.stringify(field.path);
+export const resourceFieldName = (field: ResourceField) => field.path.join(' / ');
+export const linkedResourceNames = (fields?: ResourceField[]) =>
+  new Set(fields?.flatMap(f => [resourceFieldName(f), f.path.at(-1)!]));
+const resourceText = z.string().trim().min(1);
+const StoryResourceSchema = z.object({ name: resourceText, value: resourceText });
+export type StoryResource = z.infer<typeof StoryResourceSchema>;
 
 export const ProtagonistStateSchema = z.object({
   resource_fields: z.array(ResourceFieldSchema).min(1).optional(),
+  story_resources: z.array(StoryResourceSchema).optional(),
+  resource_note_reviewed: z.literal(true).optional(),
+  resource_note_exclusions: z.array(resourceText).min(1).optional(),
   identity: z.string().default(''),
   outfit: z.string().default(''),
   status: z.string().default(''),
@@ -1233,6 +1241,7 @@ const CLUE_KIND_ALIASES: Record<string, z.infer<typeof ClueKindSchema>> = {
   悬念: 'foreshadow',
 };
 
+const resourceValue = z.union([resourceText, z.number().transform(String)]);
 export const ProtagonistUpdateInputSchema = z.object({
   identity: llmOptStr(),
   outfit: llmOptStr(),
@@ -1240,7 +1249,9 @@ export const ProtagonistUpdateInputSchema = z.object({
   status: llmOptStr(),
   status_until_day: llmDay().optional(),
   status_until_label: llmOptStr(),
-  resources: llmOptStr(),
+  resource_changes: llmSafeArray(StoryResourceSchema.extend({ value: resourceValue.nullable() })).optional(),
+  note_resources: z.array(StoryResourceSchema.extend({ value: resourceValue }))
+    .refine(rows => new Set(rows.map(row => row.name)).size === rows.length).optional().catch(undefined),
 });
 
 export const KeyItemOpInputSchema = z.object({
@@ -1352,10 +1363,7 @@ export const Stage1OutputSchema = z.object({
     evidence: z.string().trim().optional().catch(undefined),
   })),
   /** 主角动态变化（仅发生变化时填写对应字段，未变省略） */
-  protagonist_update: z.preprocess(
-    (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : undefined),
-    ProtagonistUpdateInputSchema.optional(),
-  ),
+  protagonist_update: ProtagonistUpdateInputSchema.optional().catch(undefined),
   item_ops: llmSafeArray(KeyItemOpInputSchema),
   clue_ops: llmSafeArray(ClueOpInputSchema),
   skill_ops: llmSafeArray(ProtagonistSkillOpInputSchema),
@@ -1770,10 +1778,7 @@ export const BootstrapBatchOutputSchema = z.object({
       visibility: llmEnum(['public', 'secret'] as const, 'public', VISIBILITY_ALIASES),
     }),
   ),
-  protagonist: z.preprocess(
-    (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : undefined),
-    ProtagonistUpdateInputSchema.optional(),
-  ),
+  protagonist: ProtagonistUpdateInputSchema.optional().catch(undefined),
   initial_items: llmSafeArray(
     z.object({
       name: llmStr(),
@@ -1843,6 +1848,8 @@ export type RelationEdge = z.infer<typeof RelationEdgeSchema>;
 export type RumorRecord = z.infer<typeof RumorRecordSchema>;
 export type DisclosureEdge = z.infer<typeof DisclosureEdgeSchema>;
 export type ProtagonistState = z.infer<typeof ProtagonistStateSchema>;
+export const activeResourceNote = (p: ProtagonistState) =>
+  !p.resource_note_reviewed && !p.resource_note_exclusions && !p.resource_fields && !p.story_resources?.length ? p.resources : '';
 export type KeyItemRecord = z.infer<typeof KeyItemRecordSchema>;
 export type ClueKind = z.infer<typeof ClueKindSchema>;
 export type ClueRecord = z.infer<typeof ClueRecordSchema>;
@@ -2027,11 +2034,6 @@ export function formatThreadContent(t: ThreadRecord): string {
 export function parseClockMinutes(text: string): number | null {
   const clock = text.trim().match(/(?:^|[T\s])([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/);
   return clock ? Number(clock[1]) * 60 + Number(clock[2]) : null;
-}
-
-/** 关联时用所选原值替代可能混有旧数值的整段备注，解除后恢复原文。 */
-export function formatResources(p: ProtagonistState): string {
-  return p.resource_fields?.map(f => f.path.join(' / ') + ' ' + f.value).join('，') ?? p.resources;
 }
 
 export function deadlineFields(t: ThreadRecord, calendar: boolean) {

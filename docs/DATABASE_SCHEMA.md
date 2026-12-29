@@ -43,7 +43,10 @@
 - `rumors: RumorRecord[]`：`latent → ripe → adopted | dead`，含 `origin_region_id`、`created_day`、`spread_scope`（`local | regional | global`）、`external_sign`。
 - `disclosure_edges: DisclosureEdge[]`：延迟揭晓边（`reveal_order` 门禁，未到达前绝不泄马甲别名或串查记忆）。
 - `continuation_points: string[]`：当前场景未回应话茬/待接动作（每轮重算，最多 4 条）。
-- `protagonist?: ProtagonistState`：主角动态状态（`identity` / `outfit` / `status` + `status_until_day` 到期自动清扫 / `resources`）。
+- `protagonist?: ProtagonistState` 保存身份、衣着和状态，`status_until_day` 到期自动清扫临时状态。
+  - `story_resources?` 逐项保存按剧情维护的名称和余量文本，保留单位。只有手动勾选后才有 `resource_fields?`，每项保存楼层变量的完整路径和最近核对的数字。
+  - `resources` 保留旧备注原文。现场提取完成整理后写入 `resource_note_reviewed: true`，即使最后一项资源用完也不会重新启用旧备注。整理状态随当前快照保存，不批量改写历史。
+  - `resource_note_exclusions?` 仅在整理未完成时暂存不应从旧备注补回的名称。重新获得或关联该项时移除对应名称，整理完成后清除整个列表。
 - `items: KeyItemRecord[]`：重要物品活账本（支持 `remove` 与终态词自动清理、绿灯详情按需生成）。
 - `clues: ClueRecord[]`：未解线索与信息差活账本（`kind: clue | info_gap | foreshadow`、`visibility: public | secret`、`knowers` / `misinformed` / `confirmed_facts`，结案即移出）。
 - `skills: ProtagonistSkill[]`：主角技能列表（受 `switches.skills` 门控）。

@@ -265,6 +265,13 @@ if (!empty) {
   const seed = buildSeed();
   const current = seed.revisions.find(r => r.rev_id === seed.chat.head_rev_id)!;
   current.floor_content_hash = hashText(chatMessages[current.floor].mes);
+  if (q.has('variables')) {
+    current.snapshot.protagonist = {
+      identity: '', outfit: '', status: '', resources: '旧记载有银两十两、干粮三份',
+      resource_note_reviewed: true,
+      story_resources: [{ name: '银两', value: '十两' }, { name: '干粮', value: '三份' }],
+    };
+  }
   if (q.has('calendar')) {
     current.story_time = '2028-02-28 09:00';
     current.story_day = parseStoryDay(current.story_time);

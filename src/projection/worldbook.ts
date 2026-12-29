@@ -1,10 +1,11 @@
 import { buildSecretNameFilter, publicKnowledge, unreadReaches } from '@/storage/visibility';
 import {
+  activeResourceNote,
   computeBirthdayReminder,
   computeDisplayAge,
   collectReachablePublicRumors as reachableRumorsAt,
   formatPromiseTime,
-  formatResources,
+  resourceFieldName,
   formatThreadContent,
   hashText,
   isNarrativeRecord,
@@ -17,6 +18,7 @@ import {
   type EntityGender,
   type EntityRecord,
   type MemoryRecord,
+  type ProtagonistState,
   type RelationEdge,
   type Revision,
   type WorldSnapshot,
@@ -44,6 +46,16 @@ const GENDER_ZH: Record<EntityGender, string> = {
   male: '男',
   other: '其他',
 };
+
+export function formatResources(p: ProtagonistState, forExtraction = false): string {
+  const linked = p.resource_fields?.map(f => resourceFieldName(f) + ' ' + f.value).join('，');
+  const story = p.story_resources?.map(r => r.name + ' ' + r.value).join('，');
+  if (!linked && !story) return forExtraction ? '' : activeResourceNote(p);
+  return [
+    linked && (forExtraction ? '已关联变量（只读） ' : '') + linked,
+    story && (forExtraction ? '按剧情记录 ' : '') + story,
+  ].filter(Boolean).join('｜');
+}
 
 function formatNpcProfileLine(npc: EntityRecord, storyTime: string): string {
   const ageText = computeDisplayAge(npc.birth_date, storyTime, npc.age);
@@ -455,9 +467,8 @@ export function projectWorldbookEntries(
     )
       ? proto.status
       : '';
-  const hasProtagonistInfo = Boolean(
-    proto && (proto.identity || proto.outfit || activeProtoStatus || formatResources(proto)),
-  );
+  const resources = proto && formatResources(proto);
+  const hasProtagonistInfo = proto && (proto.identity || proto.outfit || activeProtoStatus || resources);
   const keyItems = snap.items ?? [];
   const activeSkills = opts?.skillsEnabled ? (snap.skills ?? []) : [];
   const otherPublicRegions = entities.filter(
@@ -525,7 +536,6 @@ export function projectWorldbookEntries(
         `- 状态：${activeProtoStatus}${proto.status_until_label ? `（预计${proto.status_until_label}恢复）` : ''}`,
       );
     }
-    const resources = formatResources(proto);
     if (resources) pLines.push(`- 资源：${resources}`);
     overviewLines.push(pLines.join('\n'));
   }

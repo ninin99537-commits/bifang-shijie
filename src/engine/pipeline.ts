@@ -16,7 +16,6 @@ import {
   hashText,
   isNarrativeRecord,
   makeId,
-  resourceFieldKey,
   type BootstrapBatchOutput,
   type BootstrapLoreCandidate,
   type ChatMeta,
@@ -2178,12 +2177,8 @@ export class WorldEngine {
   ): Promise<Revision | null> {
     return this.mutateHeadRevision(chatId, (head) => {
       if (expectedRevId && head.rev_id !== expectedRevId) return null;
-      if (!patch.resource_fields) return applyManualProtagonistPatch(head, patch);
-      const keys = patch.resource_fields.map(resourceFieldKey);
-      const saved = head.snapshot.protagonist?.resource_fields ?? [];
-      const resource_fields = selectResourceFields(saved, this.messageResources(head), keys);
-      if (resource_fields.length !== keys.length) return null;
-      return applyManualProtagonistPatch(head, { ...patch, resource_fields });
+      const checkFields = 'resource_fields' in patch && (patch.resource_fields?.length || head.snapshot.protagonist?.resource_fields);
+      return applyManualProtagonistPatch(head, patch, checkFields ? this.messageResources(head) : []);
     });
   }
 

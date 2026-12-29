@@ -108,17 +108,181 @@ describe('读取本楼已经结算的 MVU 账目', () => {
     expect((await repo.getRevision(start.rev_id))!.snapshot.protagonist?.resource_fields).toEqual([{ path, value: 12 }]);
   });
 
-  it('没有变量或未选择时不查询宿主，继续记录原资源', async () => {
+  it('没有变量或未选择时不查询宿主，按剧情逐项更新，错误的整段备注不能重新接管', async () => {
     const { chatId, getVariables } = tavern();
-    const engine = new WorldEngine({ repo: new MemoryWorldRepository(), readMessageResources, llm: async () => ({
-      usage: { prompt: 0, completion: 0, cached: 0 }, tool_calls: [],
-      content: JSON.stringify({ protagonist_update: { resources: '银两和文书' } }),
-    }) });
-    const { revision } = await engine.runRound({chatId, floor: 2, swipeId: 1, latestReply: '到校'});
+    const rounds = [
+      { resource_changes: [{ name: '银两', value: '三两' }, { name: '文书', value: '一份' }] },
+      { resource_changes: [{ name: '银两', value: 0 }, { name: '文书', value: null }] },
+      { resource_changes: [{ name: '银两', value: null }], resources: '银两和文书' },
+    ];
+    const engine = new WorldEngine({ repo: new MemoryWorldRepository(), readMessageResources, llm: async ({ messages }) => {
+      const prompt = messages.map(m => m.content).join();
+      expect(prompt).toContain('resource_changes');
+      expect(prompt).not.toMatch(/已关联变量|note_resources/);
+      return { usage: { prompt: 0, completion: 0, cached: 0 }, tool_calls: [],
+        content: JSON.stringify({ protagonist_update: rounds.shift() }) };
+    } });
+    const run = async (floor: number, latestReply: string) => {
+      const { revision } = await engine.runRound({ chatId, floor, swipeId: 0, latestReply });
+      return projectWorldbookEntries(revision).map(e => e.content).join();
+    };
+    expect(await run(2, '领到银两和文书')).toContain('银两 三两，文书 一份');
+    expect(await run(3, '花完银两并交回文书')).toContain('银两 0');
+    expect(await run(4, '关闭账目')).not.toMatch(/银两|文书/);
     expect(getVariables).not.toHaveBeenCalled();
-    expect(revision.snapshot.protagonist?.resources).toBe('银两和文书');
-    expect(revision.snapshot.protagonist?.resource_fields).toBeUndefined();
   });
+  it('只关联银两时，干粮按剧情增减，未动的水照旧，关联项只出现一次', async () => {
+    const { chatId, chat, byFloor } = tavern();
+    const repo = new MemoryWorldRepository();
+    const path = ['存量', '银两'];
+    const start = RevisionSchema.parse({ chat_id: chatId, rev_id: 'start', floor: 0, story_order: 1, created_at: 1,
+      snapshot: { protagonist: { resource_fields: [{ path, value: 12 }] } } });
+    await repo.commitRound({ revision: start, memories: [] });
+    const rounds = [
+      [{ name: '干粮', value: '三份' }, { name: '水', value: '一壶' }],
+      [{ name: '银两', value: '九两' }, { name: '干粮', value: '两份' },
+        { name: '水', value: '三壶' }, { name: '水', value: null }],
+    ];
+    const engine = new WorldEngine({ repo, readMessageResources, llm: async () => ({
+      usage: { prompt: 0, completion: 0, cached: 0 }, tool_calls: [],
+      content: JSON.stringify({ protagonist_update: { resource_changes: rounds.shift() } }),
+    }) });
+    byFloor.set(2, { 银两: 12, 干粮: 88 });
+    byFloor.set(3, { 银两: 0, 干粮: 77 });
+    await engine.runRound({ chatId, floor: 2, swipeId: 1, latestReply: chat[2].mes });
+    const { revision } = await engine.runRound({ chatId, floor: 3, swipeId: 0, latestReply: chat[3].mes });
+    const view = projectWorldbookEntries(revision).map(e => e.content).join();
+    expect(view).toContain('存量 / 银两 0');
+    expect(view).toContain('干粮 两份');
+    expect(view).toContain('水 一壶');
+    expect(view.match(/银两/g)).toHaveLength(1);
+    expect(view).not.toMatch(/三份|九两|干粮 (88|77)/);
+  });
+
+  it('旧备注只交给现场整理，格式不全继续等，分出未关联项后只保留原文供核对', async () => {
+    const { chatId, chat, byFloor } = tavern();
+    const repo = new MemoryWorldRepository();
+    const original = '银两十两、干粮三份、水一壶';
+    const start = RevisionSchema.parse({ chat_id: chatId, rev_id: 'start', floor: 0, story_order: 1, created_at: 1,
+      snapshot: { protagonist: { resources: original, resource_fields: [{ path: ['存量', '银两'], value: 8 }] } } });
+    await repo.commitRound({ revision: start, memories: [] });
+    const view = (head: typeof start) => projectWorldbookEntries(head).map(e => e.content).join();
+    const turns = [
+      { note_resources: [{ name: '干粮', value: '三份' }, { name: '水' }] },
+      { note_resources: [{ name: '银两', value: '十两' }, { name: '干粮', value: '三份' }, { name: '水', value: '一壶' }],
+        resource_changes: [{ name: '干粮', value: '两份' }] },
+      { note_resources: [{ name: '干粮', value: '三份' }], resource_changes: [{ name: '水', value: null }] },
+    ];
+    const prompts: string[] = [];
+    const engine = new WorldEngine({ repo, readMessageResources, llm: async ({ messages }) => {
+      prompts.push(messages.map(m => m.content).join());
+      return { usage: { prompt: 0, completion: 0, cached: 0 }, tool_calls: [],
+        content: JSON.stringify({ protagonist_update: turns.shift() }) };
+    } });
+    const run = async (floor: number) => (await engine.runRound({ chatId, floor,
+      swipeId: chat[floor].swipe_id!, latestReply: chat[floor].mes })).revision;
+    byFloor.set(2, { 银两: 6 });
+    byFloor.set(3, { 银两: 0 });
+    expect(view(start)).not.toContain(original);
+    const first = await run(2);
+    expect(prompts[0]).toContain(original);
+    expect(prompts[0]).toContain('"note_resources"');
+    expect(view(first)).not.toMatch(/十两|三份|一壶/);
+    const second = await run(3);
+    expect(prompts[1]).toContain(original);
+    expect(second.snapshot.protagonist?.resources).toBe(original);
+    expect(view(second)).toContain('存量 / 银两 0');
+    expect(view(second)).toContain('干粮 两份');
+    expect(view(second)).toContain('水 一壶');
+    expect(view(second)).not.toMatch(/十两|三份/);
+    chat.push({ mes: '喝完水', swipe_id: 0 });
+    const third = await run(4);
+    expect(prompts[2]).not.toContain(original);
+    expect(prompts[2]).not.toContain('note_resources');
+    expect(prompts[2]).toContain('干粮 两份');
+    expect(view(third)).not.toMatch(/十两|三份|一壶/);
+    expect(view(third)).toContain('干粮 两份');
+    expect(view(second)).toContain('水 一壶');
+  });
+
+  it('没有关联也能整理旧备注，重名冲突不猜数，确认没有余项后不再恢复旧账', async () => {
+    const { chatId, getVariables } = tavern();
+    const repo = new MemoryWorldRepository();
+    const original = '行囊里有一份干粮';
+    const start = RevisionSchema.parse({ chat_id: chatId, rev_id: 'old', floor: 0, story_order: 1,
+      created_at: 1, snapshot: { protagonist: { resources: original } } });
+    await repo.commitRound({ revision: start, memories: [] });
+    const turns = [
+      { note_resources: [{ name: '干粮', value: '三份' }, { name: ' 干粮 ', value: '一份' }] },
+      { note_resources: [{ name: '干粮', value: '一份' }], resource_changes: [{ name: '干粮', value: null }] },
+      { note_resources: [{ name: '干粮', value: '一份' }] },
+    ];
+    const engine = new WorldEngine({ repo, readMessageResources, llm: async () => ({
+      usage: { prompt: 0, completion: 0, cached: 0 }, tool_calls: [],
+      content: JSON.stringify({ protagonist_update: turns.shift() }),
+    }) });
+    const run = async (floor: number, latestReply: string) =>
+      (await engine.runRound({ chatId, floor, swipeId: 0, latestReply })).revision;
+    const view = (head: typeof start) => projectWorldbookEntries(head).map(e => e.content).join();
+    const pending = await run(1, '出门');
+    expect(view(pending)).toContain(original);
+    expect(view(pending)).not.toContain('三份');
+    const empty = await run(2, '吃完了最后一份干粮');
+    expect(view(empty)).not.toContain('干粮');
+    const later = await run(3, '继续赶路');
+    expect(view(later)).not.toContain('干粮');
+    expect(later.snapshot.protagonist?.resources).toBe(original);
+    expect(view((await engine.checkoutRevision(chatId, start.rev_id))!)).toContain(original);
+    expect(getVariables).not.toHaveBeenCalled();
+  });
+
+  it('旧备注整理延迟时，已明确移除的资源不随原文或下次整理重新入账', async () => {
+    const repo = new MemoryWorldRepository();
+    const original = '干粮一份，水一壶';
+    const start = RevisionSchema.parse({ chat_id: 'road', rev_id: 'start', floor: 0, story_order: 1,
+      created_at: 1, snapshot: { protagonist: { resources: original } } });
+    await repo.commitRound({ revision: start, memories: [] });
+    const turns = [
+      { resource_changes: [{ name: '干粮', value: null }] },
+      { note_resources: [{ name: '干粮', value: '一份' }, { name: '水', value: '一壶' }] },
+    ];
+    const engine = new WorldEngine({ repo, llm: async () => ({
+      usage: { prompt: 0, completion: 0, cached: 0 }, tool_calls: [],
+      content: JSON.stringify({ protagonist_update: turns.shift() }),
+    }) });
+    const run = async (floor: number, latestReply: string) => {
+      const { revision } = await engine.runRound({ chatId: 'road', floor, swipeId: 0, latestReply });
+      expect(revision.snapshot.protagonist?.resources).toBe(original);
+      return projectWorldbookEntries(revision).map(e => e.content).join();
+    };
+    expect.soft(await run(1, '吃完最后的干粮')).not.toContain('干粮');
+    const later = await run(2, '沿河继续走');
+    expect.soft(later).not.toContain('干粮');
+    expect(later).toContain('水 一壶');
+  });
+
+  it('整理前手动移除和解除关联也覆盖旧备注，重新获得资源仍可入账', async () => {
+    const repo = new MemoryWorldRepository();
+    const start = RevisionSchema.parse({ chat_id: 'trail', rev_id: 'start', floor: 0, story_order: 1,
+      created_at: 1, snapshot: { protagonist: { resources: '银两十两，药两包，水一壶',
+        resource_fields: [{ path: ['行囊', '银两'], value: 0 }],
+        story_resources: [{ name: '药', value: '一包' }, { name: '水', value: '半壶' }] } } });
+    await repo.commitRound({ revision: start, memories: [] });
+    const engine = new WorldEngine({ repo, llm: async () => ({
+      usage: { prompt: 0, completion: 0, cached: 0 }, tool_calls: [],
+      content: JSON.stringify({ protagonist_update: {
+        note_resources: [{ name: '银两', value: '十两' }, { name: '药', value: '两包' }, { name: '水', value: '一壶' }],
+        resource_changes: [{ name: '水', value: '三壶' }],
+      } }),
+    }) });
+    await engine.updateProtagonist('trail', { story_resources: [], resource_fields: undefined });
+    const { revision } = await engine.runRound({ chatId: 'trail', floor: 1, swipeId: 0, latestReply: '从井中取水三壶' });
+    expect(revision.snapshot.protagonist?.story_resources).toEqual([
+      { name: '行囊 / 银两', value: '0' }, { name: '水', value: '三壶' },
+    ]);
+    expect(revision.snapshot.protagonist?.resource_note_exclusions).toBeUndefined();
+  });
+
   it('保存时重核回复、原文和路径，分支变化或新选字段消失时整次拒绝', async () => {
     const { chatId, chat, byFloor } = tavern();
     const repo = new MemoryWorldRepository();
@@ -142,6 +306,38 @@ describe('读取本楼已经结算的 MVU 账目', () => {
     await repo.commitRound({ revision: { ...rev, rev_id: 'other' }, memories: [] });
     expect(await save()).toBeNull();
     expect((await repo.getRevision('other'))!.snapshot.protagonist).toBeUndefined();
+  });
+
+  it('关联时只替换对应行，解除时用刚核对的数值交回剧情，同名不同存放处彼此独立', async () => {
+    const { chatId, chat, byFloor } = tavern();
+    const repo = new MemoryWorldRepository();
+    const engine = new WorldEngine({ repo, readMessageResources, llm: vi.fn() });
+    const rev = RevisionSchema.parse({ chat_id: chatId, rev_id: 'edit', floor: 2, swipe_id: 1,
+      floor_content_hash: hashText(chat[2].mes), story_order: 2, created_at: 1,
+      snapshot: { protagonist: { story_resources: [
+        { name: '银两', value: '十两' }, { name: '仓库 / 银两', value: '三十两' }, { name: '干粮', value: '两份' },
+      ] } } });
+    await repo.commitRound({ revision: rev, memories: [] });
+    const view = (head: typeof rev | null) => projectWorldbookEntries(head!).map(e => e.content).join();
+    const field = { path: ['存量', '行囊', '银两'], value: 999 };
+    const other = { path: ['存量', '钱庄', '银两'], value: 888 };
+    byFloor.set(2, { 行囊: { 银两: 4 }, 钱庄: { 银两: 90 } });
+    const linked = view(await engine.updateProtagonist(chatId, { resource_fields: [field, other] }));
+    expect(linked).toContain('存量 / 行囊 / 银两 4');
+    expect(linked).not.toContain('银两 十两');
+    expect(linked).toContain('仓库 / 银两 三十两');
+    expect(linked).toContain('干粮 两份');
+    byFloor.set(2, { 行囊: { 银两: 0 }, 钱庄: { 银两: 89 } });
+    const partial = await engine.updateProtagonist(chatId, { resource_fields: [other] });
+    expect(view(partial)).toContain('存量 / 行囊 / 银两 0');
+    expect(view(partial)).toContain('存量 / 钱庄 / 银两 89');
+    byFloor.clear();
+    const detached = await engine.updateProtagonist(chatId, { resource_fields: undefined });
+    expect(detached?.snapshot.protagonist?.resource_fields).toBeUndefined();
+    expect(view(detached)).toContain('存量 / 行囊 / 银两 0');
+    expect(view(detached)).toContain('存量 / 钱庄 / 银两 89');
+    expect(view(detached)).toContain('干粮 两份');
+    expect(view(rev)).toContain('银两 十两');
   });
 
   it('生成前补读本回复迟到的数值，不把别的回复、同名路径或编辑前的数据写回历史', async () => {
@@ -213,8 +409,9 @@ describe('读取本楼已经结算的 MVU 账目', () => {
     expect(third.snapshot.protagonist?.resource_fields).toEqual(second.snapshot.protagonist?.resource_fields);
     expect((await engine.checkoutRevision(chatId, first.rev_id))?.snapshot.protagonist?.resource_fields?.[0].value).toBe(101);
     const detached = await engine.updateProtagonist(chatId, { resource_fields: undefined });
-    expect(view(detached!)).toContain('旧备注555');
-    expect(view(detached!)).not.toContain('燃料');
+    expect(detached?.snapshot.protagonist?.resources).toBe('旧备注555');
+    expect(view(detached!)).not.toContain('旧备注555');
+    expect(view(detached!)).toContain('存量 / 燃料 101，存量 / 氧气 25');
     expect((await engine.checkoutRevision(chatId, orig.rev_id))?.snapshot.protagonist?.resources).toBe('旧备注555');
   });
 });

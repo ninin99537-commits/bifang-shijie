@@ -45,7 +45,7 @@ describe('续接点、主角动态、重要物品、未解线索与可选技能�
         status: '左肩擦伤',
         status_until_label: '2天后',
         status_until_day: day10 + 2,
-        resources: '银币:45',
+        resource_changes: [{ name: '银币', value: 45 }],
       },
       item_ops: [
         {
@@ -90,6 +90,7 @@ describe('续接点、主角动态、重要物品、未解线索与可选技能�
     expect(overview1?.constant).toBe(true);
     expect(overview1?.content).toContain('待接续：老板正等你回答是否典当怀表');
     expect(overview1?.content).toContain('【主角近况】');
+    expect(overview1?.content).toContain('银币 45');
     expect(overview1?.content).toContain('左肩擦伤');
     expect(overview1?.content).toContain('【重要物品】');
     expect(overview1?.content).toContain('黄铜怀表');
@@ -334,6 +335,18 @@ describe('续接点、主角动态、重要物品、未解线索与可选技能�
     expect(detail?.content).toContain('凝结冰霜');
   });
 
+  it('开局按项接收多个设定批次的资源，同一项沿用先前确定的余量', () => {
+    const outputs = [
+      [{ name: '工分', value: 0 }, { name: '余粮', value: '三天' }],
+      [{ name: '工分', value: 10 }, { name: '通行次数', value: '两次' }],
+    ].map(resource_changes => BootstrapBatchOutputSchema.parse({ protagonist: { resource_changes } }));
+    const { snapshot } = mergeBootstrapOutputs(outputs);
+    expect(snapshot.protagonist?.story_resources).toEqual([
+      { name: '工分', value: '0' }, { name: '余粮', value: '三天' }, { name: '通行次数', value: '两次' },
+    ]);
+    expect(snapshot.protagonist?.resource_fields).toBeUndefined();
+  });
+
   it('冷启动支持合并主角动态、初始重要物品、初始线索及（开启时的）初始技能', () => {
     const batch = BootstrapBatchOutputSchema.parse({
       world_baseline_fragment: '近未来港城设定。',
@@ -342,7 +355,7 @@ describe('续接点、主角动态、重要物品、未解线索与可选技能�
       protagonist: {
         identity: '自由记者',
         outfit: '卡其色夹克、牛仔裤',
-        resources: '信用点:1200',
+        resource_changes: [{ name: '信用点', value: 1200 }],
       },
       initial_items: [
         {

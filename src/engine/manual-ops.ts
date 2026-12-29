@@ -1,17 +1,20 @@
 import {
   makeId,
+  resourceFieldKey,
+  resourceFieldName,
   type ClueRecord,
   type EntityRecord,
   type KeyItemRecord,
   type ProtagonistSkill,
   type ProtagonistState,
+  type ResourceField,
   type RelationEdge,
   type Revision,
   type RumorRecord,
   type ThreadRecord,
   type WorldMetric,
 } from '@/storage/schema';
-import { migrateMergedEntityRefs } from '@/rules/world-rules';
+import { migrateMergedEntityRefs, selectResourceFields, updateStoryResources } from '@/rules/world-rules';
 
 export type ManualEntityPatch = Partial<
   Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
@@ -181,7 +184,8 @@ export function applyManualEntityDelete(head: Revision, entityId: string): Revis
 export function applyManualProtagonistPatch(
   head: Revision,
   patch: Partial<ProtagonistState>,
-): Revision {
+  available: ResourceField[],
+): Revision | null {
   const prev: ProtagonistState = head.snapshot.protagonist ?? {
     identity: '',
     outfit: '',
@@ -194,8 +198,21 @@ export function applyManualProtagonistPatch(
     identity: (patch.identity ?? prev.identity).trim(),
     outfit: (patch.outfit ?? prev.outfit).trim(),
     status: (patch.status ?? prev.status).trim(),
-    resources: (patch.resources ?? prev.resources).trim(),
+    resources: patch.resources?.trim() ?? prev.resources,
   };
+  const released = [];
+  if ('resource_fields' in patch) {
+    const saved = prev.resource_fields ?? [];
+    const keys = (patch.resource_fields ?? []).map(resourceFieldKey);
+    const selected = selectResourceFields(saved, available, keys);
+    if (selected.length !== keys.length || new Set(keys).size !== keys.length) return null;
+    next.resource_fields = selected.length ? selected : undefined;
+    // 解除关联时，把本回复核对后的数值交回剧情，不复用关联前的旧备注。
+    for (const field of selectResourceFields(saved, available)) {
+      if (!keys.includes(resourceFieldKey(field))) released.push({ name: resourceFieldName(field), value: String(field.value) });
+    }
+  }
+  updateStoryResources(next, { resource_changes: released }, prev);
   return {
     ...head,
     snapshot: { ...head.snapshot, protagonist: next },

@@ -12,6 +12,7 @@ import {
   parseClockMinutes,
   parseStoryDay,
   resourceFieldKey,
+  linkedResourceNames,
   type ClueOpInput,
 
   type DisclosureEdge,
@@ -22,6 +23,7 @@ import {
   type MemoryRecord,
   type ProtagonistSkill,
   type ProtagonistSkillOpInput,
+  type ProtagonistState,
   type ProtagonistUpdateInput,
   type RelationEdge,
   type ResourceField,
@@ -1040,6 +1042,49 @@ export function selectResourceFields(
   return keys.flatMap(key => byPath.get(key) ?? []);
 }
 
+/** 只比较明确的名称和完整路径。别称与正文含义由现场提取判断。 */
+export function updateStoryResources(
+  p: ProtagonistState,
+  { resource_changes: changes, note_resources: note }: Pick<ProtagonistUpdateInput, 'resource_changes' | 'note_resources'>,
+  previous?: ProtagonistState,
+): void {
+  const rows = new Map(p.story_resources?.map(r => [r.name, r.value]));
+  if (previous && previous.resources !== p.resources) {
+    delete p.resource_note_reviewed;
+    delete p.resource_note_exclusions;
+  }
+  const excluded = new Set(p.resource_note_exclusions);
+  if (p.resources && !p.resource_note_reviewed && note) {
+    for (const { name, value } of note) if (!rows.has(name) && !excluded.has(name)) rows.set(name, value);
+    p.resource_note_reviewed = true;
+  }
+  // 同一项同时报了不同余量或又改又删时，只搁置这一项。
+  const reported = new Map<string, string | null | undefined>();
+  for (const { name, value } of changes ?? []) {
+    reported.set(name, reported.has(name) && reported.get(name) !== value ? undefined : value);
+  }
+  for (const [name, value] of reported) {
+    if (value === null) {
+      rows.delete(name);
+      excluded.add(name);
+    } else if (value !== undefined) rows.set(name, value);
+  }
+  const linked = linkedResourceNames(p.resource_fields);
+  for (const name of linked) rows.delete(name);
+  // 整理前，已移除、改名或交回剧情的旧名称不能当成缺项补回。
+  delete p.resource_note_exclusions;
+  if (p.resources && !p.resource_note_reviewed) {
+    if (previous?.resources === p.resources) {
+      for (const { name } of previous.story_resources ?? []) excluded.add(name);
+      for (const name of linkedResourceNames(previous.resource_fields)) excluded.add(name);
+    }
+    const omitted = [...excluded].filter(name => !rows.has(name) && !linked.has(name));
+    if (omitted.length) p.resource_note_exclusions = omitted;
+  }
+  if (rows.size) p.story_resources = Array.from(rows, ([name, value]) => ({ name, value }));
+  else delete p.story_resources;
+}
+
 /** 增量更新主角动态状态，并自动清扫已过恢复日的临时异常状态 */
 function applyProtagonistState(
   snap: WorldSnapshot,
@@ -1058,7 +1103,7 @@ function applyProtagonistState(
     delete cur.status_until_label;
   }
   if (upd) {
-    if (!cur.resource_fields && upd.resources) cur.resources = upd.resources;
+    updateStoryResources(cur, upd);
     for (const key of ['identity', 'outfit'] as const) {
       if (upd[key]) cur[key] = upd[key];
     }
@@ -1072,7 +1117,7 @@ function applyProtagonistState(
     }
     if (cur.status && upd.status_until_label) cur.status_until_label = upd.status_until_label;
   }
-  snap.protagonist = cur.identity || cur.outfit || cur.status || cur.resources || cur.resource_fields ? cur : undefined;
+  snap.protagonist = cur.identity || cur.outfit || cur.status || cur.resources || cur.resource_fields || cur.story_resources ? cur : undefined;
 }
 
 function findItemLoose(items: KeyItemRecord[], name: string, aliases?: readonly string[]): number {

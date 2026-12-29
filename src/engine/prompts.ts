@@ -1,8 +1,7 @@
 import { z } from 'zod';
 import {
   FactionDecisionSchema, GoalOutcomeSchema,
-  formatPromiseTime, formatResources,
-  formatThreadContent,
+  formatPromiseTime, formatThreadContent,
   isEntityRomanceActive,
   isUncertainMemory,
   PROMISE_ACTIONS,
@@ -24,7 +23,7 @@ import type {
   NarrativePacingSignal,
 } from '@/rules/world-rules';
 import { factionRepresentatives, isBackstageEntity, isOpenFact } from '@/rules/social-contact';
-import { projectBackstageEnvironment } from '@/projection/worldbook';
+import { formatResources, projectBackstageEnvironment } from '@/projection/worldbook';
 import type { LlmMessage, LlmToolDef } from './llm-client';
 
 const AUTONOMY_RULE: Record<ChatMeta['switches']['autonomy'], string> = {
@@ -142,6 +141,8 @@ export function buildStage1Messages(input: {
     .join('\n');
 
   const proto = input.baseSnapshot.protagonist;
+  const resources = proto && formatResources(proto, true);
+  const pendingNote = proto?.resource_note_reviewed ? '' : proto?.resources;
   const protoLine = proto
     ? [
         proto.identity ? `身份:${proto.identity}` : '',
@@ -149,10 +150,9 @@ export function buildStage1Messages(input: {
         proto.status
           ? `状态:${proto.status}${proto.status_until_label ? `(${proto.status_until_label})` : ''}`
           : '',
-        formatResources(proto) ? `${proto.resource_fields ? '已关联变量' : '资源'}:${formatResources(proto)}` : '',
+        resources ? `资源:${resources}` : '',
       ]
-        .filter(Boolean)
-        .join('｜')
+        .filter(Boolean).join('｜')
     : '';
   const itemsText = (input.baseSnapshot.items ?? [])
     .map(
@@ -198,7 +198,7 @@ export function buildStage1Messages(input: {
     '   - 纪要写法铁律：①摒弃“权力滤镜”，禁止将正常亲密互动或调情脑补定性为“支配/掌控/瓦解抵抗/屈服/臣服”；②严禁在末尾加抒情总结或氛围升华废话（如“度过了难忘的一夜”“感情得到升华”），必须以最后一个具体动作或对白直接句号收尾；',
     '6. 现场活账本（增量维护，未变省略）：',
     '   - continuation_ops：仅照抄本次清单的 point_id，每项一次。keep 保留，wait 条件未到原样保留，completed 已回应或 invalidated 确定失效必须给出本轮依据 evidence。换场、换话题不算完成。新增用 add，省略 point_id，text 写待接动作，condition 写触发条件。不要重报旧项或重复承诺。',
-    '   - protagonist_update：仅记主角随剧情变化的动态衣着(outfit)、身体/异常状态(status，恢复用 clear_status=true，临时状态可填 status_until_label，自动恢复日另给 status_until_day)、随身资源(resources，尚未兑现的约定不得计入现有资源，各类资源分别记录，已关联变量时省略 resources)、当前头衔身份(identity)；不重复抄静态外貌背景；',
+    '   - protagonist_update：仅记主角动态衣着(outfit)、身体/异常状态(status，恢复用 clear_status=true，临时状态可填 status_until_label，自动恢复日另给 status_until_day)、身份(identity)。resource_changes 逐项报主角知情且确有变化的随身资源。沿用已有名称，区分不同存放处，每项只报一次。value 填变动后余量含单位（零有效），明确失去才填 null，未兑现的约定不入账。' + (proto?.resource_fields ? '已关联变量只读，不得用别名重复计入。若已有剧情项确定与关联项是同一笔，用原名和 null 移除重复的剧情项。其余资源照常更新。' : ''),
     '   - item_ops：仅收关键道具/信物/钥匙/证据/重要装备，绝不收常见日用品；物品被彻底消耗/损毁/丢弃时先写入本轮纪要再 op="remove"；',
     '   - clue_ops：集中追踪未解谜团/伏笔/角色间信息差（明确写清 knowers 知情者 与 misinformed 未知/误解者，严禁填泛称）；主角已察觉的问题标 public，主角知情用 PLAYER。更新或关闭只用 clue_id。若只得知部分内容，用新的标题和问题建 public，禁止照搬旧秘密的标题、已知事实和答案。隐藏答案单独建 secret，不把转述、猜想写成 confirmed_facts。线索已解决、证伪或永久失效时，先把结果写进纪要再 op="resolve" 移出；',
     '7. chronicle_entry 只记录整楼经过和原话，含传闻时明确是谁说的；待办写 open_hooks，保留时间与条件。整楼不给任何角色当作个人见闻。逐件用 memory_events 记录影响后续的认知。owner_names 只填实际听到或看见该件事的人，主角用 PLAYER。同场、提及、被议论都不算知情；私聊、内心推断与公开规则务必分开。每项需注明 source_detail，推测用 inferred，传闻用 rumor。',
@@ -237,7 +237,7 @@ export function buildStage1Messages(input: {
     '  "continuation_ops": [{"op":"add|keep|wait|completed|invalidated","point_id":"C1","text":"","condition":"","evidence":""}],',
     input.chat.switches.romance_auto && input.chat.switches.romance_target_gender === 'opposite'
       ? '  "player_gender": "female|male|other（仅人设或正文明确时填，无依据省略）",' : '',
-      '  "protagonist_update": {"identity":"仅新头衔/身份变化时填","outfit":"仅衣着变化时填","status":"仅伤病/疲劳/异常状态变化时填(恢复另填 clear_status=true)","status_until_label":"预计恢复时间/天数(选填)","status_until_day":null,"resources":"仅本人知情且没有关联变量时填（禁写主角不知情的他人秘密计划）"},',
+      `  "protagonist_update": {"identity":"仅新头衔/身份变化时填","outfit":"仅衣着变化时填","status":"仅伤病/疲劳/异常状态变化时填(恢复另填 clear_status=true)","status_until_label":"预计恢复时间/天数(选填)","status_until_day":null,"resource_changes":[{"name":"资源名","value":"当前余量或状态"}]${pendingNote ? ',"note_resources":[{"name":"旧备注中的资源名","value":"原余量含单位"}]' : ''}},`,
       '  "item_ops": [{"op":"upsert|remove","name":"关键物品名","aliases":["常用简称(选填)"],"owner":"主角或角色名","location":"存放处","brief":"≤20字一句话简介","detail":"仅需记住详细来历或效果时填(将作绿灯)","status":"如已装备/破损/遗失(选填)","quantity":1}],',
       '  "clue_ops": [{"op":"upsert|resolve","clue_id":"更新或结案已有线索时填","title":"线索简短称呼","kind":"clue|info_gap|foreshadow","visibility":"public|secret","question":"≤60字核心问题","related_names":[],"knowers":["知情者具体名"],"misinformed":["未知或误解者具体名"],"confirmed_facts":["已核实事实"],"next_step":"触发条件或下一步(选填)","resolution":"仅op=resolve时填一句话结案结果"}],',
       ...(input.chat.switches.skills
@@ -262,14 +262,14 @@ export function buildStage1Messages(input: {
       '  "deceased_reports": [{"name":"","deceased_at":"","reason":""}]',
       '}',
     ].join('\n'),
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+  ].filter(Boolean).join('\n\n');
 
   const dynamicUser = [
     `【上一轮权威时间】${input.previousStoryTime || '未知'}`,
     input.baseSnapshot.continuation_points?.length ? '【待接续，检查条件与完成情况】' + input.baseSnapshot.continuation_points.map((s, i) => `C${i + (input.baseSnapshot.continuation_start ?? 1)} ${s}`).join('；') : '',
     protoLine ? `【主角当前动态】${protoLine}` : '',
+    pendingNote ? `【待整理的旧资源备注，仅供核对】${JSON.stringify(pendingNote)}\n在 protagonist_update.note_resources 中逐项列出本人知情、未被现有记录覆盖的旧资源，每项只列一次。排除同义项与未兑现的约定。确无余项才填 []，无法判断则省略该字段。本轮变化另填 resource_changes，名称与整理结果一致。` : '',
+    pendingNote && proto?.resource_note_exclusions ? `旧备注中以下名称及其同义项不再补入：${JSON.stringify(proto.resource_note_exclusions)}。本轮重新取得仍按变动记录。` : '',
     `【已活跃实体】${activeNames || '无'}`,
     pendingNames ? `【待登场设定实体（出场直接复用名称，勿重复建档）】\n${pendingNames}` : '',
     input.priorMemories?.length ? '【可引用的旧认知，按编号引用，知情人须一致】\n' + input.priorMemories.map((m) => formatBackstageMemory(m, input.baseSnapshot.entities)).join('\n') : '',

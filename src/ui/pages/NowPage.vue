@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { publicKnowledge, unreadReaches } from '@/storage/visibility';
-import { resourceFieldKey as fieldKey } from '@/storage/schema';
+import { activeResourceNote, resourceFieldKey, resourceFieldName } from '@/storage/schema';
+import ProtagonistEditor from './ProtagonistEditor.vue';
 import type {
   BootstrapLoreCandidate,
   BootstrapLoreCatalog,
@@ -90,10 +91,7 @@ watch(
 );
 
 const editingProto = ref(false);
-const fieldOptions = ref<ResourceField[]>([]);
-const selectedPaths = ref<string[]>([]);
-watch(() => [props.revision?.rev_id, props.immersive], () => { editingProto.value = false; });
-const protoDraft = ref<ProtagonistState>({ identity: '', outfit: '', status: '', resources: '' });
+watch([() => props.revision?.rev_id, () => props.immersive], () => { editingProto.value = false; });
 const editingCont = ref(false);
 const contDraftText = ref('');
 
@@ -202,28 +200,8 @@ function toneClass(idx: number): string {
   return `is-t${(idx % 4) + 1}`;
 }
 
-function openProtoEdit(): void {
-  const p = protagonist.value;
-  const linked = p?.resource_fields ?? [];
-  const fields = new Map(linked.map(f => [fieldKey(f), f]));
-  if (!props.immersive) for (const f of props.resourceOptions?.() ?? []) fields.set(fieldKey(f), f);
-  fieldOptions.value = [...fields.values()];
-  selectedPaths.value = linked.map(fieldKey);
-  protoDraft.value = {
-    identity: p?.identity ?? '',
-    outfit: p?.outfit ?? '',
-    status: p?.status ?? '',
-    resources: p?.resources ?? '',
-  };
-  editingProto.value = true;
-}
-
-function saveProtoEdit(): void {
-  const chosen = fieldOptions.value.filter(f => selectedPaths.value.includes(fieldKey(f)));
-  emit('update-protagonist', {
-    ...protoDraft.value,
-    ...(!props.immersive && { resource_fields: chosen.length ? chosen : undefined }),
-  });
+function saveProtoEdit(patch: Partial<ProtagonistState>): void {
+  emit('update-protagonist', patch);
   editingProto.value = false;
 }
 
@@ -710,7 +688,7 @@ function changedText(fields: string[]): string {
       </section>
 
       <!-- 子页 1：主角近况与随身（近况档案 / 重要物品 / 技能） -->
-      <section v-else-if="activeNowTab === 'me'" class="ew-card">
+      <section v-if="activeNowTab === 'me' || editingProto" v-show="activeNowTab === 'me'" class="ew-card">
         <div class="ew-slide-head">
           <div class="ew-mode-pills">
             <button type="button" class="ew-mode-btn" :class="{ 'is-active': meSubTab === 'profile' }" @click="meSubTab = 'profile'">
@@ -727,47 +705,18 @@ function changedText(fields: string[]): string {
             type="button"
             class="ew-btn ew-btn-sm"
             :disabled="busy"
-            @click="meSubTab === 'profile' ? (editingProto ? (editingProto = false) : openProtoEdit()) : meSubTab === 'items' ? openItemEdit() : openSkillEdit()"
+            @click="meSubTab === 'profile' ? (editingProto = !editingProto) : meSubTab === 'items' ? openItemEdit() : openSkillEdit()"
           >
             {{ meSubTab === 'profile' ? (editingProto ? '取消' : '改近况') : meSubTab === 'items' ? '+ 物品' : '+ 技能' }}
           </button>
         </div>
 
         <!-- 近况档案 -->
-        <template v-if="meSubTab === 'profile'">
-          <div v-if="editingProto" class="ew-edit-box">
-            <div class="ew-fields">
-              <div class="ew-field">
-                <label for="ew-proto-identity">当前身份</label>
-                <input id="ew-proto-identity" v-model="protoDraft.identity" class="ew-input" placeholder="如：游历账房" />
-              </div>
-              <div class="ew-field">
-                <label for="ew-proto-outfit">衣着</label>
-                <input id="ew-proto-outfit" v-model="protoDraft.outfit" class="ew-input" placeholder="如：青布长衫" />
-              </div>
-              <div class="ew-field">
-                <label for="ew-proto-status">身体/状态</label>
-                <input id="ew-proto-status" v-model="protoDraft.status" class="ew-input" placeholder="留空表示正常" />
-              </div>
-              <div class="ew-field">
-                <label for="ew-proto-resources">{{ selectedPaths.length ? '原资源备注（暂停使用）' : '随身资源' }}</label>
-                <input id="ew-proto-resources" v-model="protoDraft.resources" class="ew-input" placeholder="如：碎银三两" />
-              </div>
-            </div>
-            <details v-if="!immersive && fieldOptions.length" class="ew-soft-box">
-              <summary>关联楼层变量（已选 {{ selectedPaths.length }} 项）</summary>
-              <p class="ew-note">只勾选主角知道的资源。所选数值会代替原备注发给 AI，缺值时保留上次记录。取消全部勾选可恢复备注。</p>
-              <label v-for="field in fieldOptions" :key="fieldKey(field)" class="ew-row">
-                <input v-model="selectedPaths" type="checkbox" :value="fieldKey(field)" />
-                {{ field.path.join(' / ') }} · {{ field.value }}
-              </label>
-            </details>
-            <div class="ew-row">
-              <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy" @click="saveProtoEdit">保存主角近况</button>
-            </div>
-          </div>
+        <ProtagonistEditor v-if="editingProto" v-show="meSubTab === 'profile'" :protagonist="protagonist" :busy="busy"
+          :immersive="immersive" :resource-options="resourceOptions" @save="saveProtoEdit" />
+        <template v-if="meSubTab === 'profile' && !editingProto">
           <div
-            v-else-if="protagonist && (protagonist.identity || protagonist.outfit || protagonist.status || protagonist.resources || protagonist.resource_fields)"
+            v-if="protagonist && (protagonist.identity || protagonist.outfit || protagonist.status || activeResourceNote(protagonist) || protagonist.resource_fields || protagonist.story_resources?.length)"
             class="ew-kv-list"
           >
             <div v-if="protagonist.identity" class="ew-kv-row"><span class="ew-kv-k">身份</span><span class="ew-kv-v">{{ protagonist.identity }}</span></div>
@@ -779,10 +728,15 @@ function changedText(fields: string[]): string {
                 <span v-if="protagonist.status_until_label" class="ew-muted">（预计 {{ protagonist.status_until_label }} 恢复）</span>
               </span>
             </div>
-            <div v-for="field in protagonist.resource_fields" :key="fieldKey(field)" class="ew-kv-row">
-              <span class="ew-kv-k">{{ field.path.join(' / ') }}</span><span class="ew-kv-v">{{ field.value }}</span>
+            <p v-if="protagonist.resource_fields" class="ew-note">关联楼层变量</p>
+            <div v-for="field in protagonist.resource_fields" :key="resourceFieldKey(field)" class="ew-kv-row">
+              <span class="ew-kv-k">{{ resourceFieldName(field) }}</span><span class="ew-kv-v">{{ field.value }}</span>
             </div>
-            <div v-if="protagonist.resources && !protagonist.resource_fields" class="ew-kv-row">
+            <p v-if="protagonist.story_resources?.length" class="ew-note">按剧情记录</p>
+            <div v-for="row in protagonist.story_resources" :key="row.name" class="ew-kv-row">
+              <span class="ew-kv-k">{{ row.name }}</span><span class="ew-kv-v">{{ row.value }}</span>
+            </div>
+            <div v-if="activeResourceNote(protagonist)" class="ew-kv-row">
               <span class="ew-kv-k">资源</span><span class="ew-kv-v">{{ protagonist.resources }}</span>
             </div>
           </div>
@@ -848,7 +802,7 @@ function changedText(fields: string[]): string {
         </template>
 
         <!-- 主角技能 -->
-        <template v-else-if="skillsEnabled">
+        <template v-else-if="meSubTab === 'skills' && skillsEnabled">
           <div v-if="editingSkillId" class="ew-edit-box ew-form-block">
             <h3 class="ew-block-title">{{ editingSkillId === '__new__' ? '新增主角技能' : '编辑主角技能' }}</h3>
             <div class="ew-fields">
@@ -900,7 +854,7 @@ function changedText(fields: string[]): string {
       </section>
 
       <!-- 子页 2：本轮人物变动 -->
-      <section v-else-if="activeNowTab === 'changes'" class="ew-card">
+      <section v-if="activeNowTab === 'changes'" class="ew-card">
         <div class="ew-slide-head">
           <h2 class="ew-slide-title">本轮人物变动 <span class="ew-pill is-sky">{{ changedNpcs.length }}</span></h2>
           <button type="button" class="ew-btn ew-btn-sm" @click="emit('go-characters')">全部人物 →</button>
@@ -926,7 +880,7 @@ function changedText(fields: string[]): string {
       </section>
 
       <!-- 子页 3：幕后纪要 -->
-      <section v-else class="ew-card">
+      <section v-else-if="activeNowTab === 'backstage'" class="ew-card">
         <div class="ew-slide-head">
           <h2 class="ew-slide-title">本轮幕后纪要</h2>
         </div>

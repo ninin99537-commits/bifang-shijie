@@ -106,8 +106,41 @@ try {
   await click('.ew-main button', '改近况');
   const variables = '.ew-edit-box details';
   ok(await page.eval(sel => !document.querySelector(sel), variables), '没有楼层变量时不显示关联入口');
-  await page.goto(base + '?tab=now&open=1&immersive=0&variables=1', { settleMs: 450 });
+  const setResource = (index, name, value) => page.eval(([i, key, val]) => {
+    for (const [label, text] of [['资源名称', key], ['资源余量', val]]) {
+      const el = document.querySelector(`[aria-label="${label} ${i}"]`);
+      el.value = text;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  }, [index, name, value]);
+  const invalidProfile = () => page.eval(() => document.querySelector('.ew-edit-box button[type=submit]').disabled);
+  await click('.ew-main button', '添加资源');
+  ok(await invalidProfile(), '资源未填完整时不能误保存');
+  await setResource(1, '口粮', '两份');
+  await click('.ew-main button', '添加资源');
+  await setResource(2, ' 口粮 ', '三份');
+  ok(await invalidProfile(), '去掉空格后同名的两项须明确区分');
+  await setResource(2, '燃料', '0');
+  await click('.ew-main button', '保存主角近况');
+  const storyRows = () => page.eval(() => [...document.querySelectorAll('.ew-main .ew-kv-row')]
+    .map(el => el.textContent.trim()).join('|'));
+  ok((await storyRows()).includes('口粮两份|燃料0'), '无楼层变量也可逐项记资源，零值有效');
+  await click('.ew-main button', '改近况');
+  await setResource(1, '口粮', '一份');
+  await click('[aria-label="移除资源 燃料"]');
+  await click('.ew-main button', '取消');
+  ok((await storyRows()).includes('口粮两份|燃料0'), '取消修改和移除不动原记录');
+  await click('.ew-main button', '改近况');
+  await setResource(1, '备用口粮', '一份');
+  await click('[aria-label="移除资源 燃料"]');
+  await click('.ew-main button', '保存主角近况');
+  ok((await storyRows()).includes('备用口粮一份') && !(await storyRows()).includes('燃料'), '逐项改名和移除后可保存');
+  await page.goto(base + '?tab=now&open=1&immersive=0&variables=1', { settleMs: 120 });
   await tab('主角近况');
+  await click('.ew-main button', '改近况');
+  await sleep(350);
+  ok(await page.eval(() => !!document.querySelector('.ew-edit-box button[type=submit]')), '启动补读同一回复时保留近况草稿');
+  await click('.ew-main button', '取消');
   const toggleField = async () => {
     await click('.ew-main button', '改近况');
     await click(variables + ' summary', '关联楼层变量');
@@ -120,10 +153,30 @@ try {
   const savedSilver = () => page.eval(() => [...document.querySelectorAll('.ew-main .ew-kv-row')]
     .find(row => row.textContent.includes('行囊 / 银两'))?.querySelector('.ew-kv-v')?.textContent);
   await toggleField();
-  const linked = await saveProfile();
-  ok(await savedSilver() === '0' && !linked.includes('行囊 / 干粮'), '只展示所选变量，保留零值');
+  ok(await page.eval(() => document.querySelector('.ew-edit-box').textContent.includes('旧记载有银两十两、干粮三份')),
+    '编辑时可核对旧备注原文');
+  await setResource(2, '干粮', '四份');
+  await click('.ew-main .ew-mode-btn', '重要物品');
+  ok(await page.eval(() => !document.querySelector('#ew-proto-identity')?.getClientRects().length), '看物品时不显示近况编辑框');
+  await click('.ew-main .ew-mode-btn', '近况档案');
+  await tab('待接续');
+  await tab('主角近况');
+  ok(await page.eval(() => document.querySelector('[aria-label="资源余量 2"]')?.value === '四份' &&
+    !!document.querySelector('.ew-edit-box details input:checked')), '同一回复内翻看物品和待接续后保留草稿与勾选');
+  await click('.ew-main button', '取消');
   await toggleField();
-  ok(!(await saveProfile()).includes('行囊 / 银两'), '解除关联后去掉变量');
+  const linked = await saveProfile();
+  ok(await savedSilver() === '0' && !linked.includes('行囊 / 干粮') && !linked.includes('十两'),
+    '银两只用已选数字，保留零值，隐藏旧备注');
+  ok(linked.includes('干粮') && linked.includes('三份'), '未关联的干粮保留剧情记录');
+  await click('.ew-main button', '改近况');
+  await setResource(1, '干粮', '两份');
+  const edited = await saveProfile();
+  ok(await savedSilver() === '0' && edited.includes('两份') && !edited.includes('三份'), '关联期间可单独修改剧情资源');
+  await toggleField();
+  const released = await saveProfile();
+  ok(await savedSilver() === '0' && !released.includes('关联楼层变量') && !released.includes('十两'),
+    '解除关联后沿用最新值，交给剧情继续记录');
   await page.eval(() => {
     TavernHelper.getVariables = () => ({ stat_data: { 行囊: { 银两: [0], 干粮: 6 } } });
   });
