@@ -128,6 +128,7 @@ const memForm = reactive({
   embBaseUrl: props.memoryConfig.embedding?.baseUrl ?? '',
   embApiKey: props.memoryConfig.embedding?.apiKey ?? '',
   embModel: props.memoryConfig.embedding?.model ?? '',
+  decEnabled: props.memoryConfig.decisions?.enabled !== false,
   decBaseUrl: props.memoryConfig.decisions?.baseUrl ?? '',
   decKeysRaw: props.memoryConfig.decisions?.keysRaw ?? '',
   decModel: props.memoryConfig.decisions?.model ?? '',
@@ -278,6 +279,7 @@ watch(
     memForm.embBaseUrl = v.embedding?.baseUrl ?? '';
     memForm.embApiKey = v.embedding?.apiKey ?? '';
     memForm.embModel = v.embedding?.model ?? '';
+    memForm.decEnabled = v.decisions?.enabled !== false;
     memForm.decBaseUrl = v.decisions?.baseUrl ?? '';
     memForm.decKeysRaw = v.decisions?.keysRaw ?? '';
     memForm.decModel = v.decisions?.model ?? '';
@@ -351,6 +353,11 @@ function applyPresetToBackstage(name: string): void {
   saveBackstage();
 }
 
+function toggleDecisionsEnabled(on: boolean): void {
+  memForm.decEnabled = on;
+  saveMem();
+}
+
 function toggleSemanticGreenlight(on: boolean): void {
   memForm.decSemanticGreenlight = on;
   const savedDec = props.memoryConfig.decisions;
@@ -392,6 +399,7 @@ function saveMem(): void {
       : undefined,
     decisions: hasDecisions
       ? {
+          ...(memForm.decEnabled ? {} : { enabled: false }),
           baseUrl: decBaseUrl, keysRaw: memForm.decKeysRaw.trim(), model: decModel, minScore,
           ...(fallbackLlm ? { fallbackLlm } : {}),
           ...(memForm.decSemanticGreenlight ? { semanticGreenlight: true } : {}),
@@ -861,38 +869,13 @@ function stage2Class(t: RunTrace): string {
           <div class="ew-fields">
             <div class="ew-field">
               <label for="ew-emb-base">向量接口地址</label>
-              <input
-                id="ew-emb-base"
-                v-model="memForm.embBaseUrl"
-                class="ew-input"
-                name="embedding-base-url"
-                type="url"
-                inputmode="url"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="https://api.siliconflow.cn/v1"
-              />
+              <input id="ew-emb-base" v-model="memForm.embBaseUrl" class="ew-input" name="embedding-base-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://api.siliconflow.cn/v1" />
             </div>
             <div class="ew-field">
               <label for="ew-emb-key">向量接口密钥</label>
               <div class="ew-secret">
-                <input
-                  id="ew-emb-key"
-                  v-model="memForm.embApiKey"
-                  :type="showEmbKey ? 'text' : 'password'"
-                  class="ew-input"
-                  name="embedding-api-key"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="sk-…"
-                />
-                <button
-                  type="button"
-                  class="ew-infield"
-                  :class="{ 'is-revealed': showEmbKey }"
-                  :aria-label="showEmbKey ? '隐藏向量接口密钥' : '显示向量接口密钥'"
-                  @click="showEmbKey = !showEmbKey"
-                >
+                <input id="ew-emb-key" v-model="memForm.embApiKey" :type="showEmbKey ? 'text' : 'password'" class="ew-input" name="embedding-api-key" autocomplete="off" spellcheck="false" placeholder="sk-…" />
+                <button type="button" class="ew-infield" :class="{ 'is-revealed': showEmbKey }" :aria-label="showEmbKey ? '隐藏向量接口密钥' : '显示向量接口密钥'" @click="showEmbKey = !showEmbKey">
                   <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true">
                     <path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z" />
                     <circle cx="8" cy="8" r="2" />
@@ -906,6 +889,13 @@ function stage2Class(t: RunTrace): string {
               <input id="ew-emb-model" v-model="memForm.embModel" class="ew-input" name="embedding-model" autocomplete="off" spellcheck="false" placeholder="BAAI/bge-m3" />
             </div>
           </div>
+          <label class="ew-switch-row">
+            <span class="ew-switch-text">
+              <b>启用语义精排（谷歌 / 备用快速模型）</b>
+              <span>关闭后暂停全部精排与绿灯语义补亮（仅用本地+向量，零额外请求），下方已填的密钥和地址完整保留，记忆多了随时再开。</span>
+            </span>
+            <input type="checkbox" class="ew-switch" :checked="memForm.decEnabled" @change="toggleDecisionsEnabled(($event.target as HTMLInputElement).checked)" />
+          </label>
           <div class="ew-fields">
             <div class="ew-field">
               <label for="ew-dec-base">精排接口地址</label>

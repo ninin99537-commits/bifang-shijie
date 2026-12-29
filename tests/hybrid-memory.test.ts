@@ -948,5 +948,40 @@ describe('三路满配记忆引擎与逐级降级', () => {
     );
     expect(capturedMaxTokens).toBeGreaterThanOrEqual(1024);
     expect(answers.q0?.score).toBe(2.5);
+
+    // 6) 关闭精排开关（enabled: false）时保留全部配置，但零精排/补亮请求且总超时回退至紧凑 15s
+    const disabledDec = {
+      enabled: false,
+      baseUrl: 'https://g.local',
+      keysRaw: 'k1',
+      model: 'm1',
+      semanticGreenlight: true,
+      fallbackLlm: { baseUrl: 'http://127.0.0.1:11434', apiKey: '', model: 'qwen3:8b', timeoutMs: 60_000 },
+    };
+    expect(resolveRecallTimeouts(disabledDec).totalTimeoutMs).toBe(15_000);
+    let anyNetworkCall = 0;
+    const guardFetch: typeof fetch = async () => {
+      anyNetworkCall += 1;
+      throw new Error('关闭精排后绝不应发起任何精排请求');
+    };
+    const repo = new MemoryWorldRepository();
+    const disabledRes = await searchMemoriesHybrid({
+      chatId: 'c_dec_off',
+      repo,
+      allMemories: [{ ...mkMem('m_off', '雨夜阁楼之约', 'r1'), chat_id: 'c_dec_off' }],
+      disclosureEdges: [],
+      request: { query: '雨夜阁楼', limit: 5, max_order: 5, ancestor_rev_ids: new Set(['r1']) },
+      config: { decisions: disabledDec },
+      fetchFn: guardFetch,
+    });
+    const disabledGl = await selectSemanticGreenlightEntries({
+      cfg: disabledDec,
+      query: '雨夜阁楼',
+      candidates: [{ id: 'detail:npc_a', comment: '【彼方世界】人物明细·苏璃', content: '雨夜阁楼' }],
+      fetchFn: guardFetch,
+    });
+    expect(anyNetworkCall).toBe(0);
+    expect(disabledRes.mode).toBe('fallback_local');
+    expect(disabledGl.hits).toEqual([]);
   });
 });

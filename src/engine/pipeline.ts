@@ -774,7 +774,7 @@ export class WorldEngine {
     const query = recentText.trim();
     const l3Query = (options?.l3Query ?? recentText).trim();
     const scanText = options?.scanText ?? recentText;
-    const semanticGreenlightOn = Boolean(this.memoryConfig?.decisions?.semanticGreenlight && l3Query);
+    const semanticGreenlightOn = Boolean(decisionsReady(this.memoryConfig?.decisions) && this.memoryConfig?.decisions?.semanticGreenlight && l3Query);
     const unmatchedGreenlight = semanticGreenlightOn
       ? collectUnmatchedGreenlightCandidates(
           projectWorldbookEntries(head, {

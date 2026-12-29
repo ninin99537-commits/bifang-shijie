@@ -625,6 +625,8 @@ export const LlmRerankConfigSchema = z.object({
 });
 
 export const DecisionsConfigSchema = z.object({
+  /** 语义精排总开关（默认开启；关闭后保留下方密钥与模型配置，仅用本地+向量且零精排请求） */
+  enabled: z.boolean().optional(),
   baseUrl: z.string().default(''),
   keysRaw: z.string().default(''),
   model: z.string().default(''),

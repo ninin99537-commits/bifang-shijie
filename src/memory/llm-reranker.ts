@@ -16,8 +16,9 @@ export function llmRerankerReady(cfg?: LlmRerankConfig): boolean {
 export function resolveRecallTimeouts(decisions?: DecisionsConfig): RecallTimeouts {
   const l2TimeoutMs = 4_000;
   const l3TimeoutMs = decisions?.timeoutMs ?? 10_000;
-  const hasLlm = llmRerankerReady(decisions?.fallbackLlm);
-  const hasGoogle = Boolean(decisions?.baseUrl?.trim() && decisions?.keysRaw?.trim() && decisions?.model?.trim());
+  if (!decisions || decisions.enabled === false) return { l2TimeoutMs, l3TimeoutMs, totalTimeoutMs: 15_000 };
+  const hasLlm = llmRerankerReady(decisions.fallbackLlm);
+  const hasGoogle = Boolean(decisions.baseUrl?.trim() && decisions.keysRaw?.trim() && decisions.model?.trim());
   if (hasLlm) {
     const llmMs = decisions!.fallbackLlm!.timeoutMs ?? DEFAULT_LLM_RERANK_TIMEOUT_MS;
     const totalTimeoutMs = Math.min(240_000, Math.max(60_000, llmMs * 2 + l2TimeoutMs + (hasGoogle ? l3TimeoutMs : 0)));

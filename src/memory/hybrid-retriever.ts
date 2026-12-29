@@ -992,8 +992,9 @@ export async function prewarmMemoryVectors(opts: {
 }
 
 export function decisionsReady(cfg?: DecisionsConfig): boolean {
-  const googleOk = Boolean(cfg?.baseUrl.trim() && cfg.model.trim() && parseDecisionKeys(cfg.keysRaw).length);
-  return googleOk || llmRerankerReady(cfg?.fallbackLlm);
+  if (!cfg || cfg.enabled === false) return false;
+  const googleOk = Boolean(cfg.baseUrl.trim() && cfg.model.trim() && parseDecisionKeys(cfg.keysRaw).length);
+  return googleOk || llmRerankerReady(cfg.fallbackLlm);
 }
 
 export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<MemorySearchResult> {
