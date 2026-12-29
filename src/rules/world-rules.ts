@@ -1,5 +1,5 @@
 import { normalizeClues, upsertClue } from '@/storage/clues';
-import { recordNpcObservation } from '@/storage/visibility';
+import { markNpcFieldVisibility } from '@/storage/visibility';
 import { isMemoryInvalidatedInBranch } from '@/storage/repository';
 import {
   cloneSnapshot,
@@ -1399,7 +1399,12 @@ export function migrateMergedEntityRefs(
       copied.push(k);
     }
   }
-  recordNpcObservation(dst, copied, src.visibility === 'secret' ? [] : src.state.observed_fields ?? []);
+  const secretCopied = src.visibility === 'secret'
+    ? copied
+    : copied.filter((key) => src.state.secret_fields?.includes(key as never));
+  const publicCopied = copied.filter((key) => !secretCopied.includes(key));
+  if (secretCopied.length) markNpcFieldVisibility(dst, secretCopied, true);
+  if (publicCopied.length) markNpcFieldVisibility(dst, publicCopied, false);
 
   for (const e of snap.entities) {
     if (e.parent_id === srcId) e.parent_id = e.entity_id === dstId ? null : dstId;
@@ -1655,7 +1660,7 @@ function appendRevealPublicRumorIfMissing(
 /** 动作一旦实际改变，旧计划失效。锁定、未更新和重复上报均不算换动作。 */
 export function updateActivity(
   e: EntityRecord, update: Partial<Omit<EntityRecord['state'], 'proactive_reach'>>,
-  changed: string[], source: 'scene' | 'backstage' | 'manual',
+  changed: string[], source: 'scene' | 'backstage' | 'manual', secret = false,
 ) {
   const known: string[] = [];
   const set = <K extends keyof EntityRecord['state']>(key: K, value: EntityRecord['state'][K] | undefined) => {
@@ -1680,14 +1685,13 @@ export function updateActivity(
     delete e.state.afterglow_note;
     changed.push('afterglow_note');
   }
-  if (source === 'backstage') recordNpcObservation(e, changed, []);
-  else recordNpcObservation(e, [...known, ...changed]);
+  markNpcFieldVisibility(e, [...known, ...changed], source !== 'manual' && secret);
 }
 
 /** 地区和细处一起迁移，未知地区与字段锁均不能造成新旧地址混搭。 */
 function moveEntity(
   e: EntityRecord, regions: EntityRecord[], regionRef: string | null | undefined,
-  detail: string | undefined, changed: string[], observed = false,
+  detail: string | undefined, changed: string[], secret = false,
 ): void {
   const id = regionRef == null ? regionRef : findEntity(regions, regionRef)?.entity_id;
   if (regionRef && !id) return;
@@ -1703,12 +1707,10 @@ function moveEntity(
     e.state.location_detail = next;
     changed.push('location_detail');
   }
-  if (observed) {
-    const confirmed: string[] = [];
-    if (id && id === e.state.location_region_id) confirmed.push('location_region_id');
-    if (detail && detail === e.state.location_detail) confirmed.push('location_detail');
-    recordNpcObservation(e, confirmed);
-  }
+  const touched: string[] = [];
+  if (id !== undefined && id === e.state.location_region_id) touched.push('location_region_id');
+  if (next !== undefined && next === e.state.location_detail) touched.push('location_detail');
+  if (touched.length) markNpcFieldVisibility(e, touched, secret);
 }
 
 /** 只还原同段内被旁白隔开的相邻完整引文。说话人仍由书记员指定，不从旁白猜人。 */
@@ -1993,7 +1995,7 @@ export function applyStage1Output(
           for (const k of ['current_goal', 'inner_burden', 'resources'] as const) {
             if (!locked.has(k) && !existingEnt.state[k] && ne[k]) {
               existingEnt.state[k] = ne[k];
-              if (ne.visibility !== 'secret') recordNpcObservation(existingEnt, [k]);
+              markNpcFieldVisibility(existingEnt, [k], ne.visibility === 'secret');
             }
           }
         }
@@ -2079,7 +2081,6 @@ export function applyStage1Output(
         changed_fields: ['新建'],
       },
     };
-    recordNpcObservation(createdEntity, Object.keys(createdEntity.state));
     snap.entities.push(createdEntity);
     if (createdEntity.visibility === 'secret') newlyCreatedSecretIds.add(createdEntity.entity_id);
     pendingEntityLinks.push({
@@ -2114,7 +2115,6 @@ export function applyStage1Output(
       const regEnt = findEntity(allRegionsNow, link.regionName);
       if (regEnt && regEnt.entity_id !== ent.entity_id) {
         ent.state.location_region_id = regEnt.entity_id;
-        recordNpcObservation(ent, ['location_region_id']);
       }
     } else if (!ent.state.location_region_id && ent.parent_id) {
       const parentEnt = snap.entities.find((e) => e.entity_id === ent.parent_id);
@@ -2203,13 +2203,13 @@ export function applyStage1Output(
     }
     const changed: string[] = [];
 
-    const observed = u.visibility !== 'secret';
+    const secret = u.visibility === 'secret';
     if (u.at_player_location) {
-      if (playerRegionId && e.kind !== 'region') moveEntity(e, allRegionsNow, playerRegionId, out.player_location, changed, observed);
+      if (playerRegionId && e.kind !== 'region') moveEntity(e, allRegionsNow, playerRegionId, out.player_location, changed, secret);
     } else {
-      moveEntity(e, allRegionsNow, u.region_name, u.location_detail, changed, observed);
+      moveEntity(e, allRegionsNow, u.region_name, u.location_detail, changed, secret);
     }
-    updateActivity(e, u, changed, observed ? 'scene' : 'backstage');
+    updateActivity(e, u, changed, secret ? 'backstage' : 'scene', secret);
     recordGoalOutcome(outcomes, e.entity_id, changed, u.goal_outcome?.target === 'current_goal' ? u.goal_outcome : undefined);
 
     // 增量静态档案补全（核心外貌/性格/身世采用追加合并，绝不用单轮零碎细节抹除原设定；尊重 locked_fields）
@@ -2838,8 +2838,9 @@ export function applyWorldDelta(
       e.state[key] = val;
       changed.push(key);
     };
-    moveEntity(e, activeRegions, u.location_region_id, u.location_detail, changed);
-    updateActivity(e, u, changed, 'backstage');
+    const secret = Boolean(u.activity_secret || e.visibility === 'secret');
+    moveEntity(e, activeRegions, u.location_region_id, u.location_detail, changed, secret);
+    updateActivity(e, u, changed, 'backstage', secret);
     if (u.clear_secret_scheme && !u.secret_scheme && e.state.secret_scheme && !e.locked_fields.includes('secret_scheme')) {
       delete e.state.secret_scheme;
       changed.push('secret_scheme');

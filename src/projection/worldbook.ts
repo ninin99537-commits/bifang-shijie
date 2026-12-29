@@ -658,7 +658,7 @@ export function projectWorldbookEntries(
   });
 
   if (activeNpcs.length > 0) {
-    overviewLines.push('【活跃众人近况】只列最近已知情况，各人记录时间可能不同。仅列姓名时动向未知，打算不代表已经发生。');
+    overviewLines.push('【活跃众人近况】以下是各人最近一次记录，可能来自不同时间和地点。主角未亲见前不可凭空知晓，打算不代表已经发生。');
     for (const npc of activeNpcs) {
       const revTag = recentRevealTag(npc);
       const parts = [

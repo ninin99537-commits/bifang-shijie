@@ -88,7 +88,6 @@ function headSnapshot(): WorldSnapshot {
         state: baseState({
           location_detail: '青石镇 / 渡口茶棚',
           doing: '核对被雨水泡皱的货单',
-          observed_fields: ['location_region_id', 'location_detail', 'doing'],
           mood_state: '表面平静，心里记挂旧案',
           next_intent: '雨停后去医馆接人',
           changed_fields: ['doing', 'mood_state'],
@@ -112,6 +111,7 @@ function headSnapshot(): WorldSnapshot {
           doing: '焚烧半页残账',
           mood_state: '不安',
           next_intent: '把药方底册藏进夹层',
+          secret_fields: ['doing', 'next_intent'],
           changed_fields: ['doing', 'next_intent'],
           proactive_reach: {
             medium: '托药童捎来的便条',

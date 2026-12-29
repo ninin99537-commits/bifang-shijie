@@ -501,7 +501,7 @@ export function buildStage2Turn0Messages(input: {
     '消息仅限知情者使用，提及≠知情。确实转述才写 knowledge_propagations，逐跳注明来源记忆、双方与渠道，私下告知不等于公开，传歪保留误传版本。只有形成风声或留下痕迹才写 rumor_ops 并注明发源地和范围，不要用 memory_appends 重复登记。新产生的个人后续事项在本人记忆里用 open_hooks 记录。',
     '结合已知旧事和本地见闻，核对未了事项是否已结清，再判断谁有理由改变路线、习惯、准备或计划。当地可见不等于已目击，听说不等于证实。不得凭表象猜出内情、把幕后账本当作常识或把过往打算当作结果。只写真实变化，允许无反应。',
     '6. 幕后纪要定位：commit_world_delta.narrative_note 只写冷峻客观的【幕后变动台账】（3~5 条要点，格式：主体 → 动作/决策 → 客观结果或痕迹；面向玩家阅读，只写中文名，严禁写出 npc_xxx / T_xxx 等内部 ID），严禁写成散文、心理描写或小说式正文；',
-    '7. 人物幕后更新的 doing 和 next_intent 留在幕后。换动作时只报仍有效的下一步，不报会清掉旧打算。秘密筹划写入 secret_scheme。保密暗线推进、完结或冲突在当地留下可见物证时填 external_sign，人物露出的违和感填 anomaly_trace，被撞见的风声进 rumor_ops。这些公开迹象只写可观察表象，不泄露动机或底牌。',
+    '7. 舞台近况与零剧透隔离：公开人物的常规日常近况（位置、正在做什么、打算、情绪等）会展示给主 AI 用于衔接舞台；仅当本轮人物正在执行主角尚不知情的私下保密行动（如暗中跑路、密谋踩点、刻意隐瞒行踪）时，才在该条 entity_updates 设 activity_secret=true（只隐藏这批保密字段，不影响其他人的常规近况）。换动作时只报仍有效的下一步，不报会清掉旧打算。秘密筹划一律写入 secret_scheme；保密暗线推进、完结或冲突在当地留下可见物证时填 external_sign，人物露出的违和感填 anomaly_trace，被撞见的风声进 rumor_ops，这些公开迹象只写可观察表象，不泄露动机或底牌。',
     GOAL_RULE + '私下计划明确收尾才用 clear_secret_scheme=true，不能由措辞推断完成。' + DEADLINE_RULE,
     '8. 严禁复活已故角色。玩家约定 promise 只读，未到最后期限不得判失约，严禁替主角行动、答复、改期或履约。某项状态未实质变化时省略，严禁换词润色。传话双方限离场名单，须同处具体地点或原有联络渠道，不可凭本轮新建关系、挪动位置或自称公开绕过。metric_ops 仅维护全图/地区/阵营级宏观刻度，个人困境用 personal_plot 时钟。',
   ]
@@ -780,6 +780,7 @@ export function buildStage2Tools(options?: {
                 current_goal: { type: 'string', description: '这段时间在推进的实质目标' },
                 inner_burden: { type: 'string', description: '卡在心里的刺/纠结（公开可感知）' },
                 goal_outcome: goalFields, clear_secret_scheme: { type: 'boolean' },
+                activity_secret: { type: 'boolean', description: '仅当本轮更新的行动/位置/打算属于不该向主AI提前透露的私下保密行动时填true；常规日常省略' },
                 secret_scheme: { type: 'string', description: '私下盘算与暗线计划（仅幕后可见，不入主AI）' },
                 anomaly_trace: { type: 'string', description: '暗线在外留下的可观察异常痕迹（不泄底牌）' },
                 resources: { type: 'string', description: '此刻能调动且外人可见的人力/财力/渠道/把柄' },

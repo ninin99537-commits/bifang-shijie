@@ -1,19 +1,20 @@
 import {
   collectReachablePublicRumors,
-  NpcObservationField,
+  NpcActivityField,
   resolveRegionChain,
   type CommSpeed,
   type EntityRecord,
   type Revision,
 } from './schema';
 
-/** 只记录来源，不复制文本。换值时随新来源一起变，未提到的字段不能跟着整个人物解密。 */
-export function recordNpcObservation(e: EntityRecord, fields: readonly string[], observed: readonly string[] = fields) {
+/** 默认放行公开人物的日常近况；仅私下保密行动按项记入 secret_fields，公开更新时自动解除。 */
+export function markNpcFieldVisibility(e: EntityRecord, fields: readonly string[], secret: boolean) {
   if (e.kind !== 'npc') return;
-  const known = NpcObservationField.options.filter(key => e.visibility !== 'secret' && e.state[key] &&
-    (fields.includes(key) ? observed.includes(key) : e.state.observed_fields?.includes(key)));
-  if (known.length) e.state.observed_fields = known;
-  else delete e.state.observed_fields;
+  const touched = new Set(fields);
+  const hidden = NpcActivityField.options.filter(key => e.state[key] &&
+    (touched.has(key) ? secret : e.state.secret_fields?.includes(key)));
+  if (hidden.length) e.state.secret_fields = hidden;
+  else delete e.state.secret_fields;
 }
 
 /** 已知的保密原文只按完整片段匹配，整项不展示，不在句中挖掉几个词。 */
@@ -58,13 +59,13 @@ export function publicKnowledge(rev: Revision, commSpeed?: CommSpeed) {
       redacted.add('location_region_id');
       redacted.add('location_detail');
     }
-    if (e.kind === 'npc') {
-      for (const key of NpcObservationField.options) {
-        if (state.observed_fields?.includes(key)) continue;
+    if (e.kind === 'npc' && state.secret_fields?.length) {
+      for (const key of state.secret_fields) {
         if (key === 'location_region_id') state.location_region_id = null;
         else if (state[key]) state[key] = '';
         redacted.add(key);
       }
+      delete state.secret_fields;
     }
     for (const key of ['location_detail', 'doing', 'next_intent', 'mood_state', 'current_goal', 'inner_burden',
       'anomaly_trace', 'resources', 'attire_items', 'injury_stamina', 'afterglow_note'] as const) {
@@ -79,7 +80,6 @@ export function publicKnowledge(rev: Revision, commSpeed?: CommSpeed) {
       redacted.add('proactive_reach');
     }
     state.changed_fields = state.changed_fields.filter((f) => !redacted.has(f));
-    if (state.observed_fields) state.observed_fields = state.observed_fields.filter(key => !redacted.has(key));
     return { ...e, state };
   });
   return { entities, reachable };

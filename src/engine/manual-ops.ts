@@ -20,7 +20,7 @@ import { normalizeClues } from '@/storage/clues';
 
 export type ManualEntityPatch = Partial<
   Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
-    state?: Partial<Omit<EntityRecord['state'], 'observed_fields'>>;
+    state?: Partial<Omit<EntityRecord['state'], 'secret_fields'>>;
   }
 >;
 

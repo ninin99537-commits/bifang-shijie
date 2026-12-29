@@ -11,7 +11,6 @@ import {
 } from '@/storage/schema';
 import { clampStoryTime, parseStoryDay, updateStoryResources } from '@/rules/world-rules';
 import { upsertClue } from '@/storage/clues';
-import { recordNpcObservation } from '@/storage/visibility';
 import { promiseDeadline } from '@/rules/story-time';
 import { extractJsonObject, type LlmCaller, type LlmMessage } from './llm-client';
 
@@ -1001,7 +1000,6 @@ export function mergeBootstrapOutputs(
     if (e.kind === 'npc' && e.status === 'active' && !e.state.location_region_id && playerRegionId) {
       e.state.location_region_id = playerRegionId;
     }
-    recordNpcObservation(e, Object.keys(e.state));
   }
 
   const regCount = snap.entities.filter((e) => e.kind === 'region').length;

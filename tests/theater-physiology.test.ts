@@ -26,7 +26,6 @@ function mkNpc(id: string, name: string): EntityRecord {
       mood_state: '平静',
       next_intent: '打探',
       afterglow_note: '神色明显消瘦',
-      observed_fields: ['afterglow_note'],
       core_stagnant_rounds: 0,
       changed_fields: [],
     },

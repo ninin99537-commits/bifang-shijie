@@ -87,14 +87,14 @@ export const ProactiveReachSchema = z.object({
   unanswered_rounds: z.number().int().min(0).default(0),
 });
 
-/** 这些人物近况可由现场和幕后各自更新。只有当前值的公开来源经确认才允许投影。 */
-export const NpcObservationField = z.enum([
+/** 这些人物近况默认向主 AI 展示；仅当被标为私下保密行动时才在投影时屏蔽。 */
+export const NpcActivityField = z.enum([
   'location_region_id', 'location_detail', 'doing', 'next_intent', 'afterglow_note',
   'mood_state', 'current_goal', 'inner_burden', 'resources',
 ]);
 
 export const EntityStateSchema = z.object({
-  observed_fields: z.array(NpcObservationField).optional(),
+  secret_fields: z.array(NpcActivityField).optional(),
   location_region_id: z.string().nullable().default(null),
   location_detail: z.string().default(''),
   doing: z.string().default(''),
@@ -1567,6 +1567,7 @@ export const WorldDeltaSchema = z.object({
     z.object({
       entity_id: llmOptStr(),
       ...actorUpdate,
+      activity_secret: llmOptBool(),
       secret_scheme: llmOptStr(),
       clear_secret_scheme: llmOptBool(),
       location_region_id: optionalReference,
