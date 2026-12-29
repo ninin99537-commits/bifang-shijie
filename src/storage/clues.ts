@@ -15,7 +15,7 @@ function union(previous: string[] = [], incoming: string[] = [], limit = Infinit
   return [...values];
 }
 
-type CluePatch = Partial<ClueRecord> & Pick<ClueRecord, 'title'>;
+type CluePatch = Partial<ClueRecord> & Pick<ClueRecord, 'title'> & { replace_facts?: boolean };
 
 /** 保留首次建档的编号，后续只更新本次提供的内容。合并已存记录不丢弃历史事实。 */
 function combine(old: ClueRecord | undefined, patch: CluePatch, stored: boolean): ClueRecord | undefined {
@@ -25,6 +25,7 @@ function combine(old: ClueRecord | undefined, patch: CluePatch, stored: boolean)
   const knowers = union(old?.knowers, patch.knowers, stored ? Infinity : 10);
   const misinformed = union(old?.misinformed, patch.misinformed).filter(name => !knowers.includes(name));
   const nextStep = patch.next_step === undefined ? old?.next_step : patch.next_step.trim();
+  const replaceFacts = !stored && Boolean(patch.replace_facts) && Boolean(patch.confirmed_facts?.some(s => s.trim()));
   return {
     clue_id: old?.clue_id ?? patch.clue_id ?? makeId('clu'),
     title: old?.title ?? title,
@@ -34,7 +35,9 @@ function combine(old: ClueRecord | undefined, patch: CluePatch, stored: boolean)
     related_names: union(old?.related_names, patch.related_names, stored ? Infinity : 8),
     knowers,
     misinformed: stored ? misinformed : misinformed.slice(0, Math.max(10, old?.misinformed.length ?? 0)),
-    confirmed_facts: union(old?.confirmed_facts, patch.confirmed_facts, stored ? Infinity : 6),
+    confirmed_facts: replaceFacts
+      ? union([], patch.confirmed_facts, 6)
+      : union(old?.confirmed_facts, patch.confirmed_facts, stored ? Infinity : 6),
     ...(nextStep ? { next_step: nextStep } : {}),
   };
 }

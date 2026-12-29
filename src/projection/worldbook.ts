@@ -6,6 +6,7 @@ import {
   computeDisplayAge,
   collectReachablePublicRumors as reachableRumorsAt,
   formatPromiseTime,
+  formatStoryTimeWithWeekday,
   resourceFieldName,
   formatThreadContent,
   hashText,
@@ -83,9 +84,12 @@ function formatRelationAnchorLine(
   npc: EntityRecord,
   rel: RelationEdge | undefined,
   stanceEnabled = true,
+  isSafe: (text?: string) => boolean = () => true,
 ): string {
   const romanceOn = isEntityRomanceActive(npc);
-  if (!romanceOn && !stanceEnabled) return '';
+  const impression = rel?.impression?.trim();
+  const safeImpression = impression && isSafe(impression) ? impression : '';
+  if (!romanceOn && !stanceEnabled && !safeImpression) return '';
   if (!rel && !npc.core_boundary) return '';
   const attach = npc.attachment_style ? `（${ATTACHMENT_LABEL[npc.attachment_style]}）` : '';
   const parts: string[] = [];
@@ -124,6 +128,9 @@ function formatRelationAnchorLine(
   }
   if (rel?.tags?.length) {
     parts.push(`关系印象：${rel.tags.slice(0, 4).join('、')}`);
+  }
+  if (safeImpression) {
+    parts.push(`对主角印象：${safeImpression}`);
   }
   if (npc.core_boundary?.trim()) {
     parts.push(`底线：${npc.core_boundary.trim()}`);
@@ -520,7 +527,7 @@ export function projectWorldbookEntries(
       : '';
   if (rev.story_time || activeWeather) {
     const timeParts = [
-      rev.story_time ? `时刻：${rev.story_time}` : '',
+      rev.story_time ? `时刻：${formatStoryTimeWithWeekday(rev.story_time)}` : '',
       activeWeather ? `天时：${activeWeather}` : '',
     ].filter(Boolean);
     overviewLines.push(timeParts.join('｜'));
@@ -823,7 +830,7 @@ export function projectWorldbookEntries(
       npc.state.resources ? `筹码：${npc.state.resources}` : '',
       npc.state.injury_stamina ? `身体：${npc.state.injury_stamina}` : '',
       npc.state.attire_items ? `随身：${npc.state.attire_items}` : '',
-      formatRelationAnchorLine(npc, rel, opts?.stanceEnabled !== false),
+      formatRelationAnchorLine(npc, rel, opts?.stanceEnabled !== false, isSafePublicName),
       peerRels.length > 0
         ? `人际：${peerRels.slice(0, 6).map((r) => `${nameOf(r.to_id)}(${r.relation_type || r.summary})`).join('；')}`
         : '',

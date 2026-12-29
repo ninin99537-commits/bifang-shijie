@@ -51,6 +51,7 @@ const emit = defineEmits<{
     patch: Partial<
       Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
         state?: Partial<EntityRecord['state']>;
+        player_impression?: string;
       }
     >,
   ): void;
@@ -75,7 +76,7 @@ const editDraft = ref({
   name: '', aliasesText: '', identity_anchor: '', appearance: '', personality: '',
   scarsText: '', background: '', speech_habit: '', core_boundary: '', location_detail: '',
   doing: '', mood_state: '', next_intent: '', current_goal: '', inner_burden: '',
-  secret_scheme: '', resources: '', visibility: 'public' as 'public' | 'secret',
+  secret_scheme: '', resources: '', player_impression: '', visibility: 'public' as 'public' | 'secret',
 });
 
 const STATUS_RANK: Record<EntityRecord['status'], number> = {
@@ -308,6 +309,7 @@ function openEditForm(npc: EntityRecord): void {
     inner_burden: npc.state.inner_burden || '',
     secret_scheme: npc.state.secret_scheme || '',
     resources: npc.state.resources || '',
+    player_impression: relFor(npc)?.impression || '',
     visibility: npc.visibility ?? 'public',
   };
   editOpenId.value = npc.entity_id;
@@ -330,6 +332,8 @@ function submitEditForm(npc: EntityRecord): void {
   for (const key of Object.keys(statePatch) as (keyof typeof statePatch)[]) {
     if ((statePatch[key] ?? '') === (npc.state[key] ?? '')) delete statePatch[key];
   }
+  const prevImp = relFor(npc)?.impression?.trim() || '';
+  const nextImp = editDraft.value.player_impression.trim();
   emit('update-entity', npc.entity_id, {
     name,
     aliases,
@@ -340,6 +344,7 @@ function submitEditForm(npc: EntityRecord): void {
     background: editDraft.value.background.trim() || undefined,
     speech_habit: editDraft.value.speech_habit.trim() || undefined,
     core_boundary: editDraft.value.core_boundary.trim() || undefined,
+    ...(nextImp !== prevImp ? { player_impression: nextImp } : {}),
     ...(!props.immersive ? { visibility: editDraft.value.visibility } : {}),
     state: statePatch,
   });
@@ -661,6 +666,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
                 <div class="ew-field"><label>当前目标<input v-model="editDraft.current_goal" class="ew-input" /></label></div>
                 <div class="ew-field"><label>心事<input v-model="editDraft.inner_burden" class="ew-input" /></label></div>
                 <div class="ew-field"><label>资源/筹码<input v-model="editDraft.resources" class="ew-input" /></label></div>
+                <div class="ew-field"><label>对主角印象<input v-model="editDraft.player_impression" class="ew-input" placeholder="他眼里对主角的一句话印象/偏见" /></label></div>
                 <div class="ew-field"><label>核心底线<input v-model="editDraft.core_boundary" class="ew-input" /></label></div>
                 <div class="ew-field"><label>外貌特征<input v-model="editDraft.appearance" class="ew-input" /></label></div>
                 <div class="ew-field"><label>核心性格<input v-model="editDraft.personality" class="ew-input" /></label></div>
@@ -713,6 +719,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           <!-- 档案键值表 -->
           <div class="ew-kv-list">
             <div v-if="selectedNpc.identity_anchor" class="ew-kv-row"><span class="ew-kv-k">身份</span><span class="ew-kv-v">{{ selectedNpc.identity_anchor }}</span></div>
+            <div v-if="relFor(selectedNpc)?.impression" class="ew-kv-row"><span class="ew-kv-k">对主角印象</span><span class="ew-kv-v">{{ relFor(selectedNpc)?.impression }}</span></div>
             <div class="ew-kv-row"><span class="ew-kv-k">位置</span><span class="ew-kv-v">{{ [regionNameFor(selectedNpc.state.location_region_id), selectedNpc.state.location_detail].filter(Boolean).join(' · ') || '未知' }}</span></div>
             <div class="ew-kv-row">
               <span class="ew-kv-k">在做</span>

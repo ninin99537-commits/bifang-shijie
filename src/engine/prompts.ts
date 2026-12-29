@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import {
   type DialogueLineSchema, FactionDecisionSchema, GoalOutcomeSchema,
-  formatPromiseTime, formatThreadContent,
+  formatPromiseTime, formatStoryTimeWithWeekday, formatThreadContent,
   isEntityRomanceActive,
   isNarrativeRecord, isUncertainMemory,
   PROMISE_ACTIONS,
@@ -226,12 +226,12 @@ export function buildStage1Messages(input: {
     '   - continuation_ops：仅照抄本次清单的 point_id，每项一次。keep 保留，wait 条件未到原样保留，completed 已回应或 invalidated 确定失效必须给出本轮依据 evidence。换场、换话题不算完成。新增用 add，省略 point_id，text 写待接动作，condition 写触发条件。不要重报旧项或重复承诺。',
     '   - protagonist_update：仅记主角动态衣着(outfit)、身体/异常状态(status，恢复用 clear_status=true，临时状态可填 status_until_label，自动恢复日另给 status_until_day)、身份(identity)。resource_changes 逐项报主角知情且确有变化的随身资源。沿用已有名称，区分不同存放处，每项只报一次。value 填变动后余量含单位（零有效），明确失去才填 null，未兑现的约定不入账。' + (proto?.resource_fields ? '已关联变量只读，不得用别名重复计入。若已有剧情项确定与关联项是同一笔，用原名和 null 移除重复的剧情项。其余资源照常更新。' : ''),
     '   - item_ops：仅收关键道具/信物/钥匙/证据/重要装备，绝不收常见日用品；物品被彻底消耗/损毁/丢弃时先写入本轮纪要再 op="remove"；',
-    '   - clue_ops：同一件事保留原题，用已有 clue_id 更新问题与进展，不因换问法另开一条。不同事件取能区分的标题。主角已察觉的问题标 public，隐藏答案单独记 secret。只揭开一部分时，公开面只写主角已知内容，标题也不得泄密。knowers 知情者和 misinformed 未知或误解者填具体名字，主角用 PLAYER。转述、猜想不写入 confirmed_facts。结案先记入纪要，再按对应 clue_id 执行 resolve。',
+    '   - clue_ops：同一件事保留原题，用已有 clue_id 更新问题与进展，不因换问法另开一条。不同事件取能区分的标题。主角已察觉的问题标 public，隐藏答案单独记 secret。只揭开一部分时，公开面只写主角已知内容，标题也不得泄密。knowers 知情者和 misinformed 未知或误解者填具体名字，主角用 PLAYER。转述、猜想不写入 confirmed_facts。已过时的短期过渡线索及时 resolve 移出；同一条线索事实积累过多时，在 confirmed_facts 合并精简为 3~5 条核心要点并设 replace_facts=true。结案先记入纪要，再按对应 clue_id 执行 resolve。',
     '   - on_scene_updates 的 doing 和 next_intent 只写正文已表现的动作和明确透露的打算。换动作后没报新打算会清空旧打算，原计划仍有效时请重报。只提及或没有回复不能推断对方私下的行动和动机。',
     '7. chronicle_entry 只记录整楼经过和原话，含传闻时明确是谁说的；待办写 open_hooks，保留时间与条件。整楼不给任何角色当作个人见闻。逐件用 memory_events 只记有后续影响的认知差异、需追踪或能传递的具体事实。仅主角自己做过的普通动作已入纪要就不再复述；不得因此省略其他人的知情范围、私下见闻或更正。owner_names 只填实际听到或看见该件事的人，主角用 PLAYER。同场、提及、被议论都不算知情；私聊、内心推断与公开规则务必分开。每项需注明 source_detail，推测用 inferred，传闻用 rumor。',
     '首次当面或远程告知用 told，双方须在 presence_map 标明在场或远程，speaker_name 填说话者，owner_names 仅填一名听者，medium 填渠道；summary 只写实际转述内容。其他来源省略说话者和渠道。听者的私人反应另记。旧事直接转述用 knowledge_propagations.memory_id，纠正本人旧认知用 supersedes_id，只照抄下列编号，缺编号不得用文字替代或重复登记。',
     '   - 只有确有可流传的风声或可见痕迹才写 world_ripples。origin_region_id 填实际发源地区名或编号，省略表示主角所在地。校内巡查这类仅影响当地的事用 local。已传开的说法写 public 的 mutated_text，需经人传开才填 channels。没有具体传播者就不要虚构渠道或提前公开。只有痕迹则填 secret，external_sign 只写当地可见表象。私聊不写成风声。' + rumorChannels,
-    '8. 角色间的非对称关系（NPC↔NPC、NPC↔组织、或对主角的具名心结/恩情印记）写进 social_relation_ops。每条只写 from_name 对 to_name 的态度、信任和心结。双方各有依据时交换姓名分写两条，分别说明各自的判断与行动，不复制，不替玩家猜态度。例行服务和同场不建立关系。仅当主角的公开重大事迹在某组织或地区形成公认风评时，才写入 from_name=组织或地区名、to_name=主角 的风评边（普通日常禁填）；',
+    '8. 角色间的非对称关系（NPC↔NPC、NPC↔组织、或对主角的印象/偏见与具名心结/恩情印记）写进 social_relation_ops。每条只写 from_name 对 to_name 的态度、信任、心结，以及（看法成型或明显扭转时）一句话主观印象/偏见 impression（勿抄单轮事件经过）。双方各有依据时交换姓名分写两条，分别说明各自的判断与行动，不复制，不替玩家猜态度。例行服务和同场不建立关系。仅当主角的公开重大事迹在某组织或地区形成公认风评时，才写入 from_name=组织或地区名、to_name=主角 的风评边（普通日常禁填）；',
     input.chat.switches.faction_turn ? '正文明确授予或撤销代表权，才在组织→个人的 social_relation_ops 附 delegation:{action:"grant|revoke",evidence:"原文权限和范围"}。加入、隶属、私交不算授权。' : '',
     GOAL_RULE + '现场只核对 current_goal，不得读取或填写私下计划。只有明确位于主角当前地点才填 at_player_location=true，否则填 region_name 和 location_detail。',
     `9. ${stanceOn || romanceOn ? '立场与恋爱只报方向/类型/强度/依据，严禁输出数字；' : ''}current_goal / inner_burden / resources 缺失时可依据本轮明确言行首次归纳；已有值仅在确有长期变化时更新，禁止用琐事、衣物、猜测或“无”覆盖。anomaly_trace 只写可观察异常。未实质变动的字段直接省略，严禁换词润色。`,
@@ -256,7 +256,7 @@ export function buildStage1Messages(input: {
       ? '  "player_gender": "female|male|other（仅人设或正文明确时填，无依据省略）",' : '',
       `  "protagonist_update": {"identity":"仅新头衔/身份变化时填","outfit":"仅衣着变化时填","status":"仅伤病/疲劳/异常状态变化时填(恢复另填 clear_status=true)","status_until_label":"预计恢复时间/天数(选填)","status_until_day":null,"resource_changes":[{"name":"资源名","value":"当前余量或状态"}]${pendingNote ? ',"note_resources":[{"name":"旧备注中的资源名","value":"原余量含单位"}]' : ''}},`,
       '  "item_ops": [{"op":"upsert|remove","name":"关键物品名","aliases":["常用简称(选填)"],"owner":"主角或角色名","location":"存放处","brief":"≤20字一句话简介","detail":"仅需记住详细来历或效果时填(将作绿灯)","status":"如已装备/破损/遗失(选填)","quantity":1}],',
-      '  "clue_ops": [{"op":"upsert|resolve","clue_id":"更新或结案已有线索时填","title":"线索简短称呼","kind":"clue|info_gap|foreshadow","visibility":"public|secret","question":"≤60字核心问题","related_names":[],"knowers":["知情者具体名"],"misinformed":["未知或误解者具体名"],"confirmed_facts":["已核实事实"],"next_step":"触发条件或下一步(选填)","resolution":"仅op=resolve时填一句话结案结果"}],',
+      '  "clue_ops": [{"op":"upsert|resolve","clue_id":"更新或结案已有线索时填","title":"线索简短称呼","kind":"clue|info_gap|foreshadow","visibility":"public|secret","question":"≤60字核心问题","related_names":[],"knowers":["知情者具体名"],"misinformed":["未知或误解者具体名"],"confirmed_facts":["已核实事实"],"replace_facts":false,"next_step":"触发条件或下一步(选填)","resolution":"仅op=resolve时填一句话结案结果"}],',
       ...(input.chat.switches.skills
         ? [
             '  "skill_ops": [{"op":"upsert|remove","name":"技能名","aliases":["简称(选填)"],"kind":"主动|被动|异能等","level":"阶段/等级","brief":"≤20字简介","effect":"详细效果说明(选填,将作绿灯)"}],',
@@ -272,7 +272,7 @@ export function buildStage1Messages(input: {
       ...(stanceOn ? ['  "stance_events": [],'] : []),
       ...(romanceOn ? ['  "romance_events": [],'] : []),
       ...(input.chat.switches.physiology ? ['  "physiology_events": [],'] : []),
-      '  "social_relation_ops": [{"from_name":"","to_name":"","relation_type":"","summary":"","trust_delta":0,"add_modifier":{"label":"具名心结或恩情","polarity":"positive|negative|complex","intensity":"微|小|中|大","ttl_days":30},"resolve_modifier_label":""}],',
+      '  "social_relation_ops": [{"from_name":"","to_name":"","relation_type":"","summary":"","impression":"对对方的一句话主观印象或偏见(仅成型或扭转时填)","trust_delta":0,"add_modifier":{"label":"具名心结或恩情","polarity":"positive|negative|complex","intensity":"微|小|中|大","ttl_days":30},"resolve_modifier_label":""}],',
       '  "knowledge_propagations": [{"memory_id":"已有记忆编号","from_name":"转述者","to_name":"听者","medium":"当面/短信/传闻","is_public":false,"distorted_summary":"若传歪则填走样版本，如实转述省略"}],',
       '  "memory_events": [{"major_change":"仅重大变故填true","owner_names":[],"speaker_name":"","medium":"","entity_names":[],"focal_names":[],"concepts":[],"open_hooks":[],"summary":"","source_type":"witnessed|told|inferred|rumor","source_detail":"","salience":"milestone|high|normal|low","supersedes_id":""}],',
       `  "world_ripples": [{"title":"","content":"","visibility":"public|secret","channels":[],"mutated_text":"","origin_region_id":"","spread_scope":"${RUMOR_SCOPES.join('|')}","external_sign":""}],`,
@@ -282,7 +282,7 @@ export function buildStage1Messages(input: {
   ].filter(Boolean).join('\n\n');
 
   const dynamicUser = [
-    `【上一轮权威时间】${input.previousStoryTime || '未知'}`,
+    `【上一轮权威时间】${input.previousStoryTime ? formatStoryTimeWithWeekday(input.previousStoryTime) : '未知'}`,
     input.baseSnapshot.continuation_points?.length ? '【待接续，检查条件与完成情况】' + input.baseSnapshot.continuation_points.map((s, i) => `C${i + (input.baseSnapshot.continuation_start ?? 1)} ${s}`).join('；') : '',
     protoLine ? `【主角当前动态】${protoLine}` : '',
     pendingNote ? `【待整理的旧资源备注，仅供核对】${JSON.stringify(pendingNote)}\n在 protagonist_update.note_resources 中逐项列出本人知情、未被现有记录覆盖的旧资源，每项只列一次。排除同义项与未兑现的约定。确无余项才填 []，无法判断则省略该字段。本轮变化另填 resource_changes，名称与整理结果一致。` : '',
@@ -631,7 +631,7 @@ export function buildStage2Turn0Messages(input: {
     .join('\n\n');
 
   const dynamicTurn0 = [
-    `【当前权威时刻】${input.storyTime || '未知'}（剧情日:${input.storyDay ?? '未知'}｜剧情序:${input.storyOrder}｜本轮流逝时长:${spanLabel}${input.snapshot.weather ? `｜天时:${input.snapshot.weather}` : ''}）`,
+    `【当前权威时刻】${input.storyTime ? formatStoryTimeWithWeekday(input.storyTime) : '未知'}（剧情日:${input.storyDay ?? '未知'}｜剧情序:${input.storyOrder}｜本轮流逝时长:${spanLabel}${input.snapshot.weather ? `｜天时:${input.snapshot.weather}` : ''}）`,
     pluginPrompt,
     paceBlock,
     crisisBlock,
@@ -963,6 +963,7 @@ export function buildStage2Tools(options?: {
                 to_name: { type: 'string' },
                 relation_type: { type: 'string' },
                 summary: { type: 'string' },
+                impression: { type: 'string', description: 'from眼里对to的一句话主观印象或偏见（仅成型或明显扭转时填，勿抄事件经过）' },
                 trust_delta: { type: 'number' },
                 add_modifier: {
                   type: 'object',
@@ -1036,6 +1037,7 @@ export function buildStage2Tools(options?: {
                 knowers: { type: 'array', items: { type: 'string' } },
                 misinformed: { type: 'array', items: { type: 'string' } },
                 confirmed_facts: { type: 'array', items: { type: 'string' } },
+                replace_facts: { type: 'boolean', description: '合并精简已有事实列表为3~5条要点时填true' },
                 next_step: { type: 'string' },
                 resolution: { type: 'string' },
               },

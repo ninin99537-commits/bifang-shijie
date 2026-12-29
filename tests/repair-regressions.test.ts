@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { advanceBackstageClock, applyKnowledgePropagations, applyStage1Output, applyWorldDelta, reconcileIncomingMemories } from '@/rules/world-rules';
 import { filterVisibleMemories } from '@/memory/retrieval';
 import { projectWorldbookEntries } from '@/projection/worldbook';
-import { RevisionSchema, Stage1OutputSchema, WorldDeltaSchema, createDefaultChatMeta, createEmptySnapshot, hashText, type MemoryRecord, type Revision } from '@/storage/schema';
+import { RevisionSchema, Stage1OutputSchema, WorldDeltaSchema, createDefaultChatMeta, createEmptySnapshot, formatStoryTimeWithWeekday, hashText, type MemoryRecord, type Revision } from '@/storage/schema';
 import { MemoryWorldRepository, normalizeRevision } from '@/storage/repository';
 import { publicKnowledge } from '@/storage/visibility';
 import { applyManualEntityMerge, applyManualEntityPatch, applyManualSnapshotUpsert } from '@/engine/manual-ops';
@@ -654,5 +654,84 @@ describe('剧情纪要、人物知情与约定进展', () => {
     expect(await recall()).not.toContain('vthr:T1');
     expect((await engine.checkoutRevision(chatId, first.rev_id))?.snapshot.threads[0].result).toContain('一比零');
     expect((await repo.listMemories(chatId)).find(m => m.memory_id === first.snapshot.threads[0].source_memory_id)?.key_dialogue).toBe(quote);
+  });
+
+  it('仅现代公历自动补注星期几，古代/异界/遥远未来与已有星期原文均不动', () => {
+    expect(formatStoryTimeWithWeekday('2018-09-04 14:35')).toBe('2018-09-04（周二） 14:35');
+    expect(formatStoryTimeWithWeekday('2018年9月7日 晚上')).toBe('2018年9月7日（周五） 晚上');
+    expect(formatStoryTimeWithWeekday('2018-09-04（周二） 14:35')).toBe('2018-09-04（周二） 14:35');
+    expect(formatStoryTimeWithWeekday('天宝三年七月初七 戌时')).toBe('天宝三年七月初七 戌时');
+    expect(formatStoryTimeWithWeekday('新纪元 2388-05-01 09:00')).toBe('新纪元 2388-05-01 09:00');
+    expect(formatStoryTimeWithWeekday('第3天 18:00')).toBe('第3天 18:00');
+    const rev = RevisionSchema.parse({
+      rev_id: 'r_wd', chat_id: chatId, floor: 1, story_order: 1, created_at: 1,
+      story_time: '2018-09-04 14:35', snapshot: createEmptySnapshot(),
+    });
+    expect(projectWorldbookEntries(rev)[0].content).toContain('时刻：2018-09-04（周二） 14:35');
+  });
+
+  it('角色对主角印象独立存储与投影，不被单轮流水账覆写，支持手改并屏蔽未曝光秘密名', () => {
+    const stanceCtx = { ...ctx, stanceEnabled: true };
+    const s1 = applyStage1Output(createEmptySnapshot(), Stage1OutputSchema.parse({
+      new_entities: [
+        { name: '林秋', kind: 'npc' },
+        { name: '隐社', kind: 'faction', visibility: 'secret' },
+      ],
+      stance_events: [{
+        entity_name: '林秋', kind: 'shift', direction: '拉近', strength: '小',
+        impression: '热心靠谱但有点爱逞强的同桌',
+        evidence: '借出了课堂笔记并帮忙挡了一句嘴',
+      }],
+    }), stanceCtx).snapshot;
+    const npc = s1.entities[0];
+    const rel1 = s1.relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER')!;
+    expect(rel1.impression).toBe('热心靠谱但有点爱逞强的同桌');
+
+    const s2 = applyStage1Output(s1, Stage1OutputSchema.parse({
+      stance_events: [{
+        entity_name: '林秋', kind: 'shift', direction: '拉近', strength: '微',
+        evidence: '走廊偶遇点头打了个招呼',
+      }],
+    }), stanceCtx).snapshot;
+    expect(s2.relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER')?.impression)
+      .toBe('热心靠谱但有点爱逞强的同桌');
+
+    const s3 = applyWorldDelta(s2, WorldDeltaSchema.parse({
+      social_relation_ops: [{
+        from_name: '林秋', to_name: 'PLAYER',
+        impression: '表面客气实则城府很深的新转学生',
+      }],
+    }), ctx).snapshot;
+    const rev = RevisionSchema.parse({ rev_id: 'r_imp', chat_id: chatId, floor: 3, story_order: 3, created_at: 3, snapshot: s3 });
+    const detail = projectWorldbookEntries(rev).find((e) => e.id === `detail:${npc.entity_id}`)!.content;
+    expect(detail).toContain('对主角印象：表面客气实则城府很深的新转学生');
+
+    const edited = applyManualEntityPatch(rev, npc.entity_id, { player_impression: '怀疑对方和隐社有关' });
+    const hiddenDetail = projectWorldbookEntries(edited).find((e) => e.id === `detail:${npc.entity_id}`)!.content;
+    expect(hiddenDetail).not.toContain('隐社');
+    const cleared = applyManualEntityPatch(edited, npc.entity_id, { player_impression: '' });
+    expect(cleared.snapshot.relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER')?.impression).toBeUndefined();
+  });
+
+  it('线索更新默认增量追加事实，传 replace_facts=true 时合并精简为新要点', () => {
+    const s1 = applyStage1Output(createEmptySnapshot(), Stage1OutputSchema.parse({
+      clue_ops: [{
+        op: 'upsert', title: '实验签字', visibility: 'public', question: '周五前如何完成监护人核实？',
+        confirmed_facts: ['周五前需交表', '尚未收到回信', '要去行政楼问变通办法'],
+      }],
+    }), ctx).snapshot;
+    const cid = s1.clues[0].clue_id;
+    const s2 = applyStage1Output(s1, Stage1OutputSchema.parse({
+      clue_ops: [{
+        op: 'upsert', clue_id: cid, title: '实验签字',
+        confirmed_facts: ['行政楼确认须由监护人邮件回执并接核实电话', '逾期至下周二将转副校长核查'],
+        replace_facts: true,
+      }],
+    }), ctx).snapshot;
+    expect(s2.clues).toHaveLength(1);
+    expect(s2.clues[0].confirmed_facts).toEqual([
+      '行政楼确认须由监护人邮件回执并接核实电话',
+      '逾期至下周二将转副校长核查',
+    ]);
   });
 });

@@ -389,6 +389,12 @@ export function applyStanceEvents(
       changed = true;
     }
 
+    const nextImp = [...list].reverse().find((ev) => ev.impression?.trim())?.impression?.trim();
+    if (nextImp) {
+      edge = edge ?? getOrCreateRelation(relations, entity.entity_id, 'PLAYER');
+      edge.impression = nextImp;
+    }
+
     if (changed && value !== undefined) {
       edge = edge ?? getOrCreateRelation(relations, entity.entity_id, 'PLAYER');
       edge.stance_value = value;
@@ -565,6 +571,9 @@ export function applyRomanceEvents(
       }
       if (ev.core_boundary?.trim() && !entity.core_boundary) {
         entity.core_boundary = ev.core_boundary.trim();
+      }
+      if (ev.impression?.trim()) {
+        edge.impression = ev.impression.trim();
       }
     }
 
@@ -1069,7 +1078,7 @@ export function applySocialRelationOps(
       entityById.get(fromId)?.kind === 'faction' && entityById.get(toId)?.kind === 'npc' ? op.delegation : undefined;
     // 空指令、撤销不存在的授权或化解不存在的心结都不产生新的往来。
     const resolves = existingEdge?.modifiers?.find(m => m.unresolved && m.label === op.resolve_modifier_label?.trim());
-    if (!op.relation_type?.trim() && !op.summary?.trim() && !op.trust_delta && !op.add_modifier?.label.trim() &&
+    if (!op.relation_type?.trim() && !op.summary?.trim() && !op.impression?.trim() && !op.trust_delta && !op.add_modifier?.label.trim() &&
         !resolves && !(delegation && (delegation.action === 'grant' || existingEdge?.mandate))) continue;
     const edge = existingEdge ?? getOrCreateRelation(relations, fromId, toId);
     if (delegation) {
@@ -1091,6 +1100,10 @@ export function applySocialRelationOps(
         edge.summary = op.summary.trim();
         if (!ctx.isOffscreen) edge.visibility = 'public';
       }
+    }
+    if (op.impression?.trim() && (canWriteSurfaceText || toId === 'PLAYER')) {
+      edge.impression = op.impression.trim();
+      if (!ctx.isOffscreen) edge.visibility = 'public';
     }
     if (typeof op.trust_delta === 'number' && Number.isFinite(op.trust_delta) && op.trust_delta !== 0) {
       const cur = edge.trust_value ?? 50;

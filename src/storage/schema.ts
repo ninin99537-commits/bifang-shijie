@@ -276,6 +276,8 @@ export const RelationEdgeSchema = z.object({
   /** 有向关系定位（如 闺蜜 / 死对头 / 隶属 / 首领 / 同班 / 暗恋 / 敌对势力） */
   relation_type: z.string().optional(),
   summary: z.string().default(''),
+  /** from 对 to 的主观印象/偏见（凝练一句话，绝不用单轮事件流水账覆写） */
+  impression: z.string().optional(),
   /** 关系边的可见性（幕后新建或秘密勾结边为 secret，严禁注入主 AI 防剧透） */
   visibility: VisibilitySchema.optional(),
   stance_value: z.number().min(0).max(100).optional(),
@@ -839,6 +841,18 @@ export function utcDateToEpochDay(year: number, month: number, day: number): num
 }
 
 export const CALENDAR_YMD_RE = /(\d{3,6})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})/;
+const WEEKDAY_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
+const HAS_WEEKDAY_RE = /星期[一二三四五六日天]|周[一二三四五六日天]|礼拜[一二三四五六日天]|\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/i;
+/** 仅在明确为 1900~2100 现代公历且原文未标星期时补注星期几；古代/星历/异界/第几天原样不动。 */
+export function formatStoryTimeWithWeekday(storyTime: string): string {
+  const clean = storyTime.trim();
+  if (!clean || HAS_WEEKDAY_RE.test(clean)) return storyTime;
+  const m = clean.match(/(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})(?:日|号)?/);
+  if (!m) return storyTime;
+  const [full, y, mo, d] = [m[0], Number(m[1]), Number(m[2]), Number(m[3])];
+  if (y < 1900 || y > 2100 || !isValidGregorianYmd(y, mo, d)) return storyTime;
+  return storyTime.replace(full, `${full}（${WEEKDAY_ZH[new Date(Date.UTC(y, mo - 1, d)).getUTCDay()]}）`);
+}
 
 /** 明示纪年优先。只有时分、没有日期时才用纪元日大小推断。 */
 export function isCalendarDayMode(time: string | undefined, day: number | null): boolean {
@@ -1029,62 +1043,25 @@ export const StanceEventInputSchema = z.object({
   direction: llmOptEnum(['拉近', '疏远'] as const, { 涨: '拉近', 亲近: '拉近', 落: '疏远', 降温: '疏远' }),
   strength: llmOptEnum(['微', '小', '中', '大'] as const, STRENGTH_ALIASES),
   init_stage: llmOptEnum(['对立', '提防', '路人', '相熟', '交好', '亲近'] as const),
+  impression: llmOptStr(),
   evidence: llmStr(),
 });
 
 const GENDER_ALIASES: Record<string, z.infer<typeof EntityGenderSchema>> = {
-  女: 'female',
-  女性: 'female',
-  女生: 'female',
-  少女: 'female',
-  woman: 'female',
-  girl: 'female',
-  f: 'female',
-  男: 'male',
-  男性: 'male',
-  男生: 'male',
-  少年: 'male',
-  man: 'male',
-  boy: 'male',
-  m: 'male',
-  其他: 'other',
-  非二元: 'other',
+  女: 'female', 女性: 'female', 女生: 'female', 少女: 'female', woman: 'female', girl: 'female', f: 'female',
+  男: 'male', 男性: 'male', 男生: 'male', 少年: 'male', man: 'male', boy: 'male', m: 'male',
+  其他: 'other', 非二元: 'other',
 };
-
 const ATTACHMENT_ALIASES: Record<string, z.infer<typeof AttachmentStyleSchema>> = {
-  安全: 'secure',
-  安全型: 'secure',
-  安: 'secure',
-  焦虑: 'anxious',
-  焦虑型: 'anxious',
-  焦: 'anxious',
-  回避: 'avoidant',
-  回避型: 'avoidant',
-  避: 'avoidant',
-  混乱: 'disorganized',
-  混乱型: 'disorganized',
-  乱: 'disorganized',
+  安全: 'secure', 安全型: 'secure', 安: 'secure', 焦虑: 'anxious', 焦虑型: 'anxious', 焦: 'anxious',
+  回避: 'avoidant', 回避型: 'avoidant', 避: 'avoidant', 混乱: 'disorganized', 混乱型: 'disorganized', 乱: 'disorganized',
 };
-
 const INTERACTION_KIND_ALIASES: Record<string, 'private' | 'business' | 'romantic_signal' | 'conflict'> = {
-  私人: 'private',
-  私聊: 'private',
-  普通私聊: 'private',
-  日常: 'private',
-  公事: 'business',
-  事务: 'business',
-  公务: 'business',
-  点单: 'business',
-  汇报: 'business',
-  暧昧: 'romantic_signal',
-  暧昧试探: 'romantic_signal',
-  私约: 'romantic_signal',
-  追求: 'romantic_signal',
-  表白: 'romantic_signal',
-  约会: 'romantic_signal',
-  危机相救: 'romantic_signal',
-  冲突: 'conflict',
-  争吵: 'conflict',
+  私人: 'private', 私聊: 'private', 普通私聊: 'private', 日常: 'private',
+  公事: 'business', 事务: 'business', 公务: 'business', 点单: 'business', 汇报: 'business',
+  暧昧: 'romantic_signal', 暧昧试探: 'romantic_signal', 私约: 'romantic_signal',
+  追求: 'romantic_signal', 表白: 'romantic_signal', 约会: 'romantic_signal', 危机相救: 'romantic_signal',
+  冲突: 'conflict', 争吵: 'conflict',
 };
 
 export const RomanceEventInputSchema = z.object({
@@ -1121,6 +1098,7 @@ export const RomanceEventInputSchema = z.object({
   milestone: llmOptStr(),
   attachment_style: llmOptEnum(['secure', 'anxious', 'avoidant', 'disorganized'] as const, ATTACHMENT_ALIASES),
   core_boundary: llmOptStr(),
+  impression: llmOptStr(),
   tags: llmStrArr().optional(),
   evidence: llmStr(),
 });
@@ -1189,6 +1167,7 @@ export const SocialRelationOpInputSchema = z.object({
   to_name: llmStr(),
   relation_type: llmOptStr(),
   summary: llmOptStr(),
+  impression: llmOptStr(),
   trust_delta: llmOptNum(-30, 30),
   add_modifier: z.preprocess(
     (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : undefined),
@@ -1304,6 +1283,7 @@ export const ClueOpInputSchema = z.object({
   knowers: llmOptStrArr(),
   misinformed: llmOptStrArr(),
   confirmed_facts: llmStrArr().optional(),
+  replace_facts: llmOptBool(),
   next_step: llmOptStr(),
   resolution: llmOptStr(),
 });

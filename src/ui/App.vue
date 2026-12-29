@@ -1360,6 +1360,7 @@ async function onUpdateEntity(
   patch: Partial<
     Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
       state?: Partial<EntityRecord['state']>;
+      player_impression?: string;
     }
   >,
 ): Promise<void> {

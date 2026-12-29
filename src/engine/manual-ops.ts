@@ -21,6 +21,7 @@ import { normalizeClues } from '@/storage/clues';
 export type ManualEntityPatch = Partial<
   Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
     state?: Partial<EntityRecord['state']>;
+    player_impression?: string;
   }
 >;
 
@@ -34,7 +35,7 @@ export function applyManualEntityPatch(
   entityId: string,
   patch: ManualEntityPatch,
 ): Revision {
-  const { state: statePatch, ...restPatch } = patch;
+  const { state: statePatch, player_impression, ...restPatch } = patch;
   const nextEntities = head.snapshot.entities.map((e) => {
     if (e.entity_id !== entityId) return e;
     const merged: EntityRecord = {
@@ -96,9 +97,28 @@ export function applyManualEntityPatch(
             : t,
         )
       : head.snapshot.threads;
+  let nextRelations = head.snapshot.relations;
+  if (player_impression !== undefined) {
+    const cleanImp = player_impression.trim();
+    const idx = head.snapshot.relations.findIndex((r) => r.from_id === entityId && r.to_id === 'PLAYER');
+    if (idx >= 0) {
+      nextRelations = head.snapshot.relations.map((r, i) => {
+        if (i !== idx) return r;
+        const copy = { ...r };
+        if (cleanImp) copy.impression = cleanImp;
+        else delete copy.impression;
+        return copy;
+      });
+    } else if (cleanImp) {
+      nextRelations = [
+        ...head.snapshot.relations,
+        { from_id: entityId, to_id: 'PLAYER', summary: '', impression: cleanImp, tags: [], modifiers: [], history_points: [] },
+      ];
+    }
+  }
   return {
     ...head,
-    snapshot: { ...head.snapshot, entities: nextEntities, threads: nextThreads },
+    snapshot: { ...head.snapshot, entities: nextEntities, threads: nextThreads, relations: nextRelations },
   };
 }
 

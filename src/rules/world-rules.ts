@@ -1467,6 +1467,9 @@ export function migrateMergedEntityRefs(
       if (rel.summary && (!existing.summary || relIsNewer)) {
         existing.summary = rel.summary;
       }
+      if (rel.impression && (!existing.impression || relIsNewer)) {
+        existing.impression = rel.impression;
+      }
       if (rel.stance_value !== undefined && (existing.stance_value === undefined || relIsNewer)) {
         existing.stance_value = rel.stance_value;
         existing.stance_stage = rel.stance_stage;
