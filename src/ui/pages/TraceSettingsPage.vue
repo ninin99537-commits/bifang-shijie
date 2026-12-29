@@ -141,7 +141,7 @@ const confirmForce = ref(false);
 const importInput = ref<HTMLInputElement | null>(null);
 const importSettingsInput = ref<HTMLInputElement | null>(null);
 const exportWithKeys = ref(false);
-const previewTabByRun = reactive<Record<string, 's1req' | 's1res' | 's2req' | 's2delta' | ''>>({});
+const previewTabByRun = reactive<Record<string, 's1req' | 's1res' | 's2req' | 's2delta' | 's2hot' | ''>>({});
 const REV_PAGE_SIZE = 30;
 const revPageLimit = ref(REV_PAGE_SIZE);
 const pagedRevisions = computed(() => props.revisions.slice(0, revPageLimit.value));
@@ -452,10 +452,14 @@ function previewContent(t: RunTrace): string {
   if (tab === 's1res') return t.stage1_preview?.response ?? '（无记录）';
   if (tab === 's2req') return t.stage2_preview?.turn0_request ?? '（无记录）';
   if (tab === 's2delta') return t.stage2_preview?.final_delta ?? '（无记录）';
+  if (tab === 's2hot') {
+    const items = t.stage2_preview?.hot_memories;
+    return items?.length ? items.join('\n') : '（本轮开场未命中相关幕后记忆）';
+  }
   return '';
 }
 
-function togglePreview(runId: string, tab: 's1req' | 's1res' | 's2req' | 's2delta'): void {
+function togglePreview(runId: string, tab: 's1req' | 's1res' | 's2req' | 's2delta' | 's2hot'): void {
   previewTabByRun[runId] = previewTabByRun[runId] === tab ? '' : tab;
 }
 
@@ -1652,24 +1656,9 @@ function stage2Class(t: RunTrace): string {
                 >
                   书记员响应
                 </button>
-                <button
-                  v-if="t.stage2_preview"
-                  type="button"
-                  class="ew-btn ew-btn-sm"
-                  :aria-pressed="previewTabByRun[t.run_id] === 's2req'"
-                  @click="togglePreview(t.run_id, 's2req')"
-                >
-                  主脑底座
-                </button>
-                <button
-                  v-if="t.stage2_preview"
-                  type="button"
-                  class="ew-btn ew-btn-sm"
-                  :aria-pressed="previewTabByRun[t.run_id] === 's2delta'"
-                  @click="togglePreview(t.run_id, 's2delta')"
-                >
-                  主脑变更集
-                </button>
+                <button v-if="t.stage2_preview" type="button" class="ew-btn ew-btn-sm" :aria-pressed="previewTabByRun[t.run_id] === 's2req'" @click="togglePreview(t.run_id, 's2req')">主脑底座</button>
+                <button v-if="t.stage2_preview?.hot_memories" type="button" class="ew-btn ew-btn-sm" :aria-pressed="previewTabByRun[t.run_id] === 's2hot'" @click="togglePreview(t.run_id, 's2hot')">预筛记忆 ({{ t.stage2_preview.hot_memories.length }})</button>
+                <button v-if="t.stage2_preview" type="button" class="ew-btn ew-btn-sm" :aria-pressed="previewTabByRun[t.run_id] === 's2delta'" @click="togglePreview(t.run_id, 's2delta')">主脑变更集</button>
               </div>
               <pre v-if="previewTabByRun[t.run_id]">{{ previewContent(t) }}</pre>
             </div>

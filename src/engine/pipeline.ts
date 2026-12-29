@@ -1604,7 +1604,8 @@ export class WorldEngine {
                 const lines = res.hits.map(({ memory }) => formatBackstageMemory(memory, s1Applied.snapshot.entities));
                 resultText = [...lines, res.radar].join('\n');
                 const modeTag = res.mode === 'degraded_no_l3' ? '本地+向量' : res.mode === 'fallback_local' ? '仅本地' : res.mode;
-                summary = `命中 ${res.hits.length} 条 (${modeTag})`;
+                const qText = String(parsedArgs.query ?? '').trim();
+                summary = `${qText ? `查「${qText}」` : ''}命中 ${res.hits.length} 条 (${modeTag})`;
               } else if (fnName === 'inspect_entity') {
                 const ids = Array.isArray(parsedArgs.entity_ids)
                   ? (parsedArgs.entity_ids as string[])
@@ -1758,6 +1759,9 @@ export class WorldEngine {
           trace.stage2_preview = {
             turn0_request: turn0Preview,
             final_delta: truncatePreview(committedDeltaRaw),
+            hot_memories: hotSearch.hits.map(({ memory, score }) =>
+              `[${score.toFixed(2)}] ${formatBackstageMemory(memory, s1Applied.snapshot.entities)}`,
+            ),
           };
           if (req.signal?.aborted || this.getChatEpoch(req.chatId) !== runEpoch) {
             throw new DOMException('已中断', 'AbortError');

@@ -734,4 +734,54 @@ describe('剧情纪要、人物知情与约定进展', () => {
       '逾期至下周二将转副校长核查',
     ]);
   });
+
+  it('幕后运行轨迹独立记录开场预筛热记忆与主动查记忆查询词，不被底座预览截断淹没', async () => {
+    const repo = new MemoryWorldRepository();
+    let callIdx = 0;
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          return {
+            usage, tool_calls: [],
+            content: JSON.stringify({
+              story_time: '2018-09-04 10:00', time_span_hours: 1,
+              new_entities: [{ name: '李明', kind: 'npc', identity_anchor: '邻居', current_goal: '追查失窃货单' }],
+              presence_map: [{ name: '李明', mode: 'on_scene' }],
+              memory_events: [{
+                owner_names: ['李明'], summary: '李明在仓库后门发现一张撕碎的货单回执',
+                source_type: 'witnessed', source_detail: '仓库后门',
+              }],
+            }),
+          };
+        }
+        if (callIdx === 2) {
+          return {
+            usage, tool_calls: [],
+            content: JSON.stringify({
+              story_time: '2018-09-04 12:00', time_span_hours: 2,
+              presence_map: [],
+            }),
+          };
+        }
+        if (callIdx === 3) {
+          return {
+            usage, content: '',
+            tool_calls: [{ id: 'c1', type: 'function', function: { name: 'query_memory', arguments: JSON.stringify({ query: '货单回执' }) } }],
+          };
+        }
+        return {
+          usage, content: '',
+          tool_calls: [{ id: 'c2', type: 'function', function: { name: 'commit_world_delta', arguments: JSON.stringify({ narrative_note: '李明继续追查货单。' }) } }],
+        };
+      },
+    });
+    await engine.runRound({ chatId, floor: 1, swipeId: 0, latestReply: '初见李明' });
+    await engine.runRound({ chatId, floor: 2, swipeId: 0, latestReply: '过了两小时' });
+    const traces = await repo.listRunTraces(chatId, 5);
+    const t2 = traces.find((t) => t.floor === 2)!;
+    expect(t2.stage2_preview?.hot_memories?.some((line) => line.includes('撕碎的货单回执'))).toBe(true);
+    expect(t2.stage2_turns[0].calls[0].summary).toContain('查「货单回执」');
+  });
 });

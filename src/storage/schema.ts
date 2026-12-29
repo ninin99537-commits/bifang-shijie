@@ -585,7 +585,11 @@ export const RunTraceSchema = z.object({
   degrade_reasons: z.array(z.string()).default([]),
   notes: z.array(z.string()).default([]),
   stage1_preview: z.object({ request: z.string(), response: z.string() }).optional(),
-  stage2_preview: z.object({ turn0_request: z.string(), final_delta: z.string() }).optional(),
+  stage2_preview: z.object({
+    turn0_request: z.string(),
+    final_delta: z.string(),
+    hot_memories: z.array(z.string()).optional(),
+  }).optional(),
   error: z.string().optional(),
 });
 
