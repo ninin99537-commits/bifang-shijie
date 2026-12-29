@@ -7,6 +7,7 @@ import {
   hashText,
 } from './schema';
 import type {
+  BootstrapTemplate,
   ChatBackup,
   ChatMeta,
   MemoryRecord,
@@ -93,6 +94,8 @@ export interface WorldRepository {
   importChatBundle(bundle: ChatBackup): Promise<void>;
   /** 单事务原子提交跨端同步拉取结果（含跨聊天主键冲突校验与删除对账） */
   saveSyncCursor(chatId: string, cursor: ChatMeta['sync_cursor']): Promise<void>;
+  getBootstrapTemplate(charKey: string): Promise<BootstrapTemplate | null>;
+  saveBootstrapTemplate(tpl: BootstrapTemplate): Promise<void>;
   commitSyncPull(payload: SyncPullCommitPayload): Promise<boolean>;
 }
 
@@ -290,6 +293,7 @@ export class MemoryWorldRepository implements WorldRepository {
   private vectors = new Map<string, MemoryVector>();
   private scenes = new Map<string, SceneRecord>();
   private traces = new Map<string, RunTrace>();
+  private bootstrapTemplates = new Map<string, BootstrapTemplate>();
 
   async getChat(chatId: string): Promise<ChatMeta | null> {
     const c = this.chats.get(chatId);
@@ -632,5 +636,19 @@ export class MemoryWorldRepository implements WorldRepository {
     }
     this.chats.set(chatId, normalizeChatMeta(structuredClone(payload.chat)));
     return true;
+  }
+
+  async getBootstrapTemplate(charKey: string): Promise<BootstrapTemplate | null> {
+    const t = this.bootstrapTemplates.get(charKey.trim());
+    if (!t) return null;
+    const copy = structuredClone(t);
+    copy.snapshot.clues = normalizeClues(copy.snapshot.clues);
+    return copy;
+  }
+
+  async saveBootstrapTemplate(tpl: BootstrapTemplate): Promise<void> {
+    const key = tpl.char_key.trim();
+    if (!key) return;
+    this.bootstrapTemplates.set(key, structuredClone({ ...tpl, char_key: key }));
   }
 }

@@ -19,6 +19,7 @@ import {
   makeId,
   type BootstrapBatchOutput,
   type BootstrapLoreCandidate,
+  type BootstrapTemplate,
   type ChatMeta,
   type CommSpeed,
   type MemoryMode,
@@ -91,6 +92,9 @@ import { extractJsonObject, type LlmCaller, type LlmMessage } from './llm-client
 import { isBackstageEntity, isOpenFact } from '@/rules/social-contact';
 import { buildStage1Messages, buildStage2Tools, buildStage2Turn0Messages, formatBackstageMemory } from './prompts';
 import {
+  buildBootstrapResultFromTemplate,
+  buildBootstrapTemplate,
+  computeBootstrapSourceHash,
   runWorldBootstrap,
   selectWorldLoreEntriesWithAi,
   type BootstrapLoreAutoSelectResult,
@@ -585,50 +589,69 @@ export class WorldEngine {
    * 世界冷启动初始化：读取角色卡与绑定世界书（按完整条目分批、绝不截断），
    * 生成 floor 0 基准快照与固定世界观基线（不强行触发 Stage 2 幕后推演）。
    */
+  async getBootstrapTemplate(charKey: string): Promise<BootstrapTemplate | null> {
+    return this.repo.getBootstrapTemplate(charKey);
+  }
+
+  /** 若当前聊天已有第 0 楼根快照但该角色卡尚未建模板，顺手收录一份，让旧存档角色卡也能立刻秒复用。 */
+  async seedBootstrapTemplateFromChat(chatId: string, charKey: string, charName?: string): Promise<BootstrapTemplate | null> {
+    const key = charKey.trim();
+    if (!key) return null;
+    const existing = await this.repo.getBootstrapTemplate(key);
+    if (existing) return existing;
+    const [chat, headers] = await Promise.all([this.repo.getChat(chatId), this.repo.listRevisionHeaders(chatId)]);
+    const anc = chat?.head_rev_id ? collectAncestorRevIds(headers, chat.head_rev_id) : null;
+    const revHeaders = [...headers].reverse();
+    const rootHeader = chat?.bootstrapped_at
+      ? revHeaders.find((h) => h.floor === 0 && !h.parent_rev_id && (!anc || anc.has(h.rev_id)))
+        ?? revHeaders.find((h) => h.floor === 0 && !h.parent_rev_id)
+      : undefined;
+    const rootRev = rootHeader ? await this.repo.getRevision(rootHeader.rev_id) : null;
+    if (!chat || !rootRev) return null;
+    const tpl = buildBootstrapTemplate(key, charName?.trim() || chat.title || key, '', {
+      worldBaseline: chat.world_baseline, commSpeed: chat.comm_speed, storyTime: rootRev.story_time,
+      storyDay: rootRev.story_day, playerRegionId: rootRev.player_region_id, snapshot: rootRev.snapshot,
+    }, rootRev.created_at || chat.bootstrapped_at || Date.now());
+    await this.repo.saveBootstrapTemplate(tpl);
+    return tpl;
+  }
+
   /** 世界冷启动（纳入 chatRunQueues 串行队列，防手动冷启动与自动推演并发覆盖） */
   async bootstrapWorld(req: {
-    chatId: string;
-    title?: string;
-    source: BootstrapSource;
-    maxBatchChars?: number;
+    chatId: string; title?: string; source: BootstrapSource; reuseTemplate?: boolean; maxBatchChars?: number;
     resumeOutputs?: readonly BootstrapBatchOutput[];
     onBatchComplete?: (batchIndex: number, output: BootstrapBatchOutput, totalBatches: number) => void;
-    signal?: AbortSignal;
-    onProgress?: (stage: string) => void;
-  }): Promise<{ revision: Revision; result: BootstrapResult }> {
+    signal?: AbortSignal; onProgress?: (stage: string) => void;
+  }): Promise<{ revision: Revision; result: BootstrapResult; reused?: boolean }> {
     return this.enqueueChatRun(req.chatId, () => this.bootstrapWorldImpl(req));
   }
 
   private async bootstrapWorldImpl(req: {
-    chatId: string;
-    title?: string;
-    source: BootstrapSource;
-    maxBatchChars?: number;
+    chatId: string; title?: string; source: BootstrapSource; reuseTemplate?: boolean; maxBatchChars?: number;
     resumeOutputs?: readonly BootstrapBatchOutput[];
     onBatchComplete?: (batchIndex: number, output: BootstrapBatchOutput, totalBatches: number) => void;
-    signal?: AbortSignal;
-    onProgress?: (stage: string) => void;
-  }): Promise<{ revision: Revision; result: BootstrapResult }> {
+    signal?: AbortSignal; onProgress?: (stage: string) => void;
+  }): Promise<{ revision: Revision; result: BootstrapResult; reused?: boolean }> {
     const started = Date.now();
     const { signal: runSignal, cleanup: cleanupSignal } = this.createRunSignal(req.chatId, req.signal);
     try {
-    // 必须在冷启动 LLM 调用之前捕获代际号，防止冷启动期间清空/导入聊天后被旧任务覆盖
     const bootEpoch = this.getChatEpoch(req.chatId);
     const chat = await this.ensureChat(req.chatId, req.title ?? req.source.charName);
     const cleanOpening = stripReplyTags(req.source.openingText, mergedStripTags(chat.switches.strip_tags));
-    const result = await runWorldBootstrap(
-      this.llm,
-      { ...req.source, openingText: cleanOpening || req.source.openingText },
-      {
-        maxBatchChars: req.maxBatchChars,
-        cacheKey: `ew:${hashText(req.chatId)}`,
-        skillsEnabled: Boolean(chat.switches.skills),
-        resumeOutputs: req.resumeOutputs,
-        onBatchComplete: req.onBatchComplete,
-        signal: runSignal,
-        onProgress: req.onProgress,
-      },
-    );
+    const effectiveSource: BootstrapSource = { ...req.source, openingText: cleanOpening || req.source.openingText };
+    const charKey = (req.source.charKey || req.source.charName || '').trim();
+    const sourceHash = computeBootstrapSourceHash(effectiveSource, Boolean(chat.switches.skills));
+    const existingTpl = req.reuseTemplate && charKey ? await this.repo.getBootstrapTemplate(charKey) : null;
+    const reused = Boolean(existingTpl);
+    const result = existingTpl
+      ? buildBootstrapResultFromTemplate(existingTpl, sourceHash, req.source.charName)
+      : await runWorldBootstrap(this.llm, effectiveSource, {
+          maxBatchChars: req.maxBatchChars, cacheKey: `ew:${hashText(req.chatId)}`, skillsEnabled: Boolean(chat.switches.skills),
+          resumeOutputs: req.resumeOutputs, onBatchComplete: req.onBatchComplete, signal: runSignal, onProgress: req.onProgress,
+        });
+    if (!reused && charKey) {
+      await this.repo.saveBootstrapTemplate(buildBootstrapTemplate(charKey, req.source.charName, sourceHash, result));
+    }
     const revId = makeId('rev');
     const rev: Revision = {
       rev_id: revId,
@@ -689,7 +712,7 @@ export class WorldEngine {
       revId,
       entityCount: result.snapshot.entities.length,
     });
-    return { revision: rev, result };
+    return { revision: rev, result, reused };
     } finally {
       cleanupSignal();
     }
@@ -1014,6 +1037,7 @@ export class WorldEngine {
           chatId: req.chatId,
           title: chat.title,
           source: req.bootstrapSource,
+          reuseTemplate: true,
           maxBatchChars: req.bootstrapMaxBatchChars,
           signal: runSignal,
           onProgress: req.onProgress,

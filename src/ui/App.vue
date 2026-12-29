@@ -1,44 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onErrorCaptured, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import type { WorldEngine } from '@/engine/pipeline';
-import { BootstrapBatchError, type BootstrapSource } from '@/engine/bootstrap';
+import { BootstrapBatchError, computeBootstrapSourceHash, type BootstrapSource } from '@/engine/bootstrap';
 import { createOpenAiCaller, fetchModelList } from '@/engine/llm-client';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 import { publicKnowledge, unreadReaches } from '@/storage/visibility';
 import { collectAncestorRevIds, isMemoryInvalidatedInBranch } from '@/storage/repository';
 import type { MainAiRecallSnapshot } from '@/storage/events';
 import { checkRemoteSyncUpdate, syncChatPull, syncChatPush } from '@/storage/sync';
-import {
-  ChatBackupSchema,
-  GlobalSettingsSchema,
-  hashText,
-  isNarrativeRecord,
-  type BootstrapBatchOutput,
-  type BootstrapLoreCatalog,
-  type ChatMeta,
-  type ClueRecord,
-  type CommSpeed,
-  type EntityRecord,
-  type GlobalSettings,
-  type InjectionPosition,
-  type InjectionRole,
-  type KeyItemRecord,
-  type LlmConfig,
-  type MemoryKind,
-  type MemoryRecord,
-  type MemoryRuntimeConfig,
-  type ProtagonistSkill,
-  type ProtagonistState,
-  type Revision,
-  type RevisionHeader,
-  type RumorRecord,
-  type RunTrace,
-  type SceneRecord,
-  type ThreadRecord,
-  type UiTheme,
-  type WorldMetric,
-  type WorldbookTarget,
-} from '@/storage/schema';
+import { ChatBackupSchema, GlobalSettingsSchema, hashText, isNarrativeRecord, type BootstrapBatchOutput, type BootstrapLoreCatalog, type BootstrapTemplate, type ChatMeta, type ClueRecord, type CommSpeed, type EntityRecord, type GlobalSettings, type InjectionPosition, type InjectionRole, type KeyItemRecord, type LlmConfig, type MemoryKind, type MemoryRecord, type MemoryRuntimeConfig, type ProtagonistSkill, type ProtagonistState, type Revision, type RevisionHeader, type RumorRecord, type RunTrace, type SceneRecord, type ThreadRecord, type UiTheme, type WorldMetric, type WorldbookTarget } from '@/storage/schema';
 import {
   applyWorldInjection,
   buildWorldLoreSourceFromCatalog,
@@ -130,6 +100,7 @@ const syncStatusText = ref('');
 const syncConflict = ref<{ local_head: string | null; remote_head: string | null } | null>(null);
 const remoteUpdateAvailable = ref(false);
 const bootstrapCatalog = ref<BootstrapLoreCatalog | null>(null);
+const bootstrapTemplate = ref<BootstrapTemplate | null>(null);
 const bootstrapSelectedKeys = ref<string[]>([]);
 const bootstrapExcludedReasons = ref<Record<string, string>>({});
 const bootstrapAiBusy = ref(false);
@@ -151,6 +122,18 @@ const bootstrapResumeInfo = computed(() =>
       }
     : null,
 );
+const bootstrapTemplateInfo = computed(() => {
+  const t = bootstrapTemplate.value;
+  if (!t) return null;
+  let changed = false;
+  if (bootstrapCatalog.value && t.source_hash) {
+    const src = buildWorldLoreSourceFromCatalog(bootstrapCatalog.value, new Set(bootstrapSelectedKeys.value));
+    changed = computeBootstrapSourceHash(src, Boolean(chat.value?.switches.skills)) !== t.source_hash;
+  }
+  const npcs = t.snapshot.entities.filter((e) => e.kind === 'npc').length;
+  const regions = t.snapshot.entities.filter((e) => e.kind === 'region').length;
+  return { charName: t.char_name || t.char_key, npcs, regions, createdAt: t.created_at, changed };
+});
 const unprocessedAiFloors = ref<number[]>([]);
 
 const toast = ref<{ text: string; tone: 'info' | 'warn' | 'error'; tab?: TabId } | null>(null);
@@ -544,9 +527,11 @@ async function refresh(): Promise<void> {
     scenes.value = roundScenes;
     traces.value = trs;
     const baseFloor = Math.max(head?.floor ?? 0, meta.cleared_after_floor ?? 0);
-    unprocessedAiFloors.value = ctx.messages
-      .filter((m) => !m.isUser && m.floor > 0 && m.floor > baseFloor)
-      .map((m) => m.floor);
+    unprocessedAiFloors.value = ctx.messages.filter((m) => !m.isUser && m.floor > 0 && m.floor > baseFloor).map((m) => m.floor);
+    if (ctx.charKey) {
+      const tpl = head ? await props.engine.seedBootstrapTemplateFromChat(ctx.chatId, ctx.charKey, ctx.title) : await props.engine.getBootstrapTemplate(ctx.charKey);
+      if (seq === refreshSeq && currentChatId() === ctx.chatId) bootstrapTemplate.value = tpl;
+    } else bootstrapTemplate.value = null;
   } catch (err) {
     if (seq !== refreshSeq) return;
     // 读不出来时要说出来，而不是让界面一直停在空状态
@@ -747,6 +732,7 @@ async function onBatchCatchup(payload: { startFloor: number; batchSize: number }
           chatId: startedChatId,
           title: ctx.title,
           source,
+          reuseTemplate: true,
           maxBatchChars: globalSettings.value.bootstrap_batch_chars,
           signal: abortCtrl.signal,
           onProgress: (stage) => {
@@ -832,6 +818,7 @@ async function onOpenBootstrapPicker(): Promise<void> {
     bootstrapHasSavedSelection.value = false;
   }
   bootstrapExcludedReasons.value = {};
+  bootstrapTemplate.value = await props.engine.getBootstrapTemplate(catalog.char_key);
   bootstrapCatalog.value = catalog;
 }
 
@@ -956,6 +943,24 @@ async function executeBootstrapRun(opts: {
       abortCtrl = null;
     }
   }
+}
+
+async function onReuseBootstrapTemplate(): Promise<void> {
+  const ctx = pluginEnabled.value && !busy.value && !bootstrapAiBusy.value ? readCurrentChatContext() : null;
+  if (!ctx?.charKey) return;
+  const ticket = epoch; busy.value = true;
+  try {
+    const catalog = bootstrapCatalog.value ?? (await readWorldLoreCatalog());
+    if (ticket !== epoch || currentChatId() !== ctx.chatId) return;
+    const saved = catalog ? globalSettings.value.bootstrap_lore_selection[catalog.char_key] : undefined;
+    const sel = bootstrapCatalog.value ? new Set(bootstrapSelectedKeys.value) : (Array.isArray(saved) ? new Set(saved) : undefined);
+    const source: BootstrapSource = catalog ? buildWorldLoreSourceFromCatalog(catalog, sel) : { charKey: ctx.charKey, charName: ctx.title, description: '', scenario: '', openingText: ctx.messages[0]?.text ?? '', entries: [] };
+    bootstrapCatalog.value = null; bootstrapResumeState.value = null;
+    await runUiAction('复用同卡冷启动初档', async () => {
+      const { result } = await props.engine.bootstrapWorld({ chatId: ctx.chatId, title: ctx.title, source, reuseTemplate: true });
+      setProgress(result.notes[0] ?? '已复用同卡冷启动初档'); await refresh();
+    });
+  } finally { if (ticket === epoch) busy.value = false; }
 }
 
 async function onConfirmBootstrap(): Promise<void> {
@@ -2215,13 +2220,13 @@ onUnmounted(() => {
               :skills-enabled="Boolean(chat?.switches.skills)"
               :bootstrap-catalog="bootstrapCatalog" :bootstrap-selected-keys="bootstrapSelectedKeys"
               :bootstrap-excluded-reasons="bootstrapExcludedReasons" :bootstrap-ai-busy="bootstrapAiBusy"
-              :bootstrap-has-saved-selection="bootstrapHasSavedSelection"
+              :bootstrap-has-saved-selection="bootstrapHasSavedSelection" :bootstrap-template-info="bootstrapTemplateInfo"
               :bootstrap-batch-chars="globalSettings.bootstrap_batch_chars ?? 60000"
               :bootstrap-resume-info="bootstrapResumeInfo" :unprocessed-ai-floors="unprocessedAiFloors"
               @run-update="runUpdate(true)" @open-bootstrap-picker="onOpenBootstrapPicker"
               @close-bootstrap-picker="onCloseBootstrapPicker" @update-bootstrap-selection="onUpdateBootstrapSelection"
               @update-bootstrap-batch-chars="onSaveBootstrapBatchChars" @ai-filter-bootstrap="onAiFilterBootstrap"
-              @confirm-bootstrap="onConfirmBootstrap" @resume-bootstrap="onResumeBootstrap"
+              @confirm-bootstrap="onConfirmBootstrap" @reuse-bootstrap-template="onReuseBootstrapTemplate" @resume-bootstrap="onResumeBootstrap"
               @discard-bootstrap-resume="onDiscardBootstrapResume" @batch-catchup="onBatchCatchup"
               @abort="abortCtrl?.abort()" @fill-input="onFillInput" @clear-reach="onClearReach"
               @undo-entity="onUndoEntity" @update-protagonist="onUpdateProtagonist"

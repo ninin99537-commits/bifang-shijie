@@ -72,25 +72,17 @@ let lastCharPrimaryBook: string | null = loadLastCharPrimaryBook();
 
 export interface HostChatContext {
   chatId: string;
+  charKey: string;
   title: string;
   playerName?: string;
   playerPersona?: string;
-  messages: Array<{
-    floor: number;
-    isUser: boolean;
-    swipeId: number;
-    text: string;
-  }>;
+  messages: Array<{ floor: number; isUser: boolean; swipeId: number; text: string }>;
 }
 
-export interface WorldLoreEntry {
-  name: string;
-  content: string;
-  keys: string[];
-  constant: boolean;
-}
+export interface WorldLoreEntry { name: string; content: string; keys: string[]; constant: boolean; }
 
 export interface WorldLoreSource {
+  charKey?: string;
   charName: string;
   playerName?: string;
   playerPersona?: string;
@@ -146,26 +138,28 @@ interface SillyTavernCharacter extends CharacterFields {
   data?: CharacterFields & { extensions?: { world?: string; depth_prompt?: { prompt?: string } } };
 }
 
-interface SillyTavernGlobal {
-  getContext?: () => {
-    chatId?: string;
-    name1?: string;
-    name2?: string;
-    characterId?: string | number;
-    groupId?: string | null;
-    groups?: Array<{ id?: string; name?: string; members?: string[] }>;
-    powerUserSettings?: { persona_description?: string };
-    characters?: Record<string | number, SillyTavernCharacter> | SillyTavernCharacter[];
-    chat?: Array<{ is_user?: boolean; is_system?: boolean; mes?: string; swipe_id?: number; swipes?: string[] }>;
-    eventSource?: {
-      on: (event: string, fn: (...args: unknown[]) => void) => void;
-      removeListener?: (event: string, fn: (...args: unknown[]) => void) => void;
-      off?: (event: string, fn: (...args: unknown[]) => void) => void;
-    };
-    event_types?: Record<string, string>;
-    getRequestHeaders?: () => Record<string, string>;
-    setExtensionPrompt?: (key: string, value: string, position: number, depth: number, scan?: boolean, role?: number) => void;
+interface SillyTavernContext {
+  chatId?: string;
+  name1?: string;
+  name2?: string;
+  characterId?: string | number;
+  groupId?: string | null;
+  groups?: Array<{ id?: string; name?: string; members?: string[] }>;
+  powerUserSettings?: { persona_description?: string };
+  characters?: Record<string | number, SillyTavernCharacter> | SillyTavernCharacter[];
+  chat?: Array<{ is_user?: boolean; is_system?: boolean; mes?: string; swipe_id?: number; swipes?: string[] }>;
+  eventSource?: {
+    on: (event: string, fn: (...args: unknown[]) => void) => void;
+    removeListener?: (event: string, fn: (...args: unknown[]) => void) => void;
+    off?: (event: string, fn: (...args: unknown[]) => void) => void;
   };
+  event_types?: Record<string, string>;
+  getRequestHeaders?: () => Record<string, string>;
+  setExtensionPrompt?: (key: string, value: string, position: number, depth: number, scan?: boolean, role?: number) => void;
+}
+
+interface SillyTavernGlobal {
+  getContext?: () => SillyTavernContext;
 }
 
 interface TavernHelperGlobal {
@@ -414,25 +408,27 @@ export function readMessageResources(chatId: string, floor: number, swipeId: num
   } catch { return []; }
 }
 
+function resolveCharMeta(ctx: SillyTavernContext) {
+  const activeGroup = ctx.groupId && Array.isArray(ctx.groups) ? ctx.groups.find((g) => g.id === ctx.groupId) : undefined;
+  const charObj = ctx.characterId !== undefined && ctx.characters
+    ? (ctx.characters as Record<string | number, SillyTavernCharacter>)[ctx.characterId] : undefined;
+  const charName = activeGroup?.name?.trim() || String(charObj?.name ?? charObj?.data?.name ?? ctx.name2 ?? '').trim();
+  const charKey = (activeGroup?.id ? `group:${activeGroup.id}` : '') || charName || String(ctx.characterId ?? ctx.chatId ?? '');
+  return { activeGroup, charObj, charName, charKey };
+}
+
 export function readCurrentChatContext(): HostChatContext | null {
   const ctx = getSt()?.getContext?.();
   if (!ctx?.chatId || !Array.isArray(ctx.chat)) return null;
   const rawPersona = ctx.powerUserSettings?.persona_description;
-  const activeGroup =
-    ctx.groupId && Array.isArray(ctx.groups)
-      ? ctx.groups.find((g) => g.id === ctx.groupId)
-      : undefined;
+  const { activeGroup, charKey } = resolveCharMeta(ctx);
   return {
     chatId: ctx.chatId,
+    charKey,
     title: activeGroup?.name?.trim() || ctx.name2 || ctx.chatId,
     playerName: typeof ctx.name1 === 'string' && ctx.name1.trim() ? ctx.name1.trim() : undefined,
     playerPersona: typeof rawPersona === 'string' && rawPersona.trim() ? rawPersona.trim() : undefined,
-    messages: ctx.chat.map((m, idx) => ({
-      floor: idx,
-      isUser: Boolean(m.is_user),
-      swipeId: Number(m.swipe_id ?? 0),
-      text: String(m.mes ?? ''),
-    })),
+    messages: ctx.chat.map((m, idx) => ({ floor: idx, isUser: Boolean(m.is_user), swipeId: Number(m.swipe_id ?? 0), text: String(m.mes ?? '') })),
   };
 }
 
@@ -476,10 +472,7 @@ export async function readWorldLoreCatalog(): Promise<BootstrapLoreCatalog | nul
   const ctx = getSt()?.getContext?.();
   if (!ctx?.chatId) return null;
 
-  const activeGroup =
-    ctx.groupId && Array.isArray(ctx.groups)
-      ? ctx.groups.find((g) => g.id === ctx.groupId)
-      : undefined;
+  const { activeGroup, charObj, charName, charKey } = resolveCharMeta(ctx);
   const allChars = Array.isArray(ctx.characters) ? ctx.characters : Object.values(ctx.characters ?? {});
   const groupMemberChars: SillyTavernCharacter[] =
     activeGroup && Array.isArray(activeGroup.members)
@@ -494,18 +487,7 @@ export async function readWorldLoreCatalog(): Promise<BootstrapLoreCatalog | nul
           )
           .filter((x): x is SillyTavernCharacter => Boolean(x))
       : [];
-
-  const charObj =
-    ctx.characterId !== undefined && ctx.characters
-      ? (ctx.characters as Record<string | number, SillyTavernCharacter>)[ctx.characterId]
-      : undefined;
   const v2 = charObj?.data;
-  const charName =
-    activeGroup?.name?.trim() || String(charObj?.name ?? v2?.name ?? ctx.name2 ?? '').trim();
-  const charKey =
-    (activeGroup?.id ? `group:${activeGroup.id}` : '') ||
-    charName ||
-    String(ctx.characterId ?? ctx.chatId);
   const playerName =
     typeof ctx.name1 === 'string' && ctx.name1.trim() ? ctx.name1.trim() : undefined;
   const rawPersona = ctx.powerUserSettings?.persona_description;
@@ -657,6 +639,7 @@ export function buildWorldLoreSourceFromCatalog(
     selectedKeys ? selectedKeys.has(e.entry_key) : e.default_selected,
   );
   return {
+    charKey: catalog.char_key,
     charName: catalog.char_name,
     ...(catalog.player_name ? { playerName: catalog.player_name } : {}),
     ...(catalog.player_persona ? { playerPersona: catalog.player_persona } : {}),

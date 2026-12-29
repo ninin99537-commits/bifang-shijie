@@ -676,6 +676,19 @@ export const BootstrapLoreCatalogSchema = z.object({
   entries: z.array(BootstrapLoreCandidateSchema).default([]),
 });
 
+export const BootstrapTemplateSchema = z.object({
+  char_key: z.string().min(1),
+  char_name: z.string().default(''),
+  source_hash: z.string().default(''),
+  world_baseline: z.string().default(''),
+  comm_speed: CommSpeedSchema.optional(),
+  story_time: z.string().default(''),
+  story_day: z.number().nullable().default(null),
+  player_region_id: z.string().nullable().default(null),
+  snapshot: WorldSnapshotSchema,
+  created_at: z.number(),
+});
+
 export const UiThemeSchema = z.enum(['auto', 'jade', 'mist', 'paper', 'cream', 'night']);
 export const GlobalSettingsSchema = z.object({
   enabled: z.boolean().default(true), // 全局总开关：关闭后停用一切调用并清理注入
@@ -1874,6 +1887,7 @@ export type InjectionRole = z.infer<typeof InjectionRoleSchema>;
 export type BootstrapLoreSourceKind = z.infer<typeof BootstrapLoreSourceKindSchema>;
 export type BootstrapLoreCandidate = z.infer<typeof BootstrapLoreCandidateSchema>;
 export type BootstrapLoreCatalog = z.infer<typeof BootstrapLoreCatalogSchema>;
+export type BootstrapTemplate = z.infer<typeof BootstrapTemplateSchema>;
 export const LlmConfigSchema = LlmPresetSchema.extend({
   temperature: z.number().min(0).max(2).optional(),
   maxTokens: z.number().int().min(256).max(65536).optional(),

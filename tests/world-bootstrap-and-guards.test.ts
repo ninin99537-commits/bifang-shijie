@@ -1316,4 +1316,207 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
     const ov54 = wbDay54.find((e) => e.role === 'overview')!.content;
     expect(ov54).toContain('临安府码头近日封锁改道（外地传来 · 约4天前的消息）');
   });
+
+  it('同角色卡冷启动初档自动缓存与跨聊天复用：零模型消耗、轻微改动不自动重跑、显式重跑覆写模板、清旧聊不丢模板、旧存档自动收录', async () => {
+    const repo = new MemoryWorldRepository();
+    let bootstrapLlmCalls = 0;
+    let stage1LlmCalls = 0;
+    let bootVersion = 1;
+
+    const llm: LlmCaller = async (req) => {
+      const sys = req.messages.map((m) => m.content ?? '').join('\n');
+      if (sys.includes('世界观与初始人物建档') || sys.includes('world_baseline_fragment')) {
+        bootstrapLlmCalls += 1;
+        const ver = bootVersion;
+        return {
+          content: JSON.stringify({
+            world_baseline_fragment: ver === 1 ? '北境港城初版基线' : '北境港城新版基线',
+            comm_speed: 'modern',
+            initial_story_time: '2025-05-01 09:00',
+            player_location: '北境港城 / 灯塔酒馆',
+            regions: [{ name: '北境港城', identity_anchor: '寒冷海港城市' }],
+            factions: [],
+            npcs: [
+              {
+                name: ver === 1 ? '林船长' : '林船长（新版）',
+                identity_anchor: '老海员',
+                appeared_in_opening: true,
+                doing: '擦拭铜罗盘',
+              },
+            ],
+            initial_relations: [],
+            initial_clues: [],
+          }),
+          tool_calls: [],
+          usage: { prompt: 120, completion: 60, cached: 0 },
+        };
+      }
+      stage1LlmCalls += 1;
+      return {
+        content: JSON.stringify({
+          story_time: '2025-05-01 09:10',
+          time_span_hours: 0.2,
+          player_location: '北境港城 / 灯塔酒馆',
+          chronicle_summary: '主角在酒馆向林船长打听海况。',
+          key_dialogue: [],
+          entity_updates: [],
+          new_entities: [],
+        }),
+        tool_calls: [],
+        usage: { prompt: 80, completion: 40, cached: 0 },
+      };
+    };
+
+    const engine = new WorldEngine({ repo, llm });
+    const baseSource = {
+      charKey: 'card_north_port',
+      charName: '北境港城',
+      playerName: '阿青',
+      description: '一座终年多雾的北方海港。',
+      scenario: '春末清晨，灯塔酒馆刚开门。',
+      openingText: '林船长推开木门，桌上摆着一只铜罗盘。',
+      entries: [{ name: '港城概况', content: '码头每天清晨六点开市。', keys: ['码头'], constant: true }],
+    };
+
+    // 1. 首次冷启动：调用模型并自动写入角色卡模板
+    const boot1 = await engine.bootstrapWorld({ chatId: 'chat_port_1', source: baseSource });
+    expect(bootstrapLlmCalls).toBe(1);
+    expect(boot1.reused).toBe(false);
+    const savedTpl = await repo.getBootstrapTemplate('card_north_port');
+    expect(savedTpl).not.toBeNull();
+    expect(savedTpl!.world_baseline).toContain('初版基线');
+    expect(savedTpl!.snapshot.entities.some((e) => e.name === '林船长')).toBe(true);
+
+    // 2. 清空原聊天存档，模板不应被删除
+    await repo.resetChatData('chat_port_1', null);
+    expect(await repo.getBootstrapTemplate('card_north_port')).not.toBeNull();
+
+    // 3. 同一角色卡开新聊天并启用模板复用：零模型消耗，生成独立 chat_id 与快照副本
+    const boot2 = await engine.bootstrapWorld({
+      chatId: 'chat_port_2',
+      source: baseSource,
+      reuseTemplate: true,
+    });
+    expect(bootstrapLlmCalls).toBe(1);
+    expect(boot2.reused).toBe(true);
+    expect(boot2.revision.chat_id).toBe('chat_port_2');
+    expect(boot2.revision.rev_id).not.toBe(boot1.revision.rev_id);
+    expect(boot2.result.notes.join('\n')).toContain('零模型消耗');
+
+    // 4. 用户改了世界书里一个错别字后开新聊并走自动冷启动（runRound）：仍默认复用模板不自动重跑，只记温和变动提示
+    const typoFixedSource = {
+      ...baseSource,
+      entries: [{ name: '港城概况', content: '码头每天清晨六点整开市。', keys: ['码头'], constant: true }],
+    };
+    const roundRes = await engine.runRound({
+      chatId: 'chat_port_3',
+      floor: 1,
+      swipeId: 0,
+      userInput: '我向林船长打听海况。',
+      latestReply: '林船长抬头看了看窗外雾色，说今天风浪不大。',
+      bootstrapSource: typoFixedSource,
+    });
+    expect(bootstrapLlmCalls).toBe(1); // 自动冷启动 0 消耗
+    expect(stage1LlmCalls).toBe(1);
+    expect(roundRes.revision.floor).toBe(1);
+    const traces3 = await repo.listRunTraces('chat_port_3');
+    const bootTrace3 = traces3.find((t) => t.floor === 0);
+    expect(bootTrace3?.notes.join('\n')).toContain('检测到世界书或开场白有变动');
+
+    // 5. 用户主动点击「重新冷启动」（reuseTemplate: false）：调用模型并覆写角色卡模板
+    bootVersion = 2;
+    const bootFresh = await engine.bootstrapWorld({
+      chatId: 'chat_port_3',
+      source: typoFixedSource,
+      reuseTemplate: false,
+    });
+    expect(bootstrapLlmCalls).toBe(2);
+    expect(bootFresh.reused).toBe(false);
+    const updatedTpl = await repo.getBootstrapTemplate('card_north_port');
+    expect(updatedTpl!.world_baseline).toContain('新版基线');
+    expect(updatedTpl!.snapshot.entities.some((e) => e.name === '林船长（新版）')).toBe(true);
+
+    // 6. 升级前已冷启动的旧聊天：调用 seedBootstrapTemplateFromChat 可自动收录其当前活跃分支的第 0 楼初档
+    const legacyEngine = new WorldEngine({ repo, llm });
+    const legacyChat = await legacyEngine.ensureChat('chat_legacy', '古镇旧档');
+    legacyChat.world_baseline = '古镇老存档基线';
+    legacyChat.bootstrapped_at = 1000;
+    const oldRootSnap = createEmptySnapshot();
+    oldRootSnap.entities.push(mkNpc('npc_old', '废案旧人'));
+    const activeRootSnap = createEmptySnapshot();
+    activeRootSnap.entities.push(mkNpc('npc_live', '现行掌柜'));
+    await repo.saveRevision({
+      rev_id: 'rev_legacy_old0',
+      chat_id: 'chat_legacy',
+      floor: 0,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '第1天',
+      story_day: 1,
+      story_order: 0,
+      floor_content_hash: 'h0',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'skipped',
+      created_at: 900,
+      snapshot: oldRootSnap,
+    }, false);
+    await repo.saveRevision({
+      rev_id: 'rev_legacy_live0',
+      chat_id: 'chat_legacy',
+      floor: 0,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '第1天',
+      story_day: 1,
+      story_order: 0,
+      floor_content_hash: 'h1',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'skipped',
+      created_at: 1000,
+      snapshot: activeRootSnap,
+    }, false);
+    await repo.saveRevision({
+      rev_id: 'rev_legacy_f1',
+      chat_id: 'chat_legacy',
+      floor: 1,
+      swipe_id: 0,
+      parent_rev_id: 'rev_legacy_live0',
+      story_time: '第1天 傍晚',
+      story_day: 1,
+      story_order: 1,
+      floor_content_hash: 'h2',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'skipped',
+      created_at: 1100,
+      snapshot: activeRootSnap,
+    }, true);
+    legacyChat.head_rev_id = 'rev_legacy_f1';
+    await repo.saveChat(legacyChat);
+
+    const seeded = await legacyEngine.seedBootstrapTemplateFromChat('chat_legacy', 'card_legacy_town', '古镇旧档');
+    expect(seeded).not.toBeNull();
+    expect(seeded!.world_baseline).toBe('古镇老存档基线');
+    expect(seeded!.snapshot.entities.map((e) => e.name)).toEqual(['现行掌柜']);
+
+    // 之后用同一角色卡开新聊，直接秒复用且不消耗模型
+    const beforeCalls = bootstrapLlmCalls;
+    const reusedLegacy = await legacyEngine.bootstrapWorld({
+      chatId: 'chat_legacy_new',
+      source: {
+        charKey: 'card_legacy_town',
+        charName: '古镇旧档',
+        description: '',
+        scenario: '',
+        openingText: '',
+        entries: [],
+      },
+      reuseTemplate: true,
+    });
+    expect(bootstrapLlmCalls).toBe(beforeCalls);
+    expect(reusedLegacy.reused).toBe(true);
+    expect(reusedLegacy.revision.snapshot.entities.map((e) => e.name)).toEqual(['现行掌柜']);
+  });
 });

@@ -34,6 +34,7 @@ const props = defineProps<{
   bootstrapExcludedReasons: Record<string, string>;
   bootstrapAiBusy: boolean;
   bootstrapHasSavedSelection: boolean;
+  bootstrapTemplateInfo?: { charName: string; npcs: number; regions: number; createdAt: number; changed: boolean } | null;
   bootstrapBatchChars: number;
   bootstrapResumeInfo: { completed: number; total: number; error: string } | null;
   unprocessedAiFloors: number[];
@@ -47,6 +48,7 @@ const emit = defineEmits<{
   (e: 'update-bootstrap-batch-chars', chars: number): void;
   (e: 'ai-filter-bootstrap', targetKeys: string[]): void;
   (e: 'confirm-bootstrap'): void;
+  (e: 'reuse-bootstrap-template'): void;
   (e: 'resume-bootstrap'): void;
   (e: 'discard-bootstrap-resume'): void;
   (e: 'batch-catchup', payload: { startFloor: number; batchSize: number }): void;
@@ -526,8 +528,11 @@ function changedText(fields: string[]): string {
         <li>点下方「读取世界书初始化世界」挑选设定建档，或点右上角「推演」直接开始。</li>
       </ol>
       <div class="ew-row">
-        <button type="button" class="ew-btn ew-btn-primary" :disabled="busy || bootstrapAiBusy" @click="emit('open-bootstrap-picker')">
-          {{ busy ? '初始化中…' : '读取世界书初始化世界' }}
+        <button v-if="bootstrapTemplateInfo" type="button" class="ew-btn ew-btn-primary" :disabled="busy || bootstrapAiBusy" @click="emit('reuse-bootstrap-template')">
+          直接复用同卡初档（{{ bootstrapTemplateInfo.npcs }}人·{{ bootstrapTemplateInfo.regions }}地）
+        </button>
+        <button type="button" class="ew-btn" :class="{ 'ew-btn-primary': !bootstrapTemplateInfo }" :disabled="busy || bootstrapAiBusy" @click="emit('open-bootstrap-picker')">
+          {{ busy ? '初始化中…' : (bootstrapTemplateInfo ? '重新冷启动 / 选条目' : '读取世界书初始化世界') }}
         </button>
         <button type="button" class="ew-btn" @click="emit('go-settings')">去配置接口</button>
       </div>
@@ -542,6 +547,15 @@ function changedText(fields: string[]): string {
         </h2>
         <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy || bootstrapAiBusy" @click="emit('close-bootstrap-picker')">
           收起
+        </button>
+      </div>
+      <div v-if="bootstrapTemplateInfo" class="ew-soft-box" style="margin-bottom:8px;">
+        <p class="ew-note" style="margin:0 0 6px;">
+          已找到「{{ bootstrapTemplateInfo.charName }}」上次冷启动初档（{{ bootstrapTemplateInfo.npcs }} 个人物 · {{ bootstrapTemplateInfo.regions }} 个地区）。
+          {{ bootstrapTemplateInfo.changed ? '检测到当前世界书或开场白略有变动（如只改了错别字可直接复用，大幅改动可点下方重新冷启动）。' : '与当前勾选设定一致，可直接零消耗秒开。' }}
+        </p>
+        <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy || bootstrapAiBusy" @click="emit('reuse-bootstrap-template')">
+          直接复用同卡初档（零消耗秒开）
         </button>
       </div>
       <p class="ew-note">

@@ -1,33 +1,10 @@
-import {
-  MAX_RUN_TRACES_PER_CHAT,
-  normalizeChatMeta,
-  normalizeMemoryRecord,
-  normalizeRevision,
-  pruneInvalidatedRevs,
-  syncStamp,
-  type GcResult,
-  type RoundCommitPayload,
-  type SyncPullCommitPayload,
-  type WorldRepository,
-} from './repository';
-import {
-  ChatBackupSchema,
-  createDefaultChatMeta,
-  extractRevisionHeader,
-} from './schema';
-import type {
-  ChatBackup,
-  ChatMeta,
-  MemoryRecord,
-  MemoryVector,
-  Revision,
-  RevisionHeader,
-  RunTrace,
-  SceneRecord,
-} from './schema';
+import { MAX_RUN_TRACES_PER_CHAT, normalizeChatMeta, normalizeMemoryRecord, normalizeRevision, pruneInvalidatedRevs, syncStamp, type GcResult, type RoundCommitPayload, type SyncPullCommitPayload, type WorldRepository } from './repository';
+import { ChatBackupSchema, createDefaultChatMeta, extractRevisionHeader } from './schema';
+import { normalizeClues } from './clues';
+import type { BootstrapTemplate, ChatBackup, ChatMeta, MemoryRecord, MemoryVector, Revision, RevisionHeader, RunTrace, SceneRecord } from './schema';
 
 export const DB_NAME = 'elsewhere_world_db';
-export const DB_VERSION = 1;
+export const DB_VERSION = 2;
 
 function reqToPromise<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -114,6 +91,9 @@ export class IndexedDbWorldRepository implements WorldRepository {
         if (!db.objectStoreNames.contains('run_traces')) {
           const s = db.createObjectStore('run_traces', { keyPath: 'run_id' });
           s.createIndex('chat_id', 'chat_id');
+        }
+        if (!db.objectStoreNames.contains('bootstrap_templates')) {
+          db.createObjectStore('bootstrap_templates', { keyPath: 'char_key' });
         }
       };
       req.onsuccess = () => {
@@ -775,5 +755,23 @@ export class IndexedDbWorldRepository implements WorldRepository {
     );
     if (committed) this.invalidateHeaderCache(chatId);
     return committed;
+  }
+
+  async getBootstrapTemplate(charKey: string): Promise<BootstrapTemplate | null> {
+    const key = charKey.trim();
+    if (!key) return null;
+    const db = await this.open();
+    const tx = db.transaction('bootstrap_templates', 'readonly');
+    const row = (await reqToPromise(tx.objectStore('bootstrap_templates').get(key))) as BootstrapTemplate | undefined;
+    if (!row) return null;
+    return { ...row, snapshot: { ...row.snapshot, clues: normalizeClues(row.snapshot.clues ?? []) } };
+  }
+
+  async saveBootstrapTemplate(tpl: BootstrapTemplate): Promise<void> {
+    const key = tpl.char_key.trim();
+    if (!key) return;
+    await this.withWriteTx('bootstrap_templates', (tx) => {
+      tx.objectStore('bootstrap_templates').put({ ...tpl, char_key: key });
+    });
   }
 }

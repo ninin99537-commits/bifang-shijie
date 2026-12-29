@@ -2,9 +2,11 @@ import {
   BootstrapBatchOutputSchema,
   createEmptySnapshot,
   deriveBirthDateFromAge,
+  hashText,
   makeId,
   type BootstrapBatchOutput,
   type BootstrapLoreCandidate,
+  type BootstrapTemplate,
   type EntityRecord,
   type TokenUsage,
   type WorldSnapshot,
@@ -22,6 +24,7 @@ export interface BootstrapLoreEntry {
 }
 
 export interface BootstrapSource {
+  charKey?: string;
   charName: string;
   playerName?: string;
   playerPersona?: string;
@@ -29,6 +32,64 @@ export interface BootstrapSource {
   scenario: string;
   openingText: string;
   entries: BootstrapLoreEntry[];
+}
+
+export function computeBootstrapSourceHash(source: BootstrapSource, skillsEnabled = false): string {
+  return hashText(JSON.stringify([
+    source.charName.trim(),
+    source.playerName?.trim() ?? '',
+    source.playerPersona?.trim() ?? '',
+    source.description.trim(),
+    source.scenario.trim(),
+    source.openingText.trim(),
+    skillsEnabled,
+    source.entries.map((e) => [e.name.trim(), e.content.trim()]),
+  ]));
+}
+
+export function buildBootstrapResultFromTemplate(
+  tpl: BootstrapTemplate,
+  sourceHash: string,
+  fallbackName?: string,
+): BootstrapResult {
+  const changed = Boolean(tpl.source_hash && tpl.source_hash !== sourceHash);
+  const label = tpl.char_name || fallbackName || tpl.char_key;
+  return {
+    snapshot: structuredClone(tpl.snapshot),
+    worldBaseline: tpl.world_baseline,
+    commSpeed: tpl.comm_speed,
+    storyTime: tpl.story_time,
+    storyDay: tpl.story_day,
+    playerRegionId: tpl.player_region_id,
+    batchCount: 0,
+    usage: { prompt: 0, completion: 0, cached: 0 },
+    notes: [
+      changed
+        ? `已复用同角色卡「${label}」冷启动初档（检测到世界书或开场白有变动，如需按新设定重来可点「重新冷启动」）`
+        : `已复用同角色卡「${label}」冷启动初档（零模型消耗）`,
+    ],
+  };
+}
+
+export function buildBootstrapTemplate(
+  charKey: string,
+  charName: string,
+  sourceHash: string,
+  result: Pick<BootstrapResult, 'worldBaseline' | 'commSpeed' | 'storyTime' | 'storyDay' | 'playerRegionId' | 'snapshot'>,
+  createdAt = Date.now(),
+): BootstrapTemplate {
+  return {
+    char_key: charKey,
+    char_name: charName || charKey,
+    source_hash: sourceHash,
+    world_baseline: result.worldBaseline,
+    ...(result.commSpeed ? { comm_speed: result.commSpeed } : {}),
+    story_time: result.storyTime,
+    story_day: result.storyDay,
+    player_region_id: result.playerRegionId,
+    snapshot: structuredClone(result.snapshot),
+    created_at: createdAt,
+  };
 }
 
 export interface BootstrapResult {
