@@ -1725,6 +1725,32 @@ function moveEntity(
   }
 }
 
+/** 只还原同段内被旁白隔开的相邻完整引文。说话人仍由书记员指定，不从旁白猜人。 */
+function dialogueSegments(text: string, sources: readonly string[], otherNames: string[]): string[] {
+  for (const source of sources) {
+    const quotes = [...source.matchAll(/“[^“”\r\n]+”|「[^「」\r\n]+」|『[^『』\r\n]+』|"[^"\r\n]+"/gu)];
+    for (let i = 0; i < quotes.length; i++) {
+      const parts: string[] = [];
+      let offset = 0;
+      for (let j = i; j < quotes.length; j++) {
+        const q = quotes[j];
+        const part = q[0].slice(1, -1);
+        if (!text.startsWith(part, offset)) break;
+        if (j > i) {
+          const prev = quotes[j - 1];
+          const gap = source.slice(prev.index + prev[0].length, q.index);
+          if (q[0][0] !== prev[0][0] || !/^[^“”「」『』"\r\n。！？!?：:；;.]+[，,][ \t]*$/u.test(gap)) break;
+          if (otherNames.some(name => name && gap.includes(name))) break;
+        }
+        parts.push(part);
+        offset += part.length;
+        if (offset === text.length) return parts;
+      }
+    }
+  }
+  return [];
+}
+
 /** 逐句核对本轮原文。署名只建立检索关联，不能让说话者自动获悉整楼内容。 */
 function chronicleDialogue(
   input: NonNullable<Stage1Output['chronicle_entry']>['key_dialogue'],
@@ -1735,19 +1761,30 @@ function chronicleDialogue(
   const speakers = new Set<string>();
   if (!Array.isArray(input)) return { speakers, text: input || undefined };
   const lines: string[] = [];
+  const source = ctx.dialogueSources;
+  let skipped = 0;
   for (const { speaker_name, text } of input) {
     const player = isPlayerRef(speaker_name, ctx.playerName);
     const npc = !player && findEntity(entities, speaker_name);
     const named = npc && npc.kind === 'npc' && npc.status === 'active' && npc.visibility !== 'secret' ? npc : undefined;
-    const source = ctx.dialogueSources;
-    if (source && (!source.some(s => s.includes(text)) ||
-      (!player && !named && !source.some(s => s.includes(speaker_name))))) continue;
     const name = player ? ctx.playerName?.trim() || '主角' : named?.name ?? speaker_name;
-    lines.push(`${name}：${text}`);
+    const known = player || named || !source || source.some(s => s.includes(speaker_name));
+    let parts: string[] = [];
+    if (known && (!source || source.some(s => s.includes(text)))) parts = [text];
+    else if (known && source) {
+      const others = entities.filter(e => e.kind === 'npc' && e !== named).flatMap(e => [e.name, ...e.aliases]);
+      if (!player && ctx.playerName) others.push(ctx.playerName);
+      parts = dialogueSegments(text, source, others);
+    }
+    if (!parts.length) {
+      skipped++;
+      continue;
+    }
+    for (const part of parts) lines.push(`${name}：${part}`);
     if (player) speakers.add('PLAYER');
     else if (named) speakers.add(named.entity_id);
   }
-  if (lines.length < input.length) notes.push(`未能核对原文或说话人，略过 ${input.length - lines.length} 句对白`);
+  if (skipped) notes.push(`未能核对原文或说话人，略过 ${skipped} 句对白`);
   return { speakers, text: lines.join('\n') || undefined };
 }
 

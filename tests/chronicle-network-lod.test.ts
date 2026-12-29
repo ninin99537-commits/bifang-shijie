@@ -119,6 +119,64 @@ describe('新人物的动机和署名对白', () => {
     expect(pinned.find(e => e.id === 'pinned_memories')?.content).toContain(dialogue);
   });
 
+  it('同一人被旁白隔开的原话按原文分段署名，省略数按模型提交的条数计算', async () => {
+    const repo = new MemoryWorldRepository();
+    const engine = new WorldEngine({ repo, llm: async () => ({
+      usage: { prompt: 0, completion: 0, cached: 0 }, tool_calls: [],
+      content: JSON.stringify({
+        new_entities: [{ name: '柳青', kind: 'npc', aliases: ['柳掌柜'] }],
+        presence_map: [{ name: '柳青', mode: 'on_scene' }],
+        chronicle_entry: { summary: '双方定下交货顺序', key_dialogue: [
+          { speaker_name: 'PLAYER', text: '先看样品。验完再付。' },
+          { speaker_name: '柳掌柜', text: '可以。箱子你开。钥匙给你。' },
+          { speaker_name: '柳青', text: '尾款全免。' },
+          { speaker_name: 'PLAYER', text: '成交。' },
+        ] },
+      }),
+    }) });
+    const { revision } = await engine.runRound({
+      chatId: chat.chat_id, floor: 2, swipeId: 0, playerName: '秦川',
+      userInput: '“先看样品。”我指了指货单，“验完再付。”',
+      latestReply: '柳掌柜点头：“可以。”她弯下腰，抬起木箱，“箱子你开。”她又说，“钥匙给你。”秦川说：“成交。”',
+      recentContext: '尾款全免。',
+    });
+    const recall = await engine.prepareMainAiContext(chat.chat_id, '交货顺序', { skipRecentChronicles: 0 });
+    const m = recall.recalledMemories.find(m => m.kind === 'chronicle')!;
+    const expected = '秦川：先看样品。\n秦川：验完再付。\n柳青：可以。\n柳青：箱子你开。\n柳青：钥匙给你。\n秦川：成交。';
+    expect(m.key_dialogue).toBe(expected);
+    expect(m.owner_ids).toEqual([]);
+    expect(m.entity_ids).toEqual(expect.arrayContaining(['PLAYER', revision.snapshot.entities[0].entity_id]));
+    expect(projectWorldbookEntries(revision, recall).find(e => e.role === 'memory')?.content).toContain(expected);
+    expect((await repo.listRunTraces(chat.chat_id))[0].notes).toContain('未能核对原文或说话人，略过 1 句对白');
+  });
+
+  it('不跨发言人、楼层或段落拼接，不跳过引文、不截取半句、不接受改写', () => {
+    const snapshot = createEmptySnapshot();
+    const npc = mkNpc('npc_a', '柳青');
+    npc.aliases = ['柳掌柜'];
+    snapshot.entities.push(npc);
+    const record = (text: string, ...dialogueSources: string[]) => applyStage1Output(snapshot,
+      Stage1OutputSchema.parse({ chronicle_entry: { summary: '验货', key_dialogue: [{ speaker_name: 'PLAYER', text }] } }),
+      { ...ctx, playerName: '秦川', dialogueSources },
+    ).memories.find(m => m.kind === 'chronicle')?.key_dialogue;
+    const exact = '先验货。再付款。';
+    for (const sources of [
+      ['“先验货。”柳掌柜笑着说，“再付款。”'],
+      ['“先验货。”另一人说：“再付款。”'],
+      ['“先验货。”他停下来，', '“再付款。”'],
+      ['“先验货。”\n【第 4 楼 · AI 正文】\n“再付款。”'],
+      ['“先验货。”他接着说，“等一等。”他补充，“再付款。”'],
+      ['“说好了先验货。”他指着单子，“再付款。”'],
+      ['“先验货。”他指着单子，“再付款。最后发货。”'],
+      ['“先验货。”他指着单子，“再收款。”'],
+    ]) expect(record(exact, ...sources)).toBeUndefined();
+    expect(record(exact, '「先验货。」我摊开单子，「再付款。」')).toBe('秦川：先验货。\n秦川：再付款。');
+    expect(record(exact, '“先验货。”他交代完毕。另一个人接着说，“再付款。”')).toBeUndefined();
+    expect(record(exact, '“先验货。”他指着单子，「再付款。」')).toBeUndefined();
+    expect(record(exact, '“先验货。”他指着单子，“再付款！”')).toBeUndefined();
+    expect(record('Wait,please.', '"Wait," I said, "please."')).toBe('秦川：Wait,\n秦川：please.');
+  });
+
   it('旧档能续补身份、说话方式和长期目标，重复证据只记一次，保护手动锁定项和原快照', () => {
     const base = createEmptySnapshot();
     const npc = mkNpc('npc_a', '柳青');
@@ -154,6 +212,7 @@ describe('新人物的动机和署名对白', () => {
     const s1 = buildStage1Messages({ chat, baseSnapshot: snapshot, previousStoryTime: '', previousStoryDay: null,
       latestReply: '柳青又问了两次定金能否退回。', userInput: '' }).map(m => m.content).join('\n');
     expect(s1).toMatch(/"key_dialogue":\s*\[\{.*"speaker_name".*"text"/);
+    expect(s1).toContain('被动作或旁白隔开时分条署名');
     expect(s1).not.toContain('一两句原话');
     expect(s1).not.toContain(npc.state.secret_scheme);
     const roster = s1.split('【已活跃实体】')[1].split('\n')[0];

@@ -81,7 +81,7 @@ const GOAL_RULE = '对照本人原有目标。确有得失才在该人物更新�
 const DEADLINE_RULE = 'due_label 保留原话。结合立约当日、备选与宽限给最后期限 due_day（公历 YYYY-MM-DD 或剧情日序号），确切钟点另给 due_minute（0至1439，16:00为960）。含糊、周期或条件未定时省略相应数字。';
 
 const goalFields = z.toJSONSchema(GoalOutcomeSchema);
-const dialogueLine = { speaker_name: '说话人姓名或稳定称谓，玩家填PLAYER', text: '逐字原话，不含外层引号' } satisfies z.infer<typeof DialogueLineSchema>;
+const dialogueLine = { speaker_name: '说话人姓名或稳定称谓，玩家填PLAYER', text: '连续逐字原话，不含外层引号。被动作或旁白隔开时分条署名，即使同一人也不要合并' } satisfies z.infer<typeof DialogueLineSchema>;
 const rumorChannels = 'channels 只填参与传播的已建档人物、组织或地区的准确名称或编号，不填人群泛称、媒介或闲聊方式。';
 const npcProfile = {
   identity_anchor: '公开身份、日常职责及与当前处境的联系', personality: '面对什么情境，习惯怎样选择',
