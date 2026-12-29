@@ -18,6 +18,7 @@ import {
   searchMemoriesHybrid,
   selectSemanticGreenlightEntries,
 } from '@/memory/hybrid-retriever';
+import { resolveRecallTimeouts, runLlmRerankBatch } from '@/memory/llm-reranker';
 import {
   collectUnmatchedGreenlightCandidates,
   projectWorldbookEntries,
@@ -904,5 +905,48 @@ describe('三路满配记忆引擎与逐级降级', () => {
       fetchFn: mockFetch,
     });
     expect(glRes.hits.map((h) => h.id)).toEqual(['detail:npc_a']);
+  });
+
+  it('通用/本地 LLM 精排自动放宽总召回与单批超时，避免十几二十秒被 15 秒总闸误杀', async () => {
+    // 1) 未配精排时保持紧凑 15s 总上限
+    expect(resolveRecallTimeouts(undefined).totalTimeoutMs).toBe(15_000);
+    // 2) 只配谷歌 Decisions：单批 10s，总上限 24s（覆盖粗筛+细评）
+    expect(resolveRecallTimeouts({ baseUrl: 'https://g.local', keysRaw: 'k1', model: 'm1' })).toEqual({
+      l2TimeoutMs: 4_000,
+      l3TimeoutMs: 10_000,
+      totalTimeoutMs: 24_000,
+    });
+    // 3) 只配通用/本地 LLM 精排：默认单批 45s，总上限 94s（绝不在 15s 掐断）
+    expect(resolveRecallTimeouts({
+      baseUrl: '',
+      keysRaw: '',
+      model: '',
+      fallbackLlm: { baseUrl: 'http://127.0.0.1:11434', apiKey: '', model: 'qwen3:8b' },
+    }).totalTimeoutMs).toBe(94_000);
+    // 4) 用户自定义 LLM 超时 75s + 主备接力：总上限随单批平滑放大
+    expect(resolveRecallTimeouts({
+      baseUrl: 'https://g.local',
+      keysRaw: 'k1',
+      model: 'm1',
+      fallbackLlm: { baseUrl: 'http://127.0.0.1:11434', apiKey: '', model: 'qwen3:8b', timeoutMs: 75_000 },
+    }).totalTimeoutMs).toBe(164_000);
+
+    // 5) 通用 LLM 精排保留足够 max_tokens 防止带思考过程的模型截断评分 JSON
+    let capturedMaxTokens = 0;
+    const answers = await runLlmRerankBatch(
+      { baseUrl: 'http://127.0.0.1:11434', apiKey: '', model: 'qwen3:8b' },
+      '测试语境',
+      ['q0', 'q1'],
+      async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { max_tokens?: number };
+        capturedMaxTokens = body.max_tokens ?? 0;
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: '<think>分析一下</think>{"q0": 2.5, "q1": 0}' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    );
+    expect(capturedMaxTokens).toBeGreaterThanOrEqual(1024);
+    expect(answers.q0?.score).toBe(2.5);
   });
 });

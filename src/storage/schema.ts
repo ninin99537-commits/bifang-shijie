@@ -615,6 +615,7 @@ export const EmbeddingConfigSchema = z.object({
 });
 
 export const DEFAULT_DECISIONS_MIN_SCORE = 1.4;
+export const DEFAULT_LLM_RERANK_TIMEOUT_MS = 45_000;
 
 export const LlmRerankConfigSchema = z.object({
   baseUrl: z.string(),

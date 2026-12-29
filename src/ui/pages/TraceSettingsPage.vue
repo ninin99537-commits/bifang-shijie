@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
-import { DEFAULT_DECISIONS_MIN_SCORE, EXTRA_RECALL_LIMIT } from '@/storage/schema';
+import { DEFAULT_DECISIONS_MIN_SCORE, DEFAULT_LLM_RERANK_TIMEOUT_MS, EXTRA_RECALL_LIMIT } from '@/storage/schema';
 import type {
   AutonomyMode,
   ChatMeta,
@@ -134,6 +134,7 @@ const memForm = reactive({
   fbBaseUrl: props.memoryConfig.decisions?.fallbackLlm?.baseUrl ?? '',
   fbApiKey: props.memoryConfig.decisions?.fallbackLlm?.apiKey ?? '',
   fbModel: props.memoryConfig.decisions?.fallbackLlm?.model ?? '',
+  fbTimeoutSec: Math.round((props.memoryConfig.decisions?.fallbackLlm?.timeoutMs ?? DEFAULT_LLM_RERANK_TIMEOUT_MS) / 1000),
   decMinScore: props.memoryConfig.decisions?.minScore ?? DEFAULT_DECISIONS_MIN_SCORE,
   decSemanticGreenlight: Boolean(props.memoryConfig.decisions?.semanticGreenlight),
   detailLimit: props.memoryConfig.detailLimit ?? 20,
@@ -283,6 +284,7 @@ watch(
     memForm.fbBaseUrl = v.decisions?.fallbackLlm?.baseUrl ?? '';
     memForm.fbApiKey = v.decisions?.fallbackLlm?.apiKey ?? '';
     memForm.fbModel = v.decisions?.fallbackLlm?.model ?? '';
+    memForm.fbTimeoutSec = Math.round((v.decisions?.fallbackLlm?.timeoutMs ?? DEFAULT_LLM_RERANK_TIMEOUT_MS) / 1000);
     memForm.decMinScore = v.decisions?.minScore ?? DEFAULT_DECISIONS_MIN_SCORE;
     memForm.decSemanticGreenlight = Boolean(v.decisions?.semanticGreenlight);
     memForm.detailLimit = v.detailLimit ?? 20;
@@ -370,8 +372,10 @@ function saveMem(): void {
   const decModel = memForm.decModel.trim();
   const fbBaseUrl = memForm.fbBaseUrl.trim();
   const fbModel = memForm.fbModel.trim();
+  const fbSecRaw = Number(memForm.fbTimeoutSec);
+  const fbTimeoutMs = Number.isFinite(fbSecRaw) ? Math.max(5, Math.min(120, Math.round(fbSecRaw))) * 1000 : DEFAULT_LLM_RERANK_TIMEOUT_MS;
   const fallbackLlm = fbBaseUrl && fbModel
-    ? { baseUrl: fbBaseUrl, apiKey: memForm.fbApiKey.trim(), model: fbModel, ...(prevDec?.fallbackLlm?.timeoutMs !== undefined ? { timeoutMs: prevDec.fallbackLlm.timeoutMs } : {}) }
+    ? { baseUrl: fbBaseUrl, apiKey: memForm.fbApiKey.trim(), model: fbModel, timeoutMs: fbTimeoutMs }
     : undefined;
   const hasDecisions = Boolean((decBaseUrl && decModel) || fallbackLlm);
   const minScoreRaw = Number(memForm.decMinScore);
@@ -899,15 +903,7 @@ function stage2Class(t: RunTrace): string {
             </div>
             <div class="ew-field">
               <label for="ew-emb-model">向量模型</label>
-              <input
-                id="ew-emb-model"
-                v-model="memForm.embModel"
-                class="ew-input"
-                name="embedding-model"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="BAAI/bge-m3"
-              />
+              <input id="ew-emb-model" v-model="memForm.embModel" class="ew-input" name="embedding-model" autocomplete="off" spellcheck="false" placeholder="BAAI/bge-m3" />
             </div>
           </div>
           <div class="ew-fields">
@@ -949,6 +945,10 @@ function stage2Class(t: RunTrace): string {
             <div class="ew-field">
               <label for="ew-fb-model">备用快速精排模型（安全拦截/故障自动接力；上方留空则直接主力）</label>
               <input id="ew-fb-model" v-model="memForm.fbModel" class="ew-input" autocomplete="off" spellcheck="false" placeholder="如 deepseek-chat / qwen-turbo / qwen3:8b" />
+            </div>
+            <div class="ew-field">
+              <label for="ew-fb-timeout">备用/替代精排超时（秒，默认 45，最高 120）</label>
+              <input id="ew-fb-timeout" v-model.number="memForm.fbTimeoutSec" type="number" min="5" max="120" class="ew-input" />
             </div>
           </div>
           <label class="ew-switch-row">

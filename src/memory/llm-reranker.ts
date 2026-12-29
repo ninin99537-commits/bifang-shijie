@@ -1,9 +1,32 @@
-import type { LlmRerankConfig } from '@/storage/schema';
+import { DEFAULT_LLM_RERANK_TIMEOUT_MS, type DecisionsConfig, type LlmRerankConfig } from '@/storage/schema';
 
 export type RerankAnswers = Record<string, { score?: number; confidence?: number }>;
 
+export interface RecallTimeouts {
+  l2TimeoutMs: number;
+  l3TimeoutMs: number;
+  totalTimeoutMs: number;
+}
+
 export function llmRerankerReady(cfg?: LlmRerankConfig): boolean {
   return Boolean(cfg?.baseUrl.trim() && cfg.model.trim());
+}
+
+/** 统一计算主 AI 发送前召回的分层超时（单处真相源，避免通用/本地 LLM 精排被 15 秒总闸中途掐断）。 */
+export function resolveRecallTimeouts(decisions?: DecisionsConfig): RecallTimeouts {
+  const l2TimeoutMs = 4_000;
+  const l3TimeoutMs = decisions?.timeoutMs ?? 10_000;
+  const hasLlm = llmRerankerReady(decisions?.fallbackLlm);
+  const hasGoogle = Boolean(decisions?.baseUrl?.trim() && decisions?.keysRaw?.trim() && decisions?.model?.trim());
+  if (hasLlm) {
+    const llmMs = decisions!.fallbackLlm!.timeoutMs ?? DEFAULT_LLM_RERANK_TIMEOUT_MS;
+    const totalTimeoutMs = Math.min(240_000, Math.max(60_000, llmMs * 2 + l2TimeoutMs + (hasGoogle ? l3TimeoutMs : 0)));
+    return { l2TimeoutMs, l3TimeoutMs, totalTimeoutMs };
+  }
+  if (hasGoogle) {
+    return { l2TimeoutMs, l3TimeoutMs, totalTimeoutMs: Math.min(180_000, Math.max(20_000, l3TimeoutMs * 2 + l2TimeoutMs)) };
+  }
+  return { l2TimeoutMs, l3TimeoutMs, totalTimeoutMs: 15_000 };
 }
 
 export function normalizeChatCompletionsUrl(baseUrl: string): string {
@@ -102,7 +125,7 @@ export async function runLlmRerankBatch(
   if (signal?.aborted) throw signal.reason ?? new DOMException('已中断', 'AbortError');
   const url = normalizeChatCompletionsUrl(cfg.baseUrl);
   if (!url || !cfg.model.trim()) throw new Error('快速精排模型地址或名称为空');
-  const { controller, cleanup } = linkTimeout(cfg.timeoutMs ?? 15_000, signal);
+  const { controller, cleanup } = linkTimeout(cfg.timeoutMs ?? DEFAULT_LLM_RERANK_TIMEOUT_MS, signal);
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     const key = cfg.apiKey.trim();
@@ -113,7 +136,7 @@ export async function runLlmRerankBatch(
       body: JSON.stringify({
         model: cfg.model.trim(),
         temperature: 0,
-        max_tokens: Math.min(2048, Math.max(256, questionIds.length * 18)),
+        max_tokens: Math.min(4096, Math.max(1024, questionIds.length * 24)),
         messages: [
           {
             role: 'system',

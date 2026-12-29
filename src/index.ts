@@ -7,6 +7,7 @@ import { WorldEngine, buildRecallQueriesFromMessages, mergedStripTags, stripRepl
 import { createOpenAiCaller } from './engine/llm-client';
 import { createWorldReadAPI } from './director-bridge/api';
 import { filterVisibleMemories } from './memory/retrieval';
+import { resolveRecallTimeouts } from './memory/llm-reranker';
 import { buildSnapshotRecallCandidates, CHRONICLE_INDEX_LIMIT, projectWorldbookEntries } from './projection/worldbook';
 import {
   applyWorldInjection,
@@ -16,9 +17,6 @@ import {
   readMessageResources,
 } from './host/st-host';
 
-const RECALL_TIMEOUT_MS = 15_000;
-const RECALL_L2_TIMEOUT_MS = 4_000;
-const RECALL_L3_TIMEOUT_MS = 8_000;
 const GLOBAL_MOUNT_KEY = '__elsewhereWorldMountedApp';
 
 function bootstrap(): void {
@@ -153,10 +151,10 @@ function bootstrap(): void {
           return;
         }
 
-        // 生成前分层超时护栏：L2 4s / L3 8s / 总兜底 15s（尊重更长用户配置）；任何超时只降级网络层，永远完整保留铭刻+目录+本地L1
-        const totalTimeoutMs = Math.max(RECALL_TIMEOUT_MS, settings.memory.decisions?.timeoutMs ?? 0);
+        // 生成前分层超时护栏（由 resolveRecallTimeouts 统一按模型类型计算）；任何超时只降级网络层，永远完整保留铭刻+目录+本地L1
+        const timeouts = resolveRecallTimeouts(settings.memory.decisions);
         const recallCtrl = new AbortController();
-        const recallTimer = setTimeout(() => recallCtrl.abort(new Error('召回超时')), totalTimeoutMs);
+        const recallTimer = setTimeout(() => recallCtrl.abort(new Error('召回超时')), timeouts.totalTimeoutMs);
         const recallStartedAt = Date.now();
         engine.events.emit('recall:progress', {
           chatId,
@@ -170,8 +168,8 @@ function bootstrap(): void {
             l3Query: queryBundle.fullContextQuery,
             scanText: queryBundle.scanText,
             skipRecentChronicles: options?.skipRecentChronicles,
-            l2TimeoutMs: RECALL_L2_TIMEOUT_MS,
-            l3TimeoutMs: RECALL_L3_TIMEOUT_MS,
+            l2TimeoutMs: timeouts.l2TimeoutMs,
+            l3TimeoutMs: timeouts.l3TimeoutMs,
             onProgress: (stage) => {
               if (seq === commitSeq && currentChatId() === chatId) {
                 engine.events.emit('recall:progress', {
