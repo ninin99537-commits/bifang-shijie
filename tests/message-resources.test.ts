@@ -77,7 +77,28 @@ describe('读取本楼已经结算的 MVU 账目', () => {
     ]);
   });
 
-  it('展示数值变化时，结算和生成前都取本回复同路径的新值，补读不改历史', async () => {
+  it('MVU 在变化后保留空格或附上括号原因时，只认同路径核对过的新值', () => {
+    const { chatId, getVariables } = tavern();
+    getVariables.mockReturnValueOnce({
+      display_data: {
+        行囊: { 银两: ['12->7.5 ', '余额'], 药: ['1->0 (用掉最后一包)'] },
+        仓库: { 银两: ['12->7.5 (调拨)'] },
+        缺失: '3->2 ', 未知: '未知 (3->2)', 单位: '3->2 瓶', 说明: '3->2 (支出) 余量',
+      },
+      stat_data: {
+        行囊: { 银两: [7.5], 药: [0], 暗袋: [99] }, 仓库: { 银两: [12] },
+        未知: 2, 单位: 2, 说明: 2,
+      },
+    });
+    expect(readMessageResources(chatId, 2, 1, hashText('到校'))).toEqual([
+      { path: ['行囊', '银两'], value: 7.5 }, { path: ['行囊', '药'], value: 0 },
+    ]);
+  });
+
+  it.each([
+    ['12 -> 7.5', '7.5 -> 0'],
+    ['12->7.5 ', '7.5->0 (购入补给)'],
+  ])('结算和生成前分别核对本回复的「%s」与「%s」，补读不改历史', async (settle, late) => {
     const { chatId, chat, getVariables } = tavern();
     const repo = new MemoryWorldRepository();
     const path = ['背包', '余量'];
@@ -91,14 +112,14 @@ describe('读取本楼已经结算的 MVU 账目', () => {
       onWorldCommitted: head => { prompt = projectWorldbookEntries(head!).map(e => e.content).join(); },
     });
     getVariables.mockReturnValueOnce({
-      display_data: { 背包: { 余量: ['12 -> 7.5', '说明'] }, 仓库: { 余量: [81] } },
+      display_data: { 背包: { 余量: [settle, '说明'] }, 仓库: { 余量: [81] } },
       stat_data: { 背包: { 余量: [7.5], 隐藏: 55 }, 仓库: { 余量: [81] } },
     });
     const { revision } = await engine.runRound({ chatId, floor: 2, swipeId: 1, latestReply: chat[2].mes });
     const settled = [{ path, value: 7.5 }];
     expect.soft(revision.snapshot.protagonist?.resource_fields).toEqual(settled);
     getVariables.mockReturnValueOnce({
-      display_data: { 背包: { 余量: ['7.5 -> 0'] }, 仓库: { 余量: ['81 -> 80'] } },
+      display_data: { 背包: { 余量: [late] }, 仓库: { 余量: ['81 -> 80'] } },
       stat_data: { 背包: { 余量: [0], 隐藏: 55 }, 仓库: { 余量: [80] } },
     });
     await engine.syncWorldbookForChat(chatId, { runRecall: true });

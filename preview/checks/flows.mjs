@@ -177,34 +177,40 @@ try {
   const released = await saveProfile();
   ok(await savedSilver() === '0' && !released.includes('关联楼层变量') && !released.includes('十两'),
     '解除关联后沿用最新值，交给剧情继续记录');
-  await page.eval(() => {
-    TavernHelper.getVariables = () => ({ stat_data: { 行囊: { 银两: [0], 干粮: 6 } } });
-  });
+  const supplies = { 清水: [4], 药包: [0], 盐: [2], 干饼: [1] };
+  await page.eval(items => {
+    TavernHelper.getVariables = () => ({ stat_data: { 行囊: { 银两: [0], ...items, 干粮: 6 } } });
+  }, supplies);
   await click('.ew-main button', '改近况');
   ok(await page.eval(sel => {
     const fields = document.querySelectorAll(sel + ' input[type=checkbox]');
-    return fields.length === 2 && [...fields].every(field => !field.checked);
+    return fields.length === 6 && [...fields].every(field => !field.checked);
   }, variables), '本楼只有状态数据时可以手选数值，默认不勾选');
   await click('.ew-main button', '取消');
   await toggleField();
-  await page.eval(() => {
-    TavernHelper.getVariables = () => ({ display_data: { 行囊: { 银两: [84], 干粮: [50] } } });
-  });
+  for (const name of Object.keys(supplies)) await click(variables + ' label', '行囊 / ' + name);
+  await page.eval(items => {
+    TavernHelper.getVariables = () => ({
+      display_data: { 行囊: { 银两: ['0->84 '], ...items, 干粮: [50] } },
+      stat_data: { 行囊: { 银两: [84] } },
+    });
+  }, supplies);
   await saveProfile();
   ok(await savedSilver() === '84', '变量晚于编辑框到达时，保存最新值');
-  await page.eval(() => {
+  await page.eval(items => {
     TavernHelper.getVariables = () => ({
-      display_data: { 行囊: { 银两: ['84 -> 0'], 干粮: [50] } },
-      stat_data: { 行囊: { 银两: [0], 干粮: [50], 暗袋: [7] } },
+      display_data: { 行囊: { 银两: ['84->0 (付清船费)'], ...items, 干粮: [50] } },
+      stat_data: { 行囊: { 银两: [0], ...items, 干粮: [50], 暗袋: [7] } },
     });
-  });
+  }, supplies);
   await click('.ew-main button', '改近况');
   await click(variables + ' summary', '关联楼层变量');
   ok(await page.eval(sel => {
     const list = document.querySelector(sel);
-    return list?.querySelector('input:checked')?.closest('label')?.textContent.trim() === '行囊 / 银两 · 0' &&
-      !list.textContent.includes('暗袋');
-  }, variables), '已选变量显示变化后的数值，不列出隐藏项');
+    const chosen = [...list.querySelectorAll('input:checked')].map(el => el.closest('label').textContent.trim());
+    return chosen.length === 5 && ['银两 · 0', '清水 · 4', '药包 · 0', '盐 · 2', '干饼 · 1']
+      .every(item => chosen.includes('行囊 / ' + item)) && !list.textContent.includes('暗袋');
+  }, variables), '重开编辑框时五项勾选保留，银两更新为零，其余四项不变，不列出隐藏项');
   await click('.ew-main button', '取消');
   ok(await savedSilver() === '84', '取消编辑后仍显示已保存的数值');
   await click('.ew-main button', '改近况');

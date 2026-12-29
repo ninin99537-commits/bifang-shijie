@@ -385,7 +385,7 @@ export function mountHostMenuEntry(onOpen: () => void): () => void {
   };
 }
 
-/** 只遍历当前回复展示的路径。数值变化须与同路径的状态数字相符。 */
+/** 只沿展示路径核对状态数字。MVU 在数值变化后留一个空格，可能附带括号原因。 */
 export function readMessageResources(chatId: string, floor: number, swipeId: number, hash: string): ResourceField[] {
   const ctx = getSt()?.getContext?.();
   const msg = ctx?.chat?.[floor];
@@ -395,7 +395,7 @@ export function readMessageResources(chatId: string, floor: number, swipeId: num
   function visit(node: unknown, path: string[], state: unknown) {
     let value: unknown = Array.isArray(node) ? node[0] : node;
     if (typeof value === 'string' && state != null) {
-      const change = /^(-?\d+(?:\.\d+)?) *-> *(-?\d+(?:\.\d+)?)$/.exec(value);
+      const change = /^(-?\d+(?:\.\d+)?) *-> *(-?\d+(?:\.\d+)?)(?: \(.+\))?$/.exec(value.trimEnd());
       value = Array.isArray(state) ? state[0] : state;
       if (!change || !Number.isFinite(Number(change[1])) || value !== Number(change[2])) return;
     }
