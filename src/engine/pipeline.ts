@@ -9,6 +9,7 @@ import {
 } from '@/storage/repository';
 import {
   DEFAULT_DECISIONS_MIN_SCORE,
+  EXTRA_RECALL_LIMIT,
   Stage1OutputSchema,
   WorldDeltaSchema,
   createDefaultChatMeta,
@@ -315,24 +316,47 @@ function mergeMemoryMode(
   return MEMORY_MODE_RANK[next] > MEMORY_MODE_RANK[current] ? next : current;
 }
 
-/** 统一计算可见正文窗口外的详版保底、降级补满与召回排除集（主路径与本地兜底共用，单一事实源） */
-function selectRecentChronicleBounds(
-  visibleChronicles: MemoryRecord[],
-  pinnedIds: Set<string>,
+/** 常规召回和超时本地检索使用同一份可见范围、保底与独立限额。 */
+function planMainRecall(
+  visible: MemoryRecord[],
+  virtual: MemoryRecord[],
   detailLimit: number,
   recentDetailFixed: number,
-  skipRecentChronicles?: number,
+  skipRecentChronicles = 1,
 ) {
-  const skipCount = Math.max(0, Math.round(skipRecentChronicles ?? 1));
-  const skipped = skipCount > 0 ? visibleChronicles.slice(-skipCount) : [];
-  const skippedIds = new Set(skipped.map((m) => m.memory_id));
-  const eligible = visibleChronicles.filter((m) => !pinnedIds.has(m.memory_id) && !skippedIds.has(m.memory_id));
-  const allChroniclesDirect = eligible.length <= detailLimit;
-  const fixedDetail = allChroniclesDirect ? eligible : recentDetailFixed > 0 ? eligible.slice(-recentDetailFixed) : [];
-  const fixedDetailIds = new Set(fixedDetail.map((m) => m.memory_id));
-  const recallQuota = allChroniclesDirect ? Math.min(6, detailLimit) : Math.max(0, detailLimit - fixedDetail.length);
-  const isInVisibleWindow = (m: MemoryRecord) => skippedIds.has(m.memory_id);
-  return { allChroniclesDirect, fixedDetail, fixedDetailIds, recallQuota, isInVisibleWindow };
+  const byTime = (a: MemoryRecord, b: MemoryRecord) => a.reveal_order - b.reveal_order || a.created_at - b.created_at;
+  const rows = visible.filter(m => m.visibility !== 'secret' && m.kind !== 'reflection').sort(byTime);
+  const pinnedMemories = rows.filter(m => m.pinned);
+  const visibleChronicles = rows.filter(isNarrativeRecord);
+  const end = Math.max(0, visibleChronicles.length - Math.max(0, Math.round(skipRecentChronicles)));
+  const eligible = visibleChronicles.slice(0, end).filter(m => !m.pinned);
+  const fixedCount = eligible.length <= detailLimit ? eligible.length : Math.min(detailLimit, recentDetailFixed);
+  const split = eligible.length - fixedCount;
+  const fixed = eligible.slice(split);
+  const fixedIds = fixed.map(m => m.memory_id);
+  const chronicles = Math.min(split, detailLimit - fixedCount);
+  // 保留原始知情记录。仅主角自己的亲历可由同轮已展开的原句代替，不能按相似度或任意子串判重。
+  function covered(m: MemoryRecord, expanded: MemoryRecord[]): boolean {
+    if (m.kind !== 'episodic' || m.source_type !== 'witnessed' || m.is_fallible || m.propagation_path.length ||
+        m.owner_ids.length !== 1 || m.owner_ids[0] !== 'PLAYER' || m.key_dialogue ||
+        (m.full_text && m.full_text !== m.summary)) return false;
+    const fact = m.summary.trim().replace(/。$/u, '');
+    return expanded.some(c => c.created_rev_id === m.created_rev_id && c.reveal_order === m.reveal_order &&
+      [c.summary, c.full_text].some(text => text === m.summary ||
+        text?.split(/[。；\n]/u).some(line => line.trim() === fact || line.trim().startsWith(fact + '，'))));
+  }
+  const direct = [...fixed, ...pinnedMemories.filter(isNarrativeRecord)];
+  const supplements = rows.filter(m => !m.pinned && !isNarrativeRecord(m) && !covered(m, direct)).concat(virtual);
+  const reserve = { chronicles, others: Math.min(EXTRA_RECALL_LIMIT, supplements.length) };
+  const pool = [...(chronicles ? eligible.slice(0, split) : []), ...supplements];
+
+  function select(ranked: MemoryRecord[]) {
+    const details = ranked.filter(isNarrativeRecord).slice(0, chronicles);
+    const others = ranked.filter(m => !isNarrativeRecord(m) && !covered(m, details)).slice(0, EXTRA_RECALL_LIMIT);
+    return [...fixed, ...details, ...others].sort(byTime);
+  }
+  const request = { reserve, limit: reserve.chronicles + reserve.others };
+  return { visibleChronicles, pinnedMemories, fixedIds, pool, request, select };
 }
 
 export class WorldEngine {
@@ -729,17 +753,11 @@ export class WorldEngine {
     const detailLimit = Math.max(1, options?.detailLimit ?? this.memoryConfig?.detailLimit ?? 20);
     const recentDetailFixed = Math.max(0, Math.min(detailLimit, options?.recentDetailFixed ?? 2));
 
-    // 直通轨道：玩家铭刻与关系重大里程碑的公开记忆（按剧情序升序，不受关键词/L3 漏召回）
-    const visibleAll = filterVisibleMemories(allMemories, ancestorIds, head.story_order);
-    const pinnedMemories = visibleAll
-      .filter((m) => m.pinned && m.kind !== 'reflection' && m.visibility !== 'secret')
-      .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
-    const pinnedIdSet = new Set(pinnedMemories.map((m) => m.memory_id));
+    const plan = planMainRecall(filterVisibleMemories(allMemories, ancestorIds, head.story_order),
+      virtualSnapshotCandidates, detailLimit, recentDetailFixed, options?.skipRecentChronicles);
+    const { pinnedMemories, visibleChronicles, fixedIds } = plan;
 
-    // 轨道 A：正面剧情纪要目录索引（<=250 全量；>250 时最近 50 条保底 + 200 条早年混合精选）
-    const visibleChronicles = visibleAll.filter((m) => isNarrativeRecord(m) && m.visibility !== 'secret').sort(
-      (a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at,
-    );
+    // 轨道 A：时间线目录，超限时最近 50 条保底，其余从更早纪要中精选。
     let chronicleIndex: MemoryRecord[];
     if (visibleChronicles.length <= indexLimit) {
       chronicleIndex = visibleChronicles;
@@ -794,34 +812,26 @@ export class WorldEngine {
       );
     }
 
-    // 轨道 B：详情原貌回溯（跳过可见正文窗口内最近 N 条纪要与常驻铭刻；未满上限直接全送，超限时保底紧接可见窗口外）
-    const { allChroniclesDirect, fixedDetail, fixedDetailIds, recallQuota, isInVisibleWindow } =
-      selectRecentChronicleBounds(visibleChronicles, pinnedIdSet, detailLimit, recentDetailFixed, options?.skipRecentChronicles);
+    // 轨道 B：详细纪要和其他相关内容共用一次检索，分别留位。
     const pendingIds = new Set(virtualSnapshotCandidates.flatMap((m) => {
       const thread = head.snapshot.threads.find((t) => t.kind === 'promise' && m.memory_id === 'vthr:' + t.thread_id);
       return thread?.source_memory_id ? [m.memory_id, thread.source_memory_id] : thread ? [m.memory_id] : [];
     }));
-    const recallPool = [
-      ...visibleAll.filter((m) => m.visibility !== 'secret' && !pinnedIdSet.has(m.memory_id) && !fixedDetailIds.has(m.memory_id) && !isInVisibleWindow(m)),
-      ...virtualSnapshotCandidates,
-    ];
-
     let rankedDetail: MemoryRecord[] = [];
     let semanticGreenlightHits: SemanticGreenlightHit[] = [];
     let mode: MemoryMode = 'fallback_local';
     let degradeReasons: string[] = [];
     const memoryTask =
-      (query || l3Query) && recallPool.length > 0 && recallQuota > 0
+      (query || l3Query) && plan.pool.length > 0
         ? searchMemoriesHybrid({
             chatId,
             repo: this.repo,
-            allMemories: recallPool,
+            allMemories: plan.pool,
             disclosureEdges: head.snapshot.disclosure_edges,
             request: {
               query: query || l3Query,
               entities: head.snapshot.entities,
-              kinds: allChroniclesDirect ? ['episodic', 'rumor', 'pinned'] : ['chronicle', 'episodic', 'rumor', 'pinned'],
-              limit: recallQuota,
+              ...plan.request,
               max_order: head.story_order,
               ancestor_rev_ids: ancestorIds,
             },
@@ -858,15 +868,12 @@ export class WorldEngine {
     if (detailRes) {
       mode = detailRes.mode;
       degradeReasons = [...detailRes.degrade_reasons];
-      rankedDetail = detailRes.hits
-        .map((h) => h.memory)
-        .filter((m) => !fixedDetailIds.has(m.memory_id) && !pinnedIdSet.has(m.memory_id))
-        .slice(0, recallQuota);
+      rankedDetail = detailRes.hits.map(h => h.memory);
     }
     semanticGreenlightHits = greenlightRes.hits;
     if (greenlightRes.degradeReason) degradeReasons.push(greenlightRes.degradeReason);
-    const recalledMemories = [...fixedDetail, ...rankedDetail].sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
-    return { pinnedMemories, chronicleIndex, recalledMemories, semanticGreenlightHits, mode, degradeReasons, fixedIds: [...fixedDetailIds] };
+    const recalledMemories = plan.select(rankedDetail);
+    return { pinnedMemories, chronicleIndex, recalledMemories, semanticGreenlightHits, mode, degradeReasons, fixedIds };
   }
 
   /**
@@ -883,43 +890,23 @@ export class WorldEngine {
     const allHeaders = await this.repo.listRevisionHeaders(chatId).catch(() => []);
     const anc = collectAncestorRevIds(allHeaders, rev.rev_id);
     const allMems = await this.repo.listMemories(chatId, { revIds: anc, maxRevealOrder: rev.story_order }).catch(() => []);
-    const visibleAll = filterVisibleMemories(allMems, anc, rev.story_order);
-    const pinnedMemories = visibleAll
-      .filter((m) => m.pinned && m.kind !== 'reflection' && m.visibility !== 'secret')
-      .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
-    const pinnedIds = new Set(pinnedMemories.map((m) => m.memory_id));
-    const visibleChronicles = visibleAll
-      .filter((m) => isNarrativeRecord(m) && m.visibility !== 'secret')
-      .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
-    const chronicleIndex = visibleChronicles.slice(-CHRONICLE_INDEX_LIMIT);
-    const { allChroniclesDirect, fixedDetail, fixedDetailIds: fixedIds, recallQuota, isInVisibleWindow } =
-      selectRecentChronicleBounds(visibleChronicles, pinnedIds, detailLimit, 2, skipRecentChronicles);
-    const l1Pool = visibleAll.filter(
-      (m) => m.visibility !== 'secret' && !pinnedIds.has(m.memory_id) && !fixedIds.has(m.memory_id) && !isInVisibleWindow(m) && m.kind !== 'reflection',
-    );
     const chat = await this.repo.getChat(chatId).catch(() => null);
-    l1Pool.push(...buildSnapshotRecallCandidates(rev, chat?.comm_speed));
-    const l1Hits =
-      focusedQuery && recallQuota > 0
-        ? searchMemoriesL1(l1Pool, rev.snapshot.disclosure_edges, {
-            query: focusedQuery,
-            entities: rev.snapshot.entities,
-            kinds: allChroniclesDirect ? ['episodic', 'rumor', 'pinned'] : ['chronicle', 'episodic', 'rumor', 'pinned'],
-            limit: recallQuota,
-            max_order: rev.story_order,
-            ancestor_rev_ids: anc,
-          }).hits.map((h) => h.memory).filter((m) => !fixedIds.has(m.memory_id)).slice(0, recallQuota)
-        : [];
+    const plan = planMainRecall(filterVisibleMemories(allMems, anc, rev.story_order),
+      buildSnapshotRecallCandidates(rev, chat?.comm_speed), Math.max(1, detailLimit), 2, skipRecentChronicles);
+    const hits = focusedQuery && plan.pool.length
+      ? searchMemoriesL1(plan.pool, rev.snapshot.disclosure_edges, {
+          query: focusedQuery, entities: rev.snapshot.entities, ...plan.request,
+          max_order: rev.story_order, ancestor_rev_ids: anc,
+        }).hits.map(h => h.memory)
+      : [];
     return {
-      pinnedMemories,
-      chronicleIndex,
-      recalledMemories: [...fixedDetail, ...l1Hits].sort(
-        (a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at,
-      ),
+      pinnedMemories: plan.pinnedMemories,
+      chronicleIndex: plan.visibleChronicles.slice(-CHRONICLE_INDEX_LIMIT),
+      recalledMemories: plan.select(hits),
       semanticGreenlightHits: [],
       mode: 'fallback_local',
       degradeReasons: [reason],
-      fixedIds: [...fixedIds],
+      fixedIds: plan.fixedIds,
     };
   }
 

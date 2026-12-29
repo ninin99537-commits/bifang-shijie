@@ -14,6 +14,7 @@ import {
   filterVisibleMemories,
   resolveQueryEntityIds,
   searchMemoriesL1,
+  takeRanked,
   type MemorySearchHit,
   type MemorySearchRequest,
   type MemorySearchResult,
@@ -430,7 +431,7 @@ async function runDecisionBatch(
 /**
  * 两阶段零截断并发 Decisions 评分器：
  * - 候选 <= 40 条时跳过粗筛，直接并发用完整原文独立细评；
- * - 候选 > 40 条时先并发粗筛（30 条/批），过滤明显无关条目（< 0.5）后取 Top-40 并发用完整原文独立细评（绝不透传粗筛标签/分数）；
+ * - 候选 > 40 条时先并发粗筛（30 条/批），过滤明显无关条目（< 0.5）后按名额取候选并发用完整原文独立细评（绝不透传粗筛标签/分数）；
  * - 纯寒暄评 0 分，支持 minScore 门控（零命中合法），按内容指纹 LRU 缓存。
  */
 async function rerankWithDecisions(
@@ -442,6 +443,7 @@ async function rerankWithDecisions(
   minScore = 0,
   signal?: AbortSignal,
   onProgress?: (stage: string) => void,
+  reserve?: MemorySearchRequest['reserve'],
 ): Promise<{ hits: MemorySearchHit[]; partialWarnings: string[] }> {
   const keys = parseDecisionKeys(cfg.keysRaw);
   const endpoint = normalizeDecisionsUrl(cfg.baseUrl);
@@ -460,6 +462,7 @@ async function rerankWithDecisions(
       e: endpoint,
       m: cfg.model.trim(),
       q: query.trim(),
+      reserve,
       c: candidates
         .map((h) => `${h.memory.memory_id}:${h.memory.content_hash}`)
         .sort(),
@@ -475,8 +478,9 @@ async function rerankWithDecisions(
     let finePool = candidates;
     let hadPartialFailure = false;
 
-    // 阶段一：仅在候选 > 40 条时并发粗筛，剪掉明显无关条目后再取 Top-40 进全文细评
-    if (candidates.length > DIRECT_FINE_LIMIT) {
+    // 用户选择更大上限时，细评容量也要容纳所有可用名额。
+    const fineLimit = reserve ? Math.max(DIRECT_FINE_LIMIT, reserve.chronicles + reserve.others) : DIRECT_FINE_LIMIT;
+    if (candidates.length > fineLimit) {
       const coarseChunks = chunkArray(candidates, COARSE_BATCH_SIZE);
       onProgress?.(`语义精排（粗筛 ${coarseChunks.length} 批）`);
       const coarseRun = await runWithConcurrency(
@@ -552,14 +556,16 @@ async function rerankWithDecisions(
           b.score - a.score ||
           b.memory.reveal_order - a.memory.reveal_order,
       );
-      finePool = promoted.slice(0, DIRECT_FINE_LIMIT);
-      for (const overflow of promoted.slice(DIRECT_FINE_LIMIT)) {
+      finePool = takeRanked(promoted, fineLimit, reserve);
+      const reviewing = new Set(finePool);
+      for (const overflow of promoted) {
+        if (reviewing.has(overflow)) continue;
         const cs = coarseScores.get(overflow.memory.memory_id) ?? COARSE_PASS_THRESHOLD;
         scored.set(overflow.memory.memory_id, { score: cs, confidence: -1 });
       }
     }
 
-    // 阶段二：针对全量（<=40）或粗筛过线 Top-40，并发使用完整原文独立细评
+    // 针对入选候选，并发使用完整原文独立细评
     if (finePool.length > 0) {
       const fineChunks = chunkArray(finePool, FINE_BATCH_SIZE);
       onProgress?.(`语义精排（细评 ${fineChunks.length} 批）`);
@@ -1095,7 +1101,7 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
         }
       }
 
-      l2Hits = visibleMems
+      l2Hits = takeRanked(visibleMems
         .map((m) => {
           const rec = vecByMemId.get(m.memory_id);
           if (!rec || rec.dimension !== qVec.length) return null;
@@ -1104,8 +1110,7 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
           return { memory: m, score: sim, reasons: [`vec:${sim.toFixed(2)}`] } as MemorySearchHit;
         })
         .filter((x): x is MemorySearchHit => Boolean(x))
-        .sort((a, b) => b.score - a.score)
-        .slice(0, preFetchLimit);
+        .sort((a, b) => b.score - a.score), preFetchLimit, opts.request.reserve);
       l2Ok = true;
     } catch (err) {
       degradeReasons.push(`L2降级: ${err instanceof Error ? err.message : String(err)}`);
@@ -1115,44 +1120,24 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
   const baseCandidates = l2Ok ? rrfFuse(l1.hits, l2Hits) : l1.hits;
   let finalCandidates = baseCandidates;
 
-  // 开启 L3 决策模型时放开候选池，确保“无关键词隐含语义”不被 L1 提前过滤：
-  // - 可见记忆 <= 40 条：全量进并发全文细评；
-  // - 41 ~ 240 条：全量进并发概要粗筛 -> 过线 Top-40 进全文细评；
-  // - > 240 条：保留全部 L1/L2 命中 + 补齐铭刻/里程碑与近期记忆至 240 条上限；
+  // 语义筛选补齐至多 240 个候选，让无字面命中的相关旧事有机会进入细评。
   // 严禁原地修改 baseCandidates，确保 L3 降级时绝不把 0 分未命中补全塞给主 AI。
   // 让语义模型看见旧约及其立约原话。只补入已通过分支和可见性校验的候选，不保证入选。
-  const pending = decReady && opts.pendingIds?.size
-    ? visibleMems.filter((m) => opts.pendingIds!.has(m.memory_id)).slice(-32)
-    : [];
-  const priority = pending.map((memory) => ({ memory, score: 0, reasons: ['未结事项'] }));
-  const l3Input = [...new Map([...priority, ...baseCandidates].map((h) => [h.memory.memory_id, h])).values()]
-    .slice(0, FULL_COARSE_LIMIT);
-  if (decReady && visibleMems.length > 0) {
-    const seen = new Set(l3Input.map((h) => h.memory.memory_id));
-    if (visibleMems.length <= FULL_COARSE_LIMIT) {
-      const reasonTag =
-        visibleMems.length <= DIRECT_FINE_LIMIT ? '全量细评补全' : '全量粗筛补全';
-      for (const m of visibleMems) {
-        if (!seen.has(m.memory_id)) {
-          l3Input.push({ memory: m, score: 0, reasons: [reasonTag] });
-        }
-      }
-    } else if (l3Input.length < FULL_COARSE_LIMIT) {
-      const priorityRank = (m: MemoryRecord): number =>
+  let l3Input: MemorySearchHit[] = [];
+  if (decReady) {
+    const ranked = new Map<string, MemorySearchHit>();
+    const pending = opts.pendingIds?.size ? visibleMems.filter(m => opts.pendingIds!.has(m.memory_id)).slice(-32) : [];
+    for (const memory of pending) ranked.set(memory.memory_id, { memory, score: 0, reasons: ['未结事项'] });
+    for (const hit of baseCandidates) ranked.set(hit.memory.memory_id, hit);
+    const supplement = visibleMems.filter(m => !ranked.has(m.memory_id));
+    if (visibleMems.length > FULL_COARSE_LIMIT) {
+      const priority = (m: MemoryRecord) =>
         (m.pinned ? 4 : 0) + (m.salience === 'milestone' ? 2 : m.salience === 'high' ? 1 : 0);
-      const supplement = visibleMems
-        .filter((m) => !seen.has(m.memory_id))
-        .sort(
-          (a, b) =>
-            priorityRank(b) - priorityRank(a) ||
-            b.reveal_order - a.reveal_order ||
-            b.created_at - a.created_at,
-        );
-      for (const m of supplement) {
-        if (l3Input.length >= FULL_COARSE_LIMIT) break;
-        l3Input.push({ memory: m, score: 0, reasons: ['高优粗筛补全'] });
-      }
+      supplement.sort((a, b) => priority(b) - priority(a) || b.reveal_order - a.reveal_order || b.created_at - a.created_at);
     }
+    // 补全也参与分组留位，否则大量近期纪要会在粗筛开始前挤掉所有早期见闻。
+    const candidates = [...ranked.values(), ...supplement.map(memory => ({ memory, score: 0, reasons: ['语义补全'] }))];
+    l3Input = takeRanked(candidates, FULL_COARSE_LIMIT, opts.request.reserve);
   }
 
   // L3 Gemini Decisions 两阶段原文精排
@@ -1173,6 +1158,7 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
         effectiveMin,
         opts.signal,
         opts.onProgress,
+        opts.request.reserve,
       );
       finalCandidates = reranked.hits;
       if (reranked.partialWarnings.length > 0) {
@@ -1195,7 +1181,7 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
           : 'fallback_local';
 
   return {
-    hits: finalCandidates.slice(0, limit),
+    hits: takeRanked(finalCandidates, limit, opts.request.reserve),
     mode,
     degrade_reasons: degradeReasons,
     radar: `${l1.radar}｜通道=${mode}`,

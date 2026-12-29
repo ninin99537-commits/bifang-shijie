@@ -620,10 +620,12 @@ export const DecisionsConfigSchema = z.object({
   semanticGreenlight: z.boolean().optional(),
 });
 
+export const EXTRA_RECALL_LIMIT = 6;
+
 export const MemoryConfigSchema = z.object({
   embedding: EmbeddingConfigSchema.optional(),
   decisions: DecisionsConfigSchema.optional(),
-  /** 详细记忆回流上限（默认 20；正面剧情纪要未满此数时直接全送，超过后启用混合筛选） */
+  /** 详细纪要独立上限，含近期保底。其余记忆另计。 */
   detailLimit: z.number().int().min(1).max(50).optional(),
   /** 可选：发给酒馆 AI 时仅保留最近 N 条消息（0/未设 = 不干预，自动识别酒馆可见楼层） */
   visibleMessageLimit: z.number().int().min(0).max(200).optional(),
@@ -1188,7 +1190,6 @@ export const SocialRelationOpInputSchema = z.object({
   relation_type: llmOptStr(),
   summary: llmOptStr(),
   trust_delta: llmOptNum(-30, 30),
-  bidirectional: llmOptBool(),
   add_modifier: z.preprocess(
     (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : undefined),
     z
@@ -1724,7 +1725,6 @@ export const BootstrapBatchOutputSchema = z.object({
       to_name: llmStr(),
       relation_type: llmStr(),
       summary: llmStr(),
-      bidirectional: llmOptBool(),
     }),
   ),
   initial_threads: llmSafeArray(
@@ -1864,6 +1864,9 @@ export type MemoryRecord = z.infer<typeof MemoryRecordSchema>;
 /** 整楼纪要供叙事回顾。人物知识只来自单项记录或玩家明确授权的手动补录。 */
 export function isNarrativeRecord(m: MemoryRecord): boolean {
   return m.kind === 'chronicle' && m.source_type !== 'told' && !m.propagation_path.length;
+}
+export function effectiveMemoryKind(m: MemoryRecord): MemoryKind {
+  return m.kind === 'chronicle' && !isNarrativeRecord(m) ? 'episodic' : m.kind;
 }
 export function isUncertainMemory(m: MemoryRecord): boolean {
   return !!m.is_fallible || m.kind === 'rumor' || m.source_type === 'rumor' || m.source_type === 'inferred';

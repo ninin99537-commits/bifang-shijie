@@ -231,8 +231,21 @@ try {
     !!document.querySelector('.ew-rel-svg line, .ew-rel-svg path')), '关系图有人物和连线');
   await click('.ew-mode-btn', '双向箭头');
   ok(await page.eval(() => document.querySelector('.ew-mode-btn.is-active')?.textContent.trim() === '双向箭头'), '切换关系图模式');
+  // 预览档的四人都只写了对主角的态度，不能凭空补四支返向箭头。
+  const singleDirection = selector => page.eval(sel => {
+    const svg = document.querySelector(sel);
+    const labels = [...svg.querySelectorAll('text')].map(n => n.textContent.trim());
+    const peers = svg.querySelectorAll('.ew-rel-node').length - 1;
+    return peers > 0 && svg.querySelectorAll('line[marker-end]').length === peers &&
+      labels.filter(t => t.startsWith('←')).length === peers && !labels.some(t => t.startsWith('→'));
+  }, selector);
+  ok(await singleDirection('.ew-rel-svg'), '单向记录只画实际存在的箭头');
+  await click('.ew-rel-mode-bar button', '⤢ 全屏');
+  ok(await singleDirection('.ew-zoom-modal .ew-rel-svg'), '全屏图也不虚构主角的态度');
+  await click('.ew-zoom-foot button', '完成');
   await click('.ew-rel-pair-card');
-  ok(await page.eval(() => !!document.querySelector('.ew-edit-box .ew-soft-box')), '展示双向关系详情');
+  ok(await page.eval(() => document.querySelectorAll('.ew-edit-box .ew-soft-box').length === 1 &&
+    document.querySelector('.ew-edit-box').textContent.includes('另一方向暂无记录')), '关系详情标明缺失方向');
   await click('.ew-edit-box button', '以');
   await click('button', '回「你」');
   await tab('统一记忆库');

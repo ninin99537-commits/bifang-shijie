@@ -187,6 +187,63 @@ describe('三路满配记忆引擎与逐级降级', () => {
     expect(allFail.degrade_reasons.length).toBe(2);
   });
 
+  it('精排按用户设置给纪要留位，另取六条单项，保底包含在纪要内，低分不补位', async () => {
+    const repo = new MemoryWorldRepository();
+    const snapshot = createEmptySnapshot();
+    const revision: Revision = {
+      rev_id: 'r1', chat_id: 'c1', floor: 60, swipe_id: 0, parent_rev_id: null, story_time: '清晨',
+      story_day: 1, story_order: 60, floor_content_hash: 'h', player_region_id: null,
+      stage1_ok: true, stage2_status: 'skipped', created_at: 60, snapshot,
+    };
+    const chronicles = Array.from({ length: 60 }, (_, i) => ({
+      ...mkMem('chr_' + i, '码头纪要' + i), kind: 'chronicle' as const, created_at: i, reveal_order: i + 1,
+    }));
+    const extras = Array.from({ length: 9 }, (_, i) => mkMem('ep_' + i, '码头见闻' + i));
+    await repo.commitRound({ revision, memories: [...chronicles, ...extras] });
+    const engine = new WorldEngine({
+      repo, llm: async () => { throw Error('无需生成'); },
+      memoryConfig: { decisions: { baseUrl: 'https://dec.local', keysRaw: 'mock', model: 'test', minScore: 1.8 } },
+      fetchFn: async (_, init) => {
+        const { questions, input } = JSON.parse(String(init?.body));
+        const lines = String(input).split('\n');
+        const answers = Object.fromEntries(Object.keys(questions).map((k, i) => {
+          const line = lines.find(l => l.startsWith(`#${i}｜`))!;
+          return [k, { score: line.includes('见闻') ? (line.includes('见闻0') ? 1 : 2.1) : 3, confidence: 1 }];
+        }));
+        return new Response(JSON.stringify({ answers }));
+      },
+    });
+    for (const detailLimit of [20, 50, 1]) {
+      const res = await engine.prepareMainAiContext('c1', '码头', { detailLimit });
+      expect(res.degradeReasons).toEqual([]);
+      expect(res.fixedIds).toHaveLength(Math.min(2, detailLimit));
+      expect(res.recalledMemories.filter(m => m.kind === 'chronicle')).toHaveLength(detailLimit);
+      expect(res.recalledMemories.filter(m => m.kind !== 'chronicle')).toHaveLength(6);
+      expect(res.recalledMemories.some(m => ['chr_59', 'ep_0'].includes(m.memory_id))).toBe(false);
+    }
+  });
+
+  it('超过 240 条时，无字面命中的早期单项也能进入语义筛选', async () => {
+    const records = Array.from({ length: FULL_COARSE_LIMIT + 20 }, (_, i) =>
+      ({ ...mkMem('c' + i, '日常纪要' + i), kind: 'chronicle' as const, created_at: i + 10 }));
+    const res = await searchMemoriesHybrid({
+      chatId: 'c1', repo: new MemoryWorldRepository(), disclosureEdges: [],
+      allMemories: [...records, mkMem('early', '校门口的接头暗号')],
+      request: { query: '老地方碰头', max_order: 1, ancestor_rev_ids: new Set(['r1']),
+        limit: 4, reserve: { chronicles: 3, others: 1 } },
+      config: { decisions: { baseUrl: 'https://dec.local', keysRaw: 'mock', model: 'test' } },
+      minDecisionScore: 1.8,
+      fetchFn: async (_, init) => {
+        const { questions, input } = JSON.parse(String(init?.body));
+        const lines = String(input).split('\n');
+        const answers = Object.fromEntries(Object.keys(questions).map((k, i) =>
+          [k, { score: lines.some(l => l.startsWith(`#${i}｜`) && l.includes('暗号')) ? 3 : 0, confidence: 1 }]));
+        return new Response(JSON.stringify({ answers }));
+      },
+    });
+    expect(res.hits.map(h => h.memory.memory_id)).toEqual(['early']);
+  });
+
   it('超过 40 条记忆时全量并发粗筛：无关键词隐含语义可被召回、多 Key 并发提速且纯寒暄短路免细评', async () => {
     clearDecisionScoreCache();
     const repo = new MemoryWorldRepository();

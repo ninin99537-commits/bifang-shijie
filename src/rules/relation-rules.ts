@@ -321,9 +321,9 @@ export function applyStanceEvents(
     let changed = false;
     const reasons: string[] = [];
 
-    // 1. 开局（仅在尚未落值时接受一次）
-    const initEv = list.find((e) => e.kind === 'init' && e.init_stage);
-    if (initEv && value === undefined && initEv.init_stage) {
+    // 路人是默认起点，单独报告它不产生关系。
+    const initEv = list.find(e => e.kind === 'init' && e.init_stage && e.init_stage !== '路人');
+    if (initEv?.init_stage && value === undefined) {
       const mid = stageMidpoint(initEv.init_stage, STANCE_STAGES);
       if (mid !== null) {
         value = mid;
@@ -339,15 +339,13 @@ export function applyStanceEvents(
     // 2. 增量结算（先分桶、仅夹涨桶；兼容未填 init_stage 但带 direction+strength 的 init 事件；尊重已决裂态防无因复好）
     let gain = 0;
     let drop = 0;
-    let hasInitDelta = false;
     let repairedFromRupture = false;
     const isRupturedStance = existingEdge?.emotion_state === 'ruptured';
     for (const ev of list) {
-      const isInitWithDelta = ev.kind === 'init' && !initEv && Boolean(ev.direction && ev.strength);
+      const isInitWithDelta = ev.kind === 'init' && !ev.init_stage && !initEv;
       if ((ev.kind !== 'shift' && !isInitWithDelta) || !ev.direction || !ev.strength) continue;
       const pts = Object.hasOwn(STANCE_STRENGTH, ev.strength) ? STANCE_STRENGTH[ev.strength] : 0;
       if (!pts) continue;
-      if (isInitWithDelta) hasInitDelta = true;
       if (ev.direction === '拉近') {
         if (isRupturedStance && !repairedFromRupture) {
           // 非恋爱已决裂角色需重大实质弥补（强度「大」且具原文依据）才解冻回到提防，否则阻断普通涨分
@@ -376,7 +374,7 @@ export function applyStanceEvents(
     }
     if (gain > 0 || drop > 0) {
       edge = existingEdge ?? getOrCreateRelation(relations, entity.entity_id, 'PLAYER');
-      const cur = value ?? (hasInitDelta ? (stageMidpoint('路人', STANCE_STAGES) ?? 42) : 50);
+      const cur = value ?? stageMidpoint('路人', STANCE_STAGES) ?? 42;
       const dayKey = normalizeDailyCapKey(ctx.storyDay, ctx.storyTime);
       const usedDaily = edge.stance_daily_key === dayKey ? (edge.stance_daily_gain ?? 0) : 0;
       const cappedGain = Math.min(
@@ -1061,19 +1059,24 @@ export function applySocialRelationOps(
       continue;
     }
     if (isBlockedInOffscreen(fromId) || isBlockedInOffscreen(toId) ||
-        (ctx.isOffscreen && (fromId === 'PLAYER' || (op.bidirectional && toId === 'PLAYER')))) {
+        (ctx.isOffscreen && fromId === 'PLAYER')) {
       notes.push(`幕后隔离拦截关系:${op.from_name}→${op.to_name}`);
       continue;
     }
 
-    const existedBefore = relations.some((r) => r.from_id === fromId && r.to_id === toId);
-    const edge = getOrCreateRelation(relations, fromId, toId);
-    if (op.delegation && !ctx.isOffscreen && ctx.factionTurnEnabled &&
-        entityById.get(fromId)?.kind === 'faction' && entityById.get(toId)?.kind === 'npc') {
-      if (op.delegation.action === 'grant') edge.mandate = op.delegation.evidence;
+    const existingEdge = relations.find(r => r.from_id === fromId && r.to_id === toId);
+    const delegation = !ctx.isOffscreen && ctx.factionTurnEnabled &&
+      entityById.get(fromId)?.kind === 'faction' && entityById.get(toId)?.kind === 'npc' ? op.delegation : undefined;
+    // 空指令、撤销不存在的授权或化解不存在的心结都不产生新的往来。
+    const resolves = existingEdge?.modifiers?.find(m => m.unresolved && m.label === op.resolve_modifier_label?.trim());
+    if (!op.relation_type?.trim() && !op.summary?.trim() && !op.trust_delta && !op.add_modifier?.label.trim() &&
+        !resolves && !(delegation && (delegation.action === 'grant' || existingEdge?.mandate))) continue;
+    const edge = existingEdge ?? getOrCreateRelation(relations, fromId, toId);
+    if (delegation) {
+      if (delegation.action === 'grant') edge.mandate = delegation.evidence;
       else delete edge.mandate;
     }
-    if (!existedBefore && ctx.isOffscreen) {
+    if (!existingEdge && ctx.isOffscreen) {
       // 幕后新建的秘密勾结/联盟边强制标 secret，严禁泄露进主 AI 世界书
       edge.visibility = 'secret';
     }
@@ -1124,84 +1127,13 @@ export function applySocialRelationOps(
       notes.push(`关系印记:${op.from_name}→${op.to_name}(${label})`);
     }
 
-    if (op.resolve_modifier_label?.trim()) {
-      const targetLabel = op.resolve_modifier_label.trim();
-      const hit = edge.modifiers.find(
-        (m) => m.unresolved && m.label === targetLabel,
-      );
-      if (hit) {
-        hit.unresolved = false;
-        notes.push(`化解心结:${op.from_name}→${op.to_name}(${hit.label})`);
-      }
+    if (resolves) {
+      resolves.unresolved = false;
+      notes.push(`化解心结:${op.from_name}→${op.to_name}(${resolves.label})`);
     }
 
     if (!(ctx.isOffscreen && toId === 'PLAYER')) {
       edge.last_interaction_day = ctx.storyDay ?? edge.last_interaction_day;
-    }
-
-    if (op.bidirectional) {
-      const revExisted = relations.some((r) => r.from_id === toId && r.to_id === fromId);
-      const rev = getOrCreateRelation(relations, toId, fromId);
-      if (!revExisted && ctx.isOffscreen) {
-        rev.visibility = 'secret';
-      }
-      const canWriteRevSurface = !ctx.isOffscreen || rev.visibility === 'secret';
-      if (canWriteRevSurface) {
-        if (
-          op.relation_type?.trim() &&
-          !rev.relation_type
-        ) {
-          rev.relation_type = op.relation_type.trim();
-          if (!ctx.isOffscreen) rev.visibility = 'public';
-        }
-        if (op.summary?.trim() && !rev.summary) {
-          rev.summary = op.summary.trim();
-          if (!ctx.isOffscreen) rev.visibility = 'public';
-        }
-      }
-      // 双向关系同步镜像信任增量与心结/恩情印记，不再静默丢弃
-      if (typeof op.trust_delta === 'number' && Number.isFinite(op.trust_delta) && op.trust_delta !== 0) {
-        const curRev = rev.trust_value ?? 50;
-        rev.trust_value = clamp100(curRev + Math.max(-25, Math.min(25, op.trust_delta)));
-      }
-      if (op.add_modifier?.label.trim()) {
-        const label = op.add_modifier.label.trim();
-        const expiresDay =
-          op.add_modifier.ttl_days && ctx.storyDay !== null
-            ? ctx.storyDay + op.add_modifier.ttl_days
-            : null;
-        const existingRev = rev.modifiers.find((m) => m.label === label);
-        const modVis: 'public' | 'secret' = ctx.isOffscreen ? 'secret' : 'public';
-        if (existingRev) {
-          existingRev.polarity = op.add_modifier.polarity;
-          existingRev.intensity = op.add_modifier.intensity;
-          existingRev.source_story_time = ctx.storyTime;
-          existingRev.expires_day = expiresDay;
-          existingRev.unresolved = true;
-          if (!ctx.isOffscreen) existingRev.visibility = 'public';
-        } else {
-          rev.modifiers.push({
-            modifier_id: makeId('mod'),
-            label,
-            polarity: op.add_modifier.polarity,
-            intensity: op.add_modifier.intensity,
-            source_story_time: ctx.storyTime,
-            expires_day: expiresDay,
-            unresolved: true,
-            visibility: modVis,
-          });
-        }
-      }
-      if (op.resolve_modifier_label?.trim()) {
-        const targetLabel = op.resolve_modifier_label.trim();
-        const hitRev = rev.modifiers.find(
-          (m) => m.unresolved && m.label === targetLabel,
-        );
-        if (hitRev) hitRev.unresolved = false;
-      }
-      if (!(ctx.isOffscreen && fromId === 'PLAYER')) {
-        rev.last_interaction_day = ctx.storyDay ?? rev.last_interaction_day;
-      }
     }
   }
 

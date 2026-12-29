@@ -16,7 +16,7 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
     isEnabled: (chat) => chat.switches.stance,
     stage1Prompt: () =>
       [
-        '【立场事件（仅非恋爱在场 NPC）】',
+        '【立场事件（仅非恋爱在场 NPC）】只记针对主角的明确态度或变化。默认路人无需初始化，点名、例行告知或在场不构成立场事件。',
         '只报事实：stance_events 每项含 entity_name、kind("init"|"shift")、init_stage("对立"|"提防"|"路人"|"相熟"|"交好"|"亲近"，kind="init"时填)、direction("拉近"|"疏远")、strength("微"|"小"|"中"|"大")、evidence(正文原文依据)。严禁输出数字。',
       ].join('\n'),
   },

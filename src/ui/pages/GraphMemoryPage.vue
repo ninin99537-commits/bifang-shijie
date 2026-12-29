@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
-import { isNarrativeRecord, isUncertainMemory, type EntityRecord, type MemoryKind, type MemoryRecord, type RelationEdge, type Revision } from '@/storage/schema';
+import { effectiveMemoryKind, isNarrativeRecord, isUncertainMemory, type EntityRecord, type MemoryKind, type MemoryRecord, type RelationEdge, type Revision } from '@/storage/schema';
 import {
   ENTITY_STATUS_LABEL,
   MEMORY_KIND_LABEL,
+  memoryKindLabel,
   MEMORY_SOURCE_LABEL,
   isEntityRomanceActive,
   relationLabel,
@@ -225,9 +226,12 @@ function edgeTone(r: RelationEdge): 'rose' | 'accent' | 'sky' | 'gold' {
 function toneVar(t: 'rose' | 'accent' | 'sky' | 'gold'): string {
   return `var(--ew-${t})`;
 }
-function shortEdgeText(r: RelationEdge | undefined): string {
-  if (!r) return '往来';
-  const s = r.relation_type?.trim() || r.affection_stage?.trim() || r.stance_stage?.trim() || r.summary?.trim() || '往来';
+function nodeLabel(name: string): string {
+  const chars = Array.from(name);
+  return chars.length <= 7 ? name : chars.slice(0, 3).join('') + '…' + chars.slice(-3).join('');
+}
+function shortEdgeText(r: RelationEdge): string {
+  const s = r.relation_type?.trim() || r.affection_stage?.trim() || r.stance_stage?.trim() || r.summary?.trim() || '暂无说明';
   return s.length > 7 ? `${s.slice(0, 6)}…` : s;
 }
 
@@ -235,8 +239,7 @@ interface PairLink {
   key: string;
   aId: string;
   bId: string;
-  aToB?: RelationEdge;
-  bToA?: RelationEdge;
+  edges: RelationEdge[];
   tone: 'rose' | 'accent' | 'sky' | 'gold';
   dashed: boolean;
   label: string;
@@ -253,44 +256,39 @@ const canvasPairs = computed<PairLink[]>(() => {
     let p = pairMap.get(key);
     if (!p) {
       p = {
-        key, aId: u, bId: v, tone: edgeTone(r),
+        key, aId: u, bId: v, edges: [], tone: edgeTone(r),
         dashed: r.visibility === 'secret' || r.emotion_state === 'cold_war' || r.emotion_state === 'crisis',
         label: shortEdgeText(r),
         active: u === centerId.value || v === centerId.value,
       };
       pairMap.set(key, p);
     }
-    if (r.from_id === u) p.aToB = r;
-    else p.bToA = r;
-    if (r.from_id === centerId.value || r.to_id === centerId.value) p.label = shortEdgeText(r);
+    p.edges.push(r);
+    if (p.active && r.from_id === centerId.value) p.label = shortEdgeText(r);
   }
   const all = [...pairMap.values()];
   return relMode.value === 'bi' ? all.filter((p) => p.active) : all;
 });
 
-function biGeometry(p: PairLink) {
-  const otherId = p.aId === centerId.value ? p.bId : p.aId;
-  const cp = nodePositions.value.get(centerId.value) ?? { x: 190, y: 154 };
-  const op = nodePositions.value.get(otherId) ?? { x: 64, y: 60 };
-  const dx = op.x - cp.x;
-  const dy = op.y - cp.y;
+// 一条可见记录对应一支箭头。全屏和普通视图共用方向、标注、颜色与虚实。
+const arrows = computed(() => canvasPairs.value.flatMap(p => p.edges.map(r => {
+  const from = nodePositions.value.get(r.from_id)!;
+  const to = nodePositions.value.get(r.to_id)!;
+  const dx = to.x - from.x, dy = to.y - from.y;
   const dist = Math.hypot(dx, dy) || 1;
-  const ux = dx / dist;
-  const uy = dy / dist;
-  const nx = -uy;
-  const ny = ux;
-  const off = 6.5;
-  const outRel = p.aId === centerId.value ? p.aToB : p.bToA;
-  const inRel = p.aId === centerId.value ? p.bToA : p.aToB;
+  const ux = dx / dist, uy = dy / dist;
+  const out = r.from_id === centerId.value;
+  const off = p.edges.length === 2 ? 6.5 : 0;
+  const start = out ? 26 : 24, end = out ? 24 : 26;
   return {
-    x1a: cp.x + ux * 26 + nx * off, y1a: cp.y + uy * 26 + ny * off,
-    x2a: op.x - ux * 24 + nx * off, y2a: op.y - uy * 24 + ny * off,
-    x1b: op.x - ux * 24 - nx * off, y1b: op.y - uy * 24 - ny * off,
-    x2b: cp.x + ux * 26 - nx * off, y2b: cp.y + uy * 26 - ny * off,
-    mx: (cp.x + op.x) / 2, my: (cp.y + op.y) / 2,
-    outText: shortEdgeText(outRel), inText: shortEdgeText(inRel),
+    key: r.from_id + '→' + r.to_id, otherId: out ? r.to_id : r.from_id,
+    tone: edgeTone(r), dashed: r.visibility === 'secret' || r.emotion_state === 'cold_war' || r.emotion_state === 'crisis',
+    x1: from.x + ux * start - uy * off, y1: from.y + uy * start + ux * off,
+    x2: to.x - ux * end - uy * off, y2: to.y - uy * end + ux * off,
+    mx: (from.x + to.x) / 2, my: (from.y + to.y) / 2 + (off ? (out ? -9 : 9) : 0),
+    label: (out ? '→ ' : '← ') + shortEdgeText(r),
   };
-}
+})));
 
 /* SVG 节点拖动与轻点切中心 */
 let dragState: { id: string; moved: boolean; sx: number; sy: number; ox: number; oy: number; svg: SVGSVGElement } | null = null;
@@ -400,7 +398,7 @@ const visibleMemories = computed(() => {
   return props.memories
     .filter((m) => {
       if (!playerCanSee(m, showInvalidated.value)) return false;
-      if (kindFilter.value !== 'all' && m.kind !== kindFilter.value) return false;
+      if (kindFilter.value !== 'all' && effectiveMemoryKind(m) !== kindFilter.value) return false;
       if (!q) return true;
       return (
         m.summary.toLowerCase().includes(q) ||
@@ -554,7 +552,7 @@ function inspectMemoryInKnow(id: string): void {
         <div v-else class="ew-rel-canvas-card">
           <div class="ew-soft-label" style="padding:0 4px;">
             <span>聚焦「{{ centerNode.name }}」· 拖动头像可自由挪位</span>
-            <span>实线=明面 · 虚线=暗涌</span>
+            <span>{{ relMode === 'bi' ? '→ 中心看对方 · ← 对方看中心' : '实线=明面 · 虚线=暗涌' }}</span>
           </div>
           <div class="ew-rel-graph-wrap">
             <svg class="ew-rel-svg" viewBox="0 0 380 310" @pointermove="onSvgMove" @pointerup="onSvgUp" @pointercancel="onSvgUp">
@@ -598,21 +596,11 @@ function inspectMemoryInKnow(id: string): void {
 
               <!-- 模式 B：双向箭头 -->
               <template v-else>
-                <g v-for="p in canvasPairs" :key="`bi-${p.key}`">
-                  <line
-                    :x1="biGeometry(p).x1a" :y1="biGeometry(p).y1a" :x2="biGeometry(p).x2a" :y2="biGeometry(p).y2a"
-                    :stroke="toneVar(p.tone)" stroke-width="1.6" :stroke-dasharray="p.dashed ? '4 3' : undefined" :marker-end="`url(#ew-m-${p.tone})`"
-                  />
-                  <line
-                    :x1="biGeometry(p).x1b" :y1="biGeometry(p).y1b" :x2="biGeometry(p).x2b" :y2="biGeometry(p).y2b"
-                    :stroke="toneVar(p.tone)" stroke-width="1.25" opacity="0.7" :marker-end="`url(#ew-m-${p.tone})`"
-                  />
-                  <g style="cursor:pointer;" @click="selectedPairKey = p.aId === centerId ? p.bId : p.aId">
-                    <rect :x="biGeometry(p).mx - 34" :y="biGeometry(p).my - 16" width="68" height="14" rx="7" fill="var(--ew-surface)" :stroke="toneVar(p.tone)" stroke-width="1" />
-                    <text :x="biGeometry(p).mx" :y="biGeometry(p).my - 8.5" text-anchor="middle" dominant-baseline="middle" font-size="8.5" font-weight="600" :fill="toneVar(p.tone)">→ {{ biGeometry(p).outText }}</text>
-                    <rect :x="biGeometry(p).mx - 34" :y="biGeometry(p).my + 2" width="68" height="14" rx="7" fill="var(--ew-surface)" stroke="var(--ew-border-strong)" stroke-width="1" />
-                    <text :x="biGeometry(p).mx" :y="biGeometry(p).my + 9.5" text-anchor="middle" dominant-baseline="middle" font-size="8.5" fill="var(--ew-muted)">← {{ biGeometry(p).inText }}</text>
-                  </g>
+                <g v-for="a in arrows" :key="a.key" style="cursor:pointer;" @click="selectedPairKey = a.otherId">
+                  <line :x1="a.x1" :y1="a.y1" :x2="a.x2" :y2="a.y2" :stroke="toneVar(a.tone)" stroke-width="1.5"
+                    :stroke-dasharray="a.dashed ? '4 3' : undefined" :marker-end="`url(#ew-m-${a.tone})`" />
+                  <rect :x="a.mx - 36" :y="a.my - 7" width="72" height="14" rx="7" fill="var(--ew-surface)" :stroke="toneVar(a.tone)" stroke-width="1" />
+                  <text :x="a.mx" :y="a.my" text-anchor="middle" dominant-baseline="middle" font-size="8.5" font-weight="600" :fill="toneVar(a.tone)">{{ a.label }}</text>
                 </g>
               </template>
 
@@ -623,6 +611,7 @@ function inspectMemoryInKnow(id: string): void {
                 class="ew-rel-node"
                 @pointerdown="onNodeDown(n.id, $event)"
               >
+                <title>{{ n.name }}</title>
                 <circle v-if="n.id === centerId" :cx="nodePositions.get(n.id)?.x" :cy="nodePositions.get(n.id)?.y" r="29" :fill="toneVar(n.tone)" opacity="0.18" />
                 <circle :cx="nodePositions.get(n.id)?.x" :cy="nodePositions.get(n.id)?.y" :r="n.id === centerId ? 24 : 21" fill="var(--ew-surface)" :stroke="toneVar(n.tone)" :stroke-width="n.id === centerId ? 2.5 : 1.8" />
                 <image
@@ -648,7 +637,8 @@ function inspectMemoryInKnow(id: string): void {
                 <text
                   :x="nodePositions.get(n.id)?.x" :y="(nodePositions.get(n.id)?.y ?? 0) + (n.id === centerId ? 30.5 : 27.5)"
                   text-anchor="middle" dominant-baseline="middle" font-size="9.5" font-weight="600" fill="var(--ew-text)"
-                >{{ n.name.slice(0, 4) }}</text>
+                  :textLength="n.name.length > 5 ? 52 : undefined" lengthAdjust="spacingAndGlyphs"
+                >{{ nodeLabel(n.name) }}</text>
               </g>
             </svg>
           </div>
@@ -663,7 +653,7 @@ function inspectMemoryInKnow(id: string): void {
         <!-- 中心人物的 2 列往来卡片 -->
         <div class="ew-soft-label" style="margin:2px 2px 6px;">
           <span>{{ centerNode.name }}的往来 ({{ centerPairCards.length }})</span>
-          <span>点卡片看双向态度与编辑</span>
+          <span>点卡片查看或编辑各自态度</span>
         </div>
         <div class="ew-rel-pair-grid">
           <button
@@ -674,15 +664,14 @@ function inspectMemoryInKnow(id: string): void {
             @click="selectedPairKey = selectedPairKey === pc.otherId ? null : pc.otherId"
           >
             <div class="ew-rel-pair-top">
-              <span>{{ pc.otherName }}</span>
+              <span>{{ pc.otherName }}<small v-if="graphEntityById.get(pc.otherId)?.name_provisional" class="ew-muted"> · 暂代名</small></span>
               <span class="ew-pill" :class="pc.tone === 'rose' ? 'is-bad' : pc.tone === 'accent' ? 'is-ok' : pc.tone === 'sky' ? 'is-sky' : 'is-accent'">
-                {{ shortEdgeText(pc.outRel || pc.inRel) }}
+                {{ pc.outRel && pc.inRel ? '双向' : '单向' }}
               </span>
             </div>
             <div class="ew-rel-pair-arrows">
-              <template v-if="pc.outRel && pc.inRel">→ {{ shortEdgeText(pc.outRel) }} ｜ ← {{ shortEdgeText(pc.inRel) }}</template>
-              <template v-else-if="pc.outRel">→ {{ pc.outRel.summary || shortEdgeText(pc.outRel) }}</template>
-              <template v-else-if="pc.inRel">← {{ pc.inRel.summary || shortEdgeText(pc.inRel) }}</template>
+              <div v-if="pc.outRel">→ {{ shortEdgeText(pc.outRel) }}</div>
+              <div v-if="pc.inRel">← {{ shortEdgeText(pc.inRel) }}</div>
             </div>
           </button>
         </div>
@@ -693,12 +682,14 @@ function inspectMemoryInKnow(id: string): void {
         <!-- 选中一对关系的双向详情与编辑 -->
         <div v-if="selectedPairDetail" class="ew-edit-box ew-form-block" style="margin-top:10px;">
           <div class="ew-row" style="justify-content:space-between;">
-            <b style="font-family:var(--ew-voice); font-size:15px;">{{ centerNode.name }} ⇄ {{ selectedPairDetail.otherName }}</b>
+            <b style="font-family:var(--ew-voice); font-size:15px;">{{ centerNode.name }} {{ selectedPairDetail.outRel ? (selectedPairDetail.inRel ? '⇄' : '→') : '←' }} {{ selectedPairDetail.otherName }}</b>
             <div class="ew-row">
               <button type="button" class="ew-btn ew-btn-sm" @click="focusOn(selectedPairDetail.otherId)">以 {{ selectedPairDetail.otherName }} 为中心</button>
               <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="selectedPairKey = null">收起</button>
             </div>
           </div>
+          <p v-if="!selectedPairDetail.outRel || !selectedPairDetail.inRel" class="ew-note">另一方向暂无记录。</p>
+          <p v-else-if="selectedPairDetail.outRel.summary && selectedPairDetail.outRel.summary === selectedPairDetail.inRel.summary" class="ew-note">两边的说明相同，无法据此区分各自的态度。</p>
           <div v-for="edge in [selectedPairDetail.outRel, selectedPairDetail.inRel].filter((x): x is RelationEdge => Boolean(x))" :key="`${edge.from_id}->${edge.to_id}`" class="ew-soft-box" style="background:var(--ew-surface);">
             <div v-if="editingRelKey === `${edge.from_id}->${edge.to_id}`">
               <div class="ew-fields">
@@ -738,7 +729,7 @@ function inspectMemoryInKnow(id: string): void {
         <!-- 聚焦人物简介与他知道的事 -->
         <div v-if="focused" class="ew-soft-box" style="margin-top:10px;">
           <div class="ew-soft-label">
-            <b>{{ focused.name }} · {{ ENTITY_STATUS_LABEL[focused.status] }}</b>
+            <b>{{ focused.name }}{{ focused.name_provisional ? ' · 暂代名' : '' }} · {{ ENTITY_STATUS_LABEL[focused.status] }}</b>
             <span v-if="focusedLabel" class="ew-pill is-accent">{{ focusedLabel }}</span>
           </div>
           <p class="ew-note">{{ focused.identity_anchor || '暂无身份锚点' }}</p>
@@ -787,12 +778,12 @@ function inspectMemoryInKnow(id: string): void {
         <div class="ew-soft-box">
           <div class="ew-soft-label">
             <b>{{ activeMemory.summary }}</b>
-            <span class="ew-pill is-ok">{{ MEMORY_KIND_LABEL[activeMemory.kind] }}</span>
+            <span class="ew-pill is-ok">{{ memoryKindLabel(activeMemory) }}</span>
           </div>
           <p v-if="activeMemory.full_text" class="ew-note">{{ activeMemory.full_text }}</p>
           <p v-if="activeMemory.key_dialogue" class="ew-voice">{{ activeMemory.key_dialogue }}</p>
           <div class="ew-row" style="margin-top:7px;">
-            <span class="ew-pill">{{ MEMORY_SOURCE_LABEL[activeMemory.source_type] }}</span>
+            <span v-if="!isNarrativeRecord(activeMemory)" class="ew-pill">{{ MEMORY_SOURCE_LABEL[activeMemory.source_type] }}</span>
             <span v-if="activeMemory.location" class="ew-pill is-sky">{{ activeMemory.location }}</span>
             <span v-if="isUncertainMemory(activeMemory)" class="ew-pill is-warn">未证实</span>
             <span v-if="isNarrativeRecord(activeMemory)" class="ew-muted">整楼纪要只列涉及人物，具体知情范围见单项记忆。</span>
@@ -857,6 +848,7 @@ function inspectMemoryInKnow(id: string): void {
         <button v-if="revision" type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="openMemEdit()">+ 补录</button>
       </div>
 
+      <p class="ew-note">纪要记录整段经过。单项记忆只记录具体的人知道了什么。点一条记忆可查看知情人。</p>
       <div class="ew-mem-toolbar">
         <div class="ew-search">
           <input v-model="query" class="ew-input" type="search" autocomplete="off" aria-label="搜索记忆" placeholder="搜索记忆内容、原话或概念…" />
@@ -882,7 +874,7 @@ function inspectMemoryInKnow(id: string): void {
             <label>类型
               <select v-model="memDraft.kind" class="ew-select">
                 <option value="chronicle">剧情纪要</option>
-                <option value="episodic">亲历</option>
+                <option value="episodic">{{ MEMORY_KIND_LABEL.episodic }}</option>
                 <option value="pinned">铭刻</option>
                 <option value="rumor">传闻</option>
               </select>
@@ -915,8 +907,8 @@ function inspectMemoryInKnow(id: string): void {
         <article v-for="m in pagedMemories" :key="m.memory_id" class="ew-mem-card" :class="{ 'is-active': activeMemory?.memory_id === m.memory_id }">
           <div class="ew-mem-head">
             <div class="ew-row">
-              <span class="ew-pill" :class="m.pinned ? 'is-accent' : 'is-ok'">{{ MEMORY_KIND_LABEL[m.kind] }}</span>
-              <span class="ew-pill">{{ MEMORY_SOURCE_LABEL[m.source_type] }}</span>
+              <span class="ew-pill" :class="m.pinned ? 'is-accent' : 'is-ok'">{{ memoryKindLabel(m) }}</span>
+              <span v-if="!isNarrativeRecord(m)" class="ew-pill">{{ MEMORY_SOURCE_LABEL[m.source_type] }}</span>
               <span v-if="isInvalidatedMem(m)" class="ew-pill is-warn">已失效</span>
               <span v-if="isUncertainMemory(m)" class="ew-pill is-warn">未证实</span>
               <span class="ew-muted">{{ m.story_time }}</span>
@@ -985,20 +977,19 @@ function inspectMemoryInKnow(id: string): void {
               </g>
             </template>
             <template v-else>
-              <g v-for="p in canvasPairs" :key="`zbi-${p.key}`">
-                <line :x1="biGeometry(p).x1a" :y1="biGeometry(p).y1a" :x2="biGeometry(p).x2a" :y2="biGeometry(p).y2a" :stroke="toneVar(p.tone)" stroke-width="1.6" :stroke-dasharray="p.dashed ? '4 3' : undefined" :marker-end="`url(#ew-zm-${p.tone})`" />
-                <line :x1="biGeometry(p).x1b" :y1="biGeometry(p).y1b" :x2="biGeometry(p).x2b" :y2="biGeometry(p).y2b" :stroke="toneVar(p.tone)" stroke-width="1.25" opacity="0.7" :marker-end="`url(#ew-zm-${p.tone})`" />
-                <rect :x="biGeometry(p).mx - 34" :y="biGeometry(p).my - 16" width="68" height="14" rx="7" fill="var(--ew-surface)" :stroke="toneVar(p.tone)" stroke-width="1" />
-                <text :x="biGeometry(p).mx" :y="biGeometry(p).my - 8.5" text-anchor="middle" dominant-baseline="middle" font-size="8.5" font-weight="600" :fill="toneVar(p.tone)">→ {{ biGeometry(p).outText }}</text>
-                <rect :x="biGeometry(p).mx - 34" :y="biGeometry(p).my + 2" width="68" height="14" rx="7" fill="var(--ew-surface)" stroke="var(--ew-border-strong)" stroke-width="1" />
-                <text :x="biGeometry(p).mx" :y="biGeometry(p).my + 9.5" text-anchor="middle" dominant-baseline="middle" font-size="8.5" fill="var(--ew-muted)">← {{ biGeometry(p).inText }}</text>
+              <g v-for="a in arrows" :key="a.key" style="cursor:pointer;" @click="selectedPairKey = a.otherId">
+                <line :x1="a.x1" :y1="a.y1" :x2="a.x2" :y2="a.y2" :stroke="toneVar(a.tone)" stroke-width="1.5"
+                  :stroke-dasharray="a.dashed ? '4 3' : undefined" :marker-end="`url(#ew-zm-${a.tone})`" />
+                <rect :x="a.mx - 36" :y="a.my - 7" width="72" height="14" rx="7" fill="var(--ew-surface)" :stroke="toneVar(a.tone)" stroke-width="1" />
+                <text :x="a.mx" :y="a.my" text-anchor="middle" dominant-baseline="middle" font-size="8.5" font-weight="600" :fill="toneVar(a.tone)">{{ a.label }}</text>
               </g>
             </template>
             <g v-for="n in canvasNodes" :key="`zn-${n.id}`" class="ew-rel-node" @pointerdown="onNodeDown(n.id, $event)">
+              <title>{{ n.name }}</title>
               <circle :cx="nodePositions.get(n.id)?.x" :cy="nodePositions.get(n.id)?.y" :r="n.id === centerId ? 24 : 21" fill="var(--ew-surface)" :stroke="toneVar(n.tone)" stroke-width="2" />
               <image v-if="n.entity?.avatar_ref" :href="n.entity.avatar_ref" :x="(nodePositions.get(n.id)?.x ?? 0) - (n.id === centerId ? 22 : 19)" :y="(nodePositions.get(n.id)?.y ?? 0) - (n.id === centerId ? 22 : 19)" :width="n.id === centerId ? 44 : 38" :height="n.id === centerId ? 44 : 38" preserveAspectRatio="xMidYMin slice" :clip-path="`url(#ew-zcp-${n.id})`" />
               <text v-else :x="nodePositions.get(n.id)?.x" :y="(nodePositions.get(n.id)?.y ?? 0) + 1" text-anchor="middle" dominant-baseline="middle" font-family="var(--ew-voice)" font-weight="700" font-size="14" :fill="toneVar(n.tone)">{{ n.name.slice(0, 1) }}</text>
-              <text :x="nodePositions.get(n.id)?.x" :y="(nodePositions.get(n.id)?.y ?? 0) + 30" text-anchor="middle" font-size="10" font-weight="600" fill="var(--ew-text)">{{ n.name.slice(0, 5) }}</text>
+              <text :x="nodePositions.get(n.id)?.x" :y="(nodePositions.get(n.id)?.y ?? 0) + 30" text-anchor="middle" font-size="10" font-weight="600" fill="var(--ew-text)" :textLength="n.name.length > 5 ? 58 : undefined" lengthAdjust="spacingAndGlyphs">{{ nodeLabel(n.name) }}</text>
             </g>
           </svg>
         </div>

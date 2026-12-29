@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryWorldRepository } from '@/storage/repository';
 import {
+  BootstrapBatchOutputSchema,
   RelationEdgeSchema,
   Stage1OutputSchema,
   WorldDeltaSchema,
@@ -341,6 +342,44 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
     }
   });
 
+  it('冷启动和后续互动只结算有依据的方向，误填双向也不能替对方欠情或改变信任', () => {
+    const a = '艾米', b = '凯特琳';
+    const forward = { from_name: a, to_name: b, relation_type: '受助者', summary: '欠队长一次人情', bidirectional: true };
+    const boot = mergeBootstrapOutputs([BootstrapBatchOutputSchema.parse({
+      npcs: [a, b].map(name => ({ name, appeared_in_opening: true })), initial_relations: [forward],
+    })]);
+    expect.soft(boot.snapshot.relations).toHaveLength(1);
+    const ctx = { chatId: 'c', revId: 'r', floor: 2, storyDay: 1, storyTime: '下午', storyOrder: 2, stanceEnabled: true };
+    const snapshot = createEmptySnapshot();
+    snapshot.entities = [mkNpc('a', a), mkNpc('b', b)];
+    const ops = [
+      { ...forward, trust_delta: 8, add_modifier: { label: '替我解围' } },
+      { from_name: b, to_name: a, relation_type: '队长', summary: '仍在考察队员', trust_delta: -3 },
+    ];
+    const result = applyStage1Output(snapshot, Stage1OutputSchema.parse({ social_relation_ops: ops }), ctx).snapshot;
+    expect(result.relations).toMatchObject([
+      { from_id: 'a', to_id: 'b', trust_value: 58, modifiers: [{ label: '替我解围' }] },
+      { from_id: 'b', to_id: 'a', trust_value: 47, summary: '仍在考察队员', modifiers: [] },
+    ]);
+  });
+
+  it('暂代名可保留待核验的老师，例行点名的路人初值和空操作不形成关系', () => {
+    const name = '科学课男老师';
+    const ctx = { chatId: 'c', revId: 'r', floor: 2, storyDay: 1, storyTime: '下午', storyOrder: 2, stanceEnabled: true };
+    const start = applyStage1Output(createEmptySnapshot(), Stage1OutputSchema.parse({
+      new_entities: [{ name, kind: 'npc', name_provisional: true, identity_anchor: '负责周五核验补交的签字件' }],
+      presence_map: [{ name, mode: 'on_scene' }],
+      stance_events: [{ entity_name: name, kind: 'init', init_stage: '路人', evidence: '向全班点名' }],
+      social_relation_ops: [{ from_name: 'PLAYER', to_name: name, trust_delta: 0 }],
+    }), ctx).snapshot;
+    expect(start.entities).toMatchObject([{ name, name_provisional: true }]);
+    expect(start.relations).toEqual([]);
+    const next = applyStage1Output(start, Stage1OutputSchema.parse({
+      stance_events: [{ entity_name: name, kind: 'shift', direction: '拉近', strength: '微', evidence: '发现主角主动纠正自己的错分' }],
+    }), ctx).snapshot;
+    expect(next.relations).toMatchObject([{ from_id: start.entities[0].entity_id, to_id: 'PLAYER', stance_value: 44 }]);
+  });
+
   it('冷启动抽取初始关系网 + 非对称 NPC↔NPC/组织边与具名心结印记 + 人物明细投影', () => {
     const boot = mergeBootstrapOutputs([
       {
@@ -353,7 +392,7 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
         ],
         initial_relations: [
           { from_name: '凯特琳', to_name: '逆者拉拉队', relation_type: '首领', summary: '绝对核心' },
-          { from_name: '艾米', to_name: '凯特琳', relation_type: '表面顺从', summary: '暗中嫉妒', bidirectional: false },
+          { from_name: '艾米', to_name: '凯特琳', relation_type: '表面顺从', summary: '暗中嫉妒' },
         ],
         initial_threads: [],
         initial_metrics: [],

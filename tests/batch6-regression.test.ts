@@ -1613,10 +1613,13 @@ describe('Batch 3-6 核心回归测试', () => {
     expect(underIds).toContain('epi_secret_note');
     expect(resUnder.fixedIds).toEqual(['chr_1', 'chr_2', 'chr_3']);
 
-    // 2) 超过 detailLimit=2：只固定近 2 条（chr_2/chr_3），总数封顶 2 条
+    // 2) 两个纪要名额全被保底占用时，相关单项仍有独立名额。
     const resOver = await engine.prepareMainAiContext(chatId, '储物柜 蓝色纸条', { detailLimit: 2 });
-    expect(resOver.fixedIds).toEqual(['chr_2', 'chr_3']);
-    expect(resOver.recalledMemories.length).toBeLessThanOrEqual(2);
+    const fallback = await engine.prepareMainAiContextLocalFallback(chatId, (await repo.getRevision('rev_4'))!, '储物柜 蓝色纸条', '超时', 2);
+    for (const result of [resOver, fallback]) {
+      expect(result.fixedIds).toEqual(['chr_2', 'chr_3']);
+      expect(result.recalledMemories.map(m => m.memory_id).sort()).toEqual(['chr_2', 'chr_3', 'epi_secret_note']);
+    }
   });
 
   it('52 楼实测回归：主角承诺不误删、知情传播不复制重复纪要、关系变动自动补齐往来摘要、流式请求带 usage 且支持 400 降级', async () => {

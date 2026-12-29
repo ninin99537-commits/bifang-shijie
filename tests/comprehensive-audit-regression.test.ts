@@ -925,7 +925,6 @@ describe('全维度深度审计回归测试集', () => {
           to_name: '商会',
           relation_type: '暗中勾结',
           summary: '出卖府邸机密',
-          bidirectional: false,
           add_modifier: { label: '密谋分赃', polarity: 'complex', intensity: '大' },
         },
       ],

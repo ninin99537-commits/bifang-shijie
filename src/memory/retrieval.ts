@@ -1,4 +1,5 @@
 import {
+  effectiveMemoryKind,
   isNarrativeRecord,
   expandMergedEntityIds,
   type DisclosureEdge,
@@ -21,6 +22,8 @@ export interface MemorySearchRequest {
   /** 是否在最终结果上执行 MMR 近重复去重（默认 true；>250 条宏观纪要精选时可关闭防漏章节） */
   dedup?: boolean;
   limit?: number;
+  /** 仅主 AI 回溯需要在各级候选中给纪要和其他记忆分别留位。 */
+  reserve?: { chronicles: number; others: number };
   max_order: number;
   ancestor_rev_ids: Set<string>;
 }
@@ -29,6 +32,37 @@ export interface MemorySearchHit {
   memory: MemoryRecord;
   score: number;
   reasons: string[];
+}
+
+/** 各阶段共用一次排序。先保留两类各自的相关候选，空位再按原排名补齐，不制造命中。 */
+export function takeRanked(
+  hits: MemorySearchHit[],
+  limit: number,
+  reserve?: MemorySearchRequest['reserve'],
+  tokens?: (hit: MemorySearchHit) => Set<string>,
+): MemorySearchHit[] {
+  if (!reserve && !tokens) return hits.slice(0, limit);
+  const quotas = reserve ? [reserve.others, reserve.chronicles] : [0];
+  const seen = quotas.map(() => [] as Set<string>[]);
+  const selected: MemorySearchHit[] = [];
+  const reserved = new Set<MemorySearchHit>();
+  for (const hit of hits) {
+    const group = reserve && isNarrativeRecord(hit.memory) ? 1 : 0;
+    if (selected.length >= limit && quotas[group] <= 0) continue;
+    if (tokens) {
+      const set = tokens(hit);
+      if (seen[group].some(s => jaccard(s, set) > 0.65)) continue;
+      seen[group].push(set);
+    }
+    selected.push(hit);
+    if (quotas[group] > 0 && reserved.size < limit) {
+      reserved.add(hit);
+      quotas[group]--;
+    }
+    if (reserved.size === limit || (selected.length >= limit && quotas.every(n => n <= 0))) break;
+  }
+  let free = limit - reserved.size;
+  return selected.filter(hit => reserved.has(hit) || free-- > 0);
 }
 
 export interface MemorySearchResult {
@@ -84,7 +118,7 @@ export function filterVisibleMemories(
   return allMemories.flatMap((m): MemoryRecord[] => {
     if (m.created_rev_id && !ancestorRevIds.has(m.created_rev_id)) return [];
     if (isMemoryInvalidatedInBranch(m, ancestorRevIds) || m.reveal_order > maxOrder) return [];
-    const kind = m.kind === 'chronicle' && !isNarrativeRecord(m) ? 'episodic' : m.kind;
+    const kind = effectiveMemoryKind(m);
     if (kinds?.length && !kinds.includes(kind)) return [];
     return [{ ...m, kind, invalidated_rev_ids: [] }];
   });
@@ -564,19 +598,10 @@ export function searchMemoriesL1(
       if (!added) break;
       round++;
     }
-  } else if (req.dedup === false) {
-    picked = scored.slice(0, limit);
   } else {
     const idxById = new Map(visible.map((m, idx) => [m.memory_id, idx]));
-    const selectedSets: Set<string>[] = [];
-    for (const cand of scored) {
-      if (picked.length >= limit) break;
-      const tset = docAllSets[idxById.get(cand.memory.memory_id)!];
-      const dup = selectedSets.some((s) => jaccard(s, tset) > 0.65);
-      if (dup) continue;
-      picked.push(cand);
-      selectedSets.push(tset);
-    }
+    picked = takeRanked(scored, limit, req.reserve, req.dedup === false
+      ? undefined : hit => docAllSets[idxById.get(hit.memory.memory_id)!]!);
   }
 
   // 7. 盲区雷达（绝不对非 ISO 中文时间硬做 .slice(0, 10) 拦腰截断）

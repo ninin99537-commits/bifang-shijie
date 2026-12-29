@@ -4,6 +4,8 @@ import {
   InjectionPositionSchema,
   InjectionRoleSchema,
   isEntityRomanceActive,
+  effectiveMemoryKind,
+  isNarrativeRecord,
   RomanceModeSchema,
   RomanceTargetGenderSchema,
   RomanceTemperamentSchema,
@@ -18,6 +20,7 @@ import type {
   InjectionPosition,
   InjectionRole,
   MemoryKind,
+  MemoryRecord,
   MemorySourceType,
   PhysiologyMeta,
   RelationEdge,
@@ -122,7 +125,7 @@ export const RELATION_EMOTION_LABEL: Record<RelationEmotionState, string> = {
 
 export const MEMORY_KIND_LABEL: Record<MemoryKind, string> = {
   chronicle: '剧情纪要',
-  episodic: '亲历',
+  episodic: '单项记忆',
   rumor: '传闻',
   reflection: '信念结晶',
   pinned: '铭刻',
@@ -135,12 +138,22 @@ export const SIM_TIER_LABEL: Record<SimTier, string> = {
 };
 
 export const MEMORY_SOURCE_LABEL: Record<MemorySourceType, string> = {
-  witnessed: '亲眼所见',
+  witnessed: '亲历',
   told: '听人说起',
   inferred: '自己推测',
   rumor: '道听途说',
   system: '系统记录',
 };
+
+export function recallCounts(memories: readonly MemoryRecord[]): string {
+  const count = memories.filter(isNarrativeRecord).length;
+  return `纪要 ${count} 条 · 其他 ${memories.length - count} 条`;
+}
+
+export function memoryKindLabel(m: MemoryRecord): string {
+  if (m.memory_id.startsWith('vthr:')) return m.concepts[0] || MEMORY_KIND_LABEL.episodic;
+  return MEMORY_KIND_LABEL[effectiveMemoryKind(m)];
+}
 
 export const THREAD_KIND_LABEL: Record<ThreadKind, string> = {
   promise: '承诺',

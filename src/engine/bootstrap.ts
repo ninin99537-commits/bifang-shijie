@@ -273,6 +273,7 @@ function buildBootstrapMessages(input: {
     '   - 只登记有名字/明确身份定位的核心人物，绝不给一次性路人/群演（如“路过行人”“旁观群众”）建档，绝不把玩家主角建档为 NPC；',
     '   - 若某人物只在世界书介绍、未在开场白现场出现，appeared_in_opening 必须为 false；在开场白现场出场则为 true；',
     '   - 不要只写 10 字干简介！为人物提炼驱动内核：identity_anchor（独立身份+日常作息+一句性格惯性）、current_goal（这段时间真正在推进的目标）、inner_burden（卡在心里的刺/纠结/执念，可给主AI看）、secret_scheme（没说出口的私下盘算/秘密/隐藏能力，仅幕后可见）、resources（外人可见的筹码/渠道）、speech_habit（腔调口癖）、region_name（常驻地区）；',
+    '   - initial_relations 每条只写 from_name 对 to_name 的关系。双方都有依据时交换姓名分写两条，分别写各自的立场、责任或期待。身份可相同，不能把甲的感受照抄给乙。只知单方就留单向，不代玩家表态。',
     '5. 【别名与绿灯触发词（aliases）】：人物/组织/地区的 aliases 直接作为世界书绿灯触发关键词。务必结合自然语言习惯与原世界书关键词，把正文中会单独用来指代它的常用简称、单名/名字部分、小名、绰号、称号、尊称填进去（例如外文全名「名·姓」拆出常用名、长机构/地名拆出常用简称）；但严禁填入过于宽泛的普通名词（如「学校」「小姐」「大人」「老板」「成员」），若世界中有多名同姓人物（如父女/兄妹/同族），也不要把共用姓氏单独写入 aliases 防互相误触发；',
     '6. 【开局活世界与适度保密】：提取 1~3 条 initial_threads（可附 clock_steps=4~8）与宏观大盘刻度 initial_metrics（严禁给单个普通人物建个人私事刻度——个人危机放进 initial_threads 的 personal_plot）。切勿过度保密：社会暗面氛围（黑市/帮派传闻/阶层冲突）、公共日程、主角开局已察觉或拿到手的异常物品/悬念，一律标 visibility="public" 让主 AI 自然铺垫；仅把尚未出手的私密阴谋计划及设定明确要求对凡人绝密的隐秘结社/隐藏身份标 "secret"；',
     '7. world_baseline_fragment 用 100~260 字提炼本批设定中最核心的世界观、时代背景、权力格局与社会规则。',
@@ -310,7 +311,7 @@ function buildBootstrapMessages(input: {
       '  "regions": [{"name":"","aliases":["正文常用简称/别称，禁填泛词"],"parent_name":"所属上级地区名（顶层大区留空）","identity_anchor":"概况","appearance":"环境风貌与标志建筑/氛围(选填)","background":"地区历史渊源(选填)","situation":"当地人看得见的处境与潜规则","controller":"主事方","external_relations":"外部关系","adjacent_names":[],"location_detail":"具体方位与内部重要细处（含房间/暗道等）","visibility":"public"}],',
       '  "factions": [{"name":"","aliases":["正文常用简称/俗称，禁填泛词"],"parent_name":"所属上级组织或所属机构/地区名（独立组织留空）","region_name":"主要驻地地区名","identity_anchor":"组织定位","appearance":"徽记/制服/外在风格(选填)","background":"成立渊源与背景(选填)","faction_goal":"核心诉求/目标","doing":"当前动向","mood_state":"现状(活跃/蛰伏/扩张等)","doctrine":"底线/潜规则","leverage":"实力/筹码","territory":"覆盖范围","leader_name":"具名负责人","external_relations":"对外关系","location_detail":"","visibility":"public|secret"}],',
       '  "npcs": [{"name":"","aliases":["正文常用简称/名字部分/小名/外号/称号，禁填泛词或多人共用姓"],"gender":"female|male|other","age":"年龄或大致年纪如18岁/三十出头(选填)","birth_date":"YYYY-MM-DD或MM-DD(仅设定明确写时填，未提则省略，代码会按年龄自动推算)","attachment_style":"secure|anxious|avoidant|disorganized(选填)","core_boundary":"1句绝对底线(选填)","identity_anchor":"独立身份与日常作息","appearance":"固定外貌特征如发色瞳色体型印记(选填)","personality":"核心性格与处事风格(选填)","background":"公开身世来历1~2句(选填)","speech_habit":"腔调口癖","current_goal":"这段时间在推进的目标","inner_burden":"心里的刺/纠结/执念(公开可感知)","secret_scheme":"私下盘算/秘密/隐藏能力(仅幕后可见)","resources":"外人可见的资源/筹码","attire_items":"典型穿着或随身物","region_name":"常驻地区名","location_detail":"常去具体位置","appeared_in_opening":false}],',
-      '  "initial_relations": [{"from_name":"人物或组织名","to_name":"人物或组织名","relation_type":"隶属/首领/闺蜜/死对头/利用等","summary":"一句话交代关系","bidirectional":false}],',
+      '  "initial_relations": [{"from_name":"人物或组织名","to_name":"人物或组织名","relation_type":"隶属/首领/闺蜜/死对头/利用等","summary":"一句话交代关系"}],',
       '  "initial_threads": [{"kind":"world_plot|schedule|personal_plot","owner_name":"归属人物或组织名(公共可空)","title":"","content":"","visibility":"public|secret","catalyst":"引信/触发条件","due_day":"最后期限的 YYYY-MM-DD 或剧情日序号，不确定省略","due_minute":"精确截止时刻距零点分钟数，否则省略","due_label":"如9月下旬/每周三晚","external_sign":"保密暗线留下的纯表象反常征兆(选填)","clock_steps":6,"clock_progress":1}],',
       '  "initial_metrics": [{"name":"同一刻度沿用全名，个人困境改填个人暗线","personal_owner":"仅个人刻度填姓名","kind":"pressure|growth","value":45,"trend":"rising|stable|falling","visibility":"public|secret(社会氛围/黑市/矛盾张力标public，仅真隐秘体系暴露风险标secret)","rationale":""}],',
       '  "initial_rumors": [{"core_fact":"","mutated_text":"","channels":[],"visibility":"public"}],',
@@ -865,25 +866,18 @@ export function mergeBootstrapOutputs(
       const fromId = resolveRelEndpoint(rel.from_name);
       const toId = resolveRelEndpoint(rel.to_name);
       if (!fromId || !toId || fromId === toId) continue;
-      const upsertEdge = (fId: string, tId: string) => {
-        const exists = snap.relations.find((r) => r.from_id === fId && r.to_id === tId);
-        if (exists) {
-          if (!exists.relation_type && rel.relation_type) exists.relation_type = rel.relation_type;
-          if (!exists.summary && rel.summary) exists.summary = rel.summary;
-          return;
-        }
+      const type = rel.relation_type.trim(), summary = rel.summary.trim();
+      if (!type && !summary) continue;
+      const existing = snap.relations.find(r => r.from_id === fromId && r.to_id === toId);
+      if (existing) {
+        if (type && !existing.relation_type) existing.relation_type = type;
+        if (summary && !existing.summary) existing.summary = summary;
+      } else {
         snap.relations.push({
-          from_id: fId,
-          to_id: tId,
-          relation_type: rel.relation_type || undefined,
-          summary: rel.summary,
-          tags: [],
-          modifiers: [],
-          history_points: [],
+          from_id: fromId, to_id: toId, relation_type: type || undefined, summary,
+          tags: [], modifiers: [], history_points: [],
         });
-      };
-      upsertEdge(fromId, toId);
-      if (rel.bidirectional) upsertEdge(toId, fromId);
+      }
     }
 
     for (const th of b.initial_threads ?? []) {

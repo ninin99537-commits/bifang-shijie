@@ -1028,9 +1028,14 @@ export function projectWorldbookEntries(
   const formatMemoryBody = (m: MemoryRecord): string => {
     const sum = m.summary.trim();
     const full = m.full_text?.trim() ?? '';
-    if (!full) return sum;
-    if (!sum || full.includes(sum)) return full;
-    return `${sum} — ${full}`;
+    const body = !full ? sum : !sum || full.includes(sum) ? full : `${sum} — ${full}`;
+    // 整楼的涉及人物不代表亲历。只按这一件事明确记录的知情人署名。
+    if (m.kind !== 'episodic' || m.visibility !== 'public' || m.source_type !== 'witnessed' || isUncertainMemory(m)) return body;
+    const witnesses = entities.filter(e => e.status !== 'archived' && e.status !== 'unintroduced' &&
+      isSafePublicName(e.name) && (m.owner_ids.includes(e.entity_id) || e.merged_from_ids?.some(id => m.owner_ids.includes(id))))
+      .map(e => e.name);
+    if (m.owner_ids.includes('PLAYER')) witnesses.unshift('主角');
+    return witnesses.length ? `${body}（亲历人 · ${witnesses.join('、')}）` : body;
   };
   const formatDialogue = (m: MemoryRecord) => {
     const text = m.key_dialogue?.trim();

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
-import { DEFAULT_DECISIONS_MIN_SCORE } from '@/storage/schema';
+import { DEFAULT_DECISIONS_MIN_SCORE, EXTRA_RECALL_LIMIT } from '@/storage/schema';
 import type {
   AutonomyMode,
   ChatMeta,
@@ -22,7 +22,9 @@ import {
   INJECTION_POSITION_OPTIONS,
   INJECTION_ROLE_LABEL,
   INJECTION_ROLE_OPTIONS,
-  MEMORY_KIND_LABEL,
+  memoryKindLabel,
+  MEMORY_SOURCE_LABEL,
+  recallCounts,
   MEMORY_MODE_LABEL,
   ROMANCE_TARGET_GENDER_LABEL,
   ROMANCE_TARGET_GENDER_OPTIONS,
@@ -917,8 +919,9 @@ function stage2Class(t: RunTrace): string {
               <input id="ew-dec-min-score" v-model.number="memForm.decMinScore" type="number" step="0.1" min="0" max="3" class="ew-input" />
             </div>
             <div class="ew-field">
-              <label for="ew-mem-detail-limit">详细纪要上限（1–50，默认 20；未满直接全送）</label>
-              <input id="ew-mem-detail-limit" v-model.number="memForm.detailLimit" type="number" step="1" min="1" max="50" class="ew-input" />
+              <label for="ew-mem-detail-limit">详细纪要上限（含近期保底，默认 20）</label>
+              <input aria-describedby="ew-mem-detail-hint" id="ew-mem-detail-limit" v-model.number="memForm.detailLimit" type="number" step="1" min="1" max="50" class="ew-input" />
+              <span id="ew-mem-detail-hint" class="ew-note">可设 1–50 条。单项记忆、传闻、未了约定和公开日程等合计另取最多 {{ EXTRA_RECALL_LIMIT }} 条。目录和铭刻另计。</span>
             </div>
             <div class="ew-field">
               <label for="ew-mem-visible-limit">仅发给 AI 最近几条消息（0 不限制；开启后请关酒馆远楼层正则）</label>
@@ -1520,7 +1523,7 @@ function stage2Class(t: RunTrace): string {
             "
           >
             <summary>
-              本轮主 AI 记忆召回（{{ lastRecall ? `${lastRecall.recalledMemories.length} 条` : '尚未触发' }}）
+              本轮主 AI 记忆召回（{{ lastRecall ? recallCounts(lastRecall.recalledMemories) : '尚未触发' }}）
               <template v-if="lastRecall">
                 · {{ MEMORY_MODE_LABEL[lastRecall.mode] }} · {{ fmtTime(lastRecall.at) }}
               </template>
@@ -1531,7 +1534,7 @@ function stage2Class(t: RunTrace): string {
               </p>
               <template v-else>
                 <p class="ew-note">
-                  通过原生内存直接注入主 AI（不刷写世界书文件）；同步携带剧情纪要目录 {{ lastRecall.chronicleIndexCount }} 条。
+                  纪要和其他记忆分别计数，按剧情顺序列出。另有 {{ lastRecall.chronicleIndexCount }} 条目录，铭刻单独常驻。
                 </p>
                 <p v-if="lastRecall.degradeReasons.length" class="ew-turn-log is-warn">
                   召回降级：{{ lastRecall.degradeReasons.join('；') }}
@@ -1562,7 +1565,8 @@ function stage2Class(t: RunTrace): string {
                     <span class="ew-pill" :class="recallFixedSet.has(m.memory_id) ? 'is-ok' : 'is-accent'">
                       {{ recallFixedSet.has(m.memory_id) ? '近期保底' : '混合召回' }}
                     </span>
-                    <span class="ew-pill">{{ MEMORY_KIND_LABEL[m.kind] }}</span>
+                    <span class="ew-pill">{{ memoryKindLabel(m) }}</span>
+                    <span v-if="m.kind === 'episodic' && m.source_type !== 'system'" class="ew-pill">{{ MEMORY_SOURCE_LABEL[m.source_type] }}</span>
                     <span v-if="m.story_time" class="ew-muted">{{ m.story_time }}</span>
                     <span v-if="m.location" class="ew-muted">{{ m.location }}</span>
                     <span v-if="m.source_detail" class="ew-muted">（{{ m.source_detail }}）</span>

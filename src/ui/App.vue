@@ -62,7 +62,7 @@ import CharactersPage from './pages/CharactersPage.vue';
 import WorldPage from './pages/WorldPage.vue';
 import GraphMemoryPage from './pages/GraphMemoryPage.vue';
 import TraceSettingsPage from './pages/TraceSettingsPage.vue';
-import { UI_THEME_LABEL, UI_THEME_OPTIONS, WORLDBOOK_TARGET_LABEL } from './labels';
+import { recallCounts, UI_THEME_LABEL, UI_THEME_OPTIONS, WORLDBOOK_TARGET_LABEL } from './labels';
 
 const props = defineProps<{ engine: WorldEngine }>();
 
@@ -1796,10 +1796,8 @@ onMounted(() => {
       const elapsed = lastRecallRunStartedAt > 0 ? ` · ${((Date.now() - lastRecallRunStartedAt) / 1000).toFixed(1)}s` : '';
       const glCount = payload.semanticGreenlightHits?.length ?? 0;
       const gl = glCount ? ` · 补亮 ${glCount} 绿灯` : '';
-      const memCount = payload.recalledMemories.length;
-      const msg = payload.degradeReasons.length
-        ? `记忆已降级召回 ${memCount} 条${gl}${elapsed}`
-        : `已找回 ${memCount} 条记忆${gl}${elapsed}`;
+      const prefix = payload.degradeReasons.length ? '降级召回' : '已找回';
+      const msg = `${prefix} · ${recallCounts(payload.recalledMemories)}${gl}${elapsed}`;
       showToast(msg, payload.degradeReasons.length ? 'warn' : 'info', 'trace');
     }
     lastRecallRunStartedAt = 0;

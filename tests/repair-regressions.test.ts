@@ -316,6 +316,62 @@ describe('剧情纪要、人物知情与约定进展', () => {
     expect(pass.mutatedOrAdded[0].is_fallible).toBe(true);
   });
 
+  it('两类详情有独立名额，许多高分单项不能挤掉低分纪要，反过来也一样', async () => {
+    for (const dominant of ['chronicle', 'episodic'] as const) {
+      const repo = new MemoryWorldRepository();
+      const engine = new WorldEngine({ repo, llm: async () => { throw Error('不调用模型'); } });
+      const rev = RevisionSchema.parse({ rev_id: 'r1', chat_id: chatId, floor: 90, story_order: 90, created_at: 1, snapshot: {} });
+      const records = (['chronicle', 'episodic'] as const).flatMap(kind =>
+        Array.from({ length: kind === dominant ? 80 : 9 }, (_, i) => {
+          const word = kind + (i + 1);
+          return memory({
+            kind, memory_id: word, summary: '蓝纸条 ' + word + ' pick' + word + ' mark' + word,
+            concepts: kind === dominant ? ['蓝纸条', '储物柜'] : [],
+            reveal_order: i + 1, created_at: i, source_type: kind === 'chronicle' ? 'witnessed' : 'told',
+          });
+        }));
+      await repo.commitRound({ revision: rev, memories: records });
+      const query = '蓝纸条 储物柜';
+      for (const res of [await engine.prepareMainAiContext(chatId, query, { detailLimit: 4 }),
+        await engine.prepareMainAiContextLocalFallback(chatId, rev, query, '超时', 4)]) {
+        expect(res.recalledMemories.filter(m => m.kind === 'chronicle')).toHaveLength(4);
+        expect(res.recalledMemories.filter(m => m.kind === 'episodic')).toHaveLength(6);
+        expect(res.fixedIds).toHaveLength(2);
+      }
+    }
+  });
+
+  it('同楼亲历已由详细纪要原样覆盖时不重复发送，保留个人知情、独有细节、推测和原始记录', async () => {
+    const repo = new MemoryWorldRepository();
+    const engine = new WorldEngine({ repo, llm: async () => { throw Error('不调用模型'); } });
+    const rev = RevisionSchema.parse({ rev_id: 'r1', chat_id: chatId, floor: 1, story_order: 1, created_at: 1,
+      snapshot: { entities: [
+        { entity_id: 'teacher', name: '老师', kind: 'npc' },
+        { entity_id: 'hidden', name: '隐藏旁观人', kind: 'npc', visibility: 'secret' },
+      ] } });
+    const fact = '主角把蓝纸条放进储物柜';
+    const episodic = { kind: 'episodic' as const, owner_ids: ['PLAYER'] };
+    const records = [
+      memory({ summary: '寄存纸条', full_text: fact + '，随后离开。', key_dialogue: '主角：我先走了。' }),
+      memory({ ...episodic, memory_id: 'copy', summary: fact }),
+      memory({ ...episodic, memory_id: 'private', summary: '蓝纸条背面的电话号码只有主角看过' }),
+      memory({ ...episodic, memory_id: 'guess', summary: '老师猜蓝纸条可能是给她的', source_type: 'inferred' }),
+      memory({ ...episodic, memory_id: 'witness', summary: '蓝纸条被收起', visibility: 'public', owner_ids: ['teacher', 'hidden'] }),
+    ];
+    await repo.commitRound({ revision: rev, memories: records });
+    for (const res of [await engine.prepareMainAiContext(chatId, '蓝纸条', { skipRecentChronicles: 0 }),
+      await engine.prepareMainAiContextLocalFallback(chatId, rev, '蓝纸条', '超时', 20, 0)]) {
+      expect(res.recalledMemories.map(m => m.memory_id).sort()).toEqual(['guess', 'mem_old', 'private', 'witness']);
+      const prompt = projectWorldbookEntries(rev, res).find(e => e.id === 'recalled_memories')!.content;
+      expect(prompt).toContain('亲历人 · 老师');
+      expect(prompt).not.toContain('隐藏旁观人');
+      expect(prompt.split(fact)).toHaveLength(2);
+    }
+    expect(await repo.listMemories(chatId)).toHaveLength(5);
+    const alone = await engine.prepareMainAiContext(chatId, '储物柜');
+    expect(alone.recalledMemories.some(m => m.memory_id === 'copy')).toBe(true);
+  });
+
   it('本地无匹配时只给固定近况，常规和超时两条路径都不强塞无关全文', async () => {
     const repo = new MemoryWorldRepository();
     const engine = new WorldEngine({ repo, llm: async () => { throw Error('不调用模型'); } });
@@ -328,6 +384,29 @@ describe('剧情纪要、人物知情与约定进展', () => {
       await engine.prepareMainAiContextLocalFallback(chatId, rev, '嗯。', '模拟超时', 4)]) {
       expect(result.chronicleIndex).toHaveLength(6);
       expect(result.recalledMemories.map(m => m.memory_id)).toEqual(['note3', 'note4']);
+    }
+  });
+
+  it('同楼亲历不会被含有相同字样的否定句吞掉，已覆盖的记录也不占额外名额', async () => {
+    const repo = new MemoryWorldRepository();
+    const engine = new WorldEngine({ repo, llm: async () => { throw Error('不可调用模型'); } });
+    const rev = RevisionSchema.parse({ rev_id: 'r1', chat_id: chatId, floor: 1, story_order: 1, created_at: 1, snapshot: {} });
+    const fact = '交表凭证已领';
+    const other = (id: string, summary: string, concepts: string[] = []) =>
+      memory({ kind: 'episodic', memory_id: id, summary, owner_ids: ['PLAYER'], concepts });
+    await repo.commitRound({ revision: rev, memories: [
+      memory({ summary: '两人分头办理', full_text: '同桌没有确认交表凭证已领。主角核实了交表时间。' }),
+      other('different', fact),
+      other('copy', '主角核实了交表时间', ['交表', '核实', '时间']),
+      ...['校门排队', '车站集合', '报到延期', '领用铅笔', '打印凭证'].map((text, i) => other('detail' + i, '交表' + text)),
+    ] });
+    const query = '交表 核实 时间';
+    for (const result of [await engine.prepareMainAiContext(chatId, query, { skipRecentChronicles: 0 }),
+      await engine.prepareMainAiContextLocalFallback(chatId, rev, query, '超时', 20, 0)]) {
+      const ids = result.recalledMemories.map(m => m.memory_id);
+      expect(ids).toContain('different');
+      expect(ids).not.toContain('copy');
+      expect(ids).toHaveLength(7);
     }
   });
 
