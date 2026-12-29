@@ -25,7 +25,8 @@ import {
   parseDecisionKeys,
   sharedDecisionKeyPool,
 } from './decision-key-pool';
-export { DecisionKeyPool, parseDecisionKeys };
+import { llmRerankerReady, runLlmRerankBatch } from './llm-reranker';
+export { DecisionKeyPool, parseDecisionKeys, llmRerankerReady };
 export type { EmbeddingConfig, DecisionsConfig, MemoryRuntimeConfig };
 
 // ── 向量 Base64 编解码与余弦相似度 ────────────────────────────
@@ -355,7 +356,14 @@ async function runDecisionBatch(
   fetchFn: typeof fetch,
   keyPool: DecisionKeyPool,
   signal?: AbortSignal,
+  onProgress?: (stage: string) => void,
 ): Promise<Record<string, { score?: number; confidence?: number }>> {
+  const googleReady = Boolean(endpoint && keys.length > 0 && cfg.model.trim());
+  const fallbackCfg = llmRerankerReady(cfg.fallbackLlm) ? cfg.fallbackLlm! : null;
+  if (!googleReady) {
+    if (fallbackCfg) return runLlmRerankBatch(fallbackCfg, input, Object.keys(questions), fetchFn, signal);
+    throw new Error('Decisions Key 池或地址为空');
+  }
   let lastErr = '';
   let transientRetried = false;
   const maxAttempts = Math.max(1, keys.length) + 1;
@@ -425,6 +433,10 @@ async function runDecisionBatch(
       cleanup();
     }
   }
+  if (fallbackCfg && !signal?.aborted) {
+    onProgress?.('切换备用快速模型精排');
+    return runLlmRerankBatch(fallbackCfg, input, Object.keys(questions), fetchFn, signal);
+  }
   throw new Error(lastErr || 'Decisions 精排失败');
 }
 
@@ -447,7 +459,7 @@ async function rerankWithDecisions(
 ): Promise<{ hits: MemorySearchHit[]; partialWarnings: string[] }> {
   const keys = parseDecisionKeys(cfg.keysRaw);
   const endpoint = normalizeDecisionsUrl(cfg.baseUrl);
-  if (!keys.length || !endpoint || !cfg.model.trim()) {
+  if (!decisionsReady(cfg)) {
     throw new Error('Decisions Key 池或地址为空');
   }
   const batchConcurrency = Math.min(
@@ -461,6 +473,8 @@ async function rerankWithDecisions(
     JSON.stringify({
       e: endpoint,
       m: cfg.model.trim(),
+      fe: cfg.fallbackLlm?.baseUrl.trim() ?? '',
+      fm: cfg.fallbackLlm?.model.trim() ?? '',
       q: query.trim(),
       reserve,
       c: candidates
@@ -511,6 +525,7 @@ async function rerankWithDecisions(
             fetchFn,
             keyPool,
             batchSignal,
+            onProgress,
           );
           let coarseValidCount = 0;
           const pairs: Array<[string, number]> = batch.map((h, i) => {
@@ -597,6 +612,7 @@ async function rerankWithDecisions(
             fetchFn,
             keyPool,
             batchSignal,
+            onProgress,
           );
           let validCount = 0;
           const entries: Array<[string, { score: number; confidence: number }]> = [];
@@ -701,7 +717,7 @@ export async function selectSemanticGreenlightEntries(opts: {
   }
   const keys = parseDecisionKeys(cfg.keysRaw);
   const endpoint = normalizeDecisionsUrl(cfg.baseUrl);
-  if (!keys.length || !endpoint || !cfg.model.trim()) {
+  if (!decisionsReady(cfg)) {
     return { hits: [] };
   }
 
@@ -741,6 +757,8 @@ export async function selectSemanticGreenlightEntries(opts: {
       ns: 'gl',
       e: endpoint,
       m: cfg.model.trim(),
+      fe: cfg.fallbackLlm?.baseUrl.trim() ?? '',
+      fm: cfg.fallbackLlm?.model.trim() ?? '',
       q: query,
       c: boundedCandidates.map((c) => `${c.id}:${hashText(c.content)}`).sort(),
     }),
@@ -785,6 +803,7 @@ export async function selectSemanticGreenlightEntries(opts: {
             fetchFn,
             keyPool,
             batchSignal,
+            opts.onProgress,
           );
           let validCount = 0;
           const pairs: Array<[string, { score: number; confidence: number }]> = [];
@@ -973,7 +992,8 @@ export async function prewarmMemoryVectors(opts: {
 }
 
 export function decisionsReady(cfg?: DecisionsConfig): boolean {
-  return Boolean(cfg?.baseUrl.trim() && cfg.model.trim() && parseDecisionKeys(cfg.keysRaw).length);
+  const googleOk = Boolean(cfg?.baseUrl.trim() && cfg.model.trim() && parseDecisionKeys(cfg.keysRaw).length);
+  return googleOk || llmRerankerReady(cfg?.fallbackLlm);
 }
 
 export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<MemorySearchResult> {

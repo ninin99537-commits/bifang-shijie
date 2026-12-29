@@ -351,9 +351,11 @@ function planMainRecall(
   }
   const direct = [...fixed, ...pinnedMemories.filter(isNarrativeRecord)];
   const supplements = rows.filter(m => !m.pinned && !isNarrativeRecord(m) && !covered(m, direct)).concat(virtual);
-  const reserve = { chronicles, others: Math.min(EXTRA_RECALL_LIMIT, supplements.length) };
+  const directOthers = supplements.length <= EXTRA_RECALL_LIMIT ? supplements : [];
+  const otherPool = supplements.length <= EXTRA_RECALL_LIMIT ? [] : supplements;
+  const reserve = { chronicles, others: otherPool.length ? EXTRA_RECALL_LIMIT : 0 };
   const earlier = chronicles ? eligible.slice(0, split) : [];
-  const pool = [...earlier, ...supplements];
+  const pool = [...earlier, ...otherPool];
   // 只有通过公开性与可达性检查的进行中约定才能带出立约原文。
   const pendingIds = new Set(virtual.flatMap(m => {
     const promise = rev.snapshot.threads.find(t => t.kind === 'promise' && m.memory_id === 'vthr:' + t.thread_id);
@@ -377,7 +379,9 @@ function planMainRecall(
         for (const hit of extra.hits) append(hit.memory);
       }
     }
-    const others = ranked.filter(m => !isNarrativeRecord(m) && !covered(m, details)).slice(0, EXTRA_RECALL_LIMIT);
+    const others = (directOthers.length
+      ? directOthers.filter(m => !covered(m, details))
+      : ranked.filter(m => !isNarrativeRecord(m) && !covered(m, details))).slice(0, EXTRA_RECALL_LIMIT);
     return [...fixed, ...details, ...others].sort(byTime);
   }
   const request = { reserve, limit: reserve.chronicles + reserve.others };
@@ -741,7 +745,7 @@ export class WorldEngine {
       this.repo.listRevisionHeaders(chatId),
       this.repo.getRevision(chat.head_rev_id),
     ]);
-    if (!head) return empty;
+    if (!head || head.floor <= 0) return empty;
 
     const query = recentText.trim();
     const l3Query = (options?.l3Query ?? recentText).trim();

@@ -740,4 +740,169 @@ describe('三路满配记忆引擎与逐级降级', () => {
     expect(batchSizes.sort((a, b) => b - a)).toEqual([8, 8, 2]);
     expect(res.hits.map((h) => h.memory.memory_id).sort()).toEqual(['m_b_0', 'm_b_1', 'm_b_2']);
   });
+
+  it('开局第 0 楼与未超上限的纪要/补充记忆均直接放行，零远程模型请求', async () => {
+    const repo = new MemoryWorldRepository();
+    let netCalls = 0;
+    const countFetch: typeof fetch = async () => {
+      netCalls++;
+      return new Response('{}', { status: 200 });
+    };
+    const memoryConfig = {
+      embedding: { baseUrl: 'https://emb.local', apiKey: 'ek', model: 'emb-1' },
+      decisions: { baseUrl: 'https://dec.local', keysRaw: 'dk', model: 'dec-1', semanticGreenlight: true },
+      detailLimit: 20,
+    };
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => ({ content: '{}', tool_calls: [], usage: { prompt: 0, completion: 0, cached: 0 } }),
+      memoryConfig,
+      fetchFn: countFetch,
+    });
+
+    // 1) 开局第 0 楼（仅有开场白冷启动快照，含绿灯人物与初始传闻）：彻底跳过远程召回与绿灯补亮
+    const snap0 = createEmptySnapshot();
+    snap0.entities.push({
+      entity_id: 'npc_0', kind: 'npc', name: '林秋', aliases: [], identity_anchor: '同桌',
+      speech_habit: '直率', locked_fields: [], status: 'active', last_mentioned_floor: 0, last_mentioned_day: 1,
+      state: { location_region_id: null, location_detail: '教室', doing: '看书', mood_state: '平静', next_intent: '', core_stagnant_rounds: 0, changed_fields: [] },
+    });
+    snap0.threads.push({
+      thread_id: 'T_init', kind: 'promise', owner_id: 'npc_0', counterparty_ids: ['PLAYER'],
+      location_region_id: null, title: '开场约定', content: '放学一起走', frozen: true,
+      visibility: 'public', status: 'active', due_day: 1, last_progress_time: '第1天',
+    });
+    await repo.saveRevision({
+      rev_id: 'r0', chat_id: 'c_zero', floor: 0, swipe_id: 0, parent_rev_id: null,
+      story_time: '第1天', story_day: 1, story_order: 0, floor_content_hash: 'h0',
+      player_region_id: null, stage1_ok: true, stage2_status: 'skipped', created_at: 1, snapshot: snap0,
+    }, true);
+    const res0 = await engine.prepareMainAiContext('c_zero', '走进教室环顾四周');
+    expect(netCalls).toBe(0);
+    expect(res0.recalledMemories).toEqual([]);
+    expect(res0.semanticGreenlightHits).toEqual([]);
+
+    // 2) 第 6 楼：纪要 <= 20 且补充记忆（约定 + 见闻）<= 6 条，且关掉绿灯补亮时：直接全塞、零网络请求
+    const engineNoGl = new WorldEngine({
+      repo,
+      llm: async () => ({ content: '{}', tool_calls: [], usage: { prompt: 0, completion: 0, cached: 0 } }),
+      memoryConfig: { ...memoryConfig, decisions: { ...memoryConfig.decisions, semanticGreenlight: false } },
+      fetchFn: countFetch,
+    });
+    await repo.commitRound({
+      revision: {
+        rev_id: 'r6', chat_id: 'c_small', floor: 6, swipe_id: 0, parent_rev_id: null,
+        story_time: '第1天 15:00', story_day: 1, story_order: 6, floor_content_hash: 'h6',
+        player_region_id: null, stage1_ok: true, stage2_status: 'skipped', created_at: 6, snapshot: snap0,
+      },
+      memories: [
+        { ...mkMem('chr_1', '上午领书'), chat_id: 'c_small', created_rev_id: 'r6', kind: 'chronicle', reveal_order: 1, created_at: 1 },
+        { ...mkMem('chr_2', '中午吃饭'), chat_id: 'c_small', created_rev_id: 'r6', kind: 'chronicle', reveal_order: 2, created_at: 2 },
+        { ...mkMem('chr_3', '当前楼层'), chat_id: 'c_small', created_rev_id: 'r6', kind: 'chronicle', reveal_order: 3, created_at: 3 },
+        { ...mkMem('ep_1', '同桌私下提醒'), chat_id: 'c_small', created_rev_id: 'r6', kind: 'episodic', reveal_order: 2, created_at: 4 },
+        { ...mkMem('ep_2', '老师布置抽查'), chat_id: 'c_small', created_rev_id: 'r6', kind: 'episodic', reveal_order: 2, created_at: 5 },
+      ],
+    });
+    const resSmall = await engineNoGl.prepareMainAiContext('c_small', '随便聊聊天气');
+    expect(netCalls).toBe(0);
+    expect(resSmall.recalledMemories.map((m) => m.memory_id).sort()).toEqual(['chr_1', 'chr_2', 'ep_1', 'ep_2', 'vthr:T_init']);
+  });
+
+  it('谷歌精排触发安全拦截时自动切备用快速/本地模型接力，且支持留空谷歌直连快速模型与绿灯补亮', async () => {
+    const repo = new MemoryWorldRepository();
+    const mems: MemoryRecord[] = [
+      mkMem('m_intim', '两人在雨夜阁楼互相坦白心意并定下约定'),
+      mkMem('m_other', '隔壁街角杂货铺新进了一批蓝墨水'),
+    ];
+    let googleHits = 0;
+    let fallbackHits = 0;
+    let sawNoAuthHeader = false;
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('dec.local')) {
+        googleHits++;
+        // 模拟亲密语境触发谷歌安全拦截（HTTP 400 / PROHIBITED_CONTENT）
+        return new Response(JSON.stringify({ error: { message: 'PROHIBITED_CONTENT' } }), { status: 400 });
+      }
+      if (url.includes('127.0.0.1:11434/v1/chat/completions')) {
+        fallbackHits++;
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        if (!headers.Authorization) sawNoAuthHeader = true;
+        const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+        const userText = body.messages[1]?.content ?? '';
+        const isGl = userText.includes('g0');
+        const payload = isGl
+          ? '<think>快速判断</think>\n```json\n{"g0": 2.8, "g1": 0.2}\n```'
+          : '<think>分析相关性</think>{"q0": 2.9, "q1": 0.1}';
+        return new Response(JSON.stringify({ choices: [{ message: { content: payload } }] }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    // 1) 主备接力：谷歌被安全策略拦截 -> 无缝切本地模型评出高分，零降级告警
+    const relayRes = await searchMemoriesHybrid({
+      chatId: 'c_fb_relay',
+      repo,
+      allMemories: mems,
+      disclosureEdges: [],
+      request: { query: '回到雨夜阁楼继续那晚的约定', limit: 5, max_order: 5, ancestor_rev_ids: new Set(['r1']) },
+      config: {
+        decisions: {
+          baseUrl: 'https://dec.local',
+          keysRaw: 'g_key',
+          model: 'gemini-decision-1',
+          fallbackLlm: { baseUrl: 'http://127.0.0.1:11434', apiKey: '', model: 'qwen3:8b' },
+        },
+      },
+      minDecisionScore: DEFAULT_DECISIONS_MIN_SCORE,
+      fetchFn: mockFetch,
+      keyPool: new DecisionKeyPool(),
+    });
+    expect(googleHits).toBe(1);
+    expect(fallbackHits).toBe(1);
+    expect(sawNoAuthHeader).toBe(true);
+    expect(relayRes.mode).toBe('degraded_no_l2');
+    expect(relayRes.degrade_reasons).toEqual([]);
+    expect(relayRes.hits.map((h) => h.memory.memory_id)).toEqual(['m_intim']);
+
+    // 2) 留空谷歌决策，只填本地/快速模型：直接当主力精排 + 绿灯语义补亮
+    const directRes = await searchMemoriesHybrid({
+      chatId: 'c_fb_direct',
+      repo,
+      allMemories: mems,
+      disclosureEdges: [],
+      request: { query: '雨夜阁楼约定', limit: 5, max_order: 5, ancestor_rev_ids: new Set(['r1']) },
+      config: {
+        decisions: {
+          baseUrl: '',
+          keysRaw: '',
+          model: '',
+          fallbackLlm: { baseUrl: 'http://127.0.0.1:11434', apiKey: '', model: 'qwen3:8b' },
+        },
+      },
+      minDecisionScore: DEFAULT_DECISIONS_MIN_SCORE,
+      fetchFn: mockFetch,
+      keyPool: new DecisionKeyPool(),
+    });
+    expect(googleHits).toBe(1); // 未再请求谷歌
+    expect(directRes.mode).toBe('degraded_no_l2');
+    expect(directRes.hits.map((h) => h.memory.memory_id)).toEqual(['m_intim']);
+
+    const glRes = await selectSemanticGreenlightEntries({
+      cfg: {
+        baseUrl: '',
+        keysRaw: '',
+        model: '',
+        semanticGreenlight: true,
+        fallbackLlm: { baseUrl: 'http://127.0.0.1:11434', apiKey: '', model: 'qwen3:8b' },
+      },
+      query: '找那个雨夜递伞的人',
+      candidates: [
+        { id: 'detail:npc_a', comment: '【彼方世界】人物明细·苏璃', content: '雨夜常在阁楼留一盏灯' },
+        { id: 'detail:npc_b', comment: '【彼方世界】人物明细·路人甲', content: '镇口卖菜' },
+      ],
+      fetchFn: mockFetch,
+    });
+    expect(glRes.hits.map((h) => h.id)).toEqual(['detail:npc_a']);
+  });
 });

@@ -1039,7 +1039,10 @@ function onExportSettings(includeKeys: boolean): void {
       copy.presets[key].apiKey = '';
     }
     if (copy.memory.embedding) copy.memory.embedding.apiKey = '';
-    if (copy.memory.decisions) copy.memory.decisions.keysRaw = '';
+    if (copy.memory.decisions) {
+      copy.memory.decisions.keysRaw = '';
+      if (copy.memory.decisions.fallbackLlm) copy.memory.decisions.fallbackLlm.apiKey = '';
+    }
   }
   const blob = new Blob([JSON.stringify(copy, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);

@@ -616,12 +616,21 @@ export const EmbeddingConfigSchema = z.object({
 
 export const DEFAULT_DECISIONS_MIN_SCORE = 1.4;
 
-export const DecisionsConfigSchema = z.object({
+export const LlmRerankConfigSchema = z.object({
   baseUrl: z.string(),
-  keysRaw: z.string(),
+  apiKey: z.string().default(''),
   model: z.string(),
   timeoutMs: z.number().int().min(2000).max(120000).optional(),
+});
+
+export const DecisionsConfigSchema = z.object({
+  baseUrl: z.string().default(''),
+  keysRaw: z.string().default(''),
+  model: z.string().default(''),
+  timeoutMs: z.number().int().min(2000).max(120000).optional(),
   minScore: z.number().min(0).max(3).optional(),
+  /** 可选通用聊天/本地快速模型精排：配了谷歌决策时作安全拦截/故障自动备胎；留空谷歌决策时直接作主力精排 */
+  fallbackLlm: LlmRerankConfigSchema.optional(),
   /** 实验性开关：用决策模型对未命中关键词的高价值绿灯档案做克制语义补亮（默认关闭） */
   semanticGreenlight: z.boolean().optional(),
 });
@@ -1872,6 +1881,7 @@ export const LlmConfigSchema = LlmPresetSchema.extend({
 export type LlmPreset = z.infer<typeof LlmPresetSchema>;
 export type LlmConfig = z.infer<typeof LlmConfigSchema>;
 export type EmbeddingConfig = z.infer<typeof EmbeddingConfigSchema>;
+export type LlmRerankConfig = z.infer<typeof LlmRerankConfigSchema>;
 export type DecisionsConfig = z.infer<typeof DecisionsConfigSchema>;
 export type MemoryRuntimeConfig = z.infer<typeof MemoryConfigSchema>;
 export type UiTheme = z.infer<typeof UiThemeSchema>;

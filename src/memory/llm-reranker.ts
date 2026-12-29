@@ -1,0 +1,148 @@
+import type { LlmRerankConfig } from '@/storage/schema';
+
+export type RerankAnswers = Record<string, { score?: number; confidence?: number }>;
+
+export function llmRerankerReady(cfg?: LlmRerankConfig): boolean {
+  return Boolean(cfg?.baseUrl.trim() && cfg.model.trim());
+}
+
+export function normalizeChatCompletionsUrl(baseUrl: string): string {
+  const clean = baseUrl.trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  if (/\/chat\/completions$/i.test(clean)) return clean;
+  if (/\/v\d+$/i.test(clean)) return `${clean}/chat/completions`;
+  return `${clean}/v1/chat/completions`;
+}
+
+function linkTimeout(timeoutMs: number, external?: AbortSignal): { controller: AbortController; cleanup: () => void } {
+  const controller = new AbortController();
+  if (external?.aborted) {
+    controller.abort(external.reason ?? new DOMException('已中断', 'AbortError'));
+    return { controller, cleanup: () => {} };
+  }
+  const timer = setTimeout(() => controller.abort(new Error('快速精排模型超时')), timeoutMs);
+  const onAbort = () => controller.abort(external?.reason);
+  if (external) external.addEventListener('abort', onAbort, { once: true });
+  return {
+    controller,
+    cleanup: () => {
+      clearTimeout(timer);
+      external?.removeEventListener('abort', onAbort);
+    },
+  };
+}
+
+function extractTextContent(raw: unknown): string {
+  if (typeof raw === 'string') return raw;
+  if (!Array.isArray(raw)) return '';
+  return raw
+    .map((part) => (typeof part === 'string' ? part : typeof (part as { text?: unknown })?.text === 'string' ? (part as { text: string }).text : ''))
+    .join('');
+}
+
+function parseScoreObject(rawText: string, questionIds: readonly string[]): RerankAnswers {
+  const stripped = rawText
+    .replace(/<(?:think|thought|reasoning)>[\s\S]*?<\/(?:think|thought|reasoning)>/gi, '')
+    .replace(/```(?:json)?/gi, '')
+    .replace(/```/g, '')
+    .trim();
+  const start = stripped.indexOf('{');
+  const end = stripped.lastIndexOf('}');
+  if (start < 0 || end <= start) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripped.slice(start, end + 1));
+  } catch {
+    return {};
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  const obj = parsed as Record<string, unknown>;
+  const root =
+    obj.scores && typeof obj.scores === 'object' && !Array.isArray(obj.scores)
+      ? (obj.scores as Record<string, unknown>)
+      : obj.answers && typeof obj.answers === 'object' && !Array.isArray(obj.answers)
+        ? (obj.answers as Record<string, unknown>)
+        : obj;
+
+  const answers: RerankAnswers = {};
+  questionIds.forEach((qid, idx) => {
+    const rawVal =
+      root[qid] ?? root[`#${idx}`] ?? root[String(idx)] ?? obj[qid];
+    let num: number | undefined;
+    let conf = 0.85;
+    if (typeof rawVal === 'number') {
+      num = rawVal;
+    } else if (typeof rawVal === 'string' && rawVal.trim() !== '') {
+      num = Number(rawVal);
+    } else if (rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal)) {
+      const rec = rawVal as { score?: unknown; confidence?: unknown };
+      num = typeof rec.score === 'number' ? rec.score : Number(rec.score);
+      if (typeof rec.confidence === 'number' && Number.isFinite(rec.confidence)) {
+        conf = Math.max(0, Math.min(1, rec.confidence));
+      }
+    }
+    if (num !== undefined && Number.isFinite(num)) {
+      answers[qid] = { score: Math.max(0, Math.min(3, num)), confidence: conf };
+    }
+  });
+  return answers;
+}
+
+/**
+ * 通用 OpenAI 兼容接口（云端快速模型 / 本机 Ollama、LM Studio 等）批量相关性评分器。
+ * 复用与谷歌 Decisions 相同的输入语境和 0~3 评分标准，输出统一结构，零额外提示词漂移。
+ */
+export async function runLlmRerankBatch(
+  cfg: LlmRerankConfig,
+  input: string,
+  questionIds: readonly string[],
+  fetchFn: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<RerankAnswers> {
+  if (signal?.aborted) throw signal.reason ?? new DOMException('已中断', 'AbortError');
+  const url = normalizeChatCompletionsUrl(cfg.baseUrl);
+  if (!url || !cfg.model.trim()) throw new Error('快速精排模型地址或名称为空');
+  const { controller, cleanup } = linkTimeout(cfg.timeoutMs ?? 15_000, signal);
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const key = cfg.apiKey.trim();
+    if (key) headers.Authorization = `Bearer ${key}`;
+    const res = await fetchFn(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: cfg.model.trim(),
+        temperature: 0,
+        max_tokens: Math.min(2048, Math.max(256, questionIds.length * 18)),
+        messages: [
+          {
+            role: 'system',
+            content:
+              '你是客观的记忆检索评分器，负责评估候选条目与当前对话的相关性（0~3 分，允许 1 位小数：0=完全无关，1=弱关联，2=明确相关，3=高度关键）。仅输出一个紧凑 JSON 对象，键为给定的全部编号，值为 0~3 的数字，严禁输出解释、思考或多余文字。',
+          },
+          {
+            role: 'user',
+            content: `${input}\n\n请只输出包含以下全部编号的 JSON 评分对象（不要任何其他文字）：${questionIds.join(', ')}`,
+          },
+        ],
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      const cleanErr = errText.replace(/\s+/g, ' ').trim().slice(0, 120);
+      throw new Error(cleanErr ? `快速精排 HTTP ${res.status}: ${cleanErr}` : `快速精排 HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: unknown } }>;
+    };
+    const content = extractTextContent(data?.choices?.[0]?.message?.content);
+    const answers = parseScoreObject(content, questionIds);
+    if (questionIds.length > 0 && Object.keys(answers).length === 0) {
+      throw new Error('快速精排模型返回缺少有效评分 JSON');
+    }
+    return answers;
+  } finally {
+    cleanup();
+  }
+}

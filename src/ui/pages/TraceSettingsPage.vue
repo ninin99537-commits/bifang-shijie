@@ -130,6 +130,9 @@ const memForm = reactive({
   decBaseUrl: props.memoryConfig.decisions?.baseUrl ?? '',
   decKeysRaw: props.memoryConfig.decisions?.keysRaw ?? '',
   decModel: props.memoryConfig.decisions?.model ?? '',
+  fbBaseUrl: props.memoryConfig.decisions?.fallbackLlm?.baseUrl ?? '',
+  fbApiKey: props.memoryConfig.decisions?.fallbackLlm?.apiKey ?? '',
+  fbModel: props.memoryConfig.decisions?.fallbackLlm?.model ?? '',
   decMinScore: props.memoryConfig.decisions?.minScore ?? DEFAULT_DECISIONS_MIN_SCORE,
   decSemanticGreenlight: Boolean(props.memoryConfig.decisions?.semanticGreenlight),
   detailLimit: props.memoryConfig.detailLimit ?? 20,
@@ -276,6 +279,9 @@ watch(
     memForm.decBaseUrl = v.decisions?.baseUrl ?? '';
     memForm.decKeysRaw = v.decisions?.keysRaw ?? '';
     memForm.decModel = v.decisions?.model ?? '';
+    memForm.fbBaseUrl = v.decisions?.fallbackLlm?.baseUrl ?? '';
+    memForm.fbApiKey = v.decisions?.fallbackLlm?.apiKey ?? '';
+    memForm.fbModel = v.decisions?.fallbackLlm?.model ?? '';
     memForm.decMinScore = v.decisions?.minScore ?? DEFAULT_DECISIONS_MIN_SCORE;
     memForm.decSemanticGreenlight = Boolean(v.decisions?.semanticGreenlight);
     memForm.detailLimit = v.detailLimit ?? 20;
@@ -344,16 +350,13 @@ function applyPresetToBackstage(name: string): void {
 
 function toggleSemanticGreenlight(on: boolean): void {
   memForm.decSemanticGreenlight = on;
-  // 若已保存过精排接口，则仅切换该开关本身，不顺带提交表单里尚未保存的其它草稿字段
   const savedDec = props.memoryConfig.decisions;
-  if (savedDec?.baseUrl?.trim() && savedDec?.model?.trim()) {
+  const ready = Boolean((savedDec?.baseUrl?.trim() && savedDec?.model?.trim()) || (savedDec?.fallbackLlm?.baseUrl?.trim() && savedDec?.fallbackLlm?.model?.trim()));
+  if (savedDec && ready) {
     const nextDec = { ...savedDec };
     if (on) nextDec.semanticGreenlight = true;
     else delete nextDec.semanticGreenlight;
-    emit('save-memory-cfg', {
-      ...props.memoryConfig,
-      decisions: nextDec,
-    });
+    emit('save-memory-cfg', { ...props.memoryConfig, decisions: nextDec });
   }
 }
 
@@ -364,6 +367,12 @@ function saveMem(): void {
   const embModel = memForm.embModel.trim();
   const decBaseUrl = memForm.decBaseUrl.trim();
   const decModel = memForm.decModel.trim();
+  const fbBaseUrl = memForm.fbBaseUrl.trim();
+  const fbModel = memForm.fbModel.trim();
+  const fallbackLlm = fbBaseUrl && fbModel
+    ? { baseUrl: fbBaseUrl, apiKey: memForm.fbApiKey.trim(), model: fbModel, ...(prevDec?.fallbackLlm?.timeoutMs !== undefined ? { timeoutMs: prevDec.fallbackLlm.timeoutMs } : {}) }
+    : undefined;
+  const hasDecisions = Boolean((decBaseUrl && decModel) || fallbackLlm);
   const minScoreRaw = Number(memForm.decMinScore);
   const minScore = Number.isFinite(minScoreRaw) ? Math.max(0, Math.min(3, Math.round(minScoreRaw * 10) / 10)) : DEFAULT_DECISIONS_MIN_SCORE;
   const detailRaw = Number(memForm.detailLimit);
@@ -373,26 +382,17 @@ function saveMem(): void {
   emit('save-memory-cfg', {
     detailLimit,
     ...(visibleMessageLimit > 0 ? { visibleMessageLimit } : {}),
-    embedding:
-      embBaseUrl && embModel
-        ? {
-            baseUrl: embBaseUrl,
-            apiKey: memForm.embApiKey.trim(),
-            model: embModel,
-            ...(prevEmb?.timeoutMs !== undefined ? { timeoutMs: prevEmb.timeoutMs } : {}),
-          }
-        : undefined,
-    decisions:
-      decBaseUrl && decModel
-        ? {
-            baseUrl: decBaseUrl,
-            keysRaw: memForm.decKeysRaw.trim(),
-            model: decModel,
-            minScore,
-            ...(memForm.decSemanticGreenlight ? { semanticGreenlight: true } : {}),
-            ...(prevDec?.timeoutMs !== undefined ? { timeoutMs: prevDec.timeoutMs } : {}),
-          }
-        : undefined,
+    embedding: embBaseUrl && embModel
+      ? { baseUrl: embBaseUrl, apiKey: memForm.embApiKey.trim(), model: embModel, ...(prevEmb?.timeoutMs !== undefined ? { timeoutMs: prevEmb.timeoutMs } : {}) }
+      : undefined,
+    decisions: hasDecisions
+      ? {
+          baseUrl: decBaseUrl, keysRaw: memForm.decKeysRaw.trim(), model: decModel, minScore,
+          ...(fallbackLlm ? { fallbackLlm } : {}),
+          ...(memForm.decSemanticGreenlight ? { semanticGreenlight: true } : {}),
+          ...(prevDec?.timeoutMs !== undefined ? { timeoutMs: prevDec.timeoutMs } : {}),
+        }
+      : undefined,
   });
 }
 
@@ -934,16 +934,21 @@ function stage2Class(t: RunTrace): string {
           </div>
           <div class="ew-field">
             <label for="ew-dec-keys">精排密钥池（一行一个，# 开头为注释）</label>
-            <textarea
-              id="ew-dec-keys"
-              v-model="memForm.decKeysRaw"
-              class="ew-textarea"
-              name="rerank-keys"
-              autocomplete="off"
-              spellcheck="false"
-              rows="3"
-              placeholder="key1&#10;key2"
-            />
+            <textarea id="ew-dec-keys" v-model="memForm.decKeysRaw" class="ew-textarea" name="rerank-keys" autocomplete="off" spellcheck="false" rows="3" placeholder="key1&#10;key2" />
+          </div>
+          <div class="ew-fields">
+            <div class="ew-field">
+              <label for="ew-fb-base">备用/替代快速精排地址（通用接口或本地模型，可选）</label>
+              <input id="ew-fb-base" v-model="memForm.fbBaseUrl" class="ew-input" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="如 https://api.deepseek.com 或 http://127.0.0.1:11434" />
+            </div>
+            <div class="ew-field">
+              <label for="ew-fb-key">备用快速精排密钥（本地模型可留空）</label>
+              <input id="ew-fb-key" v-model="memForm.fbApiKey" class="ew-input" type="password" autocomplete="off" spellcheck="false" placeholder="本地模型可留空" />
+            </div>
+            <div class="ew-field">
+              <label for="ew-fb-model">备用快速精排模型（安全拦截/故障自动接力；上方留空则直接主力）</label>
+              <input id="ew-fb-model" v-model="memForm.fbModel" class="ew-input" autocomplete="off" spellcheck="false" placeholder="如 deepseek-chat / qwen-turbo / qwen3:8b" />
+            </div>
           </div>
           <label class="ew-switch-row">
             <span class="ew-switch-text">
