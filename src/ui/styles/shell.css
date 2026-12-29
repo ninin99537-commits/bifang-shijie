@@ -12,8 +12,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 60px;
-  height: 60px;
+  width: 42px;
+  height: 42px;
   margin: 0;
   padding: 0;
   border: 0;
@@ -26,13 +26,13 @@
   appearance: none;
   -webkit-appearance: none;
   outline: none;
-  box-shadow: 0 4px 18px rgba(3, 13, 16, 0.66), inset 0 0 0 1px rgba(255, 244, 198, 0.25), 0 0 0 1px #07181c;
+  box-shadow: 0 3px 14px rgba(3, 13, 16, 0.58), inset 0 0 0 1px rgba(255, 244, 198, 0.25), 0 0 0 1px #07181c;
   transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease, opacity 0.2s ease, filter 0.2s ease;
 }
 #elsewhere-world-root .ew-orb::before {
   content: '';
   position: absolute;
-  inset: 3px;
+  inset: 2px;
   border-radius: inherit;
   border: 1px solid var(--ew-orb-ring-inner);
   background:
@@ -54,7 +54,7 @@
     linear-gradient(150deg, transparent 61%, rgba(112, 213, 210, 0.23));
   pointer-events: none;
 }
-#elsewhere-world-root .ew-orb .ew-crest { position: relative; z-index: 1; width: 41px; height: 41px; filter: drop-shadow(0 1px 3px #0c191e); }
+#elsewhere-world-root .ew-orb .ew-crest { position: relative; z-index: 1; width: 28px; height: 28px; filter: drop-shadow(0 1px 2px #0c191e); }
 #elsewhere-world-root .ew-orb:hover { transform: translateY(-2px); box-shadow: 0 0 0 2px rgba(235, 209, 154, 0.55), 0 4px 18px rgba(0, 0, 0, 0.4); }
 #elsewhere-world-root .ew-orb:active { transform: scale(0.95); cursor: grabbing; }
 #elsewhere-world-root .ew-orb:focus-visible { outline: 2px solid var(--ew-accent); outline-offset: 3px; }
@@ -64,21 +64,21 @@
 #elsewhere-world-root .ew-orb.is-open:not([data-fd-docked]) { opacity: 0; pointer-events: none; transform: scale(0.84); }
 #elsewhere-world-root .ew-orb-dot {
   position: absolute;
-  top: 3px;
+  top: 2px;
   right: 1px;
   z-index: 2;
-  width: 11px;
-  height: 11px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   background: var(--ew-orb-dot);
-  box-shadow: 0 0 0 2px #13282d, 0 0 11px #ebb36c;
+  box-shadow: 0 0 0 2px #13282d, 0 0 8px #ebb36c;
   animation: ew-beacon 2.2s ease-in-out infinite;
 }
 #elsewhere-world-root .ew-orb-ring {
   position: absolute;
-  inset: -5px;
-  width: calc(100% + 10px);
-  height: calc(100% + 10px);
+  inset: -4px;
+  width: calc(100% + 8px);
+  height: calc(100% + 8px);
   animation: ew-spin 1.25s linear infinite;
   pointer-events: none;
 }
@@ -100,18 +100,18 @@
   --ew-toast-tone: var(--ew-good);
   display: flex;
   align-items: center;
-  gap: 13px;
-  min-height: 52px;
-  max-width: min(355px, calc(100vw - 24px));
-  padding: 10px 12px 10px 17px;
+  gap: 8px;
+  min-height: 34px;
+  max-width: min(268px, calc(100vw - 24px));
+  padding: 6px 8px 6px 12px;
   border: 1px solid var(--ew-border-strong);
-  border-radius: 15px;
+  border-radius: 11px;
   background: var(--ew-elevated);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
   color: var(--ew-text);
   box-shadow: var(--ew-shadow-float);
-  font: 14px/1.6 var(--ew-font);
+  font: 12.5px/1.45 var(--ew-font);
   animation: ew-rise 0.2s cubic-bezier(0.2, 0, 0, 1) both;
 }
 #elsewhere-world-root .ew-toast.is-warn { --ew-toast-tone: var(--ew-gold); border-color: var(--ew-gold); }
@@ -119,11 +119,11 @@
 #elsewhere-world-root .ew-toast.is-recall { --ew-toast-tone: var(--ew-accent); }
 #elsewhere-world-root .ew-toast-dot {
   flex: none;
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--ew-toast-tone);
-  box-shadow: 0 0 0 5px color-mix(in srgb, var(--ew-toast-tone) 16%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ew-toast-tone) 16%, transparent);
 }
 #elsewhere-world-root .ew-toast.is-recall .ew-toast-dot { animation: ew-pulse 1.1s ease-in-out infinite; }
 #elsewhere-world-root .ew-toast-body {
@@ -147,15 +147,15 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  width: 22px;
+  height: 22px;
   margin: 0;
   padding: 0;
   border: 0;
   border-radius: 50%;
   background: none;
   color: var(--ew-muted);
-  font-size: 19px;
+  font-size: 15px;
   line-height: 1;
   cursor: pointer;
   transition: background-color 0.14s ease, color 0.14s ease;
@@ -381,8 +381,8 @@
     bottom: auto !important;
     max-width: none;
   }
-  #elsewhere-world-root .ew-orb { width: 56px; height: 56px; right: max(18px, env(safe-area-inset-right)); top: calc(100dvh - 196px - env(safe-area-inset-bottom)); }
-  #elsewhere-world-root .ew-orb .ew-crest { width: 38px; height: 38px; }
+  #elsewhere-world-root .ew-orb { width: 44px; height: 44px; right: max(14px, env(safe-area-inset-right)); top: calc(100dvh - 180px - env(safe-area-inset-bottom)); }
+  #elsewhere-world-root .ew-orb .ew-crest { width: 30px; height: 30px; }
   #elsewhere-world-root .ew-overlay { padding: 0; }
   #elsewhere-world-root .ew-shell { width: 100%; height: 100%; border-radius: 0; box-shadow: none; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
   #elsewhere-world-root .ew-top {

@@ -198,17 +198,18 @@ const toastStyle = computed(() => {
   const rect = orbEl.value?.getBoundingClientRect();
   const ox = orbPos.value && !orbEl.value?.hasAttribute('data-fd-docked') ? orbPos.value.x : (rect?.left ?? vw - 66);
   const oy = orbPos.value && !orbEl.value?.hasAttribute('data-fd-docked') ? orbPos.value.y : (rect?.top ?? vh - 140);
-  const ow = rect?.width || 48;
-  const top = Math.max(12, Math.min(vh - 68, Math.round(oy)));
+  const ow = rect?.width || 42;
+  const oh = rect?.height || 42;
+  const top = Math.max(10, Math.min(vh - 50, Math.round(oy + Math.max(0, (oh - 34) / 2))));
   return ox + ow / 2 < vw / 2
-    ? { left: `${Math.min(vw - 220, Math.round(ox + ow + 12))}px`, right: 'auto', top: `${top}px`, bottom: 'auto' }
-    : { right: `${Math.max(12, Math.round(vw - ox + 12))}px`, left: 'auto', top: `${top}px`, bottom: 'auto' };
+    ? { left: `${Math.min(vw - 200, Math.round(ox + ow + 10))}px`, right: 'auto', top: `${top}px`, bottom: 'auto' }
+    : { right: `${Math.max(10, Math.round(vw - ox + 10))}px`, left: 'auto', top: `${top}px`, bottom: 'auto' };
 });
 function clampOrbPos(x: number, y: number): OrbPosition {
   const vw = window.visualViewport?.width ?? window.innerWidth;
   const vh = window.visualViewport?.height ?? window.innerHeight;
-  const ow = orbEl.value?.offsetWidth || 58;
-  const oh = orbEl.value?.offsetHeight || 58;
+  const ow = orbEl.value?.offsetWidth || 44;
+  const oh = orbEl.value?.offsetHeight || 44;
   return { x: Math.max(8, Math.min(Math.max(8, vw - ow - 8), x)), y: Math.max(8, Math.min(Math.max(8, vh - oh - 8), y)) };
 }
 function onWindowResize(): void {
