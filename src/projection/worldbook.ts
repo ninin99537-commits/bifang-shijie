@@ -799,7 +799,9 @@ export function projectWorldbookEntries(
         t.status === 'active' &&
         t.visibility === 'public',
     );
-    // 蓝灯【活跃众人近况】已包含 位置/在做/打算，绿灯只补充深度静态档案与深层状态，不再重复输出
+    const rawSecretScheme = entityById.get(npc.entity_id)?.state.secret_scheme?.trim() || '';
+    const directorScheme = rawSecretScheme && isSafePublicName(rawSecretScheme) ? rawSecretScheme : '';
+    // 蓝灯【活跃众人近况】已包含 位置/在做/打算，绿灯只补充深度静态档案、深层状态与写手控场底牌，不再重复输出
     const lines = [
       `【${npc.name}】${npc.identity_anchor || ''}`,
       isEntityRecentlyRevealed(npc, rev.floor, rev.story_day)
@@ -814,6 +816,9 @@ export function projectWorldbookEntries(
       npc.state.mood_state ? `状态：${npc.state.mood_state}` : '',
       npc.state.current_goal ? `目标：${npc.state.current_goal}` : '',
       npc.state.inner_burden ? `心事：${npc.state.inner_burden}` : '',
+      directorScheme
+        ? `幕后底牌（仅限写手控场，主角尚不知情，严禁借旁白或无关角色提前泄底）：${directorScheme}`
+        : '',
       npc.state.anomaly_trace ? `异常痕迹：${npc.state.anomaly_trace}` : '',
       npc.state.resources ? `筹码：${npc.state.resources}` : '',
       npc.state.injury_stamina ? `身体：${npc.state.injury_stamina}` : '',

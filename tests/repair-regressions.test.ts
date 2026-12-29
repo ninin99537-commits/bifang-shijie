@@ -287,58 +287,46 @@ describe('剧情纪要、人物知情与约定进展', () => {
     expect(normalized.snapshot.clues[1].question).toBe('可以远程确认吗？');
   });
 
-  it('公开人物的普通幕后日常照常给主AI看，标为私下保密的行动才在蓝灯和绿灯屏蔽', () => {
+  it('已出场公开人物的日常近况与写手底牌进世界书，未曝光保密实体与玩家见闻视角仍严格隔离', () => {
     const name = '克劳德·吴';
-    const base = applyStage1Output(createEmptySnapshot(), Stage1OutputSchema.parse({ new_entities: [{ name, kind: 'npc' }] }), ctx).snapshot;
-    // 普通日常幕后推进应正常投影给主 AI 衔接舞台
-    const daily = applyWorldDelta(base, WorldDeltaSchema.parse({
-      entity_updates: [{ name, doing: '在工位核对季度报表', location_detail: '写字楼工位', next_intent: '五点半下班' }],
+    const base = applyStage1Output(createEmptySnapshot(), Stage1OutputSchema.parse({
+      new_entities: [
+        { name, kind: 'npc' },
+        { name: '秘密联络人', kind: 'npc', visibility: 'secret' },
+        { name: '隐秘据点', kind: 'region', visibility: 'secret' },
+      ],
     }), ctx).snapshot;
-    const rev = RevisionSchema.parse({ rev_id: 'r2', chat_id: chatId, story_order: 2, floor: 2, created_at: 1, snapshot: daily });
-    const visible = (s: typeof daily) => projectWorldbookEntries({ ...rev, floor: 19, snapshot: s }).map(e => e.content).join();
-    expect(visible(daily)).toContain('在工位核对季度报表');
-    expect(visible(daily)).toContain('写字楼工位');
+    const update = {
+      name,
+      doing: '在写字楼处理交接表单并刻意忽略学校来信',
+      next_intent: '下班回租处收拾个人证件，不回拨学校电话',
+      location_detail: '写字楼独立工位',
+      secret_scheme: '按原定节奏推进十月十五日最后汇款与飞往澳洲的断联计划',
+    };
+    const snapshot = applyWorldDelta(base, WorldDeltaSchema.parse({ entity_updates: [update] }), ctx).snapshot;
+    const rev = RevisionSchema.parse({ rev_id: 'r2', chat_id: chatId, story_order: 2, floor: 2, created_at: 1, snapshot });
+    const entries = projectWorldbookEntries({ ...rev, floor: 19 });
+    const overview = entries.find((e) => e.id === 'overview')?.content ?? '';
+    const detail = entries.find((e) => e.id === `detail:${snapshot.entities[0].entity_id}`)?.content ?? '';
 
-    // 标为 activity_secret=true 的私下保密行动严禁泄露进蓝灯、绿灯或公开投影
-    const update = { name, activity_secret: true, doing: '复核移民附件', next_intent: '不回拨学校电话', location_detail: '移民中心',
-      afterglow_note: '藏好回执', current_goal: '悄悄离境', inner_burden: '害怕被追问', resources: '电汇底单' };
-    const snapshot = applyWorldDelta(daily, WorldDeltaSchema.parse({ entity_updates: [update] }), ctx).snapshot;
-    expect(snapshot.entities[0].state).toMatchObject({ doing: update.doing, next_intent: update.next_intent });
-    const hidden = /移民|不回拨|回执|离境|追问|电汇/;
-    expect(visible(snapshot)).toContain(name);
-    expect(visible(snapshot)).not.toMatch(hidden);
-    expect(JSON.stringify(publicKnowledge({ ...rev, snapshot }).entities)).not.toMatch(hidden);
+    // 1. 主 AI 世界书：蓝灯含近况，绿灯以写手控场底牌标注 secret_scheme，方便主 AI 演好冷处理对手戏
+    expect(overview).toContain(update.doing);
+    expect(overview).toContain(update.next_intent);
+    expect(overview).not.toContain(update.secret_scheme);
+    expect(detail).toContain('幕后底牌（仅限写手控场，主角尚不知情，严禁借旁白或无关角色提前泄底）');
+    expect(detail).toContain(update.secret_scheme);
 
-    // 现场只改心情不误解封未触及的保密字段
-    const next = applyStage1Output(snapshot, Stage1OutputSchema.parse({
-      player_location: '学校', new_entities: [{ name, kind: 'npc', region_name: '学校' }],
-      presence_map: [{ name, mode: 'mentioned' }], on_scene_updates: [{ name, mood_state: '平静' }],
-      clue_ops: [{ title: '签字', question: '何时回复？', confirmed_facts: ['邮件已发，尚无回信'] }],
-    }), ctx).snapshot;
-    expect(visible(next)).toContain('邮件已发，尚无回信');
-    expect(visible(next)).not.toMatch(hidden);
+    // 2. 未曝光保密人物/地区绝不进世界书；玩家见闻视角（publicKnowledge）严格屏蔽 secret_scheme
+    const allWb = entries.map((e) => e.content).join('\n');
+    expect(allWb).not.toMatch(/秘密联络人|隐秘据点/);
+    expect(JSON.stringify(publicKnowledge(rev).entities)).not.toContain(update.secret_scheme);
 
-    // 现场揭露某字段或回归普通日常更新时，只解封对应字段
-    const disclosed = applyStage1Output(next, Stage1OutputSchema.parse({
-      on_scene_updates: [{ name, doing: update.doing }],
-    }), ctx).snapshot;
-    expect(visible(disclosed)).toContain(update.doing);
-    expect(visible(disclosed)).not.toMatch(/不回拨|回执|离境|追问|电汇/);
-    const located = applyStage1Output(snapshot, Stage1OutputSchema.parse({
-      on_scene_updates: [{ name, location_detail: update.location_detail }],
-    }), ctx).snapshot;
-    expect(visible(located)).toContain('移民中心');
-    expect(visible(located)).not.toMatch(/移民附件|不回拨/);
-    const backToNormal = applyWorldDelta(snapshot, WorldDeltaSchema.parse({
-      entity_updates: [{ name, doing: '在茶水间倒咖啡', location_detail: '写字楼茶水间' }],
-    }), ctx).snapshot;
-    expect(visible(backToNormal)).toContain('在茶水间倒咖啡');
-    expect(visible(backToNormal)).not.toMatch(/移民|不回拨|回执|离境|追问|电汇/);
-
-    // 升级前的老存档没有 secret_fields，常规近况直接可见
-    const old = structuredClone(daily);
-    delete old.entities[0].state.secret_fields;
-    expect(visible(old)).toContain('在工位核对季度报表');
+    // 3. 若已出场公开人物的 secret_scheme 提及未曝光保密实体名，绿灯不透出该条底牌
+    const withHiddenRef = structuredClone(snapshot);
+    withHiddenRef.entities[0].state.secret_scheme = '今晚去隐秘据点见秘密联络人';
+    const detailBlocked = projectWorldbookEntries({ ...rev, snapshot: withHiddenRef })
+      .find((e) => e.id === `detail:${withHiddenRef.entities[0].entity_id}`)?.content ?? '';
+    expect(detailBlocked).not.toMatch(/隐秘据点|秘密联络人/);
   });
 
   it.each(['现场', '幕后'])('%s换了动作，未交代新打算就清掉旧午饭计划', source => {
@@ -377,10 +365,11 @@ describe('剧情纪要、人物知情与约定进展', () => {
     expect(manual.snapshot.entities[0].state.next_intent).toBe('');
     expect(projectWorldbookEntries(manual)[0].content).toContain(action.doing);
     rev.snapshot.entities.push({ ...base.entities[0], entity_id: 'alias', name: '男老师', last_mentioned_floor: 8,
-      state: change({ ...action, activity_secret: true }) });
+      state: change(action) });
     const merged = applyManualEntityMerge(rev, 'alias', id)!;
     expect(merged.snapshot.entities[0].state).toMatchObject({...action, next_intent: ''});
-    expect(projectWorldbookEntries(merged)[0].content).not.toMatch(/查信箱|实验室/);
+    expect(projectWorldbookEntries(merged)[0].content).toContain(action.doing);
+    expect(projectWorldbookEntries(merged)[0].content).not.toContain('查信箱');
     expect(projectWorldbookEntries(rev)[0].content).toContain('查信箱');
   });
 

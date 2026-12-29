@@ -265,7 +265,9 @@ describe('玩家体验核心修复回归验证', () => {
     rev.player_region_id = null;
     const away = readout();
     expect.soft(away).toContain('林薇');
-    expect.soft(away).not.toMatch(/北巷地窖|夹层|七号库|销毁账页|暗中监视|码头将加收船费|封河|阔别重逢·林薇/);
+    expect.soft(away).toContain('幕后底牌（仅限写手控场');
+    expect.soft(away).toContain(secret);
+    expect.soft(away).not.toMatch(/北巷地窖|夹层|七号库|暗中监视|码头将加收船费|封河|阔别重逢·林薇/);
     rev.player_region_id = 'reg_1';
     expect.soft(readout()).toContain(rumor);
     expect.soft(readout()).not.toContain('行会打算封河');

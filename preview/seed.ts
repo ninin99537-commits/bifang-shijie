@@ -111,7 +111,6 @@ function headSnapshot(): WorldSnapshot {
           doing: '焚烧半页残账',
           mood_state: '不安',
           next_intent: '把药方底册藏进夹层',
-          secret_fields: ['doing', 'next_intent'],
           changed_fields: ['doing', 'next_intent'],
           proactive_reach: {
             medium: '托药童捎来的便条',

@@ -996,7 +996,9 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
     const mariaDetail = wb.find((e) => e.id === `detail:${maria.entity_id}`)!;
     expect(mariaDetail.content).toContain('拿下本届返校节皇后');
     expect(mariaDetail.content).toContain('担心高年级换届后失去绝对控制权');
-    expect(mariaDetail.content).not.toContain('收集竞争对手黑料'); // 暗线账本绝不泄给主 AI
+    expect(mariaDetail.content).toContain('幕后底牌（仅限写手控场');
+    expect(mariaDetail.content).toContain('收集竞争对手黑料');
+    expect(overview.content).not.toContain('收集竞争对手黑料'); // 仅绿灯给写手控场，不进蓝灯概览
 
     expect(wb.some((e) => e.comment.includes('超自然结界议会'))).toBe(false);
     expect(wb.some((e) => e.comment.includes('组织动态·逆者拉拉队'))).toBe(true);

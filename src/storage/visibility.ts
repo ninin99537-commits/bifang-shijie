@@ -1,21 +1,10 @@
 import {
   collectReachablePublicRumors,
-  NpcActivityField,
   resolveRegionChain,
   type CommSpeed,
   type EntityRecord,
   type Revision,
 } from './schema';
-
-/** 默认放行公开人物的日常近况；仅私下保密行动按项记入 secret_fields，公开更新时自动解除。 */
-export function markNpcFieldVisibility(e: EntityRecord, fields: readonly string[], secret: boolean) {
-  if (e.kind !== 'npc') return;
-  const touched = new Set(fields);
-  const hidden = NpcActivityField.options.filter(key => e.state[key] &&
-    (touched.has(key) ? secret : e.state.secret_fields?.includes(key)));
-  if (hidden.length) e.state.secret_fields = hidden;
-  else delete e.state.secret_fields;
-}
 
 /** 已知的保密原文只按完整片段匹配，整项不展示，不在句中挖掉几个词。 */
 export function buildSecretNameFilter(entities: readonly EntityRecord[], hidden: string[] = []) {
@@ -58,14 +47,6 @@ export function publicKnowledge(rev: Revision, commSpeed?: CommSpeed) {
       state.location_detail = '';
       redacted.add('location_region_id');
       redacted.add('location_detail');
-    }
-    if (e.kind === 'npc' && state.secret_fields?.length) {
-      for (const key of state.secret_fields) {
-        if (key === 'location_region_id') state.location_region_id = null;
-        else if (state[key]) state[key] = '';
-        redacted.add(key);
-      }
-      delete state.secret_fields;
     }
     for (const key of ['location_detail', 'doing', 'next_intent', 'mood_state', 'current_goal', 'inner_burden',
       'anomaly_trace', 'resources', 'attire_items', 'injury_stamina', 'afterglow_note'] as const) {

@@ -1,5 +1,4 @@
 import { normalizeClues, upsertClue } from '@/storage/clues';
-import { markNpcFieldVisibility } from '@/storage/visibility';
 import { isMemoryInvalidatedInBranch } from '@/storage/repository';
 import {
   cloneSnapshot,
@@ -1358,14 +1357,12 @@ export function migrateMergedEntityRefs(
   if (src.locked_fields.length) {
     dst.locked_fields = [...new Set([...dst.locked_fields, ...src.locked_fields])];
   }
-  const copied: string[] = [];
   if (
     src.state.location_region_id &&
     src.state.location_region_id !== dstId &&
     (!dst.state.location_region_id || srcIsFresher)
   ) {
     dst.state.location_region_id = src.state.location_region_id;
-    copied.push('location_region_id');
   }
   if (src.state.proactive_reach && (!dst.state.proactive_reach || srcIsFresher)) {
     dst.state.proactive_reach = structuredClone(src.state.proactive_reach);
@@ -1377,10 +1374,8 @@ export function migrateMergedEntityRefs(
   if (src.state.doing && (srcIsFresher || !dst.state.doing)) {
     dst.state.doing = src.state.doing;
     dst.state.next_intent = src.state.next_intent;
-    copied.push('doing', 'next_intent');
   } else if (src.state.next_intent && src.state.doing === dst.state.doing && !dst.state.next_intent) {
     dst.state.next_intent = src.state.next_intent;
-    copied.push('next_intent');
   }
   for (const k of [
     'location_detail',
@@ -1396,15 +1391,8 @@ export function migrateMergedEntityRefs(
   ] as const) {
     if (src.state[k] && (!dst.state[k] || srcIsFresher)) {
       dst.state[k] = src.state[k] as never;
-      copied.push(k);
     }
   }
-  const secretCopied = src.visibility === 'secret'
-    ? copied
-    : copied.filter((key) => src.state.secret_fields?.includes(key as never));
-  const publicCopied = copied.filter((key) => !secretCopied.includes(key));
-  if (secretCopied.length) markNpcFieldVisibility(dst, secretCopied, true);
-  if (publicCopied.length) markNpcFieldVisibility(dst, publicCopied, false);
 
   for (const e of snap.entities) {
     if (e.parent_id === srcId) e.parent_id = e.entity_id === dstId ? null : dstId;
@@ -1660,12 +1648,10 @@ function appendRevealPublicRumorIfMissing(
 /** 动作一旦实际改变，旧计划失效。锁定、未更新和重复上报均不算换动作。 */
 export function updateActivity(
   e: EntityRecord, update: Partial<Omit<EntityRecord['state'], 'proactive_reach'>>,
-  changed: string[], source: 'scene' | 'backstage' | 'manual', secret = false,
+  changed: string[], source: 'scene' | 'backstage' | 'manual',
 ) {
-  const known: string[] = [];
   const set = <K extends keyof EntityRecord['state']>(key: K, value: EntityRecord['state'][K] | undefined) => {
     if (value === undefined || (source !== 'manual' && e.locked_fields.includes(key))) return;
-    known.push(key);
     if (e.state[key] === value) return;
     e.state[key] = value;
     changed.push(key);
@@ -1685,13 +1671,12 @@ export function updateActivity(
     delete e.state.afterglow_note;
     changed.push('afterglow_note');
   }
-  markNpcFieldVisibility(e, [...known, ...changed], source !== 'manual' && secret);
 }
 
 /** 地区和细处一起迁移，未知地区与字段锁均不能造成新旧地址混搭。 */
 function moveEntity(
   e: EntityRecord, regions: EntityRecord[], regionRef: string | null | undefined,
-  detail: string | undefined, changed: string[], secret = false,
+  detail: string | undefined, changed: string[],
 ): void {
   const id = regionRef == null ? regionRef : findEntity(regions, regionRef)?.entity_id;
   if (regionRef && !id) return;
@@ -1707,10 +1692,6 @@ function moveEntity(
     e.state.location_detail = next;
     changed.push('location_detail');
   }
-  const touched: string[] = [];
-  if (id !== undefined && id === e.state.location_region_id) touched.push('location_region_id');
-  if (next !== undefined && next === e.state.location_detail) touched.push('location_detail');
-  if (touched.length) markNpcFieldVisibility(e, touched, secret);
 }
 
 /** 只还原同段内被旁白隔开的相邻完整引文。说话人仍由书记员指定，不从旁白猜人。 */
@@ -1993,10 +1974,7 @@ export function applyStage1Output(
         }
         if (ne.kind === 'npc') {
           for (const k of ['current_goal', 'inner_burden', 'resources'] as const) {
-            if (!locked.has(k) && !existingEnt.state[k] && ne[k]) {
-              existingEnt.state[k] = ne[k];
-              markNpcFieldVisibility(existingEnt, [k], ne.visibility === 'secret');
-            }
+            if (!locked.has(k) && !existingEnt.state[k] && ne[k]) existingEnt.state[k] = ne[k];
           }
         }
         if (!locked.has('gender') && ne.gender && (!existingEnt.gender || existingEnt.gender === 'other')) {
@@ -2203,13 +2181,12 @@ export function applyStage1Output(
     }
     const changed: string[] = [];
 
-    const secret = u.visibility === 'secret';
     if (u.at_player_location) {
-      if (playerRegionId && e.kind !== 'region') moveEntity(e, allRegionsNow, playerRegionId, out.player_location, changed, secret);
+      if (playerRegionId && e.kind !== 'region') moveEntity(e, allRegionsNow, playerRegionId, out.player_location, changed);
     } else {
-      moveEntity(e, allRegionsNow, u.region_name, u.location_detail, changed, secret);
+      moveEntity(e, allRegionsNow, u.region_name, u.location_detail, changed);
     }
-    updateActivity(e, u, changed, secret ? 'backstage' : 'scene', secret);
+    updateActivity(e, u, changed, 'scene');
     recordGoalOutcome(outcomes, e.entity_id, changed, u.goal_outcome?.target === 'current_goal' ? u.goal_outcome : undefined);
 
     // 增量静态档案补全（核心外貌/性格/身世采用追加合并，绝不用单轮零碎细节抹除原设定；尊重 locked_fields）
@@ -2838,9 +2815,8 @@ export function applyWorldDelta(
       e.state[key] = val;
       changed.push(key);
     };
-    const secret = Boolean(u.activity_secret || e.visibility === 'secret');
-    moveEntity(e, activeRegions, u.location_region_id, u.location_detail, changed, secret);
-    updateActivity(e, u, changed, 'backstage', secret);
+    moveEntity(e, activeRegions, u.location_region_id, u.location_detail, changed);
+    updateActivity(e, u, changed, 'backstage');
     if (u.clear_secret_scheme && !u.secret_scheme && e.state.secret_scheme && !e.locked_fields.includes('secret_scheme')) {
       delete e.state.secret_scheme;
       changed.push('secret_scheme');

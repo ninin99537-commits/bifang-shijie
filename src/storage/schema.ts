@@ -87,14 +87,7 @@ export const ProactiveReachSchema = z.object({
   unanswered_rounds: z.number().int().min(0).default(0),
 });
 
-/** 这些人物近况默认向主 AI 展示；仅当被标为私下保密行动时才在投影时屏蔽。 */
-export const NpcActivityField = z.enum([
-  'location_region_id', 'location_detail', 'doing', 'next_intent', 'afterglow_note',
-  'mood_state', 'current_goal', 'inner_burden', 'resources',
-]);
-
 export const EntityStateSchema = z.object({
-  secret_fields: z.array(NpcActivityField).optional(),
   location_region_id: z.string().nullable().default(null),
   location_detail: z.string().default(''),
   doing: z.string().default(''),
@@ -102,9 +95,9 @@ export const EntityStateSchema = z.object({
   next_intent: z.string().default(''),
   /** 彼方驱动内核：这段时间真正在推进的目标（与下一步动作 next_intent 切分） */
   current_goal: z.string().optional(),
-  /** 彼方驱动内核：卡在心里的刺/纠结/执念，仅已知内容可注入主 AI */
+  /** 彼方驱动内核：卡在心里的刺/纠结/执念（可注入主 AI，不抄工作进度） */
   inner_burden: z.string().optional(),
-  /** 彼方驱动内核：私下盘算与暗线计划账本（仅幕后模型与上帝视角可见，严禁入主 AI） */
+  /** 彼方驱动内核：私下盘算与暗线计划账本（对玩家见闻视角隐藏；已出场公开人物在绿灯中标注为写手控场底牌供主 AI 把握角色逻辑） */
   secret_scheme: z.string().optional(),
   /** 彼方驱动内核：暗线在外留下的可观察异常迹象（可入主 AI 埋伏笔，不泄底牌） */
   anomaly_trace: z.string().optional(),
@@ -1567,7 +1560,6 @@ export const WorldDeltaSchema = z.object({
     z.object({
       entity_id: llmOptStr(),
       ...actorUpdate,
-      activity_secret: llmOptBool(),
       secret_scheme: llmOptStr(),
       clear_secret_scheme: llmOptBool(),
       location_region_id: optionalReference,
