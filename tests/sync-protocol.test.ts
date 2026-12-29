@@ -469,6 +469,58 @@ describe('ST Files 跨端真增量同步协议与安全护栏', () => {
     ctrlA.dispose();
     ctrlB.dispose();
   });
+
+  it('远端删楼回退或重 roll 换分支时，本机零改动可安全自动拉齐；本机有未同步改动时仍严格报冲突', async () => {
+    const { transport } = createMemTransport();
+    const repoA = new MemoryWorldRepository();
+    const repoB = new MemoryWorldRepository();
+    const id = 'chat_rollback_sync';
+
+    // 两端先同步到第 3 楼
+    await repoA.saveChat(createDefaultChatMeta(id));
+    await repoA.saveRevision(makeRev('r1', 1, null, id), true);
+    await repoA.upsertMemories([makeMem('m1', 'r1', '第一楼记忆', id)]);
+    await repoA.saveRevision(makeRev('r2', 2, 'r1', id), true);
+    await repoA.upsertMemories([makeMem('m2', 'r2', '第二楼旧版', id)]);
+    await repoA.saveRevision(makeRev('r3', 3, 'r2', id), true);
+    await repoA.upsertMemories([makeMem('m3', 'r3', '第三楼记忆', id)]);
+    expect((await syncChatPush(repoA, transport, id)).status).toBe('synced');
+    expect((await syncChatPull(repoB, transport, id)).status).toBe('synced');
+    expect((await repoB.getChat(id))?.head_rev_id).toBe('r3');
+
+    // 1. 设备 A 删楼退回第 1 楼并推送 -> 零改动的设备 B 直接拉齐到 r1，绝不误报冲突
+    const chatA = (await repoA.getChat(id))!;
+    await repoA.saveChat({ ...chatA, head_rev_id: 'r1', updated_at: Date.now() });
+    expect((await syncChatPush(repoA, transport, id)).status).toBe('synced');
+    expect((await syncChatPull(repoB, transport, id)).status).toBe('synced');
+    expect((await repoB.getChat(id))?.head_rev_id).toBe('r1');
+    expect((await repoB.listMemories(id, { revIds: new Set(['r1']) })).map((m) => m.summary)).toEqual(['第一楼记忆']);
+
+    // 2. 设备 A 推新第 2 楼，随后重 roll 换成另一条第 2 楼分支并推送 -> 零改动的设备 B 无冲突同步到新 roll
+    await repoA.saveRevision(makeRev('r2_a', 2, 'r1', id), true);
+    await repoA.upsertMemories([makeMem('m2_a', 'r2_a', '重roll前第二楼', id)]);
+    expect((await syncChatPush(repoA, transport, id)).status).toBe('synced');
+    expect((await syncChatPull(repoB, transport, id)).status).toBe('synced');
+
+    await repoA.saveRevision(makeRev('r2_b', 2, 'r1', id), true);
+    await repoA.upsertMemories([makeMem('m2_b', 'r2_b', '重roll后第二楼', id)]);
+    expect((await syncChatPush(repoA, transport, id)).status).toBe('synced');
+    expect((await syncChatPull(repoB, transport, id)).status).toBe('synced');
+    expect((await repoB.getChat(id))?.head_rev_id).toBe('r2_b');
+    expect((await repoB.listMemories(id, { revIds: new Set(['r1', 'r2_b']) })).map((m) => m.summary)).toEqual([
+      '第一楼记忆',
+      '重roll后第二楼',
+    ]);
+
+    // 3. 若设备 A 删楼退回 r1 的同时，设备 B 自己也编辑了本地记忆 -> 仍必须拦截 conflict 保护设备 B 修改
+    const chatA2 = (await repoA.getChat(id))!;
+    await repoA.saveChat({ ...chatA2, head_rev_id: 'r1', updated_at: Date.now() });
+    expect((await syncChatPush(repoA, transport, id)).status).toBe('synced');
+    await repoB.upsertMemories([makeMem('m1', 'r1', '设备B手动修改的第一楼', id)]);
+    expect((await syncChatPull(repoB, transport, id)).status).toBe('conflict');
+    expect((await repoB.getChat(id))?.head_rev_id).toBe('r2_b');
+    expect((await repoB.getMemory(id, 'm1'))?.summary).toBe('设备B手动修改的第一楼');
+  });
 });
 
 it('查找期间切聊立即重投，手改或删除记忆后提示词不能沿用旧原文', async () => {

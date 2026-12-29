@@ -323,10 +323,11 @@ export async function syncChatPull(
     : remoteRevs;
   const remoteHead = manifest.head_rev_id ?? headRev?.rev_id ?? null;
   const remoteAncestors = collectAncestorRevIds(allRemoteRevs, remoteHead);
+  const localClean = Boolean(branch && synced && !verifyRows);
   if (!opts?.force && chat.head_rev_id) {
     const diverged =
       remoteHead === null ||
-      (chat.head_rev_id !== remoteHead && !remoteAncestors.has(chat.head_rev_id));
+      (!localClean && chat.head_rev_id !== remoteHead && !remoteAncestors.has(chat.head_rev_id));
     if (diverged) {
       return {
         status: 'conflict',
