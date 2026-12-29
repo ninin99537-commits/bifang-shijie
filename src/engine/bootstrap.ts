@@ -10,7 +10,7 @@ import {
   type WorldSnapshot,
 } from '@/storage/schema';
 import { clampStoryTime, parseStoryDay, updateStoryResources } from '@/rules/world-rules';
-import { upsertClue } from '@/storage/clues';
+import { normalizePlayerLabel, upsertClue } from '@/storage/clues';
 import { promiseDeadline } from '@/rules/story-time';
 import { extractJsonObject, type LlmCaller, type LlmMessage } from './llm-client';
 
@@ -481,7 +481,7 @@ export function mergeBootstrapOutputs(
         item_id: makeId('itm'),
         name,
         aliases: mergeAliases([], it.aliases, name),
-        owner: it.owner ? it.owner.trim() : '主角',
+        owner: it.owner ? normalizePlayerLabel(it.owner, options?.playerName) : (options?.playerName?.trim() || '主角'),
         location: it.location ? it.location.trim() : '',
         brief: it.brief ? it.brief.trim() : '',
         ...(it.detail ? { detail: it.detail.trim() } : {}),
@@ -490,7 +490,7 @@ export function mergeBootstrapOutputs(
       });
     }
 
-    for (const clue of b.initial_clues ?? []) upsertClue(snap.clues, clue);
+    for (const clue of b.initial_clues ?? []) upsertClue(snap.clues, clue, options?.playerName);
 
     if (options?.skillsEnabled) {
       for (const sk of b.initial_skills ?? []) {

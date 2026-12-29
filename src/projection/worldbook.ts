@@ -1,5 +1,5 @@
 import { buildSecretNameFilter, publicKnowledge, unreadReaches } from '@/storage/visibility';
-import { normalizeClues } from '@/storage/clues';
+import { normalizeClues, normalizePlayerLabel } from '@/storage/clues';
 import {
   activeResourceNote,
   computeBirthdayReminder,
@@ -715,8 +715,9 @@ export function projectWorldbookEntries(
   if (keyItems.length > 0) {
     overviewLines.push('【重要物品】');
     for (const it of keyItems) {
+      const ownerLabel = normalizePlayerLabel(it.owner);
       const meta = [
-        isSafePublicName(it.owner) ? `属:${it.owner.trim()}` : '',
+        isSafePublicName(ownerLabel) ? `属:${ownerLabel}` : '',
         isSafePublicName(it.location) ? `存:${it.location.trim()}` : '',
         it.status || '',
       ]

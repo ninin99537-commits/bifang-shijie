@@ -1,4 +1,4 @@
-import { normalizeClues, upsertClue } from '@/storage/clues';
+import { normalizeClues, normalizePlayerLabel, upsertClue } from '@/storage/clues';
 import { isMemoryInvalidatedInBranch } from '@/storage/repository';
 import {
   cloneSnapshot,
@@ -1124,7 +1124,12 @@ function findItemLoose(items: KeyItemRecord[], name: string, aliases?: readonly 
   });
 }
 
-function applyItemOps(snap: WorldSnapshot, ops: readonly KeyItemOpInput[], notes: string[]): void {
+function applyItemOps(
+  snap: WorldSnapshot,
+  ops: readonly KeyItemOpInput[],
+  notes: string[],
+  playerName?: string,
+): void {
   if (!Array.isArray(snap.items)) snap.items = [];
   for (const op of ops) {
     const cleanName = op.name.trim();
@@ -1137,12 +1142,13 @@ function applyItemOps(snap: WorldSnapshot, ops: readonly KeyItemOpInput[], notes
       }
       continue;
     }
+    const cleanOwner = op.owner ? normalizePlayerLabel(op.owner, playerName) : '';
     if (idx >= 0) {
       const cur = snap.items[idx];
       if (op.aliases?.length) {
         cur.aliases = cleanStringList([...cur.aliases, ...op.aliases], 6).filter((a) => a !== cur.name);
       }
-      if (op.owner) cur.owner = op.owner.trim();
+      if (cleanOwner) cur.owner = cleanOwner;
       if (op.location) cur.location = op.location.trim();
       if (op.brief) cur.brief = op.brief.trim();
       if (op.detail) cur.detail = op.detail.trim();
@@ -1155,7 +1161,7 @@ function applyItemOps(snap: WorldSnapshot, ops: readonly KeyItemOpInput[], notes
         item_id: makeId('itm'),
         name: cleanName,
         aliases: cleanStringList(op.aliases, 6).filter((a) => a !== cleanName),
-        owner: op.owner ? op.owner.trim() : '主角',
+        owner: cleanOwner || playerName?.trim() || '主角',
         location: op.location ? op.location.trim() : '',
         brief: op.brief ? op.brief.trim() : '',
         ...(op.detail ? { detail: op.detail.trim() } : {}),
@@ -1173,7 +1179,7 @@ function applyClueOps(
   notes: string[],
   playerName?: string,
 ): void {
-  snap.clues = normalizeClues(snap.clues);
+  snap.clues = normalizeClues(snap.clues, playerName);
   for (const op of ops) {
     const index = op.clue_id ? snap.clues.findIndex(c => c.clue_id === op.clue_id) : -1;
     const current = snap.clues[index];
@@ -1194,7 +1200,7 @@ function applyClueOps(
     // 由秘密转为部分知情时，只采信这次明确提供的公开问题，绝不继承秘密的编号或内容。
     const same = current?.visibility === visibility;
     if (current && !same && !op.question) continue;
-    upsertClue(snap.clues, { ...op, visibility, title: same ? current.title : op.title, clue_id: undefined });
+    upsertClue(snap.clues, { ...op, visibility, title: same ? current.title : op.title, clue_id: undefined }, playerName);
   }
 }
 
@@ -2648,7 +2654,7 @@ export function applyStage1Output(
   Object.assign(snap, settleContinuations(snap, out.continuation_ops));
   applyProtagonistState(snap, out.protagonist_update, ctx.resourceFields, ctx.storyDay, ctx.storyTime);
   if ((out.item_ops?.length ?? 0) > 0) {
-    applyItemOps(snap, out.item_ops, notes);
+    applyItemOps(snap, out.item_ops, notes, ctx.playerName);
   }
   if ((out.clue_ops?.length ?? 0) > 0) {
     applyClueOps(snap, out.clue_ops, true, notes, ctx.playerName);
@@ -3486,7 +3492,7 @@ export function applyWorldDelta(
   }
 
   if ((delta.clue_ops?.length ?? 0) > 0) {
-    applyClueOps(snap, delta.clue_ops, false, notes);
+    applyClueOps(snap, delta.clue_ops, false, notes, ctx.playerName);
   }
 
   settleGoalProgress(base, snap, outcomes, rhythmTargetIds ?? updatedEntityIds, rhythmSteps);

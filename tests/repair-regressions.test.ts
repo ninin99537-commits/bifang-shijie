@@ -379,7 +379,7 @@ describe('剧情纪要、人物知情与约定进展', () => {
     const snap = applyStage1Output(createEmptySnapshot(), Stage1OutputSchema.parse({ clue_ops: [secret] }), ctx).snapshot;
     const open = { op: 'upsert', title: '缺少凭证', question: '凭证在哪？', knowers: ['PLAYER'], clue_id: snap.clues[0].clue_id };
     const learned = applyStage1Output(snap, Stage1OutputSchema.parse({ clue_ops: [open] }), ctx).snapshot;
-    expect(learned.clues).toMatchObject([snap.clues[0], { visibility: 'public', confirmed_facts: [], knowers: ['PLAYER'] }]);
+    expect(learned.clues).toMatchObject([snap.clues[0], { visibility: 'public', confirmed_facts: [], knowers: ['主角'] }]);
     const after = applyWorldDelta(learned, WorldDeltaSchema.parse({ clue_ops: [
       { ...secret, clue_id: learned.clues[1].clue_id }, { op: 'resolve', clue_id: learned.clues[1].clue_id },
     ] }), ctx).snapshot;
@@ -783,5 +783,32 @@ describe('剧情纪要、人物知情与约定进展', () => {
     const t2 = traces.find((t) => t.floor === 2)!;
     expect(t2.stage2_preview?.hot_memories?.some((line) => line.includes('撕碎的货单回执'))).toBe(true);
     expect(t2.stage2_turns[0].calls[0].summary).toContain('查「货单回执」');
+  });
+
+  it('线索与物品中的内部代号 PLAYER 自动译为主角名并去重，不与主角真名并排分裂', () => {
+    const withNameCtx = { ...ctx, playerName: '林明' };
+    const s1 = applyStage1Output(createEmptySnapshot(), Stage1OutputSchema.parse({
+      item_ops: [{ op: 'upsert', name: '铜钥匙', owner: 'PLAYER', location: '口袋', brief: '旧门钥匙' }],
+      clue_ops: [{
+        op: 'upsert', title: '阁楼响动', visibility: 'public', question: '深夜阁楼是谁在走动？',
+        knowers: ['房东'], misinformed: ['林明', 'PLAYER'], related_names: ['房东', 'PLAYER'],
+      }],
+    }), withNameCtx).snapshot;
+    expect(s1.items[0].owner).toBe('林明');
+    expect(s1.clues[0].misinformed).toEqual(['林明']);
+    expect(s1.clues[0].related_names).toEqual(['房东', '林明']);
+
+    // 当主角通过 PLAYER 标记变为知情后，自动从未知/误解名单移出，不残留英文 PLAYER
+    const s2 = applyStage1Output(s1, Stage1OutputSchema.parse({
+      clue_ops: [{ op: 'upsert', clue_id: s1.clues[0].clue_id, title: '阁楼响动', knowers: ['PLAYER'] }],
+    }), withNameCtx).snapshot;
+    expect(s2.clues[0].knowers).toEqual(['房东', '林明']);
+    expect(s2.clues[0].misinformed).toEqual([]);
+    const wb = projectWorldbookEntries(RevisionSchema.parse({
+      rev_id: 'r_pl', chat_id: chatId, floor: 2, story_order: 2, created_at: 2, snapshot: s2,
+    })).map((e) => e.content).join('\n');
+    expect(wb).toContain('属:林明');
+    expect(wb).toContain('知情：房东、林明');
+    expect(wb).not.toContain('PLAYER');
   });
 });
