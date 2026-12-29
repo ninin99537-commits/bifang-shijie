@@ -84,6 +84,7 @@ const emit = defineEmits<{
   (e: 'copy-report'): void;
   (e: 'sync-pull', force?: boolean): void;
   (e: 'sync-push', force?: boolean): void;
+  (e: 'toggle-auto-sync', enabled: boolean): void;
   (e: 'test-llm', cfg: LlmConfig): void;
 }>();
 
@@ -976,6 +977,13 @@ function stage2Class(t: RunTrace): string {
           <p>通过 SillyTavern 文件同步当前聊天数据，或导出/导入全局预设与规则。</p>
         </div>
         <div class="ew-set-body">
+          <label class="ew-switch-row">
+            <span class="ew-switch-text">
+              <b>自动同步（增量推送 + 切聊安全拉取）</b>
+              <span>开启后，每轮推演或手动修改停手片刻自动推送至酒馆 user/files，并同步角色卡冷启动初档；换设备切聊时自动拉取最新进度，遇双端分叉绝不自动覆盖。关闭后零后台请求。</span>
+            </span>
+            <input type="checkbox" class="ew-switch" :checked="Boolean(globalSettings.auto_sync)" @change="emit('toggle-auto-sync', ($event.target as HTMLInputElement).checked)" />
+          </label>
           <p v-if="!chat" class="ew-empty">尚未进入聊天。</p>
           <template v-else>
             <div v-if="remoteUpdateAvailable" class="ew-notice">

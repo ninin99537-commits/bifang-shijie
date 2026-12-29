@@ -7,7 +7,7 @@ import { projectWorldbookEntries } from '@/projection/worldbook';
 import { publicKnowledge, unreadReaches } from '@/storage/visibility';
 import { collectAncestorRevIds, isMemoryInvalidatedInBranch } from '@/storage/repository';
 import type { MainAiRecallSnapshot } from '@/storage/events';
-import { checkRemoteSyncUpdate, syncChatPull, syncChatPush } from '@/storage/sync';
+import { createAutoSyncController } from '@/storage/sync';
 import { ChatBackupSchema, GlobalSettingsSchema, hashText, isNarrativeRecord, type BootstrapBatchOutput, type BootstrapLoreCatalog, type BootstrapTemplate, type ChatMeta, type ClueRecord, type CommSpeed, type EntityRecord, type GlobalSettings, type InjectionPosition, type InjectionRole, type KeyItemRecord, type LlmConfig, type MemoryKind, type MemoryRecord, type MemoryRuntimeConfig, type ProtagonistSkill, type ProtagonistState, type Revision, type RevisionHeader, type RumorRecord, type RunTrace, type SceneRecord, type ThreadRecord, type UiTheme, type WorldMetric, type WorldbookTarget } from '@/storage/schema';
 import {
   applyWorldInjection,
@@ -279,7 +279,6 @@ let refreshSeq = 0;
 let pendingSwipe: symbol | null = null;
 let deleteSeq = 0;
 let editSeq = 0;
-let syncingInFlight = false;
 let toggleEnabledInFlight = false;
 let pendingAutoRun = false;
 let abortCtrl: AbortController | null = null;
@@ -289,8 +288,32 @@ let disposeEvents: (() => void) | null = null;
 let disposeRecallEvent: (() => void) | null = null;
 let disposeRecallProgressEvent: (() => void) | null = null;
 let disposeStage1Event: (() => void) | null = null;
+let disposeMutatedEvent: (() => void) | null = null;
 let disposeMenuEntry: (() => void) | null = null;
-const syncTransport = createStFilesTransport();
+const syncCtrl = createAutoSyncController({
+  repo: props.engine.repo,
+  transport: createStFilesTransport(),
+  isEnabled: () => pluginEnabled.value && Boolean(globalSettings.value.auto_sync),
+  isBusy: () => busy.value || bootstrapAiBusy.value,
+  getCurrentChatId: currentChatId,
+  onState: (chatId, patch) => {
+    if (currentChatId() !== chatId) return;
+    if (patch.statusText !== undefined) syncStatusText.value = patch.statusText;
+    if (patch.conflict !== undefined) syncConflict.value = patch.conflict;
+    if (patch.remoteUpdateAvailable !== undefined) remoteUpdateAvailable.value = patch.remoteUpdateAvailable;
+    if (patch.toast && !open.value) showToast(patch.toast.text, patch.toast.tone, 'trace');
+  },
+  onPulled: async (chatId) => {
+    if (currentChatId() !== chatId) return;
+    await refresh();
+    if (currentChatId() === chatId) await props.engine.syncWorldbookForChat(chatId);
+  },
+  onTemplatePulled: (tpl) => {
+    if (readCurrentChatContext()?.charKey === tpl.char_key) bootstrapTemplate.value = tpl;
+  },
+});
+const onVisibilityChange = () => { if (document.visibilityState === 'hidden') void syncCtrl.flushPending(); };
+watch(busy, (b) => { if (!b) syncCtrl.notifyIdle(); });
 
 function setProgress(msg: string, isError = false): void {
   progressText.value = msg;
@@ -452,18 +475,9 @@ function buildFloorRangePayload(
   };
 }
 
-async function probeRemoteSync(chatId: string): Promise<void> {
-  try {
-    const res = await checkRemoteSyncUpdate(props.engine.repo, syncTransport, chatId);
-    if (currentChatId() !== chatId) return;
-    remoteUpdateAvailable.value = res.hasUpdate;
-    if (res.hasUpdate && !open.value) {
-      showToast('检测到远端有更新的世界进度，点此打开拉取', 'warn', 'trace');
-    }
-  } catch {
-    // 非同步环境或未开启 ST Files 时静默跳过
-    remoteUpdateAvailable.value = false;
-  }
+function probeRemoteSync(chatId: string, pushIfClean = false): void {
+  const ctx = readCurrentChatContext();
+  void syncCtrl.syncOnEnter(chatId, ctx?.chatId === chatId ? ctx.charKey : undefined, { pushIfClean });
 }
 
 function persistSettings(next: GlobalSettings, okMsg?: string): boolean {
@@ -1121,6 +1135,7 @@ async function onToggleEnabled(next: boolean): Promise<void> {
     await runUiAction(next ? '开启扩展' : '关闭扩展', async () => {
       persistSettings({ ...globalSettings.value, enabled: next });
       if (!next) {
+        syncCtrl.cancelPending();
         invalidateInFlight();
         lastRecall.value = null;
         await applyWorldInjection([], 'off', '', {
@@ -1310,6 +1325,7 @@ async function onImportChat(file: File): Promise<void> {
     if (bundle.chat.chat_id === currentChatId()) {
       await props.engine.syncWorldbookForChat(bundle.chat.chat_id);
     }
+    syncCtrl.schedulePush(bundle.chat.chat_id, readCurrentChatContext()?.charKey);
     setProgress(`已导入 ${bundle.revisions.length} 个快照 / ${bundle.memories.length} 条记忆`);
     await refresh();
   } catch (err) {
@@ -1621,52 +1637,27 @@ async function onRemoveSnapshotRecord(kind: 'item' | 'skill' | 'clue', id: strin
   });
 }
 
+function onToggleAutoSync(enabled: boolean): void {
+  persistSettings(
+    { ...globalSettings.value, auto_sync: enabled },
+    enabled ? '已开启自动同步（推演或修改后自动推送，切聊安全拉取）' : '已关闭自动同步（不再后台读写远端）',
+  );
+  if (!enabled) { syncCtrl.cancelPending(); return; }
+  const id = currentChatId();
+  if (id && pluginEnabled.value) probeRemoteSync(id, true);
+}
+
 async function onSyncPull(force = false): Promise<void> {
-  if (!chat.value || syncingInFlight) return;
-  syncingInFlight = true;
-  const targetChatId = chat.value.chat_id;
+  if (!chat.value) return;
   invalidateInFlight();
-  try {
-    const res = await syncChatPull(props.engine.repo, syncTransport, targetChatId, { force });
-    if (currentChatId() !== targetChatId) return;
-    if (res.status === 'conflict') {
-      syncConflict.value = { local_head: res.local_head, remote_head: res.remote_head };
-      syncStatusText.value = '拉取检测到本地有未同步进度，已阻止覆盖';
-      return;
-    }
-    syncConflict.value = null;
-    remoteUpdateAvailable.value = false;
-    syncStatusText.value =
-      res.status === 'noop' ? '已是最新' : `已拉取 ${res.status === 'synced' ? res.files_count : 0} 个文件`;
-    await refresh();
-    await props.engine.syncWorldbookForChat(targetChatId);
-  } catch (err) {
-    syncStatusText.value = `拉取失败：${err instanceof Error ? err.message : String(err)}`;
-  } finally {
-    syncingInFlight = false;
-  }
+  const ctx = readCurrentChatContext();
+  await syncCtrl.manualPull(chat.value.chat_id, ctx?.chatId === chat.value.chat_id ? ctx.charKey : undefined, force);
 }
 
 async function onSyncPush(force = false): Promise<void> {
-  if (!chat.value || busy.value || syncingInFlight) return;
-  syncingInFlight = true;
-  const targetChatId = chat.value.chat_id;
-  try {
-    const res = await syncChatPush(props.engine.repo, syncTransport, targetChatId, { force });
-    if (currentChatId() !== targetChatId) return;
-    if (res.status === 'conflict') {
-      syncConflict.value = { local_head: res.local_head, remote_head: res.remote_head };
-      syncStatusText.value = '检测到冲突';
-      return;
-    }
-    syncConflict.value = null;
-    syncStatusText.value =
-      res.status === 'noop' ? '无可推送内容' : `已推送 ${res.files_count} 个文件`;
-  } catch (err) {
-    syncStatusText.value = `推送失败：${err instanceof Error ? err.message : String(err)}`;
-  } finally {
-    syncingInFlight = false;
-  }
+  if (!chat.value || busy.value) return;
+  const ctx = readCurrentChatContext();
+  await syncCtrl.manualPush(chat.value.chat_id, ctx?.chatId === chat.value.chat_id ? ctx.charKey : undefined, force);
 }
 
 async function onUndoEntity(entityId: string): Promise<void> {
@@ -1760,6 +1751,7 @@ watch(activeTab, async () => {
 
 /** 统一重置单聊级界面态（切聊或返回酒馆首页时共用，防止冲突横幅/状态栏跨聊污染） */
 function resetChatScopedUiState(clearData = false): void {
+  void syncCtrl.flushPending();
   invalidateInFlight();
   lastSkip.value = null;
   lastRecall.value = null;
@@ -1798,6 +1790,7 @@ onMounted(() => {
   window.addEventListener('resize', onWindowResize);
   window.addEventListener('orientationchange', onWindowResize);
   window.visualViewport?.addEventListener('resize', onWindowResize);
+  document.addEventListener('visibilitychange', onVisibilityChange);
   disposeRecallEvent = props.engine.events.on('recall:updated', (payload) => {
     if (payload.chatId !== currentChatId()) return;
     if ('cleared' in payload) { lastRecall.value = null; return; }
@@ -1819,6 +1812,10 @@ onMounted(() => {
   disposeStage1Event = props.engine.events.on('stage1:committed', (payload) => {
     if (payload.chatId !== currentChatId()) return;
     void refresh();
+  });
+  disposeMutatedEvent = props.engine.events.on('world:mutated', ({ chatId }) => {
+    const ctx = readCurrentChatContext();
+    syncCtrl.schedulePush(chatId, ctx?.chatId === chatId ? ctx.charKey : undefined);
   });
   disposeMenuEntry = mountHostMenuEntry(() => {
     open.value = !open.value;
@@ -1958,12 +1955,10 @@ function scheduleBootRetry(): void {
     bootRetryTimer = null;
     void refresh().then(() => {
       if (chat.value && !pluginEnabled.value) {
-        void applyWorldInjection([], 'off', '', {
-          sweepStaleBooks: true,
-          deleteEmptyChatBook: true,
-        }).catch(() => {});
+        void applyWorldInjection([], 'off', '', { sweepStaleBooks: true, deleteEmptyChatBook: true }).catch(() => {});
         return;
       }
+      if (chat.value) { probeRemoteSync(chat.value.chat_id); return; }
       scheduleBootRetry();
     });
   }, 500);
@@ -2014,6 +2009,8 @@ onUnmounted(() => {
   window.removeEventListener('resize', onWindowResize);
   window.removeEventListener('orientationchange', onWindowResize);
   window.visualViewport?.removeEventListener('resize', onWindowResize);
+  document.removeEventListener('visibilitychange', onVisibilityChange);
+  syncCtrl.dispose();
   if (chatWatchTimer) clearInterval(chatWatchTimer);
   chatWatchTimer = null;
   if (bootRetryTimer) clearTimeout(bootRetryTimer);
@@ -2028,10 +2025,9 @@ onUnmounted(() => {
   disposeRecallEvent = null;
   disposeRecallProgressEvent?.();
   disposeRecallProgressEvent = null;
-  disposeStage1Event?.();
-  disposeStage1Event = null;
-  disposeMenuEntry?.();
-  disposeMenuEntry = null;
+  disposeStage1Event?.(); disposeStage1Event = null;
+  disposeMutatedEvent?.(); disposeMutatedEvent = null;
+  disposeMenuEntry?.(); disposeMenuEntry = null;
 });
 </script>
 
@@ -2282,7 +2278,7 @@ onUnmounted(() => {
               @save-switches="onSaveSwitches" @checkout-rev="onCheckoutRev" @gc-orphans="onGcOrphans"
               @export-chat="onExportChat" @import-chat="onImportChat" @clear-chat="onClearChat"
               @clear-traces="onClearTraces" @copy-report="onCopyReport" @sync-pull="onSyncPull"
-              @sync-push="onSyncPush" @test-llm="onTestLlm"
+              @sync-push="onSyncPush" @toggle-auto-sync="onToggleAutoSync" @test-llm="onTestLlm"
             />
           </main>
         </div>

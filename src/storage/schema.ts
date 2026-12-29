@@ -702,6 +702,7 @@ export const GlobalSettingsSchema = z.object({
   injection_role: InjectionRoleSchema.default('system'),
   bootstrap_batch_chars: z.number().int().min(10_000).max(300_000).default(60_000), // 冷启动单批预算
   hide_orb: z.boolean().default(false),
+  auto_sync: z.boolean().default(false), // 跨端自动增量推送 + 切聊安全自动拉取（冲突时停手）
   memory: MemoryConfigSchema.default({}),
   bootstrap_lore_selection: z.record(z.string(), z.array(z.string())).default({}), // 按卡记忆勾选键
 });

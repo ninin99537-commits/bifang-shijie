@@ -43,6 +43,7 @@ export interface WorldEventMap {
     revId: string;
     entityCount: number;
   };
+  'world:mutated': { chatId: string };
   'thread:missed': { chatId: string; revId: string; threadId: string; outcome: string };
   'secret:revealed': {
     chatId: string;

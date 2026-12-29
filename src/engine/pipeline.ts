@@ -481,6 +481,7 @@ export class WorldEngine {
     const cleanup = next.then(
       () => {
         if (this.chatLocks.get(chatId) === cleanup) this.chatLocks.delete(chatId);
+        this.events.emit('world:mutated', { chatId });
       },
       () => {
         if (this.chatLocks.get(chatId) === cleanup) this.chatLocks.delete(chatId);

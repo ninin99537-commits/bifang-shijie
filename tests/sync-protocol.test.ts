@@ -1,13 +1,23 @@
 import 'fake-indexeddb/auto';
 import { describe, expect, it, vi } from 'vitest';
-import type { WorldEngine } from '@/engine/pipeline';
+import { WorldEngine } from '@/engine/pipeline';
 import { IndexedDbWorldRepository } from '@/storage/indexeddb';
 import { MemoryWorldRepository } from '@/storage/repository';
-import { checkRemoteSyncUpdate, syncChatPull, syncChatPush, type SyncManifest, type SyncTransport } from '@/storage/sync';
+import {
+  checkRemoteSyncUpdate,
+  createAutoSyncController,
+  syncBootstrapTemplate,
+  syncChatPull,
+  syncChatPush,
+  type AutoSyncUiState,
+  type SyncManifest,
+  type SyncTransport,
+} from '@/storage/sync';
 import {
   createDefaultChatMeta,
   createEmptySnapshot,
   hashText,
+  type BootstrapTemplate,
   type MemoryRecord,
   type Revision,
 } from '@/storage/schema';
@@ -319,6 +329,145 @@ describe('ST Files 跨端真增量同步协议与安全护栏', () => {
     } finally {
       await repo.close();
     }
+  });
+
+  it('角色卡冷启动初档双向同步：固定文件名、较新覆盖旧版、零重复上传', async () => {
+    const { transport, files, writeOrder } = createMemTransport();
+    const repoA = new MemoryWorldRepository();
+    const repoB = new MemoryWorldRepository();
+    const mkTpl = (createdAt: number, baseline: string, sourceHash: string): BootstrapTemplate => ({
+      char_key: 'card_harbor',
+      char_name: '雾港物语',
+      source_hash: sourceHash,
+      world_baseline: baseline,
+      comm_speed: 'modern',
+      story_time: '2025-06-01 08:00',
+      story_day: 1,
+      player_region_id: null,
+      snapshot: createEmptySnapshot(),
+      created_at: createdAt,
+    });
+
+    // A 存模板 -> 推送至远端
+    await repoA.saveBootstrapTemplate(mkTpl(1000, '初版港城基线', 'h1'));
+    const r1 = await syncBootstrapTemplate(repoA, transport, 'card_harbor');
+    expect(r1.status).toBe('pushed');
+    expect([...files.keys()].some((k) => k.startsWith('elsewhere_world/bootstrap_tpl/'))).toBe(true);
+
+    // A 重复同步 -> noop 零写入
+    const writesAfter1 = writeOrder.length;
+    expect((await syncBootstrapTemplate(repoA, transport, 'card_harbor')).status).toBe('noop');
+    expect(writeOrder.length).toBe(writesAfter1);
+
+    // B 首次同步 -> 拉到本地
+    const r2 = await syncBootstrapTemplate(repoB, transport, 'card_harbor');
+    expect(r2.status).toBe('pulled');
+    expect((await repoB.getBootstrapTemplate('card_harbor'))?.world_baseline).toBe('初版港城基线');
+
+    // A 重新冷启动（更新 created_at）-> 推上去 -> B 自动拉到新版
+    await repoA.saveBootstrapTemplate(mkTpl(2000, '新版港城基线', 'h2'));
+    expect((await syncBootstrapTemplate(repoA, transport, 'card_harbor')).status).toBe('pushed');
+    const r3 = await syncBootstrapTemplate(repoB, transport, 'card_harbor');
+    expect(r3.status).toBe('pulled');
+    expect((await repoB.getBootstrapTemplate('card_harbor'))?.world_baseline).toBe('新版港城基线');
+  });
+
+  it('自动同步调度器：关闭零请求、合批防抖、推演期间暂缓、切聊安全拉取与冲突停手保护', async () => {
+    const { transport, writeOrder } = createMemTransport();
+    const repoA = new MemoryWorldRepository();
+    const repoB = new MemoryWorldRepository();
+    const chatId = 'chat_auto_1';
+    const charKey = 'card_auto_1';
+
+    await repoA.saveChat(createDefaultChatMeta(chatId, '自动同步测试'));
+    await repoA.saveRevision(makeRev('r1', 1, null, chatId), true);
+    await repoA.saveBootstrapTemplate({
+      char_key: charKey,
+      char_name: '测试卡',
+      source_hash: 'sh1',
+      world_baseline: '基线A',
+      story_time: '第1天',
+      story_day: 1,
+      player_region_id: null,
+      snapshot: createEmptySnapshot(),
+      created_at: 1000,
+    });
+
+    // 1. 关闭开关时：schedulePush 零写入
+    let enabledA = false;
+    let busyA = false;
+    const statesA: Array<{ chatId: string; patch: AutoSyncUiState }> = [];
+    const ctrlA = createAutoSyncController({
+      repo: repoA,
+      transport,
+      isEnabled: () => enabledA,
+      isBusy: () => busyA,
+      getCurrentChatId: () => chatId,
+      debounceMs: 30,
+      onState: (id, patch) => statesA.push({ chatId: id, patch }),
+      onPulled: async () => {},
+    });
+    ctrlA.schedulePush(chatId, charKey);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(writeOrder.length).toBe(0);
+
+    // 2. 开启开关 + 推演期间 busy=true：多次 schedulePush 暂缓，空闲后合并为一次推送（含模板）
+    enabledA = true;
+    busyA = true;
+    ctrlA.schedulePush(chatId, charKey);
+    ctrlA.schedulePush(chatId, charKey);
+    ctrlA.schedulePush(chatId, charKey);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(writeOrder.length).toBe(0);
+
+    busyA = false;
+    ctrlA.notifyIdle();
+    await vi.waitFor(() => expect((statesA[statesA.length - 1]?.patch.statusText ?? '')).toContain('已自动推送'));
+    const writesAfterBatch = writeOrder.length;
+    expect(writesAfterBatch).toBeGreaterThan(0);
+
+    // 3. 设备 B 开启自动同步切入聊天：自动拉取最新进度 + 自动拉取角色卡初档模板
+    let pulledB = 0;
+    let pulledTpl: BootstrapTemplate | null = null;
+    const statesB: Array<{ chatId: string; patch: AutoSyncUiState }> = [];
+    const ctrlB = createAutoSyncController({
+      repo: repoB,
+      transport,
+      isEnabled: () => true,
+      isBusy: () => false,
+      getCurrentChatId: () => chatId,
+      debounceMs: 30,
+      onState: (id, patch) => statesB.push({ chatId: id, patch }),
+      onPulled: async () => { pulledB += 1; },
+      onTemplatePulled: (tpl) => { pulledTpl = tpl; },
+    });
+    await ctrlB.syncOnEnter(chatId, charKey);
+    expect(pulledB).toBe(1);
+    expect((await repoB.getChat(chatId))?.head_rev_id).toBe('r1');
+    expect((pulledTpl as BootstrapTemplate | null)?.world_baseline).toBe('基线A');
+
+    // 4. 双端各自产生未同步新进度后设备 B 切入：必须停手报 conflict，绝不自动覆盖本地
+    await repoA.saveRevision(makeRev('r2_a', 2, 'r1', chatId), true);
+    await ctrlA.manualPush(chatId, charKey);
+    await repoB.saveRevision(makeRev('r2_b', 2, 'r1', chatId), true);
+    await ctrlB.syncOnEnter(chatId, charKey);
+    expect((await repoB.getChat(chatId))?.head_rev_id).toBe('r2_b');
+    const lastB = statesB[statesB.length - 1]?.patch;
+    expect(lastB?.conflict).toEqual({ local_head: 'r2_b', remote_head: 'r2_a' });
+    expect(lastB?.toast?.tone).toBe('warn');
+
+    // 5. WorldEngine 的任何数据变更都统一触发 world:mutated 供自动同步监听
+    const mutatedIds: string[] = [];
+    const engine = new WorldEngine({
+      repo: repoA,
+      llm: async () => ({ content: '{}', tool_calls: [], usage: { prompt: 0, completion: 0, cached: 0 } }),
+    });
+    engine.events.on('world:mutated', (p) => mutatedIds.push(p.chatId));
+    await engine.updateChatSwitches(chatId, { auto_update: false });
+    expect(mutatedIds).toEqual([chatId]);
+
+    ctrlA.dispose();
+    ctrlB.dispose();
   });
 });
 
