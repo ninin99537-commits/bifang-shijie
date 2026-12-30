@@ -1880,6 +1880,7 @@ export function isUncertainMemory(m: MemoryRecord): boolean {
   return !!m.is_fallible || m.kind === 'rumor' || m.source_type === 'rumor' || m.source_type === 'inferred';
 }
 export type MemoryVector = z.infer<typeof MemoryVectorSchema>;
+export type ManualPhysiologyPatch = { mode: 'clear' | 'inapplicable' | 'cycle' | 'ovulation' | 'pregnant' | 'lactation'; weeks?: number; awareness?: '未知' | '疑似' | '已确认'; months?: number };
 export type SceneRecord = z.infer<typeof SceneRecordSchema>;
 export type TokenUsage = z.infer<typeof TokenUsageSchema>;
 export type RunTrace = z.infer<typeof RunTraceSchema>;

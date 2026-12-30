@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { applyPhysiologyEvents } from '@/rules/physiology-rules';
+import { applyManualEntityPatch } from '@/engine/manual-ops';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 import {
   createEmptySnapshot,
@@ -84,5 +85,61 @@ describe('生理监测与防剧透投影', () => {
     npc.physiology!.awareness = '已确认';
     const wbShown = projectWorldbookEntries(rev, { physiologyEnabled: true });
     expect(wbShown.map((e) => e.content).join('\n')).toContain('生理：孕0周');
+  });
+
+  it('手动设定排卵期/怀孕/哺乳期并与大时间跳跃无缝衔接（6周疑似、分娩、18个月自动断奶与清空）', () => {
+    const npc = mkNpc('npc_2', '林晚');
+    const snap = createEmptySnapshot();
+    snap.entities.push(npc);
+    const rev: Revision = {
+      rev_id: 'r100',
+      chat_id: 'c_phys',
+      floor: 10,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '第100天',
+      story_day: 100,
+      story_order: 10,
+      floor_content_hash: 'h1',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'skipped',
+      created_at: 100,
+      snapshot: snap,
+    };
+
+    // 1. 手动设为排卵期
+    const rOv = applyManualEntityPatch(rev, 'npc_2', { manual_physiology: { mode: 'ovulation' } });
+    expect(rOv.snapshot.entities[0].physiology?.phase).toBe('排卵期');
+    expect(rOv.snapshot.entities[0].physiology?.cycle_day).toBe(14);
+
+    // 2. 手动设为孕0周（本人未知），大时间跳跃 +42 天后自动升为孕6周且知晓转疑似
+    const rPreg = applyManualEntityPatch(rOv, 'npc_2', {
+      manual_physiology: { mode: 'pregnant', weeks: 0, awareness: '未知' },
+    });
+    expect(rPreg.snapshot.entities[0].physiology?.conception_day).toBe(100);
+    expect(rPreg.snapshot.entities[0].physiology?.phase).toBe('孕0周');
+    const jumped = structuredClone(rPreg.snapshot.entities);
+    applyPhysiologyEvents(jumped, [], 142);
+    expect(jumped[0].physiology?.phase).toBe('孕6周');
+    expect(jumped[0].physiology?.awareness).toBe('疑似');
+
+    // 3. 分娩转哺乳期，再手动设哺乳17个月并大时间跳跃 +35 天自动断奶恢复周期
+    applyPhysiologyEvents(jumped, [{ entity_name: '林晚', kind: 'birth', count: 1, evidence: '顺利生产' }], 370);
+    expect(jumped[0].physiology?.phase).toBe('哺乳期0月');
+    const rLac = applyManualEntityPatch(
+      { ...rev, story_day: 400, snapshot: { ...snap, entities: jumped } },
+      'npc_2',
+      { manual_physiology: { mode: 'lactation', months: 17 } },
+    );
+    expect(rLac.snapshot.entities[0].physiology?.phase).toBe('哺乳期17月');
+    const weaned = structuredClone(rLac.snapshot.entities);
+    applyPhysiologyEvents(weaned, [], 435);
+    expect(weaned[0].physiology?.lactation_month).toBeUndefined();
+    expect(weaned[0].physiology?.phase).toBe('月经期');
+
+    // 4. 清空记录彻底移除 physiology 字段
+    const rCleared = applyManualEntityPatch(rLac, 'npc_2', { manual_physiology: { mode: 'clear' } });
+    expect(rCleared.snapshot.entities[0].physiology).toBeUndefined();
   });
 });

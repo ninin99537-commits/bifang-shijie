@@ -7,6 +7,7 @@ import type {
   CommSpeed,
   EntityGender,
   EntityRecord,
+  ManualPhysiologyPatch,
   MemoryRecord,
   RelationPoint,
   Revision,
@@ -56,6 +57,7 @@ const emit = defineEmits<{
         player_impression?: string;
         stance_stage?: string;
         affection_stage?: string;
+        manual_physiology?: ManualPhysiologyPatch;
       }
     >,
   ): void;
@@ -81,6 +83,8 @@ const editDraft = ref({
   scarsText: '', background: '', speech_habit: '', core_boundary: '', location_detail: '',
   doing: '', mood_state: '', next_intent: '', current_goal: '', inner_burden: '',
   secret_scheme: '', resources: '', player_impression: '', relation_stage: '', visibility: 'public' as 'public' | 'secret',
+  physio_mode: '' as '' | ManualPhysiologyPatch['mode'], physio_weeks: 0, physio_awareness: '未知' as '未知' | '疑似' | '已确认', physio_months: 0,
+  physio_initial: '',
 });
 
 const STATUS_RANK: Record<EntityRecord['status'], number> = {
@@ -316,6 +320,18 @@ function openEditForm(npc: EntityRecord): void {
     player_impression: relFor(npc)?.impression || '',
     relation_stage: (isRomanceOn(npc) ? relFor(npc)?.affection_stage : relFor(npc)?.stance_stage) || '',
     visibility: npc.visibility ?? 'public',
+    ...(() => {
+      const p = npc.physiology;
+      const mode: '' | ManualPhysiologyPatch['mode'] = !p ? ''
+        : !p.applicable ? 'inapplicable'
+        : p.conception_day != null ? 'pregnant'
+        : p.lactation_month !== undefined ? 'lactation'
+        : p.phase === '排卵期' ? 'ovulation' : 'cycle';
+      const weeks = p?.pregnancy_week ?? 0;
+      const awareness = p?.awareness ?? '未知';
+      const months = p?.lactation_month ?? 0;
+      return { physio_mode: mode, physio_weeks: weeks, physio_awareness: awareness, physio_months: months, physio_initial: `${mode}|${weeks}|${awareness}|${months}` };
+    })(),
   };
   editOpenId.value = npc.entity_id;
 }
@@ -342,6 +358,15 @@ function submitEditForm(npc: EntityRecord): void {
   const romanceNow = isRomanceOn(npc);
   const prevStage = (romanceNow ? relFor(npc)?.affection_stage : relFor(npc)?.stance_stage) || '';
   const nextStage = editDraft.value.relation_stage.trim();
+  const physioSig = `${editDraft.value.physio_mode}|${editDraft.value.physio_weeks}|${editDraft.value.physio_awareness}|${editDraft.value.physio_months}`;
+  const manualPhysio: ManualPhysiologyPatch | undefined =
+    props.physiologyEnabled && npc.gender !== 'male' && editDraft.value.physio_mode && physioSig !== editDraft.value.physio_initial
+      ? {
+          mode: editDraft.value.physio_mode,
+          ...(editDraft.value.physio_mode === 'pregnant' ? { weeks: Number(editDraft.value.physio_weeks) || 0, awareness: editDraft.value.physio_awareness } : {}),
+          ...(editDraft.value.physio_mode === 'lactation' ? { months: Number(editDraft.value.physio_months) || 0 } : {}),
+        }
+      : undefined;
   emit('update-entity', npc.entity_id, {
     name,
     aliases,
@@ -354,6 +379,7 @@ function submitEditForm(npc: EntityRecord): void {
     core_boundary: editDraft.value.core_boundary.trim() || undefined,
     ...(nextImp !== prevImp ? { player_impression: nextImp } : {}),
     ...(nextStage && nextStage !== prevStage ? (romanceNow ? { affection_stage: nextStage } : { stance_stage: nextStage }) : {}),
+    ...(manualPhysio ? { manual_physiology: manualPhysio } : {}),
     ...(!props.immersive ? { visibility: editDraft.value.visibility } : {}),
     state: statePatch,
   });
@@ -683,6 +709,34 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
                       <option v-for="st in (isRomanceOn(selectedNpc) ? AFFECTION_STAGE_OPTIONS : STANCE_STAGE_OPTIONS)" :key="st" :value="st">{{ st }}</option>
                     </select>
                   </label>
+                </div>
+                <div v-if="physiologyEnabled && selectedNpc.gender !== 'male'" class="ew-field">
+                  <label>生理状态
+                    <select v-model="editDraft.physio_mode" class="ew-select">
+                      <option value="">保持当前</option>
+                      <option value="cycle">正常周期</option>
+                      <option value="ovulation">排卵期</option>
+                      <option value="pregnant">已怀孕</option>
+                      <option value="lactation">哺乳期</option>
+                      <option value="inapplicable">不适用</option>
+                      <option value="clear">清空记录</option>
+                    </select>
+                  </label>
+                </div>
+                <div v-if="physiologyEnabled && selectedNpc.gender !== 'male' && editDraft.physio_mode === 'pregnant'" class="ew-field">
+                  <label>孕周（0~42）<input v-model.number="editDraft.physio_weeks" type="number" min="0" max="42" class="ew-input" /></label>
+                </div>
+                <div v-if="physiologyEnabled && selectedNpc.gender !== 'male' && editDraft.physio_mode === 'pregnant'" class="ew-field">
+                  <label>怀孕知晓
+                    <select v-model="editDraft.physio_awareness" class="ew-select">
+                      <option value="未知">本人未知</option>
+                      <option value="疑似">疑似</option>
+                      <option value="已确认">已确认</option>
+                    </select>
+                  </label>
+                </div>
+                <div v-if="physiologyEnabled && selectedNpc.gender !== 'male' && editDraft.physio_mode === 'lactation'" class="ew-field">
+                  <label>哺乳月数（0~36）<input v-model.number="editDraft.physio_months" type="number" min="0" max="36" step="0.5" class="ew-input" /></label>
                 </div>
                 <div class="ew-field"><label>核心底线<input v-model="editDraft.core_boundary" class="ew-input" /></label></div>
                 <div class="ew-field"><label>外貌特征<input v-model="editDraft.appearance" class="ew-input" /></label></div>

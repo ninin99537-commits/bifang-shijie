@@ -6,6 +6,7 @@ import {
   type ClueRecord,
   type EntityRecord,
   type KeyItemRecord,
+  type ManualPhysiologyPatch,
   type ProtagonistSkill,
   type ProtagonistState,
   type ResourceField,
@@ -17,6 +18,7 @@ import {
 } from '@/storage/schema';
 import { migrateMergedEntityRefs, renameEntityNameRefs, selectResourceFields, updateActivity, updateStoryResources } from '@/rules/world-rules';
 import { applyManualRelationStage } from '@/rules/relation-rules';
+import { applyManualPhysiologyPatch } from '@/rules/physiology-rules';
 import { normalizeClues } from '@/storage/clues';
 
 export type ManualEntityPatch = Partial<
@@ -25,6 +27,7 @@ export type ManualEntityPatch = Partial<
     player_impression?: string;
     stance_stage?: string;
     affection_stage?: string;
+    manual_physiology?: ManualPhysiologyPatch;
   }
 >;
 
@@ -38,7 +41,7 @@ export function applyManualEntityPatch(
   entityId: string,
   patch: ManualEntityPatch,
 ): Revision {
-  const { state: statePatch, player_impression, stance_stage, affection_stage, ...restPatch } = patch;
+  const { state: statePatch, player_impression, stance_stage, affection_stage, manual_physiology, ...restPatch } = patch;
   const name = restPatch.name?.trim();
   let oldName: string | undefined;
   const nextEntities = head.snapshot.entities.map((e) => {
@@ -82,6 +85,11 @@ export function applyManualEntityPatch(
       delete merged.revealed_at_floor;
       delete merged.revealed_at_day;
       delete merged.reveal_note;
+    }
+    if (manual_physiology) {
+      const nextPhys = applyManualPhysiologyPatch(e.physiology, manual_physiology, head.story_day);
+      if (nextPhys) merged.physiology = nextPhys;
+      else delete merged.physiology;
     }
     return merged;
   });

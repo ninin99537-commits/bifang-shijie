@@ -1,4 +1,4 @@
-import type { EntityRecord, PhysiologyEventInput, PhysiologyMeta } from '@/storage/schema';
+import type { EntityRecord, ManualPhysiologyPatch, PhysiologyEventInput, PhysiologyMeta } from '@/storage/schema';
 
 export const PROTECTION_FACTOR: Record<string, number> = {
   无: 1.0,
@@ -19,6 +19,60 @@ function computePhase(cycleDay: number, cycleLen: number): string {
   if (cycleDay < ovulation - 1) return '卵泡期';
   if (cycleDay <= ovulation + 1) return '排卵期';
   return '黄体期';
+}
+
+/** 玩家手动校准女性生理状态（与后续时间推进、6 周疑似、自然断奶完全共用同一套锚点语义） */
+export function applyManualPhysiologyPatch(
+  current: PhysiologyMeta | undefined,
+  patch: ManualPhysiologyPatch,
+  storyDay: number | null,
+): PhysiologyMeta | undefined {
+  if (patch.mode === 'clear') return undefined;
+  if (patch.mode === 'inapplicable') {
+    return { applicable: false, awareness: '未知', last_checked_day: storyDay };
+  }
+  const cycleLen = current?.cycle_length_days ?? 28;
+  if (patch.mode === 'cycle' || patch.mode === 'ovulation') {
+    const cycleDay = patch.mode === 'ovulation'
+      ? Math.max(10, cycleLen - 14)
+      : Math.max(1, Math.min(cycleLen, current?.conception_day == null && current?.lactation_month === undefined ? (current?.cycle_day ?? 7) : 7));
+    return {
+      applicable: true,
+      cycle_length_days: cycleLen,
+      cycle_day: cycleDay,
+      phase: computePhase(cycleDay, cycleLen),
+      awareness: '未知',
+      last_checked_day: storyDay,
+      ...(current?.protection ? { protection: current.protection } : {}),
+    };
+  }
+  if (patch.mode === 'pregnant') {
+    const weeks = Math.max(0, Math.min(42, Math.round(patch.weeks ?? 0)));
+    const awareness = patch.awareness ?? '未知';
+    return {
+      applicable: true,
+      cycle_length_days: cycleLen,
+      cycle_day: 1,
+      conception_day: storyDay !== null ? storyDay - weeks * 7 : 0,
+      conception_unanchored: storyDay === null,
+      pregnancy_week: weeks,
+      phase: `孕${weeks}周`,
+      awareness,
+      last_checked_day: storyDay,
+    };
+  }
+  const months = Math.max(0, Math.min(36, Math.round((patch.months ?? 0) * 10) / 10));
+  const days = Math.min(1080, Math.round(months * 30));
+  return {
+    applicable: true,
+    cycle_length_days: cycleLen,
+    cycle_day: 1,
+    lactation_month: months,
+    lactation_days: days,
+    phase: `哺乳期${months}月`,
+    awareness: '已确认',
+    last_checked_day: storyDay,
+  };
 }
 
 function baseConceptionProbability(cycleDay: number, cycleLen: number): number {

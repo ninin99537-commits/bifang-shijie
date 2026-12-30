@@ -8,7 +8,7 @@ import { publicKnowledge, unreadReaches } from '@/storage/visibility';
 import { collectAncestorRevIds, isMemoryInvalidatedInBranch } from '@/storage/repository';
 import type { MainAiRecallSnapshot } from '@/storage/events';
 import { createAutoSyncController } from '@/storage/sync';
-import { ChatBackupSchema, GlobalSettingsSchema, hashText, isNarrativeRecord, type BootstrapLoreCatalog, type BootstrapTemplate, type ChatMeta, type ClueRecord, type CommSpeed, type EntityRecord, type GlobalSettings, type InjectionPosition, type InjectionRole, type KeyItemRecord, type LlmConfig, type MemoryKind, type MemoryRecord, type MemoryRuntimeConfig, type ProtagonistSkill, type ProtagonistState, type Revision, type RevisionHeader, type RumorRecord, type RunTrace, type SceneRecord, type ThreadRecord, type UiTheme, type WorldMetric, type WorldbookTarget } from '@/storage/schema';
+import { ChatBackupSchema, GlobalSettingsSchema, hashText, isNarrativeRecord, type BootstrapLoreCatalog, type BootstrapTemplate, type ChatMeta, type ClueRecord, type CommSpeed, type GlobalSettings, type InjectionPosition, type InjectionRole, type KeyItemRecord, type LlmConfig, type MemoryKind, type MemoryRecord, type MemoryRuntimeConfig, type ProtagonistSkill, type ProtagonistState, type Revision, type RevisionHeader, type RumorRecord, type RunTrace, type SceneRecord, type ThreadRecord, type UiTheme, type WorldMetric, type WorldbookTarget } from '@/storage/schema';
 import {
   applyWorldInjection,
   buildWorldLoreSourceFromCatalog,
@@ -1352,14 +1352,7 @@ async function onCopyReport(): Promise<void> {
 
 async function onUpdateEntity(
   entityId: string,
-  patch: Partial<
-    Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
-      state?: Partial<EntityRecord['state']>;
-      player_impression?: string;
-      stance_stage?: string;
-      affection_stage?: string;
-    }
-  >,
+  patch: Parameters<WorldEngine['updateEntityPatch']>[2],
 ): Promise<void> {
   if (!chat.value || busy.value) return;
   const chatId = chat.value.chat_id;
