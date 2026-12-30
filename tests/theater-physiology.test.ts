@@ -142,4 +142,30 @@ describe('生理监测与防剧透投影', () => {
     const rCleared = applyManualEntityPatch(rLac, 'npc_2', { manual_physiology: { mode: 'clear' } });
     expect(rCleared.snapshot.entities[0].physiology).toBeUndefined();
   });
+
+  it('同日封顶补差：先戴套未中、同日再无防护按差额补判，且每次未受孕均写明透明日志', () => {
+    const npc = mkNpc('npc_3', '沈宁');
+    npc.physiology = { applicable: true, cycle_length_days: 28, cycle_day: 14, phase: '排卵期', awareness: '未知', last_checked_day: 200 };
+
+    // 1. 同日第一次戴套（1.5%）未中，记录明确日志
+    const n1 = applyPhysiologyEvents(
+      [npc],
+      [{ entity_name: '沈宁', kind: 'intercourse', protection: '避孕套', count: 1, evidence: '' }],
+      200,
+      () => 0.5,
+    );
+    expect(npc.physiology.conception_day).toBeUndefined();
+    expect(n1.join('\n')).toContain('未受孕（排卵期·避孕套，概率 1.5%）');
+
+    // 2. 同日第二次无防护，总概率升至 ~30.15%，补判概率 ~29.1%，rng=0.2 命中受孕
+    const n2 = applyPhysiologyEvents(
+      [npc],
+      [{ entity_name: '沈宁', kind: 'intercourse', protection: '无', count: 1, evidence: '' }],
+      200,
+      () => 0.2,
+    );
+    expect(npc.physiology.conception_day).toBe(200);
+    expect(npc.physiology.awareness).toBe('未知');
+    expect(n2.join('\n')).toContain('触发受孕（本人未知，排卵期·无·同日补判');
+  });
 });

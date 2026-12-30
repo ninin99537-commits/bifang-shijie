@@ -129,8 +129,11 @@ export const PhysiologyMetaSchema = z.object({
   awareness: z.enum(['未知', '疑似', '已确认']).default('未知'),
   protection: z.string().optional(),
   last_checked_day: z.number().nullable().optional(),
-  /** 最近一次进行受孕掷骰的剧情日（持久化保证同一剧情日跨多楼只判一次） */
+  /** 最近一次受孕判定日及当日已结算的风险累计（同日封顶补差用） */
   last_intercourse_day: z.number().nullable().optional(),
+  last_intercourse_factor: z.number().min(0).max(1).optional(),
+  last_intercourse_weighted: z.number().min(0).optional(),
+  last_intercourse_prob: z.number().min(0).max(1).optional(),
 });
 
 export const EntityRecordSchema = z.object({

@@ -243,12 +243,11 @@ export function applyPhysiologyEvents(
             : computePhase(meta.cycle_day ?? 1, cycleLen);
     }
 
-    // 3. 处理性行为 / 受孕判定（跨楼持久化 last_intercourse_day：同一剧情日只判一次，多次加成封顶 ×1.3）
-    let judgedToday =
+    // 3. 处理性行为 / 受孕判定（同日封顶补差：按当日最高防护风险与有效累计次数算目标总概率，封顶 ×1.3，仅补掷增量差额，并始终写入运行记录）
+    const sameDay =
       storyDay !== null &&
       meta.last_intercourse_day != null &&
       meta.last_intercourse_day === storyDay;
-    // 同一天有多条 intercourse 事件时，按防护风险最高（PROTECTION_FACTOR 最大）的一条做受孕判定，防止第一条戴套跳过第二条无防护
     const intercourseEvents = list
       .filter((ev) => ev.kind === 'intercourse')
       .map((ev) => {
@@ -260,6 +259,7 @@ export function applyPhysiologyEvents(
       .sort((a, b) => b.factor - a.factor || (b.ev.count ?? 1) - (a.ev.count ?? 1));
     const highestRiskIntercourse = intercourseEvents[0];
     let intercourseHandled = false;
+    const pct = (n: number) => `${(n * 100).toFixed(1)}%`;
 
     for (const ev of list) {
       if (ev.kind === 'awareness' && ev.awareness) {
@@ -277,6 +277,10 @@ export function applyPhysiologyEvents(
         meta.cycle_day = 1;
         meta.awareness = '已确认';
         meta.phase = '哺乳期0月';
+        meta.last_intercourse_day = null;
+        meta.last_intercourse_factor = undefined;
+        meta.last_intercourse_weighted = undefined;
+        meta.last_intercourse_prob = undefined;
         notes.push(`${entity.name}分娩→哺乳期`);
       } else if (ev.kind === 'wean') {
         if (meta.lactation_month === undefined) continue;
@@ -286,19 +290,51 @@ export function applyPhysiologyEvents(
         meta.phase = computePhase(1, cycleLen);
         notes.push(`${entity.name}断奶→生理周期恢复`);
       } else if (ev.kind === 'intercourse') {
-        if (meta.conception_day != null || judgedToday || intercourseHandled || !highestRiskIntercourse) continue;
+        if (meta.conception_day != null || intercourseHandled || !highestRiskIntercourse) continue;
         intercourseHandled = true;
-        const { ev: bestEv, protKey } = highestRiskIntercourse;
-        const totalCount = intercourseEvents.reduce((acc, x) => acc + Math.max(1, x.ev.count ?? 1), 0);
-        judgedToday = true;
-        if (storyDay !== null) meta.last_intercourse_day = storyDay;
+        const { protKey, factor: roundMaxFactor } = highestRiskIntercourse;
+        const roundWeighted = intercourseEvents.reduce((acc, x) => acc + Math.max(1, x.ev.count ?? 1) * x.factor, 0);
+        const phaseLabel = meta.phase || computePhase(meta.cycle_day ?? 14, cycleLen);
         const base = baseConceptionProbability(meta.cycle_day ?? 14, cycleLen);
         const lactationFactor =
           meta.lactation_month !== undefined && meta.lactation_month < 6 ? 0.15 : 1.0;
-        const repeatBoost = Math.min(1.3, 1 + Math.max(0, Math.max(bestEv.count ?? 1, totalCount) - 1) * 0.1);
-        const prob = Math.min(0.95, base * PROTECTION_FACTOR[protKey] * repeatBoost * lactationFactor);
+
+        const prevFactor = sameDay ? (meta.last_intercourse_factor ?? 1.0) : 0;
+        const prevWeighted = sameDay ? (meta.last_intercourse_weighted ?? prevFactor) : 0;
+        const prevProb = sameDay
+          ? (meta.last_intercourse_prob ?? Math.min(0.95, base * prevFactor * lactationFactor))
+          : 0;
+
+        const maxFactor = sameDay ? Math.max(prevFactor, roundMaxFactor) : roundMaxFactor;
+        const totalWeighted = sameDay ? prevWeighted + roundWeighted : roundWeighted;
+        const effectiveCount = maxFactor > 0 ? totalWeighted / maxFactor : 0;
+        const repeatBoost = Math.min(1.3, 1 + Math.max(0, effectiveCount - 1) * 0.1);
+        const targetProb = Math.min(0.95, base * maxFactor * repeatBoost * lactationFactor);
+
+        if (sameDay && targetProb <= prevProb + 1e-9) {
+          notes.push(
+            `${entity.name}受孕判定：本日已达上限/更高风险（${phaseLabel}·当日总概率 ${pct(prevProb)}），未追加掷骰`,
+          );
+          continue;
+        }
+
+        const deltaProb = sameDay
+          ? Math.min(1, Math.max(0, (targetProb - prevProb) / Math.max(1e-6, 1 - prevProb)))
+          : targetProb;
+
+        if (storyDay !== null) {
+          meta.last_intercourse_day = storyDay;
+          meta.last_intercourse_factor = maxFactor;
+          meta.last_intercourse_weighted = totalWeighted;
+          meta.last_intercourse_prob = targetProb;
+        }
+
         const roll = rng();
-        if (roll < prob) {
+        const detailTag = sameDay
+          ? `${phaseLabel}·${protKey}·同日补判，补判概率 ${pct(deltaProb)} / 当日总概率 ${pct(targetProb)}`
+          : `${phaseLabel}·${protKey}，概率 ${pct(targetProb)}`;
+
+        if (roll < deltaProb) {
           if (storyDay !== null) {
             meta.conception_day = storyDay;
             meta.conception_unanchored = false;
@@ -308,7 +344,7 @@ export function applyPhysiologyEvents(
             meta.cycle_day = 1;
             meta.awareness = '未知';
             meta.phase = '孕0周';
-            notes.push(`${entity.name}触发受孕（本人未知，p=${prob.toFixed(3)}）`);
+            notes.push(`${entity.name}触发受孕（本人未知，${detailTag}）`);
           } else {
             meta.conception_day = 0;
             meta.conception_unanchored = true;
@@ -318,8 +354,10 @@ export function applyPhysiologyEvents(
             meta.cycle_day = 1;
             meta.awareness = '未知';
             meta.phase = '孕0周';
-            notes.push(`${entity.name}触发受孕（无日历锚点，p=${prob.toFixed(3)}）`);
+            notes.push(`${entity.name}触发受孕（无日历锚点，${detailTag}）`);
           }
+        } else {
+          notes.push(`${entity.name}受孕判定：未受孕（${detailTag}）`);
         }
       }
     }

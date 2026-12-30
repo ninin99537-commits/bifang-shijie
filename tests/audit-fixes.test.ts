@@ -399,21 +399,37 @@ describe('三视角深度审计修复回归集', () => {
         last_checked_day: 100,
       },
     });
-    // 第一次同房未受孕 (rng=0.99)，同日第二楼再次调用应因 last_intercourse_day === 100 跳过
-    applyPhysiologyEvents(
+    // 第一次同房未受孕 (rng=0.99，总概率 30%)，同日第二楼按增量差额补判（4.3%）而非重掷满额 30%；封顶 ×1.3 后不再追加掷骰
+    const missNotes1 = applyPhysiologyEvents(
       [npc],
       [{ entity_name: '克洛伊', kind: 'intercourse', protection: '无', count: 1, evidence: '' }],
       100,
       () => 0.99,
     );
     expect(npc.physiology?.last_intercourse_day).toBe(100);
+    expect(missNotes1.join('\n')).toContain('未受孕');
     applyPhysiologyEvents(
       [npc],
       [{ entity_name: '克洛伊', kind: 'intercourse', protection: '无', count: 1, evidence: '' }],
       100,
-      () => 0.001, // 即使必然命中也必须被同日锁拦截
+      () => 0.1, // 高于同日差额 4.3%（若错误重掷满额 30% 则会命中）
     );
     expect(npc.physiology?.conception_day ?? null).toBeNull();
+    // 累计达到 ×1.3 封顶后，即使 rng=0.001 也不再追加掷骰
+    applyPhysiologyEvents(
+      [npc],
+      [{ entity_name: '克洛伊', kind: 'intercourse', protection: '无', count: 2, evidence: '' }],
+      100,
+      () => 0.99,
+    );
+    const cappedNotes = applyPhysiologyEvents(
+      [npc],
+      [{ entity_name: '克洛伊', kind: 'intercourse', protection: '无', count: 1, evidence: '' }],
+      100,
+      () => 0.001,
+    );
+    expect(npc.physiology?.conception_day ?? null).toBeNull();
+    expect(cappedNotes.join('\n')).toContain('未追加掷骰');
 
     // 次日受孕，推进 45 天（6周）应自动由“未知”转“疑似”
     applyPhysiologyEvents(
