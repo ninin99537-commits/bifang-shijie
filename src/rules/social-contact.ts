@@ -94,7 +94,7 @@ export function buildSocialContacts(
   const parents = new Set(entities.filter((e) => e.kind === 'region').map((e) => e.parent_id));
   const broad = new Set(entities.filter((e) => parents.has(e.entity_id)).map((e) => e.name));
   const places = new Map(actors.map((e) => {
-    // 保留场所层级，不能把南北两个校区的办公室当作同一间。
+    // 保留场所层级，不能把不同地区的同名房间当作同一间。
     const place = e.state.location_detail.trim();
     return [e.entity_id, broad.has(place) ? '' : place];
   }));

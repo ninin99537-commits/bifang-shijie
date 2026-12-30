@@ -50,11 +50,11 @@ function save() {
     <div class="ew-fields">
       <div class="ew-field">
         <label for="ew-proto-identity">当前身份</label>
-        <input id="ew-proto-identity" v-model="identity" class="ew-input" placeholder="如：游历账房" />
+        <input id="ew-proto-identity" v-model="identity" class="ew-input" placeholder="如：当前身份或职业" />
       </div>
       <div class="ew-field">
         <label for="ew-proto-outfit">衣着</label>
-        <input id="ew-proto-outfit" v-model="outfit" class="ew-input" placeholder="如：青布长衫" />
+        <input id="ew-proto-outfit" v-model="outfit" class="ew-input" placeholder="如：当前穿着" />
       </div>
       <div class="ew-field">
         <label for="ew-proto-status">身体/状态</label>
@@ -68,8 +68,8 @@ function save() {
     </div>
     <div v-for="(row, i) in rows" :key="i" class="ew-field">
       <div class="ew-inline">
-        <input v-model="row.name" class="ew-input" :aria-label="`资源名称 ${i + 1}`" placeholder="名称，如干粮" />
-        <input v-model="row.value" class="ew-input" :aria-label="`资源余量 ${i + 1}`" placeholder="余量，如三份" />
+        <input v-model="row.name" class="ew-input" :aria-label="`资源名称 ${i + 1}`" placeholder="名称，如现金/补给" />
+        <input v-model="row.value" class="ew-input" :aria-label="`资源余量 ${i + 1}`" placeholder="余量，如 500元 / 3份" />
         <button type="button" class="ew-btn ew-btn-sm" :aria-label="`移除资源 ${row.name || i + 1}`" @click="rows.splice(i, 1)">移除</button>
       </div>
       <p v-if="reserved.has(row.name.trim())" class="ew-note">保存后这项只用关联数值。若是别处的同名资源，请写明存放处。</p>

@@ -111,7 +111,7 @@ export interface RunRoundRequest {
   latestFloorRawText?: string;
   isMultiFloorBatch?: boolean;
   userInput?: string;
-  /** 当前玩家角色名（如 Lim），用于关系网与知情传播将其识别为 PLAYER */
+  /** 当前玩家角色名，用于关系网与知情传播将其识别为 PLAYER */
   playerName?: string;
   /** 当前玩家人设摘要（来自 ST User Persona） */
   playerPersona?: string;
