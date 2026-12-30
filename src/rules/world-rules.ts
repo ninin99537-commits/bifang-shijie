@@ -11,6 +11,7 @@ import {
   isCalendarDayMode,
   makeId,
   parseClockMinutes,
+  parseGregorianYmd,
   parseStoryDay,
   resourceFieldKey,
   linkedResourceNames,
@@ -123,9 +124,11 @@ export function advanceBackstageClock(input: {
 
   const hasSpan =
     input.timeSpanHours !== null && Number.isFinite(input.timeSpanHours) && input.timeSpanHours >= 0;
-  const effectiveDeltaHours = hasSpan
-    ? input.timeSpanHours!
-    : dayAdvanced > 0 ? dayAdvanced * 12 : DEFAULT_UNKNOWN_SPAN_HOURS;
+  const defaultHours = dayAdvanced === 1 ? 12 : DEFAULT_UNKNOWN_SPAN_HOURS;
+  // 现场时长可能只覆盖最后一幕，跨日时至少算上首尾之间的完整天数。
+  const effectiveDeltaHours = dayAdvanced >= 2
+    ? Math.max(hasSpan ? input.timeSpanHours! : 0, (dayAdvanced - 1) * 24)
+    : hasSpan ? input.timeSpanHours! : defaultHours;
   const pendingHours = roundHours(prevPending + effectiveDeltaHours);
   const rhythmHours = roundHours(prevRhythm + effectiveDeltaHours);
   const shouldRunStage2 =
@@ -2424,6 +2427,16 @@ export function applyStage1Output(
       created_at: Date.now(),
     });
     notes.push(`已故:${e.name}`);
+  }
+
+  // 先采纳本轮明示的生日和生死变动，再为公历启用前建档的人物补生日。
+  if (parseGregorianYmd(ctx.storyTime)) {
+    for (const e of snap.entities) {
+      if (e.kind !== 'npc' || e.status === 'deceased' || e.status === 'archived') continue;
+      if (!e.age || e.birth_date || e.locked_fields.includes('birth_date')) continue;
+      const birth = deriveBirthDateFromAge(e.age, e.birth_date, ctx.storyTime, e.entity_id || e.name);
+      if (birth) e.birth_date = birth;
+    }
   }
 
   // 7. 记忆与正面剧情纪要入库（来源校验 + 绝不硬截断 + 去重与旧事实失效标记）

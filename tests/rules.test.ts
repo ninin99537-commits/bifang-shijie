@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  advanceBackstageClock,
   applyStage1Output,
   applyWorldDelta,
   parseStoryDay,
@@ -198,6 +199,31 @@ describe('玩家约定的时间与结算', () => {
 });
 
 describe('确定性规则引擎', () => {
+  it.each([
+    [1, 0.25, 0.25],
+    [1, null, 12],
+    [2, 0.25, 24],
+    [14, 0.25, 312],
+    [14, 336, 336],
+    [98, null, 2328],
+  ])('跨 %i 天、现场报 %s 小时，幕后按 %i 小时推进', (days, timeSpanHours, hours) => {
+    const step = advanceBackstageClock({ prevStoryDay: 0, storyDay: days, timeSpanHours, hasUrgentEvent: false });
+    expect(step).toMatchObject({ effectiveDeltaHours: hours, stage2SpanHours: hours, shouldRunStage2: true });
+  });
+
+  it('幕后从满七天起标出天数，并提醒清理过期的短期掩饰', () => {
+    const messages = (timeSpanHours: number) => buildStage2Turn0Messages({
+      chat: createDefaultChatMeta('c'), snapshot: createEmptySnapshot(), storyTime: '第8天',
+      storyDay: 8, storyOrder: 2, timeSpanHours, focusNpcIds: [], hotMemories: [],
+    });
+    const [rules, context] = messages(168);
+    expect(context.content).toContain('约 7 天（168 小时）');
+    expect(rules.content).toMatch(/3\. 时间尺度铁律.*昨晚.*clear_secret_scheme=true/);
+    const [shortRules, shortContext] = messages(167);
+    expect(shortContext.content).toContain('本轮流逝时长:167 小时');
+    expect(shortRules.content).not.toMatch(/3\. 时间尺度铁律.*昨晚/);
+  });
+
   it('店长轮换日常工作不会消除招工停滞，真正改动目标才重算', () => {
     const base = createEmptySnapshot();
     const manager = makeNpc('manager', '店长');
@@ -474,14 +500,14 @@ describe('确定性规则引擎', () => {
     expect(rollResistance('a', '潜入', 'high', () => 0.95).outcome).toBe('反噬暴露');
   });
 
-  it('立场衰减止步于「路人」；恋爱名分缺依据拒改、病娇情欲回落按粘性折算', () => {
+  it('立场单轮最多衰减 5 分；恋爱名分缺依据拒改、病娇情欲回落按粘性折算', () => {
     const entities = [
       makeNpc('n1', '沈言'),
       makeNpc('n2', '苏璃', { romance_mode: 'on', romance_temperament: '病娇' }),
     ];
     const relations: RelationEdge[] = [];
 
-    // 立场拉近 + 25 天后衰减
+    // 立场拉近后直接跳到第 80 天
     applyStanceEvents(
       relations,
       entities,
@@ -499,7 +525,7 @@ describe('确定性规则引擎', () => {
       storyTime: '第80天',
       storyDay: 80,
     });
-    expect(s1.stance_value).toBe(34); // 不跌破路人地板
+    expect(s1.stance_value).toBe(79);
 
     // 恋爱：病娇敏感度 1.6、粘性 0.2；名分缺依据拒绝
     applyRomanceEvents(

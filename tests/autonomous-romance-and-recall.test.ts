@@ -8,6 +8,7 @@ import {
   createDefaultChatMeta,
   createEmptySnapshot,
   deriveBirthDateFromAge,
+  parseStoryDay,
   type EntityRecord,
   type RelationEdge,
   type Revision,
@@ -60,6 +61,21 @@ function makeNpc(id: string, name: string, extra?: Partial<EntityRecord>): Entit
 }
 
 describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩容', () => {
+  it('单轮跳过 154 天最多扣 5 分，不跌破路人下限，次日不补扣', () => {
+    const npcs = [makeNpc('a', '姐姐'), makeNpc('b', '邻居')];
+    const edges = npcs.map((npc, i) => RelationEdgeSchema.parse({
+      from_id: npc.entity_id, to_id: 'PLAYER', stance_value: i ? 36 : 92,
+      stance_stage: i ? '路人' : '亲近', last_interaction_day: 1,
+    }));
+    applyStanceEvents(edges, npcs, [], { revId: 'r2', floor: 2, storyTime: '第155天', storyDay: 155 });
+    expect(edges).toMatchObject([
+      { stance_value: 87, stance_stage: '亲近', last_interaction_day: 1, last_stance_decay_day: 155 },
+      { stance_value: 34, stance_stage: '路人' },
+    ]);
+    applyStanceEvents(edges, npcs, [], { revId: 'r3', floor: 3, storyTime: '第156天', storyDay: 156 });
+    expect(edges[0].stance_value).toBe(86);
+  });
+
   it('重新互动后立场有完整的 15 天缓冲，旧衰减日不再补扣', () => {
     const npc = makeNpc('n', '老王');
     const edge = RelationEdgeSchema.parse({
@@ -755,6 +771,37 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     expect(blocks[0].cache_control).toEqual({ type: 'ephemeral' });
     expect(blocks[1].cache_control).toBeUndefined();
     expect(formatted[1]).not.toHaveProperty('cache_prefix_len');
+  });
+
+  it('婴儿按完整月龄或实际天数显示，满周岁后按岁显示', () => {
+    const age = (date: string) => computeDisplayAge('2024-02-28', date);
+    expect(age('2024-02-28')).toBe('刚出生');
+    expect(age('2024-03-01')).toBe('2天');
+    expect(age('2024-03-28')).toBe('1个月');
+    expect(age('2025-02-27')).toBe('11个月');
+    expect(age('2025-02-28')).toBe('1岁');
+  });
+
+  it('首次出现公历时给待登场人物补生日，跨年不重算，不改锁定或已故档案', () => {
+    const base = createEmptySnapshot();
+    base.entities.push(
+      makeNpc('a', '林薇', { age: '18岁', status: 'unintroduced' }),
+      makeNpc('b', '苏晴', { age: '22岁', locked_fields: ['birth_date'] }),
+      makeNpc('c', '周远', { age: '37岁', status: 'deceased' }),
+      makeNpc('d', '赵云', { age: '40岁', status: 'archived' }),
+    );
+    const advance = (snapshot: typeof base, storyTime: string) =>
+      applyStage1Output(snapshot, Stage1OutputSchema.parse({ story_time: storyTime }), {
+        chatId: 'c', revId: storyTime, floor: 2, storyTime, storyDay: parseStoryDay(storyTime),
+        storyOrder: 2, stanceEnabled: false,
+      }).snapshot;
+    const undated = advance(base, '第3天');
+    const dated = advance(undated, '2018-09-03');
+    const birth = deriveBirthDateFromAge('18岁', undefined, '2018-09-03', 'a');
+    expect(undated.entities[0].birth_date).toBeUndefined();
+    expect(dated.entities.map((e) => e.birth_date)).toEqual([birth, undefined, undefined, undefined]);
+    const later = advance(dated, '2021-09-03');
+    expect(computeDisplayAge(later.entities[0].birth_date, '2021-09-03')).toBe('21岁');
   });
 
   it('7. 游玩中新实体基础档案、确定性分散生日推导、增量补档与绿灯投影', () => {

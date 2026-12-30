@@ -31,6 +31,7 @@ const STANCE_STRENGTH: Record<string, number> = { 微: 2, 小: 4, 中: 6, 大: 9
 const STANCE_SINGLE_ROUND_CAP = 10;
 const STANCE_DAILY_CAP = 16;
 const STANCE_DECAY_START_DAYS = 15;
+const STANCE_SINGLE_ROUND_DECAY_CAP = 5;
 const STANCE_DECAY_FLOOR = 34; // 「路人」下界，负端只能由事件驱动
 const HYSTERESIS = 2;
 
@@ -481,7 +482,7 @@ export function applyStanceEvents(
         );
         const deltaDays = Math.max(0, ctx.storyDay - prevDecayAnchor);
         if (deltaDays > 0) {
-          const decay = Math.min(edge.stance_value - STANCE_DECAY_FLOOR, deltaDays);
+          const decay = Math.min(edge.stance_value - STANCE_DECAY_FLOOR, deltaDays, STANCE_SINGLE_ROUND_DECAY_CAP);
           edge.stance_value = clamp100(edge.stance_value - decay);
           edge.stance_stage = stageWithHysteresis(
             edge.stance_value,

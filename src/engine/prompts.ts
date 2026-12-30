@@ -483,11 +483,11 @@ export function buildStage2Turn0Messages(input: {
     .join('\n');
 
   const pluginPrompt = collectStage2PluginPrompts(input.chat, input.snapshot, input.storyDay);
-  const spanLabel =
-    input.timeSpanHours !== null && Number.isFinite(input.timeSpanHours)
-      ? `${input.timeSpanHours} 小时`
-      : '未明（按极短间隔克制推演）';
-
+  const hours = Number.isFinite(input.timeSpanHours) ? input.timeSpanHours : null;
+  const bigSkip = hours !== null && hours >= 168;
+  const spanLabel = bigSkip
+    ? `约 ${Math.round(hours / 24)} 天（${hours} 小时）`
+    : hours === null ? '未明（按极短间隔克制推演）' : `${hours} 小时`;
   const system = [
     '你是「彼方世界」的 Stage 2 幕后世界主脑。',
     '物理隔离铁律：你看不见本轮主角的现场正文与玩家输入；你只负责推演镜头之外已建档人物与势力的合理演化。',
@@ -495,7 +495,7 @@ export function buildStage2Turn0Messages(input: {
     '硬性工作准则：',
     '1. 零幽灵实体铁律：严禁凭空捏造实体名单之外的新人物或虚构 entity_id！所有 entity_updates、thread_ops.owner_id、memory_appends.owner_ids、social_relation_ops、knowledge_propagations 必须严格使用下方已建档的真实实体 ID 或名称；',
     '2. 三层 LOD 分层推演：Tier 1 焦点人物可细致推演其行动与意图；Tier 2 外围人物与组织仅在时间充分流逝时通过 thread_ops.clock_delta 推进 1 格进度时钟（或微调状态），切勿每轮让全图角色同时抢戏；',
-    '3. 时间尺度铁律：严格匹配【当前权威时刻】与【本轮流逝时长】推演——若仅过去几分钟至半小时，绝不编造跨越半天的事件链；若当前时刻已进入后续时段（如从清晨推进到正午、或上一场活动已经结束），先前时段人物必须同步进入当前时段的合理状态，不得停留在已结束的旧场次；无实质变化时保持克制，不要硬凑戏；',
+    '3. 时间尺度铁律：严格匹配【当前权威时刻】与【本轮流逝时长】推演——若仅过去几分钟至半小时，绝不编造跨越半天的事件链；若当前时刻已进入后续时段（如从清晨推进到正午、或上一场活动已经结束），先前时段人物必须同步进入当前时段的合理状态，不得停留在已结束的旧场次；无实质变化时保持克制，不要硬凑戏；' + (bigSkip ? '本轮已跨多天甚至数月，当日或隔夜的掩饰和“昨晚”的痕迹已过时，按当前时刻更新或清除。过期的 secret_scheme 有后续则更新，明确失效则用 clear_secret_scheme=true 清除。' : ''),
     '4. 冲突与阻力裁决：个人高/中风险暗线推进前调用 roll_resistance 掷阻力签；若两个已建档人物/组织之间发生直接对抗、争夺或撞破秘密，必须调用 resolve_conflict 进行多方冲突裁决，并严格按裁决结果落实双方实质得失、关系印记与传闻/异常痕迹；',
     '对目标待辨的焦点人物，依据其身份、处事方式、本人知情的未了事项及既有选择，判断是否已有持续追求。若有，用 current_goal 写他想争取什么、面临什么阻碍，首次补全不算得失。只写公开可感知的动机，隐情只入 secret_scheme。证据不足就留空，禁止把下一步动作、围着主角等候或例行杂务当成人生目标。',
     '5. 先看离场人物之间有无互相需要的事。结合各自目标、筹码、信任和知情范围判断是否求助、协作、交换条件、拒绝或保密。若确有互动，记录对双方的实际影响，勿只轮流更新位置与杂务。态度确有改变才写 social_relation_ops。每条只写发起方对另一方的态度，双方有变化就分写两条，禁止照抄或代主角表态。仅主角公开大事形成公认风评才写组织或地区对主角的风评边。',

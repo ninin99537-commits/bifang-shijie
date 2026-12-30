@@ -1984,7 +1984,7 @@ export function makeId(prefix: string): string {
 
 const MONTH_DAYS_NON_LEAP = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
 
-function parseGregorianYmd(text?: string): { year: number; month: number; day: number } | null {
+export function parseGregorianYmd(text?: string): { year: number; month: number; day: number } | null {
   const s = String(text ?? '').trim();
   if (!s) return null;
   const m = s.match(/(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})/);
@@ -2119,17 +2119,18 @@ export function deriveBirthDateFromAge(
 }
 
 /** 根据出生日期与当前剧情时刻动态计算精确年龄（跨生日自动长一岁；无公历时回退 age 文本） */
-export function computeDisplayAge(
-  birthDate: string | undefined,
-  storyTime: string | undefined,
-  fallbackAge?: string,
-): string {
+export function computeDisplayAge(birthDate: string | undefined, storyTime: string | undefined, fallbackAge?: string): string {
   const b = parseGregorianYmd(birthDate);
   const s = parseGregorianYmd(storyTime);
   if (b && s) {
-    let yrs = s.year - b.year;
-    if (s.month < b.month || (s.month === b.month && s.day < b.day)) yrs--;
-    if (yrs >= 0 && yrs <= 200) return `${yrs}岁`;
+    const months = (s.year - b.year) * 12 + (s.month - b.month) - (s.day < b.day ? 1 : 0);
+    const yrs = Math.floor(months / 12);
+    if (yrs > 0 && yrs <= 200) return `${yrs}岁`;
+    if (yrs === 0) {
+      if (months >= 1) return `${months}个月`;
+      const days = utcDateToEpochDay(s.year, s.month, s.day) - utcDateToEpochDay(b.year, b.month, b.day);
+      return days > 0 ? `${days}天` : '刚出生';
+    }
   }
   return String(fallbackAge ?? '').trim();
 }
