@@ -1092,6 +1092,7 @@ function applyProtagonistState(
   fields: ApplyContext['resourceFields'],
   storyDay: number | null,
   storyTime?: string,
+  playerGender?: EntityRecord['gender'],
 ): void {
   const cur = snap.protagonist ?? { identity: '', outfit: '', status: '', resources: '' };
   if (cur.resource_fields && fields?.length) {
@@ -1102,6 +1103,8 @@ function applyProtagonistState(
     cur.status_until_day = null;
     delete cur.status_until_label;
   }
+  const nextGender = playerGender ?? upd?.gender;
+  if (nextGender) cur.gender = nextGender;
   if (upd) {
     updateStoryResources(cur, upd);
     for (const key of ['identity', 'outfit'] as const) {
@@ -1117,7 +1120,7 @@ function applyProtagonistState(
     }
     if (cur.status && upd.status_until_label) cur.status_until_label = upd.status_until_label;
   }
-  snap.protagonist = cur.identity || cur.outfit || cur.status || cur.resources || cur.resource_fields || cur.story_resources ? cur : undefined;
+  snap.protagonist = cur.identity || cur.outfit || cur.status || cur.gender || cur.resources || cur.resource_fields || cur.story_resources ? cur : undefined;
 }
 
 function findItemLoose(items: KeyItemRecord[], name: string, aliases?: readonly string[]): number {
@@ -2601,7 +2604,7 @@ export function applyStage1Output(
     storyTime: ctx.storyTime,
     storyDay: ctx.storyDay,
     playerName: ctx.playerName,
-    playerGender: out.player_gender,
+    playerGender: out.player_gender ?? out.protagonist_update?.gender ?? snap.protagonist?.gender,
     factionTurnEnabled: ctx.factionTurnEnabled,
     stanceEnabled: ctx.stanceEnabled,
     romanceAuto: ctx.romanceAuto,
@@ -2622,7 +2625,7 @@ export function applyStage1Output(
   if (ctx.stanceEnabled) {
     notes.push(...applyStanceEvents(snap.relations, snap.entities, out.stance_events, relCtx));
   }
-  notes.push(...processAutonomousInteractions(snap.relations, snap.entities, out.presence_map, relCtx));
+  notes.push(...processAutonomousInteractions(snap.relations, snap.entities, out.presence_map, relCtx, out.romance_events));
   if (snap.entities.some((e) => isRomanceActive(e))) {
     notes.push(...applyRomanceEvents(snap.relations, snap.entities, out.romance_events, relCtx));
   }
@@ -2667,7 +2670,7 @@ export function applyStage1Output(
 
   // 9.5 剧情续接点、主角动态状态、重要物品、未解线索与信息差、（可选）主角技能
   Object.assign(snap, settleContinuations(snap, out.continuation_ops));
-  applyProtagonistState(snap, out.protagonist_update, ctx.resourceFields, ctx.storyDay, ctx.storyTime);
+  applyProtagonistState(snap, out.protagonist_update, ctx.resourceFields, ctx.storyDay, ctx.storyTime, out.player_gender);
   if ((out.item_ops?.length ?? 0) > 0) {
     applyItemOps(snap, out.item_ops, notes, ctx.playerName);
   }

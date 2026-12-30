@@ -16,6 +16,7 @@ import type {
   ThreadRecord,
 } from '@/storage/schema';
 import {
+  AFFECTION_STAGE_OPTIONS,
   ATTACHMENT_STYLE_LABEL,
   ATTACHMENT_STYLE_OPTIONS,
   AWARENESS_CONFIRMED,
@@ -28,6 +29,7 @@ import {
   ROMANCE_MODE_OPTIONS,
   ROMANCE_TEMPERAMENT_OPTIONS,
   SIM_TIER_LABEL,
+  STANCE_STAGE_OPTIONS,
   THREAD_KIND_LABEL,
   THREAD_STATUS_LABEL,
   isEntityRomanceActive,
@@ -52,6 +54,8 @@ const emit = defineEmits<{
       Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
         state?: Partial<EntityRecord['state']>;
         player_impression?: string;
+        stance_stage?: string;
+        affection_stage?: string;
       }
     >,
   ): void;
@@ -76,7 +80,7 @@ const editDraft = ref({
   name: '', aliasesText: '', identity_anchor: '', appearance: '', personality: '',
   scarsText: '', background: '', speech_habit: '', core_boundary: '', location_detail: '',
   doing: '', mood_state: '', next_intent: '', current_goal: '', inner_burden: '',
-  secret_scheme: '', resources: '', player_impression: '', visibility: 'public' as 'public' | 'secret',
+  secret_scheme: '', resources: '', player_impression: '', relation_stage: '', visibility: 'public' as 'public' | 'secret',
 });
 
 const STATUS_RANK: Record<EntityRecord['status'], number> = {
@@ -310,6 +314,7 @@ function openEditForm(npc: EntityRecord): void {
     secret_scheme: npc.state.secret_scheme || '',
     resources: npc.state.resources || '',
     player_impression: relFor(npc)?.impression || '',
+    relation_stage: (isRomanceOn(npc) ? relFor(npc)?.affection_stage : relFor(npc)?.stance_stage) || '',
     visibility: npc.visibility ?? 'public',
   };
   editOpenId.value = npc.entity_id;
@@ -334,6 +339,9 @@ function submitEditForm(npc: EntityRecord): void {
   }
   const prevImp = relFor(npc)?.impression?.trim() || '';
   const nextImp = editDraft.value.player_impression.trim();
+  const romanceNow = isRomanceOn(npc);
+  const prevStage = (romanceNow ? relFor(npc)?.affection_stage : relFor(npc)?.stance_stage) || '';
+  const nextStage = editDraft.value.relation_stage.trim();
   emit('update-entity', npc.entity_id, {
     name,
     aliases,
@@ -345,6 +353,7 @@ function submitEditForm(npc: EntityRecord): void {
     speech_habit: editDraft.value.speech_habit.trim() || undefined,
     core_boundary: editDraft.value.core_boundary.trim() || undefined,
     ...(nextImp !== prevImp ? { player_impression: nextImp } : {}),
+    ...(nextStage && nextStage !== prevStage ? (romanceNow ? { affection_stage: nextStage } : { stance_stage: nextStage }) : {}),
     ...(!props.immersive ? { visibility: editDraft.value.visibility } : {}),
     state: statePatch,
   });
@@ -667,6 +676,14 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
                 <div class="ew-field"><label>心事<input v-model="editDraft.inner_burden" class="ew-input" /></label></div>
                 <div class="ew-field"><label>资源/筹码<input v-model="editDraft.resources" class="ew-input" /></label></div>
                 <div class="ew-field"><label>对主角印象<input v-model="editDraft.player_impression" class="ew-input" placeholder="他眼里对主角的一句话印象/偏见" /></label></div>
+                <div class="ew-field">
+                  <label>{{ isRomanceOn(selectedNpc) ? '当前好感阶段' : '当前立场阶段' }}
+                    <select v-model="editDraft.relation_stage" class="ew-select">
+                      <option value="">保持当前</option>
+                      <option v-for="st in (isRomanceOn(selectedNpc) ? AFFECTION_STAGE_OPTIONS : STANCE_STAGE_OPTIONS)" :key="st" :value="st">{{ st }}</option>
+                    </select>
+                  </label>
+                </div>
                 <div class="ew-field"><label>核心底线<input v-model="editDraft.core_boundary" class="ew-input" /></label></div>
                 <div class="ew-field"><label>外貌特征<input v-model="editDraft.appearance" class="ew-input" /></label></div>
                 <div class="ew-field"><label>核心性格<input v-model="editDraft.personality" class="ew-input" /></label></div>

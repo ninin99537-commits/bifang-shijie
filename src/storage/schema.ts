@@ -363,6 +363,7 @@ export const ProtagonistStateSchema = z.object({
   story_resources: z.array(StoryResourceSchema).optional(),
   resource_note_reviewed: z.literal(true).optional(),
   resource_note_exclusions: z.array(resourceText).min(1).optional(),
+  gender: EntityGenderSchema.optional(),
   identity: z.string().default(''),
   outfit: z.string().default(''),
   status: z.string().default(''),
@@ -1087,9 +1088,9 @@ const ATTACHMENT_ALIASES: Record<string, z.infer<typeof AttachmentStyleSchema>> 
   回避: 'avoidant', 回避型: 'avoidant', 避: 'avoidant', 混乱: 'disorganized', 混乱型: 'disorganized', 乱: 'disorganized',
 };
 const INTERACTION_KIND_ALIASES: Record<string, 'private' | 'business' | 'romantic_signal' | 'conflict'> = {
-  私人: 'private', 私聊: 'private', 普通私聊: 'private', 日常: 'private',
+  私人: 'private', 私聊: 'private', 普通私聊: 'private', 日常: 'private', chat: 'private', casual: 'private', family: 'private', daily: 'private',
   公事: 'business', 事务: 'business', 公务: 'business', 点单: 'business', 汇报: 'business',
-  暧昧: 'romantic_signal', 暧昧试探: 'romantic_signal', 私约: 'romantic_signal',
+  暧昧: 'romantic_signal', 暧昧试探: 'romantic_signal', 私约: 'romantic_signal', intimate: 'romantic_signal', flirt: 'romantic_signal',
   追求: 'romantic_signal', 表白: 'romantic_signal', 约会: 'romantic_signal', 危机相救: 'romantic_signal',
   冲突: 'conflict', 争吵: 'conflict',
 };
@@ -1258,12 +1259,8 @@ const CLUE_KIND_ALIASES: Record<string, z.infer<typeof ClueKindSchema>> = {
 
 const resourceValue = z.union([resourceText, z.number().transform(String)]);
 export const ProtagonistUpdateInputSchema = z.object({
-  identity: llmOptStr(),
-  outfit: llmOptStr(),
-  clear_status: llmOptBool(),
-  status: llmOptStr(),
-  status_until_day: llmDay().optional(),
-  status_until_label: llmOptStr(),
+  gender: EntityGenderSchema.optional().catch(undefined), identity: llmOptStr(), outfit: llmOptStr(),
+  clear_status: llmOptBool(), status: llmOptStr(), status_until_day: llmDay().optional(), status_until_label: llmOptStr(),
   resource_changes: llmSafeArray(StoryResourceSchema.extend({ value: resourceValue.nullable() })).optional(),
   note_resources: z.array(StoryResourceSchema.extend({ value: resourceValue }))
     .refine(rows => new Set(rows.map(row => row.name)).size === rows.length).optional().catch(undefined),
@@ -1731,10 +1728,8 @@ export const BootstrapBatchOutputSchema = z.object({
   ),
   initial_relations: llmSafeArray(
     z.object({
-      from_name: llmStr(),
-      to_name: llmStr(),
-      relation_type: llmStr(),
-      summary: llmStr(),
+      from_name: llmStr(), to_name: llmStr(), relation_type: llmStr(), summary: llmStr(),
+      stance_stage: llmOptEnum(['对立', '提防', '路人', '相熟', '交好', '亲近'] as const),
     }),
   ),
   initial_threads: llmSafeArray(

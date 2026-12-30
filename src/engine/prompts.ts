@@ -252,7 +252,7 @@ export function buildStage1Messages(input: {
       '  "weather": "仅正文明确提及天气/天时变化时填10字内短语如阴雨微凉/暴雨，未提务必省略",',
       '  "player_location": "大地区 / 具体细处（用 / 分隔，勿用 ·）",',
     '  "continuation_ops": [{"op":"add|keep|wait|completed|invalidated","point_id":"C1","text":"","condition":"","evidence":""}],',
-    input.chat.switches.romance_auto && input.chat.switches.romance_target_gender === 'opposite'
+    input.chat.switches.romance_auto && input.chat.switches.romance_target_gender === 'opposite' && !proto?.gender
       ? '  "player_gender": "female|male|other（仅人设或正文明确时填，无依据省略）",' : '',
       `  "protagonist_update": {"identity":"仅新头衔/身份变化时填","outfit":"仅衣着变化时填","status":"仅伤病/疲劳/异常状态变化时填(恢复另填 clear_status=true)","status_until_label":"预计恢复时间/天数(选填)","status_until_day":null,"resource_changes":[{"name":"新建用简短名，改删照抄原名或编号R1","value":"当前余量或状态(失去/交还填null)"}]${pendingNote ? ',"note_resources":[{"name":"旧备注中的资源名","value":"原余量含单位"}]' : ''}},`,
       '  "item_ops": [{"op":"upsert|remove","name":"关键物品名","aliases":["常用简称(选填)"],"owner":"主角或角色名","location":"存放处","brief":"≤20字一句话简介","detail":"仅需记住详细来历或效果时填(将作绿灯)","status":"如已装备/破损/遗失(选填)","quantity":1}],',

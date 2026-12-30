@@ -1386,6 +1386,8 @@ async function onUpdateEntity(
     Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
       state?: Partial<EntityRecord['state']>;
       player_impression?: string;
+      stance_stage?: string;
+      affection_stage?: string;
     }
   >,
 ): Promise<void> {

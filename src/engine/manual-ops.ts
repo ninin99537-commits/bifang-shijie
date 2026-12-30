@@ -16,12 +16,15 @@ import {
   type WorldMetric,
 } from '@/storage/schema';
 import { migrateMergedEntityRefs, selectResourceFields, updateActivity, updateStoryResources } from '@/rules/world-rules';
+import { applyManualRelationStage } from '@/rules/relation-rules';
 import { normalizeClues } from '@/storage/clues';
 
 export type ManualEntityPatch = Partial<
   Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & {
     state?: Partial<EntityRecord['state']>;
     player_impression?: string;
+    stance_stage?: string;
+    affection_stage?: string;
   }
 >;
 
@@ -35,7 +38,7 @@ export function applyManualEntityPatch(
   entityId: string,
   patch: ManualEntityPatch,
 ): Revision {
-  const { state: statePatch, player_impression, ...restPatch } = patch;
+  const { state: statePatch, player_impression, stance_stage, affection_stage, ...restPatch } = patch;
   const nextEntities = head.snapshot.entities.map((e) => {
     if (e.entity_id !== entityId) return e;
     const merged: EntityRecord = {
@@ -98,22 +101,22 @@ export function applyManualEntityPatch(
         )
       : head.snapshot.threads;
   let nextRelations = head.snapshot.relations;
-  if (player_impression !== undefined) {
-    const cleanImp = player_impression.trim();
-    const idx = head.snapshot.relations.findIndex((r) => r.from_id === entityId && r.to_id === 'PLAYER');
-    if (idx >= 0) {
-      nextRelations = head.snapshot.relations.map((r, i) => {
-        if (i !== idx) return r;
-        const copy = { ...r };
-        if (cleanImp) copy.impression = cleanImp;
-        else delete copy.impression;
-        return copy;
+  if (player_impression !== undefined || stance_stage || affection_stage) {
+    nextRelations = head.snapshot.relations.map((r) => ({ ...r, history_points: [...r.history_points] }));
+    if (stance_stage || affection_stage) {
+      applyManualRelationStage(nextRelations, entityId, { stance_stage, affection_stage }, {
+        revId: head.rev_id, floor: head.floor, storyTime: head.story_time,
       });
-    } else if (cleanImp) {
-      nextRelations = [
-        ...head.snapshot.relations,
-        { from_id: entityId, to_id: 'PLAYER', summary: '', impression: cleanImp, tags: [], modifiers: [], history_points: [] },
-      ];
+    }
+    if (player_impression !== undefined) {
+      const cleanImp = player_impression.trim();
+      const idx = nextRelations.findIndex((r) => r.from_id === entityId && r.to_id === 'PLAYER');
+      if (idx >= 0) {
+        if (cleanImp) nextRelations[idx] = { ...nextRelations[idx], impression: cleanImp };
+        else { const copy = { ...nextRelations[idx] }; delete copy.impression; nextRelations[idx] = copy; }
+      } else if (cleanImp) {
+        nextRelations.push({ from_id: entityId, to_id: 'PLAYER', summary: '', impression: cleanImp, tags: [], modifiers: [], history_points: [] });
+      }
     }
   }
   return {

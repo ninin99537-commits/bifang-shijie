@@ -72,6 +72,38 @@ function stageMidpoint(
   return Math.floor((table[idx].min + max) / 2);
 }
 
+export const STANCE_STAGE_NAMES = STANCE_STAGES.map((s) => s.name);
+
+export function stanceMidpointForStage(stage: string): number | null {
+  return stageMidpoint(stage, STANCE_STAGES);
+}
+
+export function applyManualRelationStage(
+  relations: RelationEdge[],
+  entityId: string,
+  patch: { stance_stage?: string; affection_stage?: string },
+  ctx: { revId: string; floor: number; storyTime: string },
+): void {
+  if (patch.stance_stage) {
+    const mid = stageMidpoint(patch.stance_stage, STANCE_STAGES);
+    if (mid !== null) {
+      const edge = getOrCreateRelation(relations, entityId, 'PLAYER');
+      edge.stance_value = mid;
+      edge.stance_stage = patch.stance_stage;
+      pushPoint(edge, 'stance', mid, patch.stance_stage, `手动调整立场→${patch.stance_stage}`, ctx);
+    }
+  }
+  if (patch.affection_stage) {
+    const hit = AFFECTION_STAGES.find((s) => s.name === patch.affection_stage);
+    if (hit) {
+      const edge = getOrCreateRelation(relations, entityId, 'PLAYER');
+      edge.affection_value = hit.min;
+      edge.affection_stage = hit.name;
+      pushPoint(edge, 'affection', hit.min, hit.name, `手动调整好感→${hit.name}`, ctx);
+    }
+  }
+}
+
 export function getOrCreateRelation(
   relations: RelationEdge[],
   fromId: string,
@@ -184,6 +216,7 @@ export function processAutonomousInteractions(
     interaction_kind?: 'private' | 'business' | 'romantic_signal' | 'conflict';
   }>,
   ctx: RelationSettlementContext,
+  romanceEvents?: readonly RomanceEventInput[],
 ): string[] {
   const notes: string[] = [];
   const autoEnabled = ctx.romanceAuto !== false;
@@ -208,6 +241,13 @@ export function processAutonomousInteractions(
     if (!prev || (KIND_PRIORITY[p.interaction_kind ?? ''] ?? 0) > (KIND_PRIORITY[prev.kind ?? ''] ?? 0)) {
       dedupedByNpc.set(entity.entity_id, { entity, kind: p.interaction_kind });
     }
+  }
+  // 显式 romance_events.axis === 'init' 同样视为明确情感信号，避免 presence_map 漏标 romantic_signal 时静默丢弃开局恋爱事件
+  for (const ev of romanceEvents ?? []) {
+    if (ev.axis !== 'init') continue;
+    const entity = findLiveNpc(entities, ev.entity_name);
+    if (!entity) continue;
+    dedupedByNpc.set(entity.entity_id, { entity, kind: 'romantic_signal' });
   }
 
   for (const { entity, kind } of dedupedByNpc.values()) {
@@ -244,9 +284,9 @@ export function processAutonomousInteractions(
         const reasonText = reachedBySignal
           ? '自主激活情感线（明确信号）'
           : '自主激活情感线（私聊累积）';
-        // 平滑承接已有立场好感底子，不硬洗回 0 也不强行拉高负向基础
+        // 平滑承接已有立场好感底子（亲近/交好平滑落入朋友段，不硬洗回陌生/认识）
         if (targetEdge.affection_value === undefined) {
-          const baseAff = Math.max(16, Math.min(48, Math.round(stanceVal * 0.65)));
+          const baseAff = Math.max(16, Math.min(68, Math.round(stanceVal * 0.72)));
           if (ctx.promotedBaseAffection) {
             ctx.promotedBaseAffection.set(entity.entity_id, { baseAff, reason: reasonText });
           } else {

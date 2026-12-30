@@ -97,6 +97,8 @@ export const ROMANCE_MODE_LABEL: Record<RomanceMode, string> = {
   blocked: '屏蔽恋爱',
 };
 export const ROMANCE_MODE_OPTIONS = RomanceModeSchema.options;
+export const STANCE_STAGE_OPTIONS = ['对立', '提防', '路人', '相熟', '交好', '亲近'] as const;
+export const AFFECTION_STAGE_OPTIONS = ['陌生', '认识', '熟悉', '朋友', '暧昧', '倾心', '挚爱'] as const;
 
 export const ROMANCE_TARGET_GENDER_LABEL: Record<RomanceTargetGender, string> = {
   opposite: '仅异性（按主角人设自动识别）',

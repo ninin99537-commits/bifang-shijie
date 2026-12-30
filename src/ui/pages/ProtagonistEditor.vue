@@ -2,8 +2,9 @@
 import { computed, ref } from 'vue';
 import {
   linkedResourceNames, resourceFieldKey, resourceFieldName,
-  type ProtagonistState, type ResourceField, type StoryResource,
+  type EntityGender, type ProtagonistState, type ResourceField, type StoryResource,
 } from '@/storage/schema';
+import { GENDER_LABEL, GENDER_OPTIONS } from '../labels';
 
 const props = defineProps<{
   protagonist: ProtagonistState | null;
@@ -14,6 +15,7 @@ const props = defineProps<{
 const emit = defineEmits<{ save: [patch: Partial<ProtagonistState>] }>();
 
 const p = props.protagonist;
+const gender = ref<EntityGender | ''>(p?.gender ?? '');
 const identity = ref(p?.identity ?? '');
 const outfit = ref(p?.outfit ?? '');
 const status = ref(p?.status ?? '');
@@ -38,7 +40,7 @@ const error = computed(() => {
 function save() {
   if (props.busy || error.value) return;
   emit('save', {
-    identity: identity.value, outfit: outfit.value, status: status.value,
+    gender: gender.value || undefined, identity: identity.value, outfit: outfit.value, status: status.value,
     story_resources: rows.value.map(r => ({ name: r.name.trim(), value: r.value.trim() })),
     ...(!props.immersive && { resource_fields: chosen.value.length ? chosen.value : undefined }),
   });
@@ -48,6 +50,13 @@ function save() {
 <template>
   <form class="ew-edit-box" @submit.prevent="save">
     <div class="ew-fields">
+      <div class="ew-field">
+        <label for="ew-proto-gender">性别（用于异性恋爱识别）</label>
+        <select id="ew-proto-gender" v-model="gender" class="ew-select">
+          <option value="">未设（自动从正文识别）</option>
+          <option v-for="g in GENDER_OPTIONS" :key="g" :value="g">{{ GENDER_LABEL[g] }}</option>
+        </select>
+      </div>
       <div class="ew-field">
         <label for="ew-proto-identity">当前身份</label>
         <input id="ew-proto-identity" v-model="identity" class="ew-input" placeholder="如：当前身份或职业" />

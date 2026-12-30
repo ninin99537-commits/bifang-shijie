@@ -21,6 +21,8 @@ import {
   matchesRomanceGenderGate,
 } from '@/rules/relation-rules';
 import { formatMessagesForModel } from '@/engine/llm-client';
+import { mergeBootstrapOutputs } from '@/engine/bootstrap';
+import { applyManualEntityPatch } from '@/engine/manual-ops';
 import { buildStage1Messages, buildStage2Turn0Messages } from '@/engine/prompts';
 import {
   LOCAL_AMBIENT_RUMOR_LIMIT,
@@ -1058,5 +1060,131 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     expect(loverCard).toContain('情欲倾向：想要');
     expect(loverCard).toContain('关系印象：青梅竹马、口是心非');
     expect(loverCard).not.toContain('88');
+  });
+
+  it('9. 主角性别跨楼持久化、冷启动初始立场、日常聊天别名与显式 init 恋爱激活及手改阶段', () => {
+    // 1) 冷启动提取 protagonist.gender 与对 PLAYER 的亲近初始立场
+    const boot = mergeBootstrapOutputs(
+      [
+        {
+          world_baseline_fragment: '海边小镇日常',
+          initial_story_time: '2026-09-01 08:00',
+          player_location: '老宅 / 客厅',
+          protagonist: { gender: 'male', identity: '高中生' },
+          regions: [{ name: '老宅', identity_anchor: '家宅' }],
+          factions: [],
+          npcs: [
+            { name: '林姐', gender: 'female', identity_anchor: '同住姐姐', appeared_in_opening: true },
+            { name: '林妹', gender: 'female', identity_anchor: '妹妹', appeared_in_opening: true },
+          ],
+          initial_relations: [
+            { from_name: '林姐', to_name: 'PLAYER', relation_type: '姐弟', summary: '自幼相依', stance_stage: '亲近' },
+            { from_name: '林妹', to_name: 'PLAYER', relation_type: '兄妹', summary: '平日斗嘴', stance_stage: '亲近' },
+          ],
+          initial_threads: [],
+          initial_metrics: [],
+          initial_rumors: [],
+        },
+      ],
+      { playerName: '阿明' },
+    );
+    expect(boot.snapshot.protagonist?.gender).toBe('male');
+    const sisId = boot.snapshot.entities.find((e) => e.name === '林姐')!.entity_id;
+    const sisRel0 = boot.snapshot.relations.find((r) => r.from_id === sisId && r.to_id === 'PLAYER')!;
+    expect(sisRel0.stance_stage).toBe('亲近');
+    expect(sisRel0.stance_value).toBeGreaterThanOrEqual(84);
+
+    // 2) 后续楼层省略 player_gender 且仅写 casual + 显式 romance_events.axis='init'，仍通过异性门禁并准确落入「暧昧」
+    const s1Out = Stage1OutputSchema.parse({
+      story_time: '2026-09-01 21:00',
+      presence_map: [
+        { name: '林姐', mode: 'on_scene', interaction_kind: 'casual' },
+        { name: '林妹', mode: 'on_scene', interaction_kind: 'chat' },
+      ],
+      romance_events: [
+        {
+          entity_name: '林姐',
+          axis: 'init',
+          init_affection_stage: '暧昧',
+          init_desire_stage: '有性趣',
+          evidence: '走廊灯下两人越界贴近',
+        },
+      ],
+    });
+    expect(s1Out.presence_map[0].interaction_kind).toBe('private');
+    expect(s1Out.presence_map[1].interaction_kind).toBe('private');
+
+    const r1 = applyStage1Output(boot.snapshot, s1Out, {
+      chatId: 'c_persist_gender',
+      revId: 'r1',
+      floor: 1,
+      storyTime: '2026-09-01 21:00',
+      storyDay: 1,
+      storyOrder: 1,
+      stanceEnabled: true,
+      romanceAuto: true,
+      romanceTargetGender: 'opposite',
+      playerName: '阿明',
+    });
+    const sis1 = r1.snapshot.entities.find((e) => e.entity_id === sisId)!;
+    const sisRel1 = r1.snapshot.relations.find((r) => r.from_id === sisId && r.to_id === 'PLAYER')!;
+    expect(sis1.romance_mode).toBe('on');
+    expect(sisRel1.affection_stage).toBe('暧昧');
+    expect(sisRel1.desire_stage).toBe('有性趣');
+
+    // 3) 未冷启动性别时，第 1 楼报一次 player_gender，第 2 楼省略也能持久化记住；亲近立场晋升平滑落入朋友而非认识
+    const snap2 = createEmptySnapshot();
+    const npcB = makeNpc('npc_b', '苏姐', { gender: 'female' });
+    snap2.entities.push(npcB);
+    snap2.relations.push({
+      from_id: 'npc_b',
+      to_id: 'PLAYER',
+      summary: '老熟人',
+      stance_stage: '亲近',
+      stance_value: 92,
+      tags: [],
+      modifiers: [],
+      history_points: [],
+    });
+    const f1 = applyStage1Output(
+      snap2,
+      Stage1OutputSchema.parse({ story_time: '第1天', player_gender: 'male' }),
+      { chatId: 'c2', revId: 'rf1', floor: 1, storyTime: '第1天', storyDay: 1, storyOrder: 1, stanceEnabled: true, romanceAuto: true, romanceTargetGender: 'opposite' },
+    );
+    expect(f1.snapshot.protagonist?.gender).toBe('male');
+    const f2 = applyStage1Output(
+      f1.snapshot,
+      Stage1OutputSchema.parse({
+        story_time: '第2天',
+        presence_map: [{ name: '苏姐', mode: 'on_scene', interaction_kind: 'romantic_signal' }],
+      }),
+      { chatId: 'c2', revId: 'rf2', floor: 2, storyTime: '第2天', storyDay: 2, storyOrder: 2, stanceEnabled: true, romanceAuto: true, romanceTargetGender: 'opposite' },
+    );
+    expect(f2.snapshot.entities[0].romance_mode).toBe('on');
+    expect(f2.snapshot.relations[0].affection_stage).toBe('朋友');
+
+    // 4) 手动调整立场阶段与好感阶段立即同步阶段名和数值
+    const revManual: Revision = {
+      rev_id: 'rm1',
+      chat_id: 'c2',
+      floor: 2,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '第2天',
+      story_day: 2,
+      story_order: 2,
+      floor_content_hash: 'h',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'skipped',
+      created_at: 1,
+      snapshot: f2.snapshot,
+    };
+    const edited = applyManualEntityPatch(revManual, 'npc_b', { affection_stage: '倾心', stance_stage: '交好' });
+    const relEdited = edited.snapshot.relations.find((r) => r.from_id === 'npc_b' && r.to_id === 'PLAYER')!;
+    expect(relEdited.affection_stage).toBe('倾心');
+    expect(relEdited.affection_value).toBe(86);
+    expect(relEdited.stance_stage).toBe('交好');
+    expect(relEdited.stance_value).toBeGreaterThanOrEqual(68);
   });
 });
