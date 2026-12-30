@@ -1144,17 +1144,21 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     })
       .map((m) => m.content)
       .join('\n');
-    expect(s1PromptText).toContain('严格四选一禁自造词');
-    expect(s1PromptText).toContain('其余一切日常相处/闲聊/家人朋友互动一律填private');
+    expect(s1PromptText).toContain('严格四选一禁自造词或英文');
+    expect(s1PromptText).toContain('其余一切日常相处/闲聊/家人朋友邻里互动一律填日常');
     expect(s1PromptText).toContain('绝非与主角二人独处');
     expect(s1PromptText).toContain('绝不报 boundary');
     expect(s1PromptText).toContain('严格选以下之一，禁自造词');
 
-    const inventedOut = Stage1OutputSchema.parse({
+    const zhInteractionOut = Stage1OutputSchema.parse({
       story_time: '2026-09-01 20:00',
-      presence_map: [{ name: '林妹', mode: 'on_scene', interaction_kind: 'casual' }],
+      presence_map: [
+        { name: '林姐', mode: 'on_scene', interaction_kind: '日常' },
+        { name: '林妹', mode: 'on_scene', interaction_kind: 'casual' },
+      ],
     });
-    expect(inventedOut.presence_map[0].interaction_kind).toBeUndefined();
+    expect(zhInteractionOut.presence_map[0].interaction_kind).toBe('private');
+    expect(zhInteractionOut.presence_map[1].interaction_kind).toBeUndefined();
 
     // 2) 后续楼层省略 player_gender 且仅写 private + 显式 romance_events.axis='init'，仍通过异性门禁并准确落入「暧昧」
     const s1Out = Stage1OutputSchema.parse({

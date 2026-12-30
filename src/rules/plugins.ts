@@ -45,7 +45,7 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
     stage1Prompt: () =>
       [
         '【女性生理事件（仅可怀孕角色，开关已启用）】',
-        `只报事实：physiology_events 每项含 entity_name、kind("init"|"intercourse"|"awareness"|"birth"|"wean")、applicable(布尔，选填)、cycle_day(1~40，init选填)、protection(严格选以下之一，禁自造词：${PROTECTION_LABELS.map((x) => `"${x}"`).join('|')})、count、awareness("未知"|"疑似"|"已确认")、evidence。严禁自行判断是否怀孕。`,
+        `只报事实：physiology_events 每项含 entity_name、kind("init"|"intercourse"|"awareness"|"birth"|"wean"，intercourse仅限实质插入性交，非插入亲密禁报)、applicable(布尔，选填)、cycle_day(1~40，init选填)、protection(严格选以下之一，禁自造词：${PROTECTION_LABELS.map((x) => `"${x}"`).join('|')})、count、awareness("未知"|"疑似"|"已确认")、evidence。严禁自行判断是否怀孕。`,
       ].join('\n'),
   },
   {
