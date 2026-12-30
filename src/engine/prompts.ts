@@ -224,7 +224,7 @@ export function buildStage1Messages(input: {
     '   - 纪要写法铁律：①摒弃“权力滤镜”，禁止将正常亲密互动或调情脑补定性为“支配/掌控/瓦解抵抗/屈服/臣服”；②严禁在末尾加抒情总结或氛围升华废话（如“度过了难忘的一夜”“感情得到升华”），必须以最后一个具体动作或对白直接句号收尾；',
     '6. 现场活账本（增量维护，未变省略）：',
     '   - continuation_ops：仅照抄本次清单的 point_id，每项一次。keep 保留，wait 条件未到原样保留，completed 已回应或 invalidated 确定失效必须给出本轮依据 evidence。换场、换话题不算完成。新增用 add，省略 point_id，text 写待接动作，condition 写触发条件。不要重报旧项或重复承诺。',
-    '   - protagonist_update：仅记主角动态衣着(outfit)、身体/异常状态(status，恢复用 clear_status=true，临时状态可填 status_until_label，自动恢复日另给 status_until_day)、身份(identity)。resource_changes 逐项报主角知情且确有变化的随身资源。沿用已有名称，区分不同存放处，每项只报一次。value 填变动后余量含单位（零有效），明确失去才填 null，未兑现的约定不入账。' + (proto?.resource_fields ? '已关联变量只读，不得用别名重复计入。若已有剧情项确定与关联项是同一笔，用原名和 null 移除重复的剧情项。其余资源照常更新。' : ''),
+    '   - protagonist_update：仅记主角动态衣着(outfit)、身体/异常状态(status，恢复用 clear_status=true，临时状态可填 status_until_label，自动恢复日另给 status_until_day)、身份(identity)。resource_changes 只报归主角所有或由主角保管支配的随身资源（已花完、交还他人或放回家用公用处的填 null 移出，勿把他人/公用财物记成主角资源）；新建名须简短稳定（如“随身零钱”），改删已有项时 name 必须一字不差照抄下方引号内原名或填编号 R1/R2。每项只报一次，value 填变动后余量含单位（零有效），明确失去填 null，未兑现的约定不入账。' + (proto?.resource_fields ? '已关联变量只读，不得用别名重复计入。若已有剧情项确定与关联项是同一笔，用原名和 null 移除重复的剧情项。其余资源照常更新。' : ''),
     '   - item_ops：仅收关键道具/信物/钥匙/证据/重要装备，绝不收常见日用品；物品被彻底消耗/损毁/丢弃时先写入本轮纪要再 op="remove"；',
     '   - clue_ops：同一件事保留原题，用已有 clue_id 更新问题与进展，不因换问法另开一条。不同事件取能区分的标题。主角已察觉的问题标 public，隐藏答案单独记 secret。只揭开一部分时，公开面只写主角已知内容，标题也不得泄密。knowers 知情者和 misinformed 未知或误解者填具体名字，主角用 PLAYER。转述、猜想不写入 confirmed_facts。已过时的短期过渡线索及时 resolve 移出；同一条线索事实积累过多时，在 confirmed_facts 合并精简为 3~5 条核心要点并设 replace_facts=true。结案先记入纪要，再按对应 clue_id 执行 resolve。',
     '   - on_scene_updates 的 doing 和 next_intent 只写正文已表现的动作和明确透露的打算。换动作后没报新打算会清空旧打算，原计划仍有效时请重报。只提及或没有回复不能推断对方私下的行动和动机。',
@@ -254,7 +254,7 @@ export function buildStage1Messages(input: {
     '  "continuation_ops": [{"op":"add|keep|wait|completed|invalidated","point_id":"C1","text":"","condition":"","evidence":""}],',
     input.chat.switches.romance_auto && input.chat.switches.romance_target_gender === 'opposite'
       ? '  "player_gender": "female|male|other（仅人设或正文明确时填，无依据省略）",' : '',
-      `  "protagonist_update": {"identity":"仅新头衔/身份变化时填","outfit":"仅衣着变化时填","status":"仅伤病/疲劳/异常状态变化时填(恢复另填 clear_status=true)","status_until_label":"预计恢复时间/天数(选填)","status_until_day":null,"resource_changes":[{"name":"资源名","value":"当前余量或状态"}]${pendingNote ? ',"note_resources":[{"name":"旧备注中的资源名","value":"原余量含单位"}]' : ''}},`,
+      `  "protagonist_update": {"identity":"仅新头衔/身份变化时填","outfit":"仅衣着变化时填","status":"仅伤病/疲劳/异常状态变化时填(恢复另填 clear_status=true)","status_until_label":"预计恢复时间/天数(选填)","status_until_day":null,"resource_changes":[{"name":"新建用简短名，改删照抄原名或编号R1","value":"当前余量或状态(失去/交还填null)"}]${pendingNote ? ',"note_resources":[{"name":"旧备注中的资源名","value":"原余量含单位"}]' : ''}},`,
       '  "item_ops": [{"op":"upsert|remove","name":"关键物品名","aliases":["常用简称(选填)"],"owner":"主角或角色名","location":"存放处","brief":"≤20字一句话简介","detail":"仅需记住详细来历或效果时填(将作绿灯)","status":"如已装备/破损/遗失(选填)","quantity":1}],',
       '  "clue_ops": [{"op":"upsert|resolve","clue_id":"更新或结案已有线索时填","title":"线索简短称呼","kind":"clue|info_gap|foreshadow","visibility":"public|secret","question":"≤60字核心问题","related_names":[],"knowers":["知情者具体名"],"misinformed":["未知或误解者具体名"],"confirmed_facts":["已核实事实"],"replace_facts":false,"next_step":"触发条件或下一步(选填)","resolution":"仅op=resolve时填一句话结案结果"}],',
       ...(input.chat.switches.skills
@@ -285,6 +285,7 @@ export function buildStage1Messages(input: {
     `【上一轮权威时间】${input.previousStoryTime ? formatStoryTimeWithWeekday(input.previousStoryTime) : '未知'}`,
     input.baseSnapshot.continuation_points?.length ? '【待接续，检查条件与完成情况】' + input.baseSnapshot.continuation_points.map((s, i) => `C${i + (input.baseSnapshot.continuation_start ?? 1)} ${s}`).join('；') : '',
     protoLine ? `【主角当前动态】${protoLine}` : '',
+    proto?.story_resources?.length ? '【已有剧情资源（改删时 name 照抄引号内原名或填编号）】' + proto.story_resources.map((r, i) => `R${i + 1} ${JSON.stringify(r.name)}=${JSON.stringify(r.value)}`).join('；') : '',
     pendingNote ? `【待整理的旧资源备注，仅供核对】${JSON.stringify(pendingNote)}\n在 protagonist_update.note_resources 中逐项列出本人知情、未被现有记录覆盖的旧资源，每项只列一次。排除同义项与未兑现的约定。确无余项才填 []，无法判断则省略该字段。本轮变化另填 resource_changes，名称与整理结果一致。` : '',
     pendingNote && proto?.resource_note_exclusions ? `旧备注中以下名称及其同义项不再补入：${JSON.stringify(proto.resource_note_exclusions)}。本轮重新取得仍按变动记录。` : '',
     `【已活跃实体】${activeNames || '无'}`,

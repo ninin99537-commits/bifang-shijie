@@ -495,4 +495,62 @@ describe('读取本楼已经结算的 MVU 账目', () => {
     expect(view(detached!)).toContain('存量 / 燃料 101，存量 / 氧气 25');
     expect((await engine.checkoutRevision(chatId, orig.rev_id))?.snapshot.protagonist?.resources).toBe('旧备注555');
   });
+
+  it('已有剧情资源附带 R1/R2 编号与引号原名，支持按编号原地更新或删除且同轮冲突仍搁置', async () => {
+    const repo = new MemoryWorldRepository();
+    const start = RevisionSchema.parse({
+      chat_id: 'res_slot',
+      rev_id: 'r0',
+      floor: 0,
+      story_order: 1,
+      created_at: 1,
+      snapshot: {
+        protagonist: {
+          story_resources: [
+            { name: '买菜用千元纸币', value: '1000日元' },
+            { name: '随身零钱', value: '300日元' },
+          ],
+        },
+      },
+    });
+    await repo.commitRound({ revision: start, memories: [] });
+    const prompts: string[] = [];
+    const turns = [
+      // R1 花掉删除，R2 按编号原地更新，新增车票
+      [
+        { name: 'R1', value: null },
+        { name: 'R2', value: '120日元' },
+        { name: '单程车票', value: '1张' },
+      ],
+      // 同轮同时用 R1 和原名报矛盾值 -> 搁置不误改
+      [
+        { name: 'R1', value: '50日元' },
+        { name: '随身零钱', value: null },
+      ],
+    ];
+    const engine = new WorldEngine({
+      repo,
+      llm: async ({ messages }) => {
+        prompts.push(messages.map((m) => m.content).join('\n'));
+        return {
+          usage: { prompt: 0, completion: 0, cached: 0 },
+          tool_calls: [],
+          content: JSON.stringify({ protagonist_update: { resource_changes: turns.shift() } }),
+        };
+      },
+    });
+    const r1 = (await engine.runRound({ chatId: 'res_slot', floor: 1, swipeId: 0, latestReply: '花掉千元并买了车票' })).revision;
+    expect(prompts[0]).toContain('R1 "买菜用千元纸币"="1000日元"');
+    expect(prompts[0]).toContain('R2 "随身零钱"="300日元"');
+    expect(r1.snapshot.protagonist?.story_resources).toEqual([
+      { name: '随身零钱', value: '120日元' },
+      { name: '单程车票', value: '1张' },
+    ]);
+
+    const r2 = (await engine.runRound({ chatId: 'res_slot', floor: 2, swipeId: 0, latestReply: '核对零钱' })).revision;
+    expect(r2.snapshot.protagonist?.story_resources).toEqual([
+      { name: '随身零钱', value: '120日元' },
+      { name: '单程车票', value: '1张' },
+    ]);
+  });
 });

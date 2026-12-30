@@ -1051,10 +1051,17 @@ export function updateStoryResources(
     for (const { name, value } of note) if (!rows.has(name) && !excluded.has(name)) rows.set(name, value);
     p.resource_note_reviewed = true;
   }
-  // 同一项同时报了不同余量或又改又删时，只搁置这一项。
+  // 同一项同时报了不同余量或又改又删时，只搁置这一项；支持按 R1/R2 确定性槽位编号定位已有项。
+  const slotName = (raw: string): string => {
+    if (rows.has(raw)) return raw;
+    const m = /^R([1-9]\d*)$/i.exec(raw.trim());
+    const idx = m ? Number(m[1]) - 1 : -1;
+    return idx >= 0 && p.story_resources && idx < p.story_resources.length ? p.story_resources[idx].name : raw;
+  };
   const reported = new Map<string, string | null | undefined>();
   for (const { name, value } of changes ?? []) {
-    reported.set(name, reported.has(name) && reported.get(name) !== value ? undefined : value);
+    const key = slotName(name);
+    reported.set(key, reported.has(key) && reported.get(key) !== value ? undefined : value);
   }
   for (const [name, value] of reported) {
     if (value === null) {
