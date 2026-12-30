@@ -881,10 +881,11 @@ describe('全维度深度审计回归测试集', () => {
     await syncChatPull(repoB, transport, 'c_sync2');
     expect(await repoB.listMemories('c_sync2')).toHaveLength(0);
 
-    // 清空本地后 sync_cursor 归零，可重新从云端拉回
+    // 清空已同步聊天保留 reset_pending 防止自动拉取复活旧档，手动强制拉取可重新从云端恢复
     await repoB.resetChatData('c_sync2', 2);
-    expect((await repoB.getChat('c_sync2'))?.sync_cursor.remote_manifest_etag).toBeUndefined();
-    const restored = await syncChatPull(repoB, transport, 'c_sync2');
+    expect((await repoB.getChat('c_sync2'))?.sync_cursor.reset_pending).toBe(true);
+    expect((await syncChatPull(repoB, transport, 'c_sync2')).status).toBe('conflict');
+    const restored = await syncChatPull(repoB, transport, 'c_sync2', { force: true });
     expect(restored.status).toBe('synced');
     expect((await repoB.getChat('c_sync2'))?.head_rev_id).toBe('r1');
 

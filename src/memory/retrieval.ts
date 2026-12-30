@@ -115,11 +115,12 @@ export function filterVisibleMemories(
   maxOrder: number,
   kinds?: readonly MemoryKind[],
 ): MemoryRecord[] {
+  const validKinds = kinds?.filter((kind) => typeof kind === 'string');
   return allMemories.flatMap((m): MemoryRecord[] => {
     if (m.created_rev_id && !ancestorRevIds.has(m.created_rev_id)) return [];
     if (isMemoryInvalidatedInBranch(m, ancestorRevIds) || m.reveal_order > maxOrder) return [];
     const kind = effectiveMemoryKind(m);
-    if (kinds?.length && !kinds.includes(kind)) return [];
+    if (validKinds?.length && !validKinds.includes(kind)) return [];
     return [{ ...m, kind, invalidated_rev_ids: [] }];
   });
 }
@@ -214,6 +215,7 @@ export function resolveQueryEntityIds(
   const qLower = String(query ?? '').toLowerCase();
 
   for (const raw of rawRefs ?? []) {
+    if (typeof raw !== 'string') continue;
     const clean = raw.trim();
     if (!clean) continue;
     const cleanLow = clean.toLowerCase();
@@ -385,7 +387,7 @@ export function searchMemoriesL1(
           req.entities,
         )
       : null;
-  const visible = explicitEntityScope
+  const visible = explicitEntityScope?.size
     ? baseVisible.filter((m) =>
         [...m.owner_ids, ...m.entity_ids].some((id) => explicitEntityScope.has(id)),
       )

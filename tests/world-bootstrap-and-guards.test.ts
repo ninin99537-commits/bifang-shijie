@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MemoryWorldRepository } from '@/storage/repository';
 import {
   Stage1OutputSchema,
@@ -15,13 +15,14 @@ import {
   parseStoryDay,
 } from '@/rules/world-rules';
 import {
+  BootstrapBatchError,
   partitionLoreEntries,
   mergeBootstrapOutputs,
   parseLoreAutoSelectResponse,
   runWorldBootstrap,
   selectWorldLoreEntriesWithAi,
 } from '@/engine/bootstrap';
-import { buildWorldLoreSourceFromCatalog, planWorldbookDiff } from '@/host/st-host';
+import { buildWorldLoreSourceFromCatalog, isCurrentChat, planWorldbookDiff, readCurrentChatContext, readWorldLoreCatalog } from '@/host/st-host';
 import { WorldEngine, stripReplyTags } from '@/engine/pipeline';
 import { buildStage2Turn0Messages } from '@/engine/prompts';
 import { searchMemoriesL1 } from '@/memory/retrieval';
@@ -53,6 +54,60 @@ function mkNpc(id: string, name: string, status: EntityRecord['status'] = 'activ
 }
 
 describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与主 AI 回流', () => {
+  it('同名卡按头像或编号区分，群资料未就绪时不借用角色模板', async () => {
+    const characters = ['a.png', 'b.png', '', ''].map((avatar) => ({ avatar, name: '同名' }));
+    const ctx = { chatId: '甲', chat: [], characters, characterId: 0, groupId: null as string | null, groups: [] as { id: string }[] };
+    vi.stubGlobal('SillyTavern', { getContext: () => ctx });
+    try {
+      const keys = characters.map((_, i) => {
+        ctx.characterId = i;
+        return readCurrentChatContext()?.charKey;
+      });
+      expect(new Set(keys).size).toBe(4);
+      expect(keys.every((key) => key?.startsWith('char:'))).toBe(true);
+      ctx.groupId = '同名';
+      expect(readCurrentChatContext()?.charKey).toBeUndefined();
+      expect(await readWorldLoreCatalog()).toBeNull();
+      ctx.groups.push({ id: ctx.groupId });
+      expect(readCurrentChatContext()?.charKey).toBe('group:同名');
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('选书加载中切到同卡另一聊天时丢弃目录，确认前换卡也拒绝旧选择', async () => {
+    const ctx = { chatId: '甲', chat: [], characterId: 0, characters: [{ avatar: 'a.png' }, { avatar: 'b.png' }] };
+    vi.stubGlobal('SillyTavern', { getContext: () => ctx });
+    vi.stubGlobal('TavernHelper', { getChatWorldbookName: () => '书', getWorldbook: async () => [] });
+    try {
+      const key = readCurrentChatContext()!.charKey;
+      const loading = readWorldLoreCatalog();
+      ctx.chatId = '乙';
+      expect(await loading).toBeNull();
+      expect(isCurrentChat('甲', key)).toBe(false);
+      expect(isCurrentChat('乙', key)).toBe(true);
+      ctx.characterId = 1;
+      expect(isCurrentChat('乙', key)).toBe(false);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('续跑时即使总批数未变，分界改变也从首条重读', async () => {
+    const entries = ['甲', '乙', '丙'].map((name, i) => ({ name, content: name.repeat(i === 2 ? 1 : 15), keys: [], constant: true }));
+    const source = { charName: '卡', description: '', scenario: '', openingText: '', entries };
+    const prompts: string[] = [];
+    const llm: LlmCaller = async ({ messages }) => {
+      prompts.push(messages[1].content ?? '');
+      if (prompts.length === 2) throw new Error('请求超时');
+      return { content: '{"npcs":[]}', tool_calls: [], usage: { prompt: 1, completion: 1, cached: 0 } };
+    };
+    const error = await runWorldBootstrap(llm, source, { maxBatchChars: 70 }).catch((err: unknown) => err);
+    if (!(error instanceof BootstrapBatchError)) throw new Error('应在第二批中断');
+    expect(error.completedOutputs).toHaveLength(1);
+    await runWorldBootstrap(llm, source, { maxBatchChars: 80, resumeOutputs: error.completedOutputs });
+    expect(prompts).toHaveLength(4);
+    expect(prompts[2]).toContain(entries[0].content);
+    expect(prompts[2]).toContain(entries[1].content);
+    expect(prompts[3]).toContain('### 丙');
+  });
+
   it('世界书分批永不拦腰截断单条内容；冷启动预载人物默认 unintroduced 不污染主 AI 概览', () => {
     const longEntry = '这是一条超长设定，绝不能在句子中间被截断。'.repeat(200);
     const batches = partitionLoreEntries(
@@ -1029,6 +1084,14 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
     expect(first.created).toBe(2);
     expect(first.nextEntries).toHaveLength(3);
     expect(first.nextEntries[0]).toBe(userNativeEntry);
+
+    // 宿主丢掉 extra 后仍可管理生成条目，同名和相似标题的手写条目均保留。
+    const handwritten = [specA.comment, specB.comment, specB.comment + '补遗'].map((name) => ({ name, content: '手写' }));
+    const generated = { ...first.nextEntries[2], uid: 42, extra: undefined };
+    const synced = planWorldbookDiff([...handwritten, generated], [{ ...specB, content: '新位置' }]);
+    expect(synced.updated).toBe(1);
+    expect(synced.nextEntries[3].uid).toBe(42);
+    expect(planWorldbookDiff([...handwritten, generated], []).nextEntries).toEqual(handwritten);
 
     // 模拟宿主分配了 uid
     const persisted = first.nextEntries.map((e, i) => ({ ...e, uid: i + 1 }));

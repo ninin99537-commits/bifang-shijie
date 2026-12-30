@@ -475,7 +475,10 @@ export function applyStanceEvents(
       if (!edge || edge.stance_value === undefined || edge.last_interaction_day == null) continue;
       const gap = ctx.storyDay - edge.last_interaction_day;
       if (gap > STANCE_DECAY_START_DAYS && edge.stance_value > STANCE_DECAY_FLOOR) {
-        const prevDecayAnchor = edge.last_stance_decay_day ?? edge.last_interaction_day + STANCE_DECAY_START_DAYS;
+        const prevDecayAnchor = Math.max(
+          edge.last_stance_decay_day ?? -Infinity,
+          edge.last_interaction_day + STANCE_DECAY_START_DAYS,
+        );
         const deltaDays = Math.max(0, ctx.storyDay - prevDecayAnchor);
         if (deltaDays > 0) {
           const decay = Math.min(edge.stance_value - STANCE_DECAY_FLOOR, deltaDays);
@@ -572,6 +575,10 @@ const AFFECTION_DAILY_CAP = 12;
 const DESIRE_ROUND_CAP = 20;
 const DESIRE_DAILY_DECAY = 2;
 
+function isBreakupEvent(ev: RomanceEventInput): boolean {
+  return ev.axis === 'rupture' || (ev.axis === 'title' && TITLE_EVENT_MAP[ev.type] === '无');
+}
+
 export function applyRomanceEvents(
   relations: RelationEdge[],
   entities: EntityRecord[],
@@ -635,7 +642,6 @@ export function applyRomanceEvents(
     let hadNegativeThisRound = false;
     let hadSincerePositiveThisRound = false;
     let reconciledThisRound = false;
-    let rupturedThisRound = false;
     let emotionTriggeredThisRound = false;
     let strikeCountedThisRound = false;
     const reasons: string[] = [];
@@ -704,64 +710,40 @@ export function applyRomanceEvents(
       }
     }
 
-    // 1.5 优先处理破局与分手/离婚名分，防止同轮数组中排在前面的正向好感/确认关系反过来洗白或产出矛盾里程碑
+    // 同一人本轮只结算一次破局，优先采用有依据的具体名分变更。
+    let breakup: RomanceEventInput | undefined;
     for (const ev of list) {
-      if (ev.axis === 'rupture') {
-        if (!ev.evidence.trim()) {
-          notes.push(`${entity.name}破局事件缺原文依据已拒`);
-          continue;
-        }
-        rupturedThisRound = true;
-        if (edge.emotion_state !== 'ruptured') {
-          const prevTitle =
-            edge.formal_title && edge.formal_title !== '无' ? edge.formal_title : edge.affection_stage;
-          if (prevTitle) edge.former_title = prevTitle;
-          edge.formal_title = '无';
-          edge.emotion_state = 'ruptured';
-          edge.emotion_turns_left = 0;
-          edge.crisis_strikes = 0;
-          edge.trust_value = Math.min(edge.trust_value ?? 15, 12);
-          affDrop += 12;
-          affTouched = true;
-          hadNegativeThisRound = true;
-          reasons.push(`正式破局(${ev.evidence.trim()})`);
-          notes.push(`${entity.name}正式破局/分手`);
-          ctx.milestoneDrafts?.push({
-            entityId: entity.entity_id,
-            entityName: entity.name,
-            summary: `与主角关系正式破局${prevTitle ? `（原为${prevTitle}）` : ''}：${ev.evidence.trim()}`,
-            pin: true,
-          });
-        }
-      } else if (ev.axis === 'title' && (ev.type === '分手' || ev.type === '离婚')) {
-        if (!ev.evidence.trim()) {
-          notes.push(`${entity.name}名分事件缺依据已拒`);
-          continue;
-        }
-        const nextTitle = TITLE_EVENT_MAP[ev.type];
-        const prevTitle =
-          edge.formal_title && edge.formal_title !== '无' ? edge.formal_title : edge.affection_stage;
-        if (prevTitle) edge.former_title = prevTitle;
-        edge.emotion_state = 'ruptured';
-        edge.emotion_turns_left = 0;
-        edge.crisis_strikes = 0;
-        edge.trust_value = Math.min(edge.trust_value ?? 15, 12);
-        affDrop += 12;
-        affTouched = true;
-        rupturedThisRound = true;
-        hadNegativeThisRound = true;
-        ctx.milestoneDrafts?.push({
-          entityId: entity.entity_id,
-          entityName: entity.name,
-          summary: `与主角正式${ev.type}${prevTitle ? `（原为${prevTitle}）` : ''}：${ev.evidence.trim()}`,
-          pin: true,
-        });
-        edge.formal_title = nextTitle;
-        reasons.push(`名分→${nextTitle}`);
+      if (!isBreakupEvent(ev)) continue;
+      if (!ev.evidence.trim()) {
+        notes.push(ev.axis === 'title' ? `${entity.name}名分事件缺依据已拒` : `${entity.name}破局事件缺原文依据已拒`);
+        continue;
       }
+      if (!breakup || ev.axis === 'title') breakup = ev;
+    }
+    if (breakup && (breakup.axis === 'title' || edge.emotion_state !== 'ruptured')) {
+      const prevTitle = edge.formal_title && edge.formal_title !== '无' ? edge.formal_title : edge.affection_stage;
+      if (prevTitle) edge.former_title = prevTitle;
+      edge.formal_title = '无';
+      edge.emotion_state = 'ruptured';
+      edge.emotion_turns_left = 0;
+      edge.crisis_strikes = 0;
+      edge.trust_value = Math.min(edge.trust_value ?? 15, 12);
+      affDrop += 12;
+      affTouched = true;
+      hadNegativeThisRound = true;
+      const evidence = breakup.evidence.trim();
+      const label = breakup.axis === 'title' ? `正式${breakup.type}` : '关系正式破局';
+      reasons.push(breakup.axis === 'title' ? '名分→无' : `正式破局(${evidence})`);
+      if (breakup.axis === 'rupture') notes.push(`${entity.name}正式破局/分手`);
+      ctx.milestoneDrafts?.push({
+        entityId: entity.entity_id,
+        entityName: entity.name,
+        summary: `与主角${label}${prevTitle ? `（原为${prevTitle}）` : ''}：${evidence}`,
+        pin: true,
+      });
     }
 
-    const isRupturedNow = () => edge.emotion_state === 'ruptured' || rupturedThisRound;
+    const isRupturedNow = () => edge.emotion_state === 'ruptured';
 
     // 2. 事件分桶（实时校验破局冻结态，防同轮或跨轮事件绕过/洗白）
     for (const ev of list) {
@@ -769,8 +751,7 @@ export function applyRomanceEvents(
         !ev.axis ||
         ev.axis === 'init' ||
         ev.axis === 'reconcile' ||
-        ev.axis === 'rupture' ||
-        (ev.axis === 'title' && (ev.type === '分手' || ev.type === '离婚'))
+        isBreakupEvent(ev)
       ) {
         continue;
       }

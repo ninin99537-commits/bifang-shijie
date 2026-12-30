@@ -1052,15 +1052,11 @@ export function updateStoryResources(
     p.resource_note_reviewed = true;
   }
   // 同一项同时报了不同余量或又改又删时，只搁置这一项；支持按 R1/R2 确定性槽位编号定位已有项。
-  const slotName = (raw: string): string => {
-    if (rows.has(raw)) return raw;
-    const m = /^R([1-9]\d*)$/i.exec(raw.trim());
-    const idx = m ? Number(m[1]) - 1 : -1;
-    return idx >= 0 && p.story_resources && idx < p.story_resources.length ? p.story_resources[idx].name : raw;
-  };
   const reported = new Map<string, string | null | undefined>();
   for (const { name, value } of changes ?? []) {
-    const key = slotName(name);
+    const slot = !rows.has(name) && /^R(\d+)$/i.exec(name.trim());
+    const key = slot ? p.story_resources?.[Number(slot[1]) - 1]?.name : name;
+    if (key === undefined) continue;
     reported.set(key, reported.has(key) && reported.get(key) !== value ? undefined : value);
   }
   for (const [name, value] of reported) {
@@ -1104,7 +1100,7 @@ function applyProtagonistState(
     delete cur.status_until_label;
   }
   const nextGender = playerGender ?? upd?.gender;
-  if (nextGender) cur.gender = nextGender;
+  if (!cur.gender && nextGender) cur.gender = nextGender;
   if (upd) {
     updateStoryResources(cur, upd);
     for (const key of ['identity', 'outfit'] as const) {
@@ -1262,7 +1258,7 @@ function applySkillOps(snap: WorldSnapshot, ops: readonly ProtagonistSkillOpInpu
 }
 
 /** 同步快照中按实体名称引用的外键（物品归属、线索名单、组织首领/控制者、传闻渠道） */
-function renameEntityNameRefs(snap: WorldSnapshot, oldNames: readonly string[], newName: string): void {
+export function renameEntityNameRefs(snap: WorldSnapshot, oldNames: readonly string[], newName: string): void {
   const oldSet = new Set(oldNames.map((n) => n.trim()).filter((n) => n && n !== newName));
   if (oldSet.size === 0) return;
   const swapName = (v: string) => (oldSet.has(v.trim()) ? newName : v);
@@ -1336,19 +1332,15 @@ export function migrateMergedEntityRefs(
   if (!dst.romance_temperament && src.romance_temperament) {
     dst.romance_temperament = src.romance_temperament;
   }
-  // 生理状态优先保留已怀孕/哺乳或更新鲜的游玩数据
+  // 孕哺状态优先，同级才比较生理检查日。
   if (src.physiology) {
-    const srcHasProgress =
-      src.physiology.conception_day != null ||
-      src.physiology.lactation_month !== undefined ||
-      src.physiology.last_intercourse_day != null;
-    const dstHasProgress =
-      dst.physiology != null &&
-      (dst.physiology.conception_day != null ||
-        dst.physiology.lactation_month !== undefined ||
-        dst.physiology.last_intercourse_day != null);
-    if (!dst.physiology || (srcHasProgress && !dstHasProgress) || (srcIsFresher && !dstHasProgress)) {
-      dst.physiology = structuredClone(src.physiology);
+    const ongoing = (p: NonNullable<EntityRecord['physiology']>) =>
+      p.conception_day != null || p.lactation_month !== undefined;
+    const a = src.physiology, b = dst.physiology;
+    if (!b || (ongoing(a) !== ongoing(b)
+      ? ongoing(a)
+      : (a.last_checked_day ?? -Infinity) > (b.last_checked_day ?? -Infinity))) {
+      dst.physiology = structuredClone(a);
     }
   }
   for (const fk of [
@@ -2444,18 +2436,14 @@ export function applyStage1Output(
     const cleanSummary = ch.summary.trim();
     const focalIds = resolveEntityIdsStrict(snap.entities, ch.focal_names ?? [], ctx.playerName).ids;
     const entIds = resolveEntityIdsStrict(snap.entities, ch.entity_names ?? [], ctx.playerName).ids;
-    const presentIds = out.presence_map
-      .filter((p) => p.mode === 'on_scene' || p.mode === 'remote')
-      .map((p) => findEntity(snap.entities, p.name)?.entity_id)
-      .filter((x): x is string => Boolean(x));
-    const mentionedOnlyIds = new Set(
-      out.presence_map
-        .filter((p) => p.mode === 'mentioned')
-        .map((p) => findEntity(snap.entities, p.name)?.entity_id)
-        .filter((x): x is string => Boolean(x)),
-    );
-    const participantIds = [...new Set([...presentIds, ...dialogue.speakers])];
-    const cleanFocalIds = [...new Set([...participantIds, ...focalIds.filter((id) => !mentionedOnlyIds.has(id))])];
+    const presentIds = new Set<string>();
+    const mentionedOnlyIds = new Set<string>();
+    for (const p of out.presence_map) {
+      const id = findEntity(snap.entities, p.name)?.entity_id;
+      if (id) (p.mode === 'mentioned' ? mentionedOnlyIds : presentIds).add(id);
+    }
+    const cleanFocalIds = [...new Set([...presentIds, ...dialogue.speakers, ...focalIds])]
+      .filter(id => presentIds.has(id) || !mentionedOnlyIds.has(id));
     incomingMemories.push({
       record: {
         memory_id: chronicleId,
@@ -2595,7 +2583,8 @@ export function applyStage1Output(
     });
   }
 
-  // 9. 立场、自主情感线晋升、恋爱与生理纯函数结算（即使本轮事件数组为空，也照常执行时间衰减与印记过期清理）
+  // 9. 先补全主角状态，关系结算与存档沿用同一性别。
+  applyProtagonistState(snap, out.protagonist_update, ctx.resourceFields, ctx.storyDay, ctx.storyTime, out.player_gender);
   const milestoneDrafts: Array<{ entityId: string; entityName: string; summary: string; pin?: boolean }> = [];
   const promotedBaseAffection = new Map<string, { baseAff: number; reason: string }>();
   const relCtx = {
@@ -2604,7 +2593,7 @@ export function applyStage1Output(
     storyTime: ctx.storyTime,
     storyDay: ctx.storyDay,
     playerName: ctx.playerName,
-    playerGender: out.player_gender ?? out.protagonist_update?.gender ?? snap.protagonist?.gender,
+    playerGender: snap.protagonist?.gender,
     factionTurnEnabled: ctx.factionTurnEnabled,
     stanceEnabled: ctx.stanceEnabled,
     romanceAuto: ctx.romanceAuto,
@@ -2668,9 +2657,8 @@ export function applyStage1Output(
     );
   }
 
-  // 9.5 剧情续接点、主角动态状态、重要物品、未解线索与信息差、（可选）主角技能
+  // 9.5 剧情续接点、重要物品、未解线索与信息差、（可选）主角技能
   Object.assign(snap, settleContinuations(snap, out.continuation_ops));
-  applyProtagonistState(snap, out.protagonist_update, ctx.resourceFields, ctx.storyDay, ctx.storyTime, out.player_gender);
   if ((out.item_ops?.length ?? 0) > 0) {
     applyItemOps(snap, out.item_ops, notes, ctx.playerName);
   }
@@ -2773,6 +2761,8 @@ function settleGoalProgress(
   }
 }
 
+const IN_PERSON_MEDIA = new Set(['当面', '面对面', '现场', '亲口当面', '当面吩咐']);
+
 // ── Stage 2 DiffApplier（白名单 + 冻结 + 锁定 + 防诈尸） ──────
 export function applyWorldDelta(
   base: WorldSnapshot,
@@ -2805,6 +2795,9 @@ export function applyWorldDelta(
   // 1. 实体状态更新（锁定、名单与组织授权）
   const updatedEntityIds = new Set<string>();
   const reachTouchedEntityIds = new Set<string>();
+  const rhythmTargetIds = ctx.focusNpcIds ?? ctx.allowedOffscreenIds;
+  const canReach = (e: EntityRecord) =>
+    e.kind === 'npc' && isBackstageEntity(e, ctx) && rhythmTargetIds?.has(e.entity_id);
   let hadMajorWorldChange = false;
   const stage2RevealedEntities: Array<{ entity: EntityRecord; note: string }> = [];
   const stage2RevealedThreads: Array<{ title: string; detail: string; originRegionId: string | null }> = [];
@@ -2850,22 +2843,23 @@ export function applyWorldDelta(
     } else if (!u.clear_secret_scheme) setState('secret_scheme', u.secret_scheme);
     recordGoalOutcome(outcomes, e.entity_id, changed, u.goal_outcome);
 
-    const isTier2Npc = Boolean(
-      ctx.focusNpcIds && e.kind === 'npc' && !ctx.focusNpcIds.has(e.entity_id),
-    );
-    if (u.proactive_reach === null) {
-      setState('proactive_reach', null);
-      reachTouchedEntityIds.add(e.entity_id);
-    } else if (u.proactive_reach && u.proactive_reach.message.trim() && !isTier2Npc) {
-      const prev = e.state.proactive_reach;
-      const unanswered = prev ? prev.unanswered_rounds + 1 : 0;
-      setState('proactive_reach', {
-        medium: u.proactive_reach.medium,
-        message: u.proactive_reach.message.trim(),
-        stage: unanswered >= 2 ? 'escalated' : 'delivered',
-        unanswered_rounds: unanswered,
-      });
-      reachTouchedEntityIds.add(e.entity_id);
+    const reach = u.proactive_reach;
+    if (reach !== undefined) {
+      if (!canReach(e)) {
+        notes.push(`主动来信拦截:${e.name}（仅限本轮活跃离场焦点人物）`);
+      } else if (reach && (!reach.medium.trim() || IN_PERSON_MEDIA.has(reach.medium.trim()))) {
+        notes.push(`主动来信拦截:${e.name}（须明确远程或异步渠道，不可当面联络）`);
+      } else if (!reach || reach.message.trim()) {
+        const prev = e.state.proactive_reach;
+        const unanswered = prev ? prev.unanswered_rounds + 1 : 0;
+        setState('proactive_reach', reach && {
+          medium: reach.medium.trim(),
+          message: reach.message.trim(),
+          stage: unanswered >= 2 ? 'escalated' : 'delivered',
+          unanswered_rounds: unanswered,
+        });
+        reachTouchedEntityIds.add(e.entity_id);
+      }
     }
 
     const setTop = <K extends keyof EntityRecord>(key: K, val: EntityRecord[K] | undefined) => {
@@ -2926,12 +2920,9 @@ export function applyWorldDelta(
   }
 
   // 仅对焦点人物递增未回应来信步数
-  const rhythmTargetIds = ctx.focusNpcIds ?? ctx.allowedOffscreenIds;
   if (rhythmTargetIds && rhythmSteps > 0) {
     for (const e of snap.entities) {
-      if (e.kind !== 'npc' || e.status !== 'active' || !rhythmTargetIds.has(e.entity_id)) {
-        continue;
-      }
+      if (!canReach(e)) continue;
       if (
         e.state.proactive_reach &&
         !reachTouchedEntityIds.has(e.entity_id) &&
@@ -3083,18 +3074,14 @@ export function applyWorldDelta(
         if (op.risk_level !== undefined) t.risk_level = op.risk_level;
         // 世界线/日程允许直接转公开；个人暗线(personal_plot)仅当本轮提供了实质曝光内容/外在征兆时才允许走漏败露转公开
         if (op.visibility === 'public' && t.visibility === 'secret') {
-          const hasExposureContext = Boolean(
-            (op.content && op.content.trim()) ||
-              (op.external_sign && op.external_sign.trim()) ||
-              (op.result && op.result.trim()),
-          );
-          if (t.kind !== 'personal_plot' || hasExposureContext) {
+          const exposure = op.external_sign?.trim() || op.content?.trim() || op.result?.trim();
+          if (t.kind !== 'personal_plot' || exposure) {
             t.visibility = 'public';
             hadMajorWorldChange = true;
             notes.push(`暗线曝光:${t.title}`);
             stage2RevealedThreads.push({
               title: t.title,
-              detail: (op.external_sign || op.content || t.content || t.title).trim(),
+              detail: exposure || t.title.trim(),
               originRegionId: t.location_region_id ?? null,
             });
           }

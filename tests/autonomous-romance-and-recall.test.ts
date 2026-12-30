@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  RelationEdgeSchema,
   Stage1OutputSchema,
   WorldDeltaSchema,
   computeBirthdayReminder,
@@ -18,7 +19,9 @@ import {
 } from '@/rules/world-rules';
 import {
   applyRomanceEvents,
+  applyStanceEvents,
   matchesRomanceGenderGate,
+  type RelationSettlementContext,
 } from '@/rules/relation-rules';
 import { formatMessagesForModel } from '@/engine/llm-client';
 import { mergeBootstrapOutputs } from '@/engine/bootstrap';
@@ -57,6 +60,40 @@ function makeNpc(id: string, name: string, extra?: Partial<EntityRecord>): Entit
 }
 
 describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩容', () => {
+  it('重新互动后立场有完整的 15 天缓冲，旧衰减日不再补扣', () => {
+    const npc = makeNpc('n', '老王');
+    const edge = RelationEdgeSchema.parse({
+      from_id: 'n', to_id: 'PLAYER', stance_value: 70, last_interaction_day: 1, last_stance_decay_day: 18,
+    });
+    const ctx = (day: number) => ({ revId: `r${day}`, floor: day, storyTime: `第${day}天`, storyDay: day });
+    applyStanceEvents([edge], [npc], [
+      { entity_name: '老王', kind: 'shift', direction: '拉近', strength: '微', evidence: '再度合作' },
+    ], ctx(30));
+    applyStanceEvents([edge], [npc], [], ctx(45));
+    expect(edge.stance_value).toBe(72);
+    applyStanceEvents([edge], [npc], [], ctx(46));
+    expect(edge).toMatchObject({ stance_value: 71, last_interaction_day: 30, last_stance_decay_day: 46 });
+  });
+
+  it('破局和解除名分无论顺序，每人只扣一次好感、写一条永久里程碑', () => {
+    const npcs = ['甲', '乙'].map(name => makeNpc(name, name, { romance_mode: 'on' }));
+    const edges = npcs.map(({ name }, i) => RelationEdgeSchema.parse({
+      from_id: name, to_id: 'PLAYER', formal_title: i ? '夫妻' : '恋人', affection_value: 80, affection_stage: '暧昧',
+    }));
+    const milestoneDrafts: NonNullable<RelationSettlementContext['milestoneDrafts']> = [];
+    applyRomanceEvents(edges, npcs, [
+      { entity_name: '甲', axis: 'rupture', type: '破局', evidence: '决定结束关系' },
+      { entity_name: '甲', axis: 'title', type: '分手', evidence: '确认分手' },
+      { entity_name: '乙', axis: 'title', type: '离婚', evidence: '办理离婚' },
+      { entity_name: '乙', axis: 'rupture', type: '破局', evidence: '决定结束关系' },
+    ], { revId: 'r1', floor: 1, storyTime: '第1天', storyDay: 1, milestoneDrafts });
+    expect(edges).toMatchObject([
+      { affection_value: 68, formal_title: '无', former_title: '恋人', emotion_state: 'ruptured' },
+      { affection_value: 68, formal_title: '无', former_title: '夫妻', emotion_state: 'ruptured' },
+    ]);
+    expect(milestoneDrafts).toMatchObject([{ entityId: '甲', pin: true }, { entityId: '乙', pin: true }]);
+  });
+
   it('1. 性别定向护栏：男主角默认 opposite 绝不把同性兄弟/公事女性误升恋爱，异性私聊满3轮自然激活', () => {
 
     let snap = createEmptySnapshot();

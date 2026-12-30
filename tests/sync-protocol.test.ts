@@ -86,7 +86,7 @@ function makeMem(memId: string, revId: string, summary: string, chatId = 'chat_s
 }
 
 describe('ST Files 跨端真增量同步协议与安全护栏', () => {
-  it('真增量只传新增楼层且不堆时间戳垃圾文件；零改动推送 noop；双端分叉拦截冲突', async () => {
+  it('增量推送复用未变分片，零改动不写入，双端分叉拦截冲突', async () => {
     const { transport, files, writeOrder } = createMemTransport();
     const repoA = new MemoryWorldRepository();
     const repoB = new MemoryWorldRepository();
@@ -109,14 +109,13 @@ describe('ST Files 跨端真增量同步协议与安全护栏', () => {
       created_at: 100,
     });
 
-    // A 首次推送：最后写 manifest，且固定文件名为 chat-meta.json / memories.json / revs/r1.json
+    // A 首次推送：先写版本目录，最后发布清单。
     const pushA = await syncChatPush(repoA, transport, 'chat_sync');
     expect(pushA.status).toBe('synced');
     expect(writeOrder[writeOrder.length - 1]).toMatch(/manifest\.json$/);
-    const fileKeysAfterPush1 = [...files.keys()];
-    expect(fileKeysAfterPush1.some((k) => k.endsWith('/chat-meta.json'))).toBe(true);
-    expect(fileKeysAfterPush1.some((k) => k.endsWith('/memories.json'))).toBe(true);
-    expect(fileKeysAfterPush1.some((k) => k.endsWith('/revs/r1.json'))).toBe(true);
+    const manifestPath = writeOrder[writeOrder.length - 1];
+    const first = (files.get(manifestPath) as SyncManifest).files;
+    expect(first.head_snapshot).toBe(first.rev_files?.[0]);
 
     // 零改动再次推送 -> 直接 noop，零写入、零垃圾文件
     const beforeNoopWrites = writeOrder.length;
@@ -144,8 +143,11 @@ describe('ST Files 跨端真增量同步协议与安全护栏', () => {
     const push2Files = writeOrder.slice(beforePush2);
     expect(push2Files.some((k) => k.endsWith('/revs/r2.json'))).toBe(true);
     expect(push2Files.some((k) => k.endsWith('/revs/r1.json'))).toBe(false);
-    // 无时间戳垃圾分片
-    expect([...files.keys()].some((k) => /memories_/.test(k) || /chat-meta_/.test(k))).toBe(false);
+    const second = (files.get(manifestPath) as SyncManifest).files;
+    expect(second.chat_meta).not.toBe(first.chat_meta);
+    expect(second.memories).toBe(first.memories);
+    expect(second.rev_files).toContain(first.head_snapshot);
+    expect(second.scenes).toEqual(first.scenes);
 
     // 模拟 B 在同一 head(r1) 下原地手动改了本地记忆后去拉 A 的更新 -> 必须拦截 conflict 防吞本地修改
     await repoB.upsertMemories([makeMem('m1', 'r1', '设备B手动修改的记忆')]);
@@ -205,6 +207,9 @@ describe('ST Files 跨端真增量同步协议与安全护栏', () => {
     await syncChatPush(a, transport, id);
     const manifestPath = [...files.keys()].find((key) => key.endsWith('/manifest.json'))!;
     const manifest = files.get(manifestPath) as SyncManifest;
+    const dir = manifestPath.replace(/manifest\.json$/, '');
+    files.set(dir + 'memories.json', files.get(dir + manifest.files.memories));
+    manifest.files.memories = 'memories.json';
     // 5378b72 为上述记录写出的同步标记和记忆文件指纹。
     manifest.etag = '37f0303a_463';
     manifest.files.memories_hash = '0e10b0f4_209';
@@ -280,8 +285,8 @@ describe('ST Files 跨端真增量同步协议与安全护栏', () => {
     }
   });
 
-  it('同楼层删除记忆后上传中断，旧清单不能提交新分片，重传后才可同步', async () => {
-    const { transport } = createMemTransport();
+  it('发布中断后旧清单仍能完整拉取，重传后才看见修改', async () => {
+    const { transport, files } = createMemTransport();
     const a = new MemoryWorldRepository(), b = new MemoryWorldRepository();
     const id = 'chat_sync';
     await a.saveRevision(makeRev('r1', 1, null));
@@ -290,6 +295,9 @@ describe('ST Files 跨端真增量同步协议与安全护栏', () => {
     await syncChatPull(b, transport, id);
     await a.saveRevision(makeRev('r2', 2, 'r1'));
     await syncChatPush(a, transport, id);
+    const published = structuredClone(files);
+    await a.saveRevision({ ...makeRev('r2', 2, 'r1'), story_time: '修改后的时间' });
+    await a.saveChat({ ...(await a.getChat(id))!, title: '新标题' });
     await a.deleteMemory(id, 'm1');
     const write = transport.writeJson;
     transport.writeJson = async (path, data) => {
@@ -297,12 +305,16 @@ describe('ST Files 跨端真增量同步协议与安全护栏', () => {
       await write(path, data);
     };
     await expect(syncChatPush(a, transport, id)).rejects.toThrow('断网');
-    await expect(syncChatPull(b, transport, id)).rejects.toThrow('与同步清单不一致');
-    expect((await b.getChat(id))?.head_rev_id).toBe('r1');
+    for (const [path, data] of published) expect(files.get(path)).toEqual(data);
+    expect((await syncChatPull(b, transport, id)).status).toBe('synced');
+    expect(await b.getChat(id)).toMatchObject({ head_rev_id: 'r2', title: id });
+    expect((await b.getRevision('r2'))?.story_time).toBe('第2天');
     expect(await b.listMemories(id)).toHaveLength(1);
     transport.writeJson = write;
     await syncChatPush(a, transport, id);
     expect((await syncChatPull(b, transport, id)).status).toBe('synced');
+    expect((await b.getRevision('r2'))?.story_time).toBe('修改后的时间');
+    expect((await b.getChat(id))?.title).toBe('新标题');
     expect(await b.listMemories(id)).toHaveLength(0);
   });
 
@@ -367,12 +379,16 @@ describe('ST Files 跨端真增量同步协议与安全护栏', () => {
     // A 重新冷启动（更新 created_at）-> 推上去 -> B 自动拉到新版
     await repoA.saveBootstrapTemplate(mkTpl(2000, '新版港城基线', 'h2'));
     expect((await syncBootstrapTemplate(repoA, transport, 'card_harbor')).status).toBe('pushed');
+    const writes = writeOrder.length;
+    vi.spyOn(transport, 'readJson').mockRejectedValueOnce(new Error('断网'));
+    await expect(syncBootstrapTemplate(repoB, transport, 'card_harbor')).rejects.toThrow('断网');
+    expect(writeOrder).toHaveLength(writes);
     const r3 = await syncBootstrapTemplate(repoB, transport, 'card_harbor');
     expect(r3.status).toBe('pulled');
     expect((await repoB.getBootstrapTemplate('card_harbor'))?.world_baseline).toBe('新版港城基线');
   });
 
-  it('自动同步调度器：关闭零请求、合批防抖、推演期间暂缓、切聊安全拉取与冲突停手保护', async () => {
+  it('自动同步调度器：关闭仍提醒、合批防抖、推演期间暂缓、切聊安全拉取与冲突停手保护', async () => {
     const { transport, writeOrder } = createMemTransport();
     const repoA = new MemoryWorldRepository();
     const repoB = new MemoryWorldRepository();
@@ -430,10 +446,11 @@ describe('ST Files 跨端真增量同步协议与安全护栏', () => {
     let pulledB = 0;
     let pulledTpl: BootstrapTemplate | null = null;
     const statesB: Array<{ chatId: string; patch: AutoSyncUiState }> = [];
+    let enabledB = false;
     const ctrlB = createAutoSyncController({
       repo: repoB,
       transport,
-      isEnabled: () => true,
+      isEnabled: () => enabledB,
       isBusy: () => false,
       getCurrentChatId: () => chatId,
       debounceMs: 30,
@@ -441,6 +458,12 @@ describe('ST Files 跨端真增量同步协议与安全护栏', () => {
       onPulled: async () => { pulledB += 1; },
       onTemplatePulled: (tpl) => { pulledTpl = tpl; },
     });
+    await ctrlB.syncOnEnter(chatId, charKey);
+    expect(statesB[0]?.patch).toMatchObject({ remoteUpdateAvailable: true, toast: { tone: 'warn' } });
+    expect(await repoB.getChat(chatId)).toBeNull();
+    expect(pulledTpl).toBeNull();
+    expect(writeOrder).toHaveLength(writesAfterBatch);
+    enabledB = true;
     await ctrlB.syncOnEnter(chatId, charKey);
     expect(pulledB).toBe(1);
     expect((await repoB.getChat(chatId))?.head_rev_id).toBe('r1');

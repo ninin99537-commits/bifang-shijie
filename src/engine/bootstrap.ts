@@ -115,15 +115,21 @@ export interface BootstrapLoreAutoSelectResult {
 
 export const DEFAULT_BOOTSTRAP_BATCH_CHARS = 60_000;
 
+// 断点随结果数组一起传递，手动中断与批次失败共用同一份分批依据。
+export function bootstrapCheckpoint(maxBatchChars: number, previous?: readonly BootstrapBatchOutput[] & { maxBatchChars?: number }) {
+  return Object.assign(previous?.maxBatchChars === maxBatchChars ? [...previous] : [], { maxBatchChars });
+}
+export type BootstrapCheckpoint = ReturnType<typeof bootstrapCheckpoint>;
+
 export class BootstrapBatchError extends Error {
-  readonly completedOutputs: BootstrapBatchOutput[];
+  readonly completedOutputs: BootstrapCheckpoint;
   readonly failedBatchIndex: number;
   readonly totalBatches: number;
 
   constructor(
     message: string,
     info: {
-      completedOutputs: BootstrapBatchOutput[];
+      completedOutputs: BootstrapCheckpoint;
       failedBatchIndex: number;
       totalBatches: number;
     },
@@ -1106,7 +1112,8 @@ export async function runWorldBootstrap(
   },
 ): Promise<BootstrapResult> {
   const hasCardText = Boolean(source.description.trim() || source.scenario.trim() || source.openingText.trim());
-  const batches = partitionLoreEntries(source.entries, options?.maxBatchChars ?? DEFAULT_BOOTSTRAP_BATCH_CHARS);
+  const maxBatchChars = options?.maxBatchChars ?? DEFAULT_BOOTSTRAP_BATCH_CHARS;
+  const batches = partitionLoreEntries(source.entries, maxBatchChars);
   const effectiveBatches: BootstrapLoreEntry[][] =
     batches.length > 0 ? batches : hasCardText ? [[]] : [];
 
@@ -1123,7 +1130,7 @@ export async function runWorldBootstrap(
     };
   }
 
-  const outputs: BootstrapBatchOutput[] = [];
+  const outputs = bootstrapCheckpoint(maxBatchChars, options?.resumeOutputs);
   const seenNames: string[] = [];
   const openingAppearedNames: string[] = [];
   const totalUsage: TokenUsage = { prompt: 0, completion: 0, cached: 0 };
@@ -1141,12 +1148,7 @@ export async function runWorldBootstrap(
     }
   };
 
-  // 断点续跑：恢复此前已成功解析的批次
-  const resumed = (options?.resumeOutputs ?? []).slice(0, effectiveBatches.length);
-  for (const prev of resumed) {
-    outputs.push(prev);
-    recordParsedNames(prev);
-  }
+  for (const prev of outputs) recordParsedNames(prev);
 
   for (let i = outputs.length; i < effectiveBatches.length; i++) {
     if (options?.signal?.aborted) throw new DOMException('已中断', 'AbortError');
@@ -1203,7 +1205,7 @@ export async function runWorldBootstrap(
       throw new BootstrapBatchError(
         `冷启动第 ${i + 1}/${effectiveBatches.length} 批失败（前 ${outputs.length} 批已保留，可继续剩余批次）：${msg}`,
         {
-          completedOutputs: [...outputs],
+          completedOutputs: outputs,
           failedBatchIndex: i,
           totalBatches: effectiveBatches.length,
         },

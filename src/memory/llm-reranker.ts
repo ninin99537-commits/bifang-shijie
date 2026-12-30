@@ -100,7 +100,8 @@ function parseScoreObject(rawText: string, questionIds: readonly string[]): Rera
       num = Number(rawVal);
     } else if (rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal)) {
       const rec = rawVal as { score?: unknown; confidence?: unknown };
-      num = typeof rec.score === 'number' ? rec.score : Number(rec.score);
+      if (typeof rec.score === 'number') num = rec.score;
+      else if (typeof rec.score === 'string' && rec.score.trim()) num = Number(rec.score);
       if (typeof rec.confidence === 'number' && Number.isFinite(rec.confidence)) {
         conf = Math.max(0, Math.min(1, rec.confidence));
       }
@@ -124,20 +125,22 @@ export async function runLlmRerankBatch(
   signal?: AbortSignal,
 ): Promise<RerankAnswers> {
   if (signal?.aborted) throw signal.reason ?? new DOMException('已中断', 'AbortError');
+  if (!questionIds.length) return {};
   const url = normalizeChatCompletionsUrl(cfg.baseUrl);
   if (!url || !cfg.model.trim()) throw new Error('快速精排模型地址或名称为空');
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const key = cfg.apiKey.trim();
+  if (key) headers.Authorization = `Bearer ${key}`;
   const { controller, cleanup } = linkTimeout(cfg.timeoutMs ?? DEFAULT_LLM_RERANK_TIMEOUT_MS, signal);
-  try {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    const key = cfg.apiKey.trim();
-    if (key) headers.Authorization = `Bearer ${key}`;
+  const requestScores = async (ids: readonly string[]) => {
+    controller.signal.throwIfAborted();
     const res = await fetchFn(url, {
       method: 'POST',
       headers,
       body: JSON.stringify({
         model: cfg.model.trim(),
         temperature: 0,
-        max_tokens: Math.min(4096, Math.max(1024, questionIds.length * 24)),
+        max_tokens: Math.min(4096, Math.max(1024, ids.length * 24)),
         messages: [
           {
             role: 'system',
@@ -146,7 +149,7 @@ export async function runLlmRerankBatch(
           },
           {
             role: 'user',
-            content: `${input}\n\n请只输出包含以下全部编号的 JSON 评分对象（不要任何其他文字）：${questionIds.join(', ')}`,
+            content: `${input}\n\n请只输出包含以下全部编号的 JSON 评分对象（不要任何其他文字）：${ids.join(', ')}`,
           },
         ],
       }),
@@ -161,8 +164,19 @@ export async function runLlmRerankBatch(
       choices?: Array<{ message?: { content?: unknown } }>;
     };
     const content = extractTextContent(data?.choices?.[0]?.message?.content);
-    const answers = parseScoreObject(content, questionIds);
-    if (questionIds.length > 0 && Object.keys(answers).length === 0) {
+    // 补评时仍按原文的 #序号 解析，避免把已答条目的分数错配给漏答项。
+    return parseScoreObject(content, questionIds);
+  };
+  try {
+    const answers = await requestScores(questionIds);
+    const missing = questionIds.filter((id) => !answers[id]);
+    if (missing.length) {
+      const retry = await requestScores(missing);
+      for (const id of missing) {
+        if (retry[id]) answers[id] = retry[id];
+      }
+    }
+    if (Object.keys(answers).length === 0) {
       throw new Error('快速精排模型返回缺少有效评分 JSON');
     }
     return answers;

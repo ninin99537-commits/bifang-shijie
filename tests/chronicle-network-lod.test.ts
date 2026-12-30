@@ -3,6 +3,7 @@ import { MemoryWorldRepository } from '@/storage/repository';
 import {
   BootstrapBatchOutputSchema,
   RelationEdgeSchema,
+  RevisionSchema,
   Stage1OutputSchema,
   WorldDeltaSchema,
   createDefaultChatMeta,
@@ -227,6 +228,20 @@ describe('新人物的动机和署名对白', () => {
     expect(s2).toContain(npc.personality);
     expect(s2).toContain(npc.core_boundary);
     for (const spec of [s1, JSON.stringify(buildStage2Tools())]) expect(spec).toMatch(/channels.{0,120}已建档/);
+  });
+
+  it('单字别名不误中普通词，真名和长别名可按关联或出场人物找到旧纪要', () => {
+    const snapshot = createEmptySnapshot();
+    snapshot.entities.push({ ...mkNpc('npc_a', '青'), aliases: ['安', '柳掌柜'] });
+    const old = mkChronicle(chat.chat_id, 'r1', 1, '青曾拒收定金', { entity_ids: ['npc_a'] });
+    const focal = mkChronicle(chat.chat_id, 'r2', 2, '青已退回押金', { focal_entity_ids: ['npc_a'] });
+    const other = mkChronicle(chat.chat_id, 'r3', 3, '青石桥已修好', { entity_ids: ['npc_b'] });
+    const prompt = (latestReply: string, ...priorMemories: MemoryRecord[]) => buildStage1Messages({
+      chat, baseSnapshot: snapshot, previousStoryTime: '', previousStoryDay: null, userInput: '', latestReply, priorMemories,
+    }).map(m => m.content).join('\n');
+    expect(prompt('这里很安全。', old)).not.toContain(old.summary);
+    expect(prompt('青来了。', old, other)).toContain(old.summary);
+    expect(prompt('柳掌柜来了。', focal)).toContain(focal.summary);
   });
 
   it('再次遇到旧人时只参考当前分支中相关的公开纪要，不把旧对白当新事实或传话凭据', async () => {
@@ -728,6 +743,25 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
     expect(toolJson).toContain('严禁填当面');
   });
 
+  it('人物明细整条排除原约或进展提到保密人物、势力的公开约定', () => {
+    const promise = { kind: 'promise', owner_id: 'npc_a', title: '约定', visibility: 'public' };
+    const rev = RevisionSchema.parse({
+      rev_id: 'r1', chat_id: 'c1', floor: 1, created_at: 1,
+      snapshot: {
+        entities: [mkNpc('npc_a', '林清'), { ...mkNpc('npc_b', '周明'), visibility: 'secret' },
+          { ...mkNpc('guild', '青龙会'), kind: 'faction', visibility: 'secret' }],
+        threads: [
+          { ...promise, thread_id: 't1', content: '明日归还钥匙' },
+          { ...promise, thread_id: 't2', content: '替周明保管账本' },
+          { ...promise, thread_id: 't3', content: '约好交货', result: '青龙会已派人' },
+        ],
+      },
+    });
+    const detail = projectWorldbookEntries(rev).find(e => e.id === 'detail:npc_a')!.content;
+    expect(detail).toContain('未了约定：明日归还钥匙');
+    expect(detail).not.toMatch(/周明|账本|约好交货|青龙会/);
+  });
+
   it('世界书目录/铭刻/回溯统一带防全知导语与出场/知情署名，且绝不泄露保密或未登场人物', () => {
     const snap = createEmptySnapshot();
     const secretNpc = { ...mkNpc('npc_sec', '暗线接头人'), visibility: 'secret' as const };
@@ -829,8 +863,8 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
     expect(recalled).toContain('绝非全员共享记忆');
     expect(recalled).toContain('严禁跨人全知');
 
-    // 2. 目录极简标出场人物（省主角、不列仅提及的陈姨、绝不泄保密/未登场人物）
-    expect(index).toContain('[第2天 23:00｜走廊｜出场:林清]');
+    // 2. 目录和回溯都列出主角及公开出场人物，排除仅提及、保密及未登场人物
+    expect(index).toContain('[第2天 23:00｜走廊｜出场:主角、林清]');
     expect(index).not.toContain('暗线接头人');
     expect(index).not.toContain('未登场表哥');
     expect(index).not.toContain('陈姨');

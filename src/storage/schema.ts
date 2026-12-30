@@ -74,6 +74,8 @@ export const ChatMetaSchema = z.object({
       remote_manifest_etag: z.string().optional(),
       synced_digest: z.string().optional(),
       last_synced_at: z.number().optional(),
+      /** 本机清空尚未发布，保留上次同步的远端版本用于冲突检查。 */
+      reset_pending: z.literal(true).optional(),
     })
     .default({}),
   updated_at: z.number(),
@@ -756,16 +758,17 @@ export const SyncManifestSchema = z.object({
   chat_id: z.string(),
   schema_ver: z.number().int().positive(),
   head_rev_id: z.string().nullable(),
+  cleared: z.literal(true).optional(),
   etag: z.string(),
   updated_at: z.number(),
   files: z.object({
     chat_meta: z.string().optional(),
     chat_meta_hash: z.string().optional(),
-    /** 旧版兼容或新版指向 revs/<head_rev_id>.json */
+    /** 非空存档的头快照路径 */
     head_snapshot: z.string().optional(),
     /** 旧版全量修订包路径（仅拉取旧版远端时读取） */
     revisions: z.string().optional(),
-    /** 新版真增量按修订版 ID 独立存储的分片路径列表（revs/<rev_id>.json） */
+    /** 每个修订版的分片路径，文件名为 <rev_id>.json */
     rev_files: z.array(z.string()).optional(),
     /** 本次清单对应修订版内容指纹表（rev_id → hash），用于检测原地编辑后精准重传 */
     rev_hashes: z.record(z.string(), z.string()).optional(),

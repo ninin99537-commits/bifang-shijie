@@ -72,7 +72,7 @@ let lastCharPrimaryBook: string | null = loadLastCharPrimaryBook();
 
 export interface HostChatContext {
   chatId: string;
-  charKey: string;
+  charKey?: string;
   title: string;
   playerName?: string;
   playerPersona?: string;
@@ -143,8 +143,8 @@ interface SillyTavernContext {
   name1?: string;
   name2?: string;
   characterId?: string | number;
-  groupId?: string | null;
-  groups?: Array<{ id?: string; name?: string; members?: string[] }>;
+  groupId?: string | number | null;
+  groups?: Array<{ id?: string | number; name?: string; members?: string[] }>;
   powerUserSettings?: { persona_description?: string };
   characters?: Record<string | number, SillyTavernCharacter> | SillyTavernCharacter[];
   chat?: Array<{ is_user?: boolean; is_system?: boolean; mes?: string; swipe_id?: number; swipes?: string[] }>;
@@ -409,12 +409,20 @@ export function readMessageResources(chatId: string, floor: number, swipeId: num
 }
 
 function resolveCharMeta(ctx: SillyTavernContext) {
-  const activeGroup = ctx.groupId && Array.isArray(ctx.groups) ? ctx.groups.find((g) => g.id === ctx.groupId) : undefined;
-  const charObj = ctx.characterId !== undefined && ctx.characters
-    ? (ctx.characters as Record<string | number, SillyTavernCharacter>)[ctx.characterId] : undefined;
+  const groupId = String(ctx.groupId ?? '').trim();
+  const activeGroup = groupId ? ctx.groups?.find((g) => String(g.id ?? '') === groupId) : undefined;
+  const charObj = ctx.groupId == null && ctx.characterId != null
+    ? (ctx.characters as Record<string | number, SillyTavernCharacter> | undefined)?.[ctx.characterId] : undefined;
   const charName = activeGroup?.name?.trim() || String(charObj?.name ?? charObj?.data?.name ?? ctx.name2 ?? '').trim();
-  const charKey = (activeGroup?.id ? `group:${activeGroup.id}` : '') || charName || String(ctx.characterId ?? ctx.chatId ?? '');
+  const avatar = charObj?.avatar?.trim(), id = String(ctx.characterId ?? '').trim();
+  const charKey = ctx.groupId != null ? (activeGroup ? `group:${groupId}` : undefined)
+    : avatar && avatar !== 'none' ? `char:avatar:${avatar}` : id ? `char:id:${id}` : charName ? `char:name:${charName}` : undefined;
   return { activeGroup, charObj, charName, charKey };
+}
+
+export function isCurrentChat(chatId: string, charKey?: string): boolean {
+  const ctx = getSt()?.getContext?.();
+  return !!charKey && ctx?.chatId === chatId && resolveCharMeta(ctx).charKey === charKey;
 }
 
 export function readCurrentChatContext(): HostChatContext | null {
@@ -439,14 +447,9 @@ export function currentChatId(): string | null {
 }
 
 function isPluginGeneratedEntry(item: Record<string, unknown>, name: string): boolean {
-  const extra = item.extra as Record<string, unknown> | undefined;
-  if (extra && extra[WORLDBOOK_TAG] === true) return true;
+  if (isTaggedWorldbookEntry(item)) return true;
   const normalized = name.replace(/^ACU-\[[^\]]+\]-/, '').trim();
-  if (normalized.startsWith('外部导入-')) return false;
-  return (
-    normalized.startsWith('TavernDB-ACU-') ||
-    normalized.startsWith('【彼方世界】')
-  );
+  return normalized.startsWith('TavernDB-ACU-');
 }
 
 function buildEntryPreview(content: string): { hasScript: boolean; plainLen: number; preview: string } {
@@ -473,6 +476,8 @@ export async function readWorldLoreCatalog(): Promise<BootstrapLoreCatalog | nul
   if (!ctx?.chatId) return null;
 
   const { activeGroup, charObj, charName, charKey } = resolveCharMeta(ctx);
+  if (!charKey) return null;
+  const chatId = ctx.chatId;
   const allChars = Array.isArray(ctx.characters) ? ctx.characters : Object.values(ctx.characters ?? {});
   const groupMemberChars: SillyTavernCharacter[] =
     activeGroup && Array.isArray(activeGroup.members)
@@ -618,6 +623,7 @@ export async function readWorldLoreCatalog(): Promise<BootstrapLoreCatalog | nul
     }
   }
 
+  if (!isCurrentChat(chatId, charKey)) return null;
   return {
     char_key: charKey,
     char_name: charName,
@@ -714,20 +720,14 @@ function sameStringKeys(a: unknown, b: readonly string[]): boolean {
   return true;
 }
 
-const GENERATED_WB_EXACT_NAMES = new Set([
-  '【彼方世界】世界与众人概览', '【彼方世界】未解线索与信息差', '【彼方世界】剧情纪要目录',
-  '【彼方世界】铭刻记忆', '【彼方世界】相关历史记忆回溯',
-]);
-const GENERATED_WB_PREFIXES = [
-  '【彼方世界】人物明细·', '【彼方世界】组织动态·', '【彼方世界】地区动态·',
-  '【彼方世界】阔别重逢·', '【彼方世界】未照面档案·', '【彼方世界】冷档案·',
-  '【彼方世界】已故档案·', '【彼方世界】重要物品·', '【彼方世界】主角技能·',
-];
+// 宿主可能丢弃 extra，另在世界书标题中保留独立标记，不改写注入正文。
+const MANAGED_SUFFIX = ` [${WORLDBOOK_TAG}]`;
+function worldbookTitle(entry: Record<string, unknown>): string {
+  return String(entry.name ?? entry.comment ?? '').trim();
+}
 function isTaggedWorldbookEntry(entry: Record<string, unknown>): boolean {
   const extra = entry.extra as Record<string, unknown> | undefined;
-  if (extra && extra[WORLDBOOK_TAG] === true) return true;
-  const name = String(entry.name ?? entry.comment ?? '').trim();
-  return GENERATED_WB_EXACT_NAMES.has(name) || GENERATED_WB_PREFIXES.some((p) => name.startsWith(p));
+  return extra?.[WORLDBOOK_TAG] === true || worldbookTitle(entry).endsWith(MANAGED_SUFFIX);
 }
 
 function buildTargetWorldbookPosition(
@@ -765,7 +765,7 @@ function buildWorldbookEntryPayload(
   const prevExtra = (existing?.extra as Record<string, unknown> | undefined) ?? {};
   return {
     ...(existing ?? {}),
-    name: spec.comment,
+    name: existing?.name === spec.comment ? spec.comment : spec.comment + MANAGED_SUFFIX,
     enabled: true,
     strategy: {
       ...prevStrategy,
@@ -797,7 +797,7 @@ function isWorldbookEntryInSync(
   const wantType = spec.constant ? 'constant' : 'selective';
   const wantKeys = spec.constant ? [] : spec.keys;
   return (
-    entry.name === spec.comment &&
+    (entry.name === spec.comment || entry.name === spec.comment + MANAGED_SUFFIX) &&
     entry.enabled === true &&
     entry.content === spec.content &&
     strategy.type === wantType &&
@@ -806,9 +806,9 @@ function isWorldbookEntryInSync(
     recursion.prevent_incoming === true &&
     recursion.prevent_outgoing === true &&
     (recursion.delay_until ?? null) === null &&
-    extra[WORLDBOOK_TAG] === true &&
-    extra.role === spec.role &&
-    extra.specId === spec.id
+    (extra[WORLDBOOK_TAG] === true
+      ? extra.role === spec.role && extra.specId === spec.id
+      : entry.name === spec.comment + MANAGED_SUFFIX)
   );
 }
 
@@ -821,7 +821,7 @@ export interface WorldbookDiffPlan {
   nextEntries: Array<Record<string, unknown>>;
 }
 
-/** 纯函数：对本扩展管理的世界书条目执行精确增量 Diff（含 extra 丢失孤儿条目按名认回与去重） */
+/** 只同步有归属标记的条目。清理时绝不凭标题认领。 */
 export function planWorldbookDiff(
   existing: ReadonlyArray<Record<string, unknown>>,
   specs: readonly WorldbookEntrySpec[],
@@ -837,14 +837,20 @@ export function planWorldbookDiff(
   const nextEntries: Array<Record<string, unknown>> = [];
   let updated = 0, deleted = 0, unchanged = 0;
 
+  // 仅在写入概览且没有已标记概览时，合并宿主丢失标记后重复生成的同名旧概览。
+  const overview = specById.get('overview')?.spec.comment;
+  const recoverOverview = overview && !existing.some((e) => isTaggedWorldbookEntry(e) &&
+    (worldbookTitle(e) === overview || worldbookTitle(e) === overview + MANAGED_SUFFIX)) &&
+    existing.filter((e) => e.name === overview && !e.extra).length > 1;
   for (const item of existing) {
-    if (!isTaggedWorldbookEntry(item)) {
+    if (!isTaggedWorldbookEntry(item) && !(recoverOverview && item.name === overview && !item.extra)) {
       nextEntries.push(item);
       continue;
     }
     const extra = item.extra as Record<string, unknown> | undefined;
     const specId = typeof extra?.specId === 'string' ? extra.specId : '';
-    const itemName = String(item.name ?? item.comment ?? '').trim();
+    const title = worldbookTitle(item);
+    const itemName = title.endsWith(MANAGED_SUFFIX) ? title.slice(0, -MANAGED_SUFFIX.length) : title;
     const match = (specId ? specById.get(specId) : undefined) ?? specByComment.get(itemName);
     if (!match || seenSpecIds.has(match.spec.id)) {
       deleted++;

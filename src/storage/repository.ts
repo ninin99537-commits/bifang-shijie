@@ -36,6 +36,7 @@ export function syncStamp(bundle: ChatBackup | null): string {
 
 export interface SyncPullCommitPayload {
   expectedLocal?: string;
+  cleared?: boolean;
   chat: ChatMeta;
   revisions: Revision[];
   headRev: Revision | null;
@@ -47,6 +48,7 @@ export interface SyncPullCommitPayload {
 export interface RoundCommitPayload {
   revision: Revision;
   advanceHead?: boolean;
+  expectedHeadRevId?: string | null;
   memories?: MemoryRecord[];
   scene?: SceneRecord | null;
 }
@@ -92,11 +94,31 @@ export interface WorldRepository {
   resetChatData(chatId: string, clearedAfterFloor: number | null): Promise<void>;
   exportChatBundle(chatId: string): Promise<ChatBackup | null>;
   importChatBundle(bundle: ChatBackup): Promise<void>;
-  /** 单事务原子提交跨端同步拉取结果（含跨聊天主键冲突校验与删除对账） */
-  saveSyncCursor(chatId: string, cursor: ChatMeta['sync_cursor']): Promise<void>;
+  saveSyncCursor(chatId: string, cursor: ChatMeta['sync_cursor'], pushedHead?: string | null): Promise<void>;
   getBootstrapTemplate(charKey: string): Promise<BootstrapTemplate | null>;
   saveBootstrapTemplate(tpl: BootstrapTemplate): Promise<void>;
   commitSyncPull(payload: SyncPullCommitPayload): Promise<boolean>;
+}
+
+export function resetChatMeta(chat: ChatMeta, floor: number | null): ChatMeta {
+  const next = createDefaultChatMeta(chat.chat_id, chat.title);
+  next.switches = chat.switches;
+  next.cleared_after_floor = floor;
+  if (chat.sync_cursor.remote_manifest_etag !== undefined) {
+    next.sync_cursor = { ...chat.sync_cursor, reset_pending: true };
+  }
+  return next;
+}
+
+/** 单独保存版本允许主动切换分支，整轮提交则必须仍在推演开始时的版本。 */
+export function advanceRoundHead(existing: ChatMeta | undefined, payload: RoundCommitPayload): ChatMeta {
+  const chat = existing ? normalizeChatMeta(existing) : createDefaultChatMeta(payload.revision.chat_id);
+  if (payload.expectedHeadRevId !== undefined && payload.expectedHeadRevId !== chat.head_rev_id) {
+    throw new Error('聊天进度已变更，已停止提交本轮结果');
+  }
+  chat.head_rev_id = payload.revision.rev_id;
+  chat.updated_at = Date.now();
+  return chat;
 }
 
 export function normalizeChatMeta(meta: ChatMeta): ChatMeta {
@@ -344,11 +366,16 @@ export class MemoryWorldRepository implements WorldRepository {
   }
 
   async saveRevision(rev: Revision, advanceHead = true): Promise<void> {
-    await this.commitRound({ revision: rev, advanceHead });
+    await this.writeRound({ revision: rev, advanceHead });
   }
 
-  async commitRound(payload: RoundCommitPayload): Promise<void> {
+  commitRound({ revision, expectedHeadRevId = revision.parent_rev_id, ...rest }: RoundCommitPayload): Promise<void> {
+    return this.writeRound({ revision, expectedHeadRevId, ...rest });
+  }
+
+  private async writeRound(payload: RoundCommitPayload): Promise<void> {
     const { revision, advanceHead = true, memories = [], scene } = payload;
+    const chat = advanceHead ? advanceRoundHead(this.chats.get(revision.chat_id), payload) : null;
     for (const rec of memories) {
       this.memories.set(rec.memory_id, structuredClone(rec));
     }
@@ -356,12 +383,7 @@ export class MemoryWorldRepository implements WorldRepository {
     if (scene) {
       this.scenes.set(scene.scene_id, structuredClone(scene));
     }
-    if (advanceHead) {
-      const chat = this.chats.get(revision.chat_id) ?? createDefaultChatMeta(revision.chat_id);
-      chat.head_rev_id = revision.rev_id;
-      chat.updated_at = Date.now();
-      this.chats.set(chat.chat_id, chat);
-    }
+    if (chat) this.chats.set(chat.chat_id, chat);
   }
 
   async getMemory(chatId: string, memoryId: string): Promise<MemoryRecord | null> {
@@ -465,7 +487,10 @@ export class MemoryWorldRepository implements WorldRepository {
     }
   }
 
-  async gcOrphans(chatId: string, keepRevIds: Set<string>): Promise<GcResult> {
+  async gcOrphans(chatId: string, requested: Set<string>): Promise<GcResult> {
+    const head = this.chats.get(chatId)?.head_rev_id ?? null;
+    const keepRevIds = collectAncestorRevIds([...this.revisions.values()].filter(r => r.chat_id === chatId), head);
+    for (const id of requested) keepRevIds.add(id);
     let deletedRevisions = 0;
     let deletedMemories = 0;
     let deletedScenes = 0;
@@ -503,7 +528,7 @@ export class MemoryWorldRepository implements WorldRepository {
     return { deletedRevisions, deletedMemories, deletedScenes };
   }
 
-  async resetChatData(chatId: string, clearedAfterFloor: number | null): Promise<void> {
+  private deleteChatRows(chatId: string): void {
     for (const [id, r] of this.revisions) {
       if (r.chat_id === chatId) this.revisions.delete(id);
     }
@@ -519,17 +544,12 @@ export class MemoryWorldRepository implements WorldRepository {
     for (const [id, t] of this.traces) {
       if (t.chat_id === chatId) this.traces.delete(id);
     }
+  }
+
+  async resetChatData(chatId: string, clearedAfterFloor: number | null): Promise<void> {
+    this.deleteChatRows(chatId);
     const existing = this.chats.get(chatId);
-    if (existing) {
-      existing.head_rev_id = null;
-      existing.cleared_after_floor = clearedAfterFloor;
-      existing.world_baseline = '';
-      existing.bootstrapped_at = null;
-      existing.entity_avatars = {};
-      existing.sync_cursor = {};
-      delete existing.comm_speed;
-      existing.updated_at = Date.now();
-    }
+    if (existing) this.chats.set(chatId, resetChatMeta(existing, clearedAfterFloor));
   }
 
   private bundle(chatId: string): ChatBackup | null {
@@ -572,7 +592,7 @@ export class MemoryWorldRepository implements WorldRepository {
         throw new Error(`备份校验失败：场景 ${s.scene_id} 属于其他聊天`);
       }
     }
-    await this.resetChatData(chatId, valid.chat.cleared_after_floor ?? null);
+    this.deleteChatRows(chatId);
     this.chats.set(chatId, normalizeChatMeta(structuredClone(valid.chat)));
     for (const r of valid.revisions) {
       this.revisions.set(r.rev_id, normalizeRevision(structuredClone(r)));
@@ -583,9 +603,9 @@ export class MemoryWorldRepository implements WorldRepository {
     for (const s of valid.scenes) this.scenes.set(s.scene_id, structuredClone(s));
   }
 
-  async saveSyncCursor(chatId: string, cursor: ChatMeta['sync_cursor']): Promise<void> {
+  async saveSyncCursor(chatId: string, cursor: ChatMeta['sync_cursor'], pushedHead?: string | null): Promise<void> {
     const chat = this.chats.get(chatId);
-    if (chat?.head_rev_id) chat.sync_cursor = { ...cursor };
+    if (chat && (chat.head_rev_id || pushedHead === null)) chat.sync_cursor = { ...cursor };
   }
 
   async commitSyncPull(payload: SyncPullCommitPayload): Promise<boolean> {
@@ -613,6 +633,7 @@ export class MemoryWorldRepository implements WorldRepository {
         throw new Error(`同步校验失败：场景 ${s.scene_id} 属于其他聊天`);
       }
     }
+    if (payload.cleared) this.deleteChatRows(chatId);
     for (const r of payload.revisions) {
       this.revisions.set(r.rev_id, normalizeRevision(structuredClone(r)));
     }

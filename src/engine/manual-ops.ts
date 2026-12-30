@@ -15,7 +15,7 @@ import {
   type ThreadRecord,
   type WorldMetric,
 } from '@/storage/schema';
-import { migrateMergedEntityRefs, selectResourceFields, updateActivity, updateStoryResources } from '@/rules/world-rules';
+import { migrateMergedEntityRefs, renameEntityNameRefs, selectResourceFields, updateActivity, updateStoryResources } from '@/rules/world-rules';
 import { applyManualRelationStage } from '@/rules/relation-rules';
 import { normalizeClues } from '@/storage/clues';
 
@@ -39,21 +39,22 @@ export function applyManualEntityPatch(
   patch: ManualEntityPatch,
 ): Revision {
   const { state: statePatch, player_impression, stance_stage, affection_stage, ...restPatch } = patch;
+  const name = restPatch.name?.trim();
+  let oldName: string | undefined;
   const nextEntities = head.snapshot.entities.map((e) => {
     if (e.entity_id !== entityId) return e;
+    if (name && name !== e.name) oldName = e.name;
     const merged: EntityRecord = {
       ...e,
       ...restPatch,
-      ...(restPatch.name !== undefined && restPatch.name.trim()
-        ? { name: restPatch.name.trim() }
-        : {}),
+      name: name || e.name,
       ...(restPatch.aliases !== undefined
         ? {
             aliases: [
               ...new Set(
                 restPatch.aliases
                   .map((a) => a.trim())
-                  .filter((a) => a && a !== (restPatch.name?.trim() || e.name)),
+                  .filter((a) => a && a !== (name || e.name)),
               ),
             ],
           }
@@ -119,10 +120,12 @@ export function applyManualEntityPatch(
       }
     }
   }
-  return {
-    ...head,
-    snapshot: { ...head.snapshot, entities: nextEntities, threads: nextThreads, relations: nextRelations },
-  };
+  let snapshot = { ...head.snapshot, entities: nextEntities, threads: nextThreads, relations: nextRelations };
+  if (name && oldName !== undefined) {
+    snapshot = structuredClone(snapshot);
+    renameEntityNameRefs(snapshot, [oldName], name);
+  }
+  return { ...head, snapshot };
 }
 
 export function applyManualEntityMerge(

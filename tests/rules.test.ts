@@ -8,11 +8,13 @@ import {
   sweepExpiredThreads,
 } from '@/rules/world-rules';
 import { mergeBootstrapOutputs } from '@/engine/bootstrap';
+import { applyManualEntityMerge, applyManualEntityPatch } from '@/engine/manual-ops';
 import { buildStage2Turn0Messages } from '@/engine/prompts';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 import { applyRomanceEvents, applyStanceEvents } from '@/rules/relation-rules';
 import {
   BootstrapBatchOutputSchema,
+  RevisionSchema,
   Stage1OutputSchema,
   ThreadRecordSchema,
   WorldDeltaSchema,
@@ -848,5 +850,55 @@ describe('确定性规则引擎', () => {
     });
     const cheerEntry = wbEntries.find((e) => e.comment.includes('逆者拉拉队'))!;
     expect(cheerEntry.keys).not.toContain('队长（未具名）');
+  });
+});
+
+describe('手动改名与合档', () => {
+  it('改名同步所有名称引用并去重，保留改名前的快照', () => {
+    const head = RevisionSchema.parse({
+      rev_id: 'r', chat_id: 'c', floor: 1, created_at: 1,
+      snapshot: {
+        entities: [
+          makeNpc('N1', '阿宁'),
+          makeNpc('F1', '药堂', { kind: 'faction', leader_name: '阿宁' }),
+          makeNpc('R1', '南街', { kind: 'region', controller: '阿宁' }),
+        ],
+        items: [{ item_id: 'I1', name: '钥匙', owner: '阿宁' }],
+        clues: [{ clue_id: 'C1', title: '药方', question: '谁开的？',
+          related_names: ['阿宁', '林宁'], knowers: ['阿宁'], misinformed: ['阿宁'] }],
+        rumors: [{ rumor_id: 'U1', core_fact: '开诊', mutated_text: '义诊', channels: ['阿宁'], earliest_reveal_day: 1 }],
+      },
+    });
+    const before = structuredClone(head);
+    const { snapshot } = applyManualEntityPatch(head, 'N1', { name: ' 林宁 ' });
+    expect(snapshot).toMatchObject({
+      entities: [{ name: '林宁' }, { leader_name: '林宁' }, { controller: '林宁' }],
+      items: [{ owner: '林宁' }],
+      clues: [{ related_names: ['林宁'], knowers: ['林宁'], misinformed: ['林宁'] }],
+      rumors: [{ channels: ['林宁'] }],
+    });
+    expect(head).toEqual(before);
+  });
+
+  const history = { last_intercourse_day: 2, last_checked_day: 10 };
+  const pregnancy = { conception_day: 0, last_checked_day: 5 };
+  const lactation = { lactation_month: 0, last_checked_day: 6 };
+  it.each([
+    [pregnancy, history, pregnancy],
+    [lactation, history, lactation],
+    [history, pregnancy, pregnancy],
+    [lactation, pregnancy, lactation],
+    [pregnancy, lactation, lactation],
+    [history, { ...history, last_checked_day: 3 }, history],
+  ])('合档优先保留孕哺状态，同等条件按最近检查日选择 %#', (src, dst, expected) => {
+    const head = RevisionSchema.parse({
+      rev_id: 'r', chat_id: 'c', floor: 1, created_at: 1,
+      snapshot: { entities: [
+        { ...makeNpc('N1', '阿宁'), physiology: src },
+        { ...makeNpc('N2', '林宁'), physiology: dst },
+      ] },
+    });
+    const merged = applyManualEntityMerge(head, 'N1', 'N2');
+    expect(merged?.snapshot.entities[0].physiology).toMatchObject(expected);
   });
 });

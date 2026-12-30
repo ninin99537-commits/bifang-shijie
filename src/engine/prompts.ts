@@ -135,7 +135,7 @@ export function buildStage1Messages(input: {
       if (e.visibility === 'secret') tags.push('保密');
       if (e.name_provisional) tags.push('暂代名');
       if (e.kind === 'npc' && e.status !== 'deceased') {
-        const names = [e.name, ...e.aliases].filter(Boolean);
+        const names = [e.name, ...e.aliases.filter(n => n.trim().length >= 2)].filter(Boolean);
         if (e.status === 'active' && e.visibility !== 'secret' && names.some(n => scene.includes(n))) {
           const profile = { identity_anchor: e.identity_anchor === e.name ? '' : e.identity_anchor,
             personality: e.personality, speech_habit: e.speech_habit, inner_burden: e.state.inner_burden,
@@ -143,8 +143,8 @@ export function buildStage1Messages(input: {
           const gaps = Object.entries(profile).filter(([k, v]) => !v && !e.locked_fields.includes(k)).map(([k]) => k);
           if (gaps.length) {
             tags.push(`可据实补:${gaps.join('/')}`);
-            const last = pastChronicles.find(m => m.entity_ids.some(id => id === e.entity_id || e.merged_from_ids?.includes(id)) &&
-              names.some(n => m.summary.includes(n)));
+            const matchesId = (id: string) => id === e.entity_id || e.merged_from_ids?.includes(id);
+            const last = pastChronicles.find(m => m.entity_ids.some(matchesId) || m.focal_entity_ids.some(matchesId));
             if (last) evidence.add(last.summary);
           }
           if (profile.identity_anchor) tags.push(`身份:${profile.identity_anchor}`);

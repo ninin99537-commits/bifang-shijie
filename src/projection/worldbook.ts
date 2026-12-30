@@ -805,7 +805,8 @@ export function projectWorldbookEntries(
         t.kind === 'promise' &&
         t.owner_id === npc.entity_id &&
         t.status === 'active' &&
-        t.visibility === 'public',
+        t.visibility === 'public' &&
+        isSafePublicName(formatThreadContent(t)) && (!t.due_label || isSafePublicName(t.due_label)),
     );
     const rawSecretScheme = entityById.get(npc.entity_id)?.state.secret_scheme?.trim() || '';
     const directorScheme = rawSecretScheme && isSafePublicName(rawSecretScheme) ? rawSecretScheme : '';
@@ -1039,26 +1040,27 @@ export function projectWorldbookEntries(
     });
   }
 
-  const resolvePublicNpcNames = (ids: readonly string[], includePlayer = false): string[] => {
-    const names = entities.filter((e) => e.kind === 'npc' && e.visibility !== 'secret' && e.status !== 'archived' && e.status !== 'unintroduced' &&
+  const formatPublicNames = (ids: readonly string[], roster = npcs) => {
+    const names = roster.filter((e) => e.status !== 'archived' && e.status !== 'unintroduced' &&
       isSafePublicName(e.name) && (ids.includes(e.entity_id) || e.merged_from_ids?.some((mid) => ids.includes(mid)))).map((e) => e.name);
-    if (includePlayer && ids.includes('PLAYER')) names.unshift('主角');
-    return names;
+    if (ids.includes('PLAYER')) names.unshift('主角');
+    return names.join('、');
   };
+  const formatParticipants = (m: MemoryRecord) => formatPublicNames(m.focal_entity_ids, activeNpcs);
   const formatMemoryBody = (m: MemoryRecord): string => {
     const sum = m.summary.trim(), full = m.full_text?.trim() ?? '';
     const body = !full ? sum : !sum || full.includes(sum) ? full : `${sum} — ${full}`;
-    if (m.visibility !== 'public' || m.source_type === 'system') return body;
     // 剧情纪要只标本楼实际出场的公开人物，不等于全员知情同楼私密细节；单项记忆标明确知情/听闻/推测者。
     if (isNarrativeRecord(m)) {
-      const present = resolvePublicNpcNames(m.focal_entity_ids, true);
-      return present.length ? `${body}（出场：${present.join('、')}）` : body;
+      const present = formatParticipants(m);
+      return present ? `${body}（出场：${present}）` : body;
     }
+    if (m.visibility !== 'public' || m.source_type === 'system') return body;
     if (m.kind !== 'episodic' && m.kind !== 'rumor') return body;
-    const knowers = resolvePublicNpcNames(m.owner_ids, true);
-    if (!knowers.length) return body;
+    const knowers = formatPublicNames(m.owner_ids);
+    if (!knowers) return body;
     const tag = m.source_type === 'told' ? '仅听闻：' : m.source_type === 'inferred' ? '仅推测：' : m.source_type === 'rumor' ? '仅听闻传闻：' : '仅亲历人 · ';
-    return `${body}（${tag}${knowers.join('、')}）`;
+    return `${body}（${tag}${knowers}）`;
   };
   const formatDialogue = (m: MemoryRecord) => {
     const text = m.key_dialogue?.trim();
@@ -1101,8 +1103,8 @@ export function projectWorldbookEntries(
     .slice(-CHRONICLE_INDEX_LIMIT);
   if (chronicleRows.length > 0) {
     const indexLines = chronicleRows.map((m) => {
-      const present = resolvePublicNpcNames(m.focal_entity_ids, false);
-      const meta = [m.story_time || `序${m.reveal_order}`, m.location, present.length ? `出场:${present.join('、')}` : ''].filter(Boolean).join('｜');
+      const present = formatParticipants(m);
+      const meta = [m.story_time || `序${m.reveal_order}`, m.location, present ? `出场:${present}` : ''].filter(Boolean).join('｜');
       return `- [${meta}] ${m.summary}`;
     });
     entries.push({

@@ -1,5 +1,5 @@
-import { MAX_RUN_TRACES_PER_CHAT, normalizeChatMeta, normalizeMemoryRecord, normalizeRevision, pruneInvalidatedRevs, syncStamp, type GcResult, type RoundCommitPayload, type SyncPullCommitPayload, type WorldRepository } from './repository';
-import { ChatBackupSchema, createDefaultChatMeta, extractRevisionHeader } from './schema';
+import { MAX_RUN_TRACES_PER_CHAT, advanceRoundHead, normalizeChatMeta, normalizeMemoryRecord, normalizeRevision, pruneInvalidatedRevs, resetChatMeta, syncStamp, type GcResult, type RoundCommitPayload, type SyncPullCommitPayload, type WorldRepository } from './repository';
+import { ChatBackupSchema, extractRevisionHeader } from './schema';
 import { normalizeClues } from './clues';
 import type { BootstrapTemplate, ChatBackup, ChatMeta, MemoryRecord, MemoryVector, Revision, RevisionHeader, RunTrace, SceneRecord } from './schema';
 
@@ -258,16 +258,25 @@ export class IndexedDbWorldRepository implements WorldRepository {
   }
 
   async saveRevision(rev: Revision, advanceHead = true): Promise<void> {
-    await this.commitRound({ revision: rev, advanceHead });
+    await this.writeRound({ revision: rev, advanceHead });
   }
 
-  async commitRound(payload: RoundCommitPayload): Promise<void> {
+  commitRound({ revision, expectedHeadRevId = revision.parent_rev_id, ...rest }: RoundCommitPayload): Promise<void> {
+    return this.writeRound({ revision, expectedHeadRevId, ...rest });
+  }
+
+  private async writeRound(payload: RoundCommitPayload): Promise<void> {
     const { revision, advanceHead = true, memories = [], scene } = payload;
     const stores = ['revisions', 'chats'];
     if (memories.length > 0) stores.push('memories');
     if (scene) stores.push('scenes');
 
     await this.withWriteTx(stores, async (tx) => {
+      if (advanceHead) {
+        const chats = tx.objectStore('chats');
+        const live: ChatMeta | undefined = await reqToPromise(chats.get(revision.chat_id));
+        chats.put(advanceRoundHead(live, payload));
+      }
       if (memories.length > 0) {
         const memStore = tx.objectStore('memories');
         for (const rec of memories) {
@@ -277,18 +286,6 @@ export class IndexedDbWorldRepository implements WorldRepository {
       tx.objectStore('revisions').put(normalizeRevision(revision));
       if (scene) {
         tx.objectStore('scenes').put(scene);
-      }
-      if (advanceHead) {
-        const chatStore = tx.objectStore('chats');
-        const existing = (await reqToPromise(chatStore.get(revision.chat_id))) as
-          | ChatMeta
-          | undefined;
-        const nextChat = existing
-          ? normalizeChatMeta(existing)
-          : createDefaultChatMeta(revision.chat_id);
-        nextChat.head_rev_id = revision.rev_id;
-        nextChat.updated_at = Date.now();
-        chatStore.put(nextChat);
       }
     });
     this.cachePutHeader(revision);
@@ -474,12 +471,24 @@ export class IndexedDbWorldRepository implements WorldRepository {
     });
   }
 
-  async gcOrphans(chatId: string, keepRevIds: Set<string>): Promise<GcResult> {
+  async gcOrphans(chatId: string, requested: Set<string>): Promise<GcResult> {
     const res = await this.withWriteTx(
-      ['revisions', 'memories', 'memory_vectors', 'scenes', 'run_traces'],
+      ['chats', 'revisions', 'memories', 'memory_vectors', 'scenes', 'run_traces'],
       async (tx) => {
+        // 其他窗口可能已推进或切换分支，必须在删除事务内沿实际头指针回溯。
+        const chat: ChatMeta | undefined = await reqToPromise(tx.objectStore('chats').get(chatId));
+        const revisions = tx.objectStore('revisions');
+        const keepRevIds = new Set<string>();
+        let id = chat?.head_rev_id;
+        while (id && !keepRevIds.has(id)) {
+          const rev: Revision | undefined = await reqToPromise(revisions.get(id));
+          if (!rev || rev.chat_id !== chatId) throw new Error('当前分支不完整，已停止清理');
+          keepRevIds.add(id);
+          id = rev.parent_rev_id;
+        }
+        for (const extra of requested) keepRevIds.add(extra);
         const deletedRevisions = await deleteByIndexKeyCursor(
-          tx.objectStore('revisions'),
+          revisions,
           'chat_id',
           chatId,
           (pk) => !keepRevIds.has(String(pk)),
@@ -551,31 +560,23 @@ export class IndexedDbWorldRepository implements WorldRepository {
     return res;
   }
 
+  private async deleteChatRows(tx: IDBTransaction, chatId: string): Promise<void> {
+    await deleteByIndexKeyCursor(tx.objectStore('revisions'), 'chat_id', chatId);
+    await deleteByIndexKeyCursor(tx.objectStore('memories'), 'chat_id', chatId);
+    await this.deleteChatVectors(tx.objectStore('memory_vectors'), chatId);
+    const range = IDBKeyRange.bound([chatId, -Infinity], [chatId, Infinity]);
+    await deleteByIndexKeyCursor(tx.objectStore('scenes'), 'chat_created', range);
+    await deleteByIndexKeyCursor(tx.objectStore('run_traces'), 'chat_id', chatId);
+  }
+
   async resetChatData(chatId: string, clearedAfterFloor: number | null): Promise<void> {
     await this.withWriteTx(
       ['chats', 'revisions', 'memories', 'memory_vectors', 'scenes', 'run_traces'],
       async (tx) => {
-        await deleteByIndexKeyCursor(tx.objectStore('revisions'), 'chat_id', chatId);
-        await deleteByIndexKeyCursor(tx.objectStore('memories'), 'chat_id', chatId);
-        await this.deleteChatVectors(tx.objectStore('memory_vectors'), chatId);
-        const sceneRange = IDBKeyRange.bound([chatId, -Infinity], [chatId, Infinity]);
-        await deleteByIndexKeyCursor(tx.objectStore('scenes'), 'chat_created', sceneRange);
-        await deleteByIndexKeyCursor(tx.objectStore('run_traces'), 'chat_id', chatId);
-
+        await this.deleteChatRows(tx, chatId);
         const chatStore = tx.objectStore('chats');
         const existing = (await reqToPromise(chatStore.get(chatId))) as ChatMeta | undefined;
-        if (existing) {
-          const next = normalizeChatMeta(existing);
-          next.head_rev_id = null;
-          next.cleared_after_floor = clearedAfterFloor;
-          next.world_baseline = '';
-          next.bootstrapped_at = null;
-          next.entity_avatars = {};
-          next.sync_cursor = {};
-          delete next.comm_speed;
-          next.updated_at = Date.now();
-          chatStore.put(next);
-        }
+        if (existing) chatStore.put(resetChatMeta(normalizeChatMeta(existing), clearedAfterFloor));
       },
     );
     this.invalidateHeaderCache(chatId);
@@ -681,12 +682,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
         const memStore = tx.objectStore('memories');
         const sceneStore = tx.objectStore('scenes');
 
-        await deleteByIndexKeyCursor(revStore, 'chat_id', chatId);
-        await deleteByIndexKeyCursor(memStore, 'chat_id', chatId);
-        await this.deleteChatVectors(tx.objectStore('memory_vectors'), chatId);
-        const sceneRange = IDBKeyRange.bound([chatId, -Infinity], [chatId, Infinity]);
-        await deleteByIndexKeyCursor(sceneStore, 'chat_created', sceneRange);
-        await deleteByIndexKeyCursor(tx.objectStore('run_traces'), 'chat_id', chatId);
+        await this.deleteChatRows(tx, chatId);
 
         tx.objectStore('chats').put(normalizeChatMeta(valid.chat));
         for (const r of valid.revisions) revStore.put(normalizeRevision(r));
@@ -697,11 +693,11 @@ export class IndexedDbWorldRepository implements WorldRepository {
     this.invalidateHeaderCache(chatId);
   }
 
-  async saveSyncCursor(chatId: string, cursor: ChatMeta['sync_cursor']): Promise<void> {
+  async saveSyncCursor(chatId: string, cursor: ChatMeta['sync_cursor'], pushedHead?: string | null): Promise<void> {
     await this.withWriteTx('chats', async (tx) => {
       const store = tx.objectStore('chats');
       const latest: ChatMeta | undefined = await reqToPromise(store.get(chatId));
-      if (latest?.head_rev_id) store.put({ ...latest, sync_cursor: cursor });
+      if (latest && (latest.head_rev_id || pushedHead === null)) store.put({ ...latest, sync_cursor: cursor });
     });
   }
 
@@ -711,7 +707,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
       ? [...payload.revisions, payload.headRev]
       : payload.revisions;
     const committed = await this.withWriteTx(
-      ['chats', 'revisions', 'memories', 'memory_vectors', 'scenes'],
+      ['chats', 'revisions', 'memories', 'memory_vectors', 'scenes', 'run_traces'],
       async (tx) => {
         if (payload.expectedLocal !== undefined && syncStamp(await this.readBundle(tx, chatId)) !== payload.expectedLocal) {
           return false;
@@ -729,6 +725,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
         const memStore = tx.objectStore('memories');
         const sceneStore = tx.objectStore('scenes');
 
+        if (payload.cleared) await this.deleteChatRows(tx, chatId);
         for (const r of payload.revisions) {
           revStore.put(normalizeRevision(r));
         }

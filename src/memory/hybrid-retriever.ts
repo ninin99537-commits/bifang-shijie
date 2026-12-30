@@ -25,7 +25,7 @@ import {
   parseDecisionKeys,
   sharedDecisionKeyPool,
 } from './decision-key-pool';
-import { llmRerankerReady, runLlmRerankBatch } from './llm-reranker';
+import { llmRerankerReady, runLlmRerankBatch, type RerankAnswers } from './llm-reranker';
 export { DecisionKeyPool, parseDecisionKeys, llmRerankerReady };
 export type { EmbeddingConfig, DecisionsConfig, MemoryRuntimeConfig };
 
@@ -357,7 +357,7 @@ async function runDecisionBatch(
   keyPool: DecisionKeyPool,
   signal?: AbortSignal,
   onProgress?: (stage: string) => void,
-): Promise<Record<string, { score?: number; confidence?: number }>> {
+): Promise<RerankAnswers> {
   const googleReady = Boolean(endpoint && keys.length > 0 && cfg.model.trim());
   const fallbackCfg = llmRerankerReady(cfg.fallbackLlm) ? cfg.fallbackLlm! : null;
   if (!googleReady) {
@@ -404,7 +404,7 @@ async function runDecisionBatch(
         continue;
       }
       if (!res.ok) {
-        const errText = await res.text().catch(() => '');
+        const errText = await res.text();
         const snippet = sanitizeErrorSnippet(errText, key);
         lastErr = snippet ? `Decisions HTTP ${res.status}: ${snippet}` : `Decisions HTTP ${res.status}`;
         if (RETRYABLE_DECISION_HTTP.has(res.status) && !transientRetried) {
@@ -414,20 +414,21 @@ async function runDecisionBatch(
         }
         break;
       }
-      let data: { answers?: Record<string, { score?: number; confidence?: number }> } | null = null;
-      try {
-        data = (await res.json()) as {
-          answers?: Record<string, { score?: number; confidence?: number }>;
-        };
-      } catch {
-        data = null;
-      }
+      const data = await res.json().catch((err) => {
+        if (err instanceof SyntaxError) return null;
+        throw err;
+      }) as { answers?: RerankAnswers } | null;
       if (!data || typeof data !== 'object' || !data.answers || typeof data.answers !== 'object' || Object.keys(data.answers).length === 0) {
         keyPool.cool(key, 15_000, Date.now(), 'invalid_json_or_missing_answers');
         lastErr = 'Decisions 响应缺少有效 answers 字段';
         continue;
       }
       return data.answers;
+    } catch (err) {
+      if (signal?.aborted) throw signal.reason ?? err;
+      lastErr = controller.signal.aborted ? 'Decisions 超时' : sanitizeErrorSnippet(String(err), key);
+      if (controller.signal.aborted || transientRetried) break;
+      transientRetried = true;
     } finally {
       keyPool.release(key, leaseOwner);
       cleanup();
@@ -490,7 +491,6 @@ async function rerankWithDecisions(
   } else {
     scored = new Map<string, { score: number; confidence: number }>();
     let finePool = candidates;
-    let hadPartialFailure = false;
 
     // 用户选择更大上限时，细评容量也要容纳所有可用名额。
     const fineLimit = reserve ? Math.max(DIRECT_FINE_LIMIT, reserve.chronicles + reserve.others) : DIRECT_FINE_LIMIT;
@@ -527,16 +527,12 @@ async function rerankWithDecisions(
             batchSignal,
             onProgress,
           );
-          let coarseValidCount = 0;
-          const pairs: Array<[string, number]> = batch.map((h, i) => {
-            const ans = answers[`c${i}`];
-            if (ans && typeof ans.score === 'number' && Number.isFinite(ans.score)) {
-              coarseValidCount++;
-              return [h.memory.memory_id, ans.score];
-            }
-            return [h.memory.memory_id, 0];
+          const pairs: Array<[string, number]> = [];
+          batch.forEach((h, i) => {
+            const score = answers[`c${i}`]?.score;
+            if (typeof score === 'number' && Number.isFinite(score)) pairs.push([h.memory.memory_id, score]);
           });
-          if (batch.length > 0 && coarseValidCount === 0) {
+          if (pairs.length === 0) {
             throw new Error('Decisions 粗筛返回结构无有效评分字段，已触发降级');
           }
           return pairs;
@@ -545,7 +541,6 @@ async function rerankWithDecisions(
         true,
       );
       if (coarseRun.failedCount > 0) {
-        hadPartialFailure = true;
         partialWarnings.push(`语义粗筛有 ${coarseRun.failedCount}/${coarseChunks.length} 批波动，已保留其余批次结果`);
       }
 
@@ -557,7 +552,8 @@ async function rerankWithDecisions(
 
       const promoted: MemorySearchHit[] = [];
       for (const h of candidates) {
-        const cs = coarseScores.get(h.memory.memory_id) ?? 0;
+        const cs = coarseScores.get(h.memory.memory_id);
+        if (cs === undefined) continue;
         if (cs >= COARSE_PASS_THRESHOLD) {
           promoted.push(h);
         } else {
@@ -614,12 +610,10 @@ async function rerankWithDecisions(
             batchSignal,
             onProgress,
           );
-          let validCount = 0;
           const entries: Array<[string, { score: number; confidence: number }]> = [];
           batch.forEach((h, i) => {
             const ans = answers[`q${i}`];
             if (ans && typeof ans.score === 'number' && Number.isFinite(ans.score)) {
-              validCount++;
               entries.push([
                 h.memory.memory_id,
                 {
@@ -629,7 +623,7 @@ async function rerankWithDecisions(
               ]);
             }
           });
-          if (batch.length > 0 && validCount === 0) {
+          if (entries.length === 0) {
             throw new Error('Decisions 返回结构无有效评分字段，已触发降级');
           }
           return entries;
@@ -638,7 +632,6 @@ async function rerankWithDecisions(
         true,
       );
       if (fineRun.failedCount > 0) {
-        hadPartialFailure = true;
         partialWarnings.push(`语义细评有 ${fineRun.failedCount}/${fineChunks.length} 批波动，已保留其余批次结果`);
       }
 
@@ -648,8 +641,8 @@ async function rerankWithDecisions(
       }
     }
 
-    // 仅在全部批次无损完成时写入 LRU 缓存，避免把残缺评分永久缓存
-    if (!hadPartialFailure) {
+    // 批次成功仍可能漏答，只有每个候选都有实分才缓存。
+    if (scored.size === candidates.length) {
       decisionScoreCache.set(fingerprint, scored);
       while (decisionScoreCache.size > DECISION_CACHE_MAX) {
         const oldest = decisionScoreCache.keys().next().value;
@@ -832,7 +825,7 @@ export async function selectSemanticGreenlightEntries(opts: {
         if (!pairs) continue;
         for (const [id, val] of pairs) scored.set(id, val);
       }
-      if (chunkRun.failedCount === 0) {
+      if (scored.size === boundedCandidates.length) {
         greenlightScoreCache.set(fingerprint, scored);
         while (greenlightScoreCache.size > GREENLIGHT_CACHE_MAX) {
           const oldest = greenlightScoreCache.keys().next().value;
@@ -1027,7 +1020,7 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
           opts.request.entities,
         )
       : null;
-  const visibleMems = scopedEntityIds
+  const visibleMems = scopedEntityIds?.size
     ? allVisible.filter((m) =>
         [...m.owner_ids, ...m.entity_ids].some((id) => scopedEntityIds.has(id)),
       )

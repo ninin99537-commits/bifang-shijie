@@ -15,6 +15,7 @@ import {
   SyncManifestSchema,
   createDefaultChatMeta,
   hashText,
+  makeId,
   type BootstrapTemplate,
   type ChatBackup,
   type ChatMeta,
@@ -142,9 +143,9 @@ function computeSyncDigest(
 /** 一次读取同一时刻的存档，避免网络等待期间把不同进度的分片拼在一起。 */
 function currentBranch(bundle: ChatBackup) {
   const { chat, revisions } = bundle;
-  const head = revisions.find((r) => r.rev_id === chat.head_rev_id);
-  if (!head) return null;
-  const ids = collectAncestorRevIds(revisions, head.rev_id);
+  const head = revisions.find((r) => r.rev_id === chat.head_rev_id) ?? null;
+  if (!head && chat.head_rev_id !== null) return null;
+  const ids = collectAncestorRevIds(revisions, chat.head_rev_id);
   const { memories, memoriesHash } = memoryPart(bundle.memories.filter((m) => ids.has(m.created_rev_id)));
   const scenes = bundle.scenes.filter((s) => ids.has(s.rev_id));
   const sceneIds = scenes.map((s) => s.scene_id);
@@ -191,6 +192,7 @@ export async function syncChatPull(
   const conflict: SyncResult = {
     status: 'conflict', local_head: chat.head_rev_id, remote_head: manifest.head_rev_id,
   };
+  if (!opts?.force && chat.sync_cursor.reset_pending) return conflict;
 
   // 按存档记录的格式比对。无前缀标记只能证明部分字段未变，还需逐条核对本机记忆。
   if (branch && synced) {
@@ -229,7 +231,7 @@ export async function syncChatPull(
   const localRevs = new Map(local?.revisions.map((r) => [r.rev_id, r]));
 
   if (Array.isArray(manifest.files.rev_files)) {
-    // 新版真增量格式：每个修订版单独存于 revs/<rev_id>.json，仅下载本地缺失或哈希变更的修订版
+    // 版本目录由清单指定，仅用末尾文件名匹配本地修订版。
     const fetchedRevs: Revision[] = [];
     const existingLocalRevs: Revision[] = [];
     for (const rel of manifest.files.rev_files) {
@@ -317,25 +319,23 @@ export async function syncChatPull(
   }
   count++;
 
-  // 2. 分支冲突检测（含远端重置为 null 的情形，绝不放行静默覆盖）
+  // 只有明确发布且分片确实为空的清单才能执行清空。
+  if (manifest.cleared && (
+    manifest.head_rev_id !== null || remoteMeta?.head_rev_id !== null || !manifest.files.chat_meta_hash ||
+    manifest.files.rev_files?.length !== 0 || manifest.files.head_snapshot || manifest.files.revisions ||
+    !manifest.files.memories_hash || memories.length || manifest.files.scenes.length
+  )) throw new Error('远端清空标记与同步清单不一致');
+
   const allRemoteRevs = headRev
     ? [...remoteRevs.filter((r) => r.rev_id !== headRev!.rev_id), headRev]
     : remoteRevs;
   const remoteHead = manifest.head_rev_id ?? headRev?.rev_id ?? null;
   const remoteAncestors = collectAncestorRevIds(allRemoteRevs, remoteHead);
   const localClean = Boolean(branch && synced && !verifyRows);
-  if (!opts?.force && chat.head_rev_id) {
-    const diverged =
-      remoteHead === null ||
-      (!localClean && chat.head_rev_id !== remoteHead && !remoteAncestors.has(chat.head_rev_id));
-    if (diverged) {
-      return {
-        status: 'conflict',
-        local_head: chat.head_rev_id,
-        remote_head: remoteHead,
-      };
-    }
-  }
+  if (!opts?.force && chat.head_rev_id && (
+    remoteHead === null ? !manifest.cleared || !localClean :
+      !localClean && chat.head_rev_id !== remoteHead && !remoteAncestors.has(chat.head_rev_id)
+  )) return conflict;
 
   // 3. 仅增量拉取本地尚不存在的幕后纪要文件
   const localScenes = local?.scenes ?? [];
@@ -346,7 +346,7 @@ export async function syncChatPull(
     const safeSc = assertSafeRelPath(scFile);
     const matchId = safeSc.match(/([^/]+)\.json$/)?.[1];
     if (matchId) remoteSceneIds.push(matchId);
-    if (matchId && localSceneIds.has(matchId)) continue;
+    if (!opts?.force && matchId && localSceneIds.has(matchId)) continue;
     const rawSc = await transport.readJson<unknown>(`${dir}/${safeSc}`);
     if (!rawSc) {
       throw new Error(`远端纪要分片缺失或损坏: ${safeSc}`);
@@ -375,6 +375,7 @@ export async function syncChatPull(
       chat.world_baseline = remoteMeta.world_baseline;
     }
     if (remoteMeta.comm_speed) chat.comm_speed = remoteMeta.comm_speed;
+    else if (manifest.cleared) delete chat.comm_speed;
     if (remoteMeta.bootstrapped_at !== undefined) {
       chat.bootstrapped_at = remoteMeta.bootstrapped_at;
     }
@@ -409,6 +410,7 @@ export async function syncChatPull(
   chat.updated_at = Date.now();
   const committed = await repo.commitSyncPull({
     expectedLocal,
+    cleared: manifest.cleared,
     chat,
     revisions: remoteRevs,
     headRev,
@@ -427,13 +429,7 @@ export async function syncChatPull(
   };
 }
 
-/**
- * 真增量推送本地数据到远端：
- * - 先检查远端 manifest 是否发生离线分叉或未拉取变更（不静默覆盖）
- * - 本地零改动直接返回 noop，不产生多余网络上传
- * - 每个修订版单独写入 revs/<rev_id>.json，只上传新增或哈希变更的楼层（彻底告别重复上传与 413）
- * - chat-meta.json / memories.json / manifest.json 固定名覆写，绝不在服务器永久堆垃圾文件
- */
+/** 每次发布只写入独立目录，复用未变分片，最后切换清单。 */
 export async function syncChatPush(
   repo: WorldRepository,
   transport: SyncTransport,
@@ -441,7 +437,7 @@ export async function syncChatPush(
   opts?: { force?: boolean },
 ): Promise<SyncResult> {
   const local = await repo.exportChatBundle(chatId);
-  if (!local?.chat.head_rev_id) return { status: 'noop' };
+  if (!local || (!local.chat.head_rev_id && !local.chat.sync_cursor.reset_pending)) return { status: 'noop' };
   const { chat } = local;
   const branch = currentBranch(local);
   if (!branch) throw new Error('本地当前版本缺失，已停止推送');
@@ -476,66 +472,56 @@ export async function syncChatPush(
     return { status: 'noop' };
   }
 
-  const remoteRevFileSet = new Set(remoteManifest?.files.rev_files ?? []);
-  const remoteRevHashes = remoteManifest?.files.rev_hashes ?? {};
-  const remoteSceneSet = new Set(remoteManifest?.files.scenes ?? []);
-
+  const previous = opts?.force ? undefined : remoteManifest?.files;
+  const version = makeId('v');
   let filesCount = 0;
-
-  // 1. 仅上传远端缺失或内容哈希发生变化的修订版（旧楼层永不重复上传，head 不再传两遍）
+  const upload = async (name: string, data: unknown): Promise<string> => {
+    const path = assertSafeRelPath(`${version}/${name}`);
+    await transport.writeJson(`${dir}/${path}`, data);
+    filesCount++;
+    return path;
+  };
+  const byName = (paths: string[] = []) =>
+    new Map(paths.map(path => [path.split('/').pop(), assertSafeRelPath(path)] as const));
+  const oldRevs = byName(previous?.rev_files);
   const revFiles: string[] = [];
   const revHashes: Record<string, string> = {};
+  let headPath: string | undefined;
   for (const rev of local.revisions) {
     if (!ids.has(rev.rev_id)) continue;
-    const rel = `revs/${rev.rev_id}.json`;
-    const revHash = contentDigest(rev);
-    revFiles.push(rel);
-    revHashes[rev.rev_id] = revHash;
-    if (opts?.force || !remoteRevFileSet.has(rel) || remoteRevHashes[rev.rev_id] !== revHash) {
-      await transport.writeJson(`${dir}/${rel}`, rev);
-      filesCount++;
-    }
+    const name = `${rev.rev_id}.json`;
+    const hash = contentDigest(rev);
+    const old = previous?.rev_hashes?.[rev.rev_id] === hash ? oldRevs.get(name) : undefined;
+    const path = old ?? await upload(`revs/${name}`, rev);
+    if (rev.rev_id === chat.head_rev_id) headPath = path;
+    revFiles.push(path);
+    revHashes[rev.rev_id] = hash;
   }
 
-  // 2. 固定名覆写 chat-meta.json（含聊天级单份头像，零死文件堆积）
-  const chatMetaFile = 'chat-meta.json';
   const { sync_cursor: _ignoredCursor, ...chatMetaPayload } = chat;
-  void _ignoredCursor;
-  await transport.writeJson(`${dir}/${chatMetaFile}`, chatMetaPayload);
-  filesCount++;
+  const metaHash = contentDigest(chatMetaPayload);
+  const chatMetaFile = previous?.chat_meta_hash === metaHash && previous.chat_meta
+    ? previous.chat_meta : await upload('chat-meta.json', chatMetaPayload);
+  const memoriesFile = previous?.memories_hash === memoriesHash
+    ? previous.memories : await upload('memories.json', memories);
 
-  // 3. 固定名覆写 memories.json（哈希未变则跳过上传）
-  const memoriesFile = 'memories.json';
-  if (
-    opts?.force || remoteManifest?.files.memories !== memoriesFile ||
-    remoteManifest?.files.memories_hash !== memoriesHash
-  ) {
-    await transport.writeJson(`${dir}/${memoriesFile}`, memories);
-    filesCount++;
-  }
-
-  // 4. 仅增量上传远端尚不存在的幕后纪要
+  const oldScenes = byName(previous?.scenes);
   const scenePaths: string[] = [];
   for (const sc of scenes) {
-    const rel = `scenes/${sc.scene_id}.json`;
-    scenePaths.push(rel);
-    if (!remoteSceneSet.has(rel)) {
-      await transport.writeJson(`${dir}/${rel}`, sc);
-      filesCount++;
-    }
+    const name = `${sc.scene_id}.json`;
+    scenePaths.push(oldScenes.get(name) ?? await upload(`scenes/${name}`, sc));
   }
-
-  // 5. 最后原子覆写 manifest.json
   const nextManifest: SyncManifest = {
     chat_id: chatId,
     schema_ver: 1,
-    head_rev_id: headRev.rev_id,
+    head_rev_id: chat.head_rev_id,
+    ...(!headRev && { cleared: true as const }),
     etag,
     updated_at: Date.now(),
     files: {
       chat_meta: chatMetaFile,
-      chat_meta_hash: contentDigest(chatMetaPayload),
-      head_snapshot: `revs/${headRev.rev_id}.json`,
+      chat_meta_hash: metaHash,
+      head_snapshot: headPath,
       rev_files: revFiles,
       rev_hashes: revHashes,
       memories: memoriesFile,
@@ -550,14 +536,9 @@ export async function syncChatPush(
     remote_manifest_etag: etag,
     synced_digest: etag,
     last_synced_at: Date.now(),
-  });
+  }, chat.head_rev_id);
 
-  return {
-    status: 'synced',
-    direction: 'push',
-    head_rev_id: headRev.rev_id,
-    files_count: filesCount,
-  };
+  return { status: 'synced', direction: 'push', head_rev_id: chat.head_rev_id, files_count: filesCount };
 }
 
 /**
@@ -606,10 +587,10 @@ export async function syncBootstrapTemplate(
   const path = safeTemplatePath(key);
   const [local, rawRemote] = await Promise.all([
     repo.getBootstrapTemplate(key),
-    transport.readJson<unknown>(path).catch(() => null),
+    transport.readJson<unknown>(path),
   ]);
-  const parsed = rawRemote ? BootstrapTemplateSchema.safeParse(rawRemote) : null;
-  const remote = parsed?.success && parsed.data.char_key === key ? parsed.data : null;
+  const remote = rawRemote === null ? null : BootstrapTemplateSchema.parse(rawRemote);
+  if (remote && remote.char_key !== key) throw new Error('远端模板与角色卡不匹配');
   if (!local && !remote) return { status: 'noop' };
   if (local && !remote) { await transport.writeJson(path, local); return { status: 'pushed', template: local }; }
   if (!local && remote) { await repo.saveBootstrapTemplate(remote); return { status: 'pulled', template: remote }; }
@@ -644,7 +625,7 @@ export interface AutoSyncController {
   dispose(): void;
 }
 
-/** 统一跨端同步调度器：串行防并发、合批防抖、冲突绝不自动覆盖、关闭开关零请求。 */
+/** 关闭自动同步后，进入聊天仍检查远端清单并提醒用户。 */
 export function createAutoSyncController(opts: {
   repo: WorldRepository;
   transport: SyncTransport;

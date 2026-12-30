@@ -15,6 +15,96 @@ import { buildStage2Tools, buildStage2Turn0Messages } from '@/engine/prompts';
 import { applyWorldInjection, syncWorldbookEntries } from '@/host/st-host';
 import { GlobalSettingsSchema, MemoryRecordSchema, RevisionSchema, createDefaultChatMeta, createEmptySnapshot, hashText } from '@/storage/schema';
 
+describe('推演期间的聊天变更', () => {
+  const usage = { prompt: 1, completion: 1, cached: 0 };
+
+  it('合批末楼相同，前文或玩家输入有改动时不能复用旧回复', async () => {
+    const engine = new WorldEngine({
+      repo: new MemoryWorldRepository(), llm: async () => ({ usage, tool_calls: [], content: '{"story_time":"第1天"}' }),
+    });
+    const chatId = 'batch';
+    const run = async (first: string, userInput: string) => (await engine.runRound({
+      chatId, floor: 4, swipeId: 0, latestReply: first + '\n到站了', latestFloorRawText: '到站了',
+      userInput, isMultiFloorBatch: true,
+    })).revision.floor_content_hash;
+    const original = await run('上车', '刷卡');
+    expect((await engine.switchSwipe(chatId, 4, 0, hashText('到站了'))).matched).toBe(false);
+    expect((await engine.switchSwipe(chatId, 4, 0)).matched).toBe(false);
+    expect((await engine.switchSwipe(chatId, 4, 0, original)).matched).toBe(true);
+    expect(await run('换车', '刷卡')).not.toBe(original);
+    expect(await run('上车', '投币')).not.toBe(original);
+  });
+
+  it('窗口内有一楼没有纪要，正常召回和本地召回都保留窗口前的纪要', async () => {
+    const repo = new MemoryWorldRepository();
+    const engine = new WorldEngine({ repo, llm: async () => { throw new Error('无需调用模型'); } });
+    const chatId = 'sparse';
+    await engine.ensureChat(chatId);
+    for (const n of [1, 2, 3]) {
+      await repo.saveRevision(RevisionSchema.parse({
+        chat_id: chatId, rev_id: 'r' + n, parent_rev_id: n === 1 ? null : 'r' + (n - 1),
+        floor: n * 2, story_order: n, created_at: n, snapshot: createEmptySnapshot(),
+      }), true);
+      if (n !== 2) await engine.addManualMemory(chatId, { summary: '纪要' + n });
+    }
+    const head = (await repo.getRevision('r3'))!;
+    const main = await engine.prepareMainAiContext(chatId, '', { skipRecentChronicles: 2 });
+    const local = await engine.prepareMainAiContextLocalFallback(chatId, head, '', '超时', 20, 2);
+    for (const result of [main, local]) {
+      expect(result.chronicleIndex.map(m => m.summary)).toEqual(['纪要1', '纪要3']);
+      expect(result.recalledMemories.map(m => m.summary)).toEqual(['纪要1']);
+    }
+  });
+
+  it.each(['删楼', '清空'])('%s 会取消排队中的回合，不重建进度', async (action) => {
+    const repo = new MemoryWorldRepository();
+    let calls = 0;
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => {
+        calls++;
+        return { content: '{"story_time":"第1天"}', tool_calls: [], usage };
+      },
+    });
+    const chatId = 'queued';
+    await engine.ensureChat(chatId);
+    const queued = [2, 4].map(floor => engine.runRound({ chatId, floor, swipeId: 0, latestReply: '旧正文' }));
+    const reset = action === '删楼' ? engine.rollbackFloorDelete(chatId, 0) : engine.clearChatData(chatId, 4);
+    await Promise.all([reset, ...queued.map(run => expect(run).rejects.toMatchObject({ name: 'AbortError' }))]);
+    expect(calls).toBe(0);
+    expect((await repo.getChat(chatId))?.head_rev_id).toBeNull();
+  });
+
+  it.each(['删除人物', '撤销人物', '删除人物后幕后失败'])('幕后等待时%s，保留手改且不写入过期纪要', async (action) => {
+    const repo = new MemoryWorldRepository();
+    const chatId = 'manual';
+    let entityId = '';
+    let edited: ReturnType<typeof RevisionSchema.parse> | null = null;
+    const engine: WorldEngine = new WorldEngine({
+      repo,
+      llm: async () => ({
+        usage, tool_calls: [], content: JSON.stringify(entityId
+          ? { story_time: '2018-09-04 09:00', time_span_hours: 1 }
+          : { story_time: '2018-09-04 08:00', new_entities: [{ name: '林淼', kind: 'npc', identity_anchor: '同桌' }] }),
+      }),
+      backstageLlm: async () => {
+        edited = action === '撤销人物' ? await engine.undoEntityInHead(chatId, entityId) : await engine.deleteEntity(chatId, entityId);
+        if (action === '删除人物后幕后失败') throw new Error('模拟幕后超时');
+        return { usage, tool_calls: [], content: JSON.stringify({
+          narrative_note: '林淼去了教室', entity_updates: [{ name: '林淼', doing: '进教室' }],
+        }) };
+      },
+    });
+    const run = (floor: number) => engine.runRound({ chatId, floor, swipeId: 0, latestReply: '下课了' });
+    entityId = (await run(0)).revision.snapshot.entities[0].entity_id;
+    const { revision, scene } = await run(2);
+    expect(revision).toEqual(edited);
+    expect(await repo.getRevision(revision.rev_id)).toEqual(edited);
+    expect(scene).toBeNull();
+    expect(await repo.listScenes(chatId, revision.rev_id)).toEqual([]);
+  });
+});
+
 describe('约定在正文与幕后之间的衔接', () => {
   const name = '刘老师';
   const usage = { prompt: 1, completion: 1, cached: 0 };
@@ -446,6 +536,8 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
           content: '',
           reasoning_content: '内部思考：先查一下旧案相关的历史记录',
           tool_calls: [
+            { id: 'bad_ids', type: 'function', function: { name: 'query_memory', arguments: '{"entity_ids":[null]}' } },
+            { id: 'bad_kinds', type: 'function', function: { name: 'query_memory', arguments: '{"kinds":[42]}' } },
             {
               id: 'tc_1',
               type: 'function',
@@ -509,6 +601,9 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     // 1. 物理隔离校验：Stage 2 所有请求均不得包含本轮正文与玩家输入
     const stage2Turn1Serialized = JSON.stringify(capturedRequests[1].messages);
     const stage2Turn2Serialized = JSON.stringify(capturedRequests[2].messages);
+    for (const field of ['entity_ids', 'kinds']) {
+      expect(capturedRequests[2].messages.some(m => m.role === 'tool' && m.content?.includes(field + ' 必须是字符串数组'))).toBe(true);
+    }
     expect(stage2Turn1Serialized).not.toContain(SECRET_PHRASE);
     expect(stage2Turn1Serialized).not.toContain(USER_PHRASE);
     expect(stage2Turn2Serialized).not.toContain(SECRET_PHRASE);

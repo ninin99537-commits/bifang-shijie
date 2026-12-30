@@ -809,6 +809,45 @@ describe('三路满配记忆引擎与逐级降级', () => {
     expect(resSmall.recalledMemories.map((m) => m.memory_id).sort()).toEqual(['chr_1', 'chr_2', 'ep_1', 'ep_2', 'vthr:T_init']);
   });
 
+  it.each(['网络断开', '单批超时', '用户取消'])('主精排遇到%s，仅非主动取消的请求切换备用模型', async (failure) => {
+    const caller = new AbortController();
+    let primaryCalls = 0;
+    let fallbackCalls = 0;
+    const result = await searchMemoriesHybrid({
+      chatId: 'c1', repo: new MemoryWorldRepository(), disclosureEdges: [],
+      allMemories: [mkMem('lost', '老码头的铜钥匙')],
+      request: { query: '寻找失物' + failure, max_order: 1, ancestor_rev_ids: new Set(['r1']) },
+      config: { decisions: {
+        baseUrl: 'https://dec.local', keysRaw: 'mock', model: 'primary', timeoutMs: 5,
+        fallbackLlm: { baseUrl: 'https://fallback.local', apiKey: '', model: 'backup' },
+      } },
+      signal: caller.signal,
+      keyPool: new DecisionKeyPool(),
+      fetchFn: async (url, init) => {
+        if (String(url).includes('fallback.local')) {
+          fallbackCalls++;
+          return Response.json({ choices: [{ message: { content: '{"q0":3}' } }] });
+        }
+        primaryCalls++;
+        if (failure === '网络断开') throw new TypeError('Failed to fetch');
+        const signal = init!.signal!;
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          if (failure === '用户取消') caller.abort();
+        });
+      },
+    });
+    if (failure === '用户取消') {
+      expect(primaryCalls).toBe(1);
+      expect(fallbackCalls).toBe(0);
+      return;
+    }
+    expect(primaryCalls).toBeGreaterThan(0);
+    expect(fallbackCalls).toBe(1);
+    expect(result.degrade_reasons).toEqual([]);
+    expect(result.hits.map(h => h.memory.memory_id)).toEqual(['lost']);
+  });
+
   it('谷歌精排触发安全拦截时自动切备用快速/本地模型接力，且支持留空谷歌直连快速模型与绿灯补亮', async () => {
     const repo = new MemoryWorldRepository();
     const mems: MemoryRecord[] = [
@@ -905,6 +944,58 @@ describe('三路满配记忆引擎与逐级降级', () => {
       fetchFn: mockFetch,
     });
     expect(glRes.hits.map((h) => h.id)).toEqual(['detail:npc_a']);
+  });
+
+  it('精排只补问一次漏答编号，合并时保留原分和有效零分', async () => {
+    const prompts: string[] = [];
+    const answers = await runLlmRerankBatch(
+      { baseUrl: 'https://fallback.local', apiKey: '', model: 'backup' },
+      '候选记忆', ['q0', 'q1', 'q2'],
+      async (_, init) => {
+        prompts.push(JSON.parse(String(init?.body)).messages[1].content);
+        const content = prompts.length === 1 ? '{"q0":0,"q2":2}' : '{"q0":3,"q1":2.8}';
+        return Response.json({ choices: [{ message: { content } }] });
+      },
+    );
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain('q1');
+    expect(prompts[1]).not.toMatch(/q0|q2/);
+    expect([answers.q0.score, answers.q1.score, answers.q2.score]).toEqual([0, 2.8, 2]);
+  });
+
+  it('补问仍漏答时只使用已评分记忆，下次重新评分，完整后才复用缓存', async () => {
+    let calls = 0;
+    const search = () => searchMemoriesHybrid({
+      chatId: 'c1', repo: new MemoryWorldRepository(), disclosureEdges: [],
+      allMemories: [mkMem('a', '山顶的灯塔'), mkMem('b', '海边的旧船')],
+      request: { query: '返航线索', max_order: 1, ancestor_rev_ids: new Set(['r1']) },
+      config: { decisions: {
+        baseUrl: '', keysRaw: '', model: '',
+        fallbackLlm: { baseUrl: 'https://fallback.local', apiKey: '', model: 'backup' },
+      } },
+      minDecisionScore: 1,
+      fetchFn: async () => {
+        const content = ++calls <= 2 ? '{"q0":2}' : '{"q0":2,"q1":3}';
+        return Response.json({ choices: [{ message: { content } }] });
+      },
+    });
+    expect((await search()).hits).toHaveLength(1);
+    expect(calls).toBe(2);
+    expect((await search()).hits).toHaveLength(2);
+    expect((await search()).hits).toHaveLength(2);
+    expect(calls).toBe(3);
+  });
+
+  it('忽略工具传入的非字符串实体和类型，保留有效实体限制', async () => {
+    const result = await searchMemoriesHybrid({
+      chatId: 'c1', repo: new MemoryWorldRepository(), disclosureEdges: [],
+      allMemories: [{ ...mkMem('a', '码头旧事'), entity_ids: ['npc'] }, mkMem('b', '码头见闻')],
+      request: {
+        query: '码头', max_order: 1, ancestor_rev_ids: new Set(['r1']),
+        entity_ids: JSON.parse('[null, 7, " npc "]'), kinds: JSON.parse('[null]'),
+      },
+    });
+    expect(result.hits.map(h => h.memory.memory_id)).toEqual(['a']);
   });
 
   it('通用/本地 LLM 精排自动放宽总召回与单批超时，避免十几二十秒被 15 秒总闸误杀', async () => {
