@@ -1088,9 +1088,9 @@ const ATTACHMENT_ALIASES: Record<string, z.infer<typeof AttachmentStyleSchema>> 
   回避: 'avoidant', 回避型: 'avoidant', 避: 'avoidant', 混乱: 'disorganized', 混乱型: 'disorganized', 乱: 'disorganized',
 };
 const INTERACTION_KIND_ALIASES: Record<string, 'private' | 'business' | 'romantic_signal' | 'conflict'> = {
-  私人: 'private', 私聊: 'private', 普通私聊: 'private', 日常: 'private', chat: 'private', casual: 'private', family: 'private', daily: 'private',
+  私人: 'private', 私聊: 'private', 普通私聊: 'private', 日常: 'private',
   公事: 'business', 事务: 'business', 公务: 'business', 点单: 'business', 汇报: 'business',
-  暧昧: 'romantic_signal', 暧昧试探: 'romantic_signal', 私约: 'romantic_signal', intimate: 'romantic_signal', flirt: 'romantic_signal',
+  暧昧: 'romantic_signal', 暧昧试探: 'romantic_signal', 私约: 'romantic_signal',
   追求: 'romantic_signal', 表白: 'romantic_signal', 约会: 'romantic_signal', 危机相救: 'romantic_signal',
   冲突: 'conflict', 争吵: 'conflict',
 };

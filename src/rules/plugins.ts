@@ -35,8 +35,8 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
     stage1Prompt: () =>
       [
         '【恋爱与自主情感事件（仅已开启恋爱线或本轮明确触发情感转折的 NPC）】',
-        '只报事实：romance_events 每项含 entity_name、axis("init"|"affection"|"desire"|"title"|"tags"|"boundary"|"mood"|"rupture"|"reconcile")、direction("up"|"down"，affection/desire 增减方向)、type、strength("微"|"小"|"中"|"大")、milestone(达成关系卡点如"倾吐心事"/"危机相护"/"双向告白"时填)、attachment_style("secure"|"anxious"|"avoidant"|"disorganized"，首次明确可填)、core_boundary(1句核心底线，首次明确可填)、impression(他眼里对主角的一句话主观印象或偏见，仅成型或扭转时选填)、init_affection_stage("陌生"|"认识"|"熟悉"|"朋友"|"暧昧"|"倾心"|"挚爱")、init_desire_stage("无感"|"有性趣"|"想要"|"饥渴")、init_title、tags、evidence(名分/破局/和解必填原文依据)。',
-        '铁律：好感下降填 direction="down"（或 type="冷落爽约"|"言语伤人"|"失信欺骗"|"越界"）；情欲回落填 direction="down" 且 type="性行为"|"自慰"|"冷静收场"；axis="boundary" 时 type 严格选 "越界强行"|"踩底线"|"轻浮广撒网"；axis="mood" 时 type 严格选 "吃醋"|"独处"|"冷战"；正文出现双方明确分手/死心决裂用 axis="rupture"（单次小争吵严禁报 rupture）；重大弥补重开或破冰用 axis="reconcile"；名分用"确认关系"|"婚约"|"结婚"|"无恋爱的性关系"|"分手"|"离婚"；tags 仅限"青梅竹马"|"主仆"|"单恋"|"冷战"|"心结"|"猜忌"|"占有欲"|"依赖"|"口是心非"|"敌意"|"恐惧"|"厌恶"。严禁输出数字。',
+        '只报事实：romance_events 每项含 entity_name、axis("init"|"affection"|"desire"|"title"|"tags"|"boundary"|"mood"|"rupture"|"reconcile")、direction("up"|"down"，affection/desire 增减方向)、type、strength("微"|"小"|"中"|"大")、milestone(达成关系卡点如"倾吐心事"/"危机相护"/"双向告白"时填)、attachment_style("secure"|"anxious"|"avoidant"|"disorganized"，首次明确可填)、core_boundary(1句核心底线，首次明确可填)、impression(他眼里对主角的一句话主观印象或偏见，仅成型或扭转时选填)、init_affection_stage("陌生"|"认识"|"熟悉"|"朋友"|"暧昧"|"倾心"|"挚爱")、init_desire_stage("无感"|"有性趣"|"想要"|"饥渴")、init_title("无"|"恋人"|"订婚"|"夫妻"|"炮友"，无名分省略)、tags、evidence(名分/破局/和解必填原文依据)。',
+        '铁律：好感下降填 direction="down"（或 type="冷落爽约"|"言语伤人"|"失信欺骗"|"越界"）；情欲回落填 direction="down" 且 type 严格选 "性行为"|"自慰"|"冷静收场"；axis="boundary" 仅限主角真正触犯底线惹怒对方造成信任受损或冷战时填，type 严格三选一 "越界强行"|"踩底线"|"轻浮广撒网"（禁自造词；普通害羞避忌、双方自愿时的提醒、或仅补充 core_boundary 绝不报 boundary，core_boundary 可附在 init/affection 上）；axis="mood" 仅限角色产生负面情绪波动时填，type 严格三选一 "吃醋"|"独处缓冲"（指角色烦躁/受挫/想回避主角、要求一个人静一静，绝非与主角二人独处！）|"冷战"（禁自造词）；正文出现双方明确分手/死心决裂用 axis="rupture"（单次小争吵严禁报 rupture）；重大弥补重开或破冰用 axis="reconcile"；axis="title" 时 type 严格选 "确认关系"|"婚约"|"结婚"|"无恋爱的性关系"|"分手"|"离婚"（禁自造词）；tags 严格仅限 "青梅竹马"|"主仆"|"单恋"|"冷战"|"心结"|"猜忌"|"占有欲"|"依赖"|"口是心非"|"敌意"|"恐惧"|"厌恶"。严禁输出数字。',
       ].join('\n'),
   },
   {
@@ -45,7 +45,7 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
     stage1Prompt: () =>
       [
         '【女性生理事件（仅可怀孕角色，开关已启用）】',
-        `只报事实：physiology_events 每项含 entity_name、kind("init"|"intercourse"|"awareness"|"birth"|"wean")、applicable(布尔，选填)、cycle_day(1~40，init选填)、protection(必须写明具体措施如${PROTECTION_LABELS.map((x) => `"${x}"`).join('/')})、count、awareness("未知"|"疑似"|"已确认")、evidence。严禁自行判断是否怀孕。`,
+        `只报事实：physiology_events 每项含 entity_name、kind("init"|"intercourse"|"awareness"|"birth"|"wean")、applicable(布尔，选填)、cycle_day(1~40，init选填)、protection(严格选以下之一，禁自造词：${PROTECTION_LABELS.map((x) => `"${x}"`).join('|')})、count、awareness("未知"|"疑似"|"已确认")、evidence。严禁自行判断是否怀孕。`,
       ].join('\n'),
   },
   {

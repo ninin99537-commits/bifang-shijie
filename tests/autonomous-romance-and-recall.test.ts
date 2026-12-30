@@ -1062,7 +1062,7 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     expect(loverCard).not.toContain('88');
   });
 
-  it('9. 主角性别跨楼持久化、冷启动初始立场、日常聊天别名与显式 init 恋爱激活及手改阶段', () => {
+  it('9. 主角性别跨楼持久化、冷启动初始立场、提示词固定枚举护栏与显式 init 恋爱激活及手改阶段', () => {
     // 1) 冷启动提取 protagonist.gender 与对 PLAYER 的亲近初始立场
     const boot = mergeBootstrapOutputs(
       [
@@ -1094,12 +1094,37 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     expect(sisRel0.stance_stage).toBe('亲近');
     expect(sisRel0.stance_value).toBeGreaterThanOrEqual(84);
 
-    // 2) 后续楼层省略 player_gender 且仅写 casual + 显式 romance_events.axis='init'，仍通过异性门禁并准确落入「暧昧」
+    // 1.5) 提示词从根上固定选项定义且禁自造词，代码不再用英文近义词表兜底猜词
+    const chatCheck = createDefaultChatMeta('c_enum_prompt');
+    chatCheck.switches.physiology = true;
+    const s1PromptText = buildStage1Messages({
+      chat: chatCheck,
+      baseSnapshot: boot.snapshot,
+      previousStoryTime: '2026-09-01 08:00',
+      previousStoryDay: 1,
+      latestReply: '晚饭后两人在客厅闲聊。',
+      userInput: '聊两句',
+    })
+      .map((m) => m.content)
+      .join('\n');
+    expect(s1PromptText).toContain('严格四选一禁自造词');
+    expect(s1PromptText).toContain('其余一切日常相处/闲聊/家人朋友互动一律填private');
+    expect(s1PromptText).toContain('绝非与主角二人独处');
+    expect(s1PromptText).toContain('绝不报 boundary');
+    expect(s1PromptText).toContain('严格选以下之一，禁自造词');
+
+    const inventedOut = Stage1OutputSchema.parse({
+      story_time: '2026-09-01 20:00',
+      presence_map: [{ name: '林妹', mode: 'on_scene', interaction_kind: 'casual' }],
+    });
+    expect(inventedOut.presence_map[0].interaction_kind).toBeUndefined();
+
+    // 2) 后续楼层省略 player_gender 且仅写 private + 显式 romance_events.axis='init'，仍通过异性门禁并准确落入「暧昧」
     const s1Out = Stage1OutputSchema.parse({
       story_time: '2026-09-01 21:00',
       presence_map: [
-        { name: '林姐', mode: 'on_scene', interaction_kind: 'casual' },
-        { name: '林妹', mode: 'on_scene', interaction_kind: 'chat' },
+        { name: '林姐', mode: 'on_scene', interaction_kind: 'private' },
+        { name: '林妹', mode: 'on_scene', interaction_kind: 'private' },
       ],
       romance_events: [
         {
