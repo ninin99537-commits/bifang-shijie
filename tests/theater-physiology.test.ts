@@ -168,4 +168,48 @@ describe('生理监测与防剧透投影', () => {
     expect(npc.physiology.awareness).toBe('未知');
     expect(n2.join('\n')).toContain('触发受孕（本人未知，排卵期·无·同日补判');
   });
+
+  it('72小时阶梯式事后紧急避孕药：次日90%可阻断、失败仍保持未知、超72小时无效', () => {
+    const npcA = mkNpc('npc_pill_a', '许清');
+    npcA.physiology = {
+      applicable: true, cycle_length_days: 28, cycle_day: 1, conception_day: 100,
+      pregnancy_week: 0, phase: '孕0周', awareness: '未知', last_checked_day: 100,
+    };
+    // 1. 次日（1天内，90%阻断率），rng=0.5 阻断成功撤回受孕并回归黄体期
+    const okNotes = applyPhysiologyEvents(
+      [npcA],
+      [{ entity_name: '许清', kind: 'emergency_pill', count: 1, evidence: '次日清晨服下紧急避孕药' }],
+      101,
+      () => 0.5,
+    );
+    expect(npcA.physiology.conception_day).toBeNull();
+    expect(npcA.physiology.phase).toBe('排卵期');
+    expect(okNotes.join('\n')).toContain('阻断成功');
+
+    // 2. 第2天（85%阻断率），rng=0.9 阻断失败仍怀着且本人未知
+    const npcB = mkNpc('npc_pill_b', '周禾');
+    npcB.physiology = {
+      applicable: true, cycle_length_days: 28, cycle_day: 1, conception_day: 100,
+      pregnancy_week: 0, phase: '孕0周', awareness: '未知', last_checked_day: 100,
+    };
+    const failNotes = applyPhysiologyEvents(
+      [npcB],
+      [{ entity_name: '周禾', kind: 'emergency_pill', count: 1, evidence: '两天后买药服下' }],
+      102,
+      () => 0.9,
+    );
+    expect(npcB.physiology.conception_day).toBe(100);
+    expect(npcB.physiology.awareness).toBe('未知');
+    expect(failNotes.join('\n')).toContain('阻断失败');
+
+    // 3. 第4天（超72小时），即使 rng=0.0 也无效
+    const lateNotes = applyPhysiologyEvents(
+      [npcB],
+      [{ entity_name: '周禾', kind: 'emergency_pill', count: 1, evidence: '四天后才吃药' }],
+      104,
+      () => 0.0,
+    );
+    expect(npcB.physiology.conception_day).toBe(100);
+    expect(lateNotes.join('\n')).toContain('已超72小时窗口期');
+  });
 });

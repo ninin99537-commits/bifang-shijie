@@ -1165,9 +1165,9 @@ export const AutonomousRelationOpInputSchema = z.object({
 
 export const PhysiologyEventInputSchema = z.object({
   entity_name: llmStr(),
-  kind: llmEnum(['init', 'intercourse', 'awareness', 'birth', 'wean', 'ignore'] as const, 'ignore', {
+  kind: llmEnum(['init', 'intercourse', 'emergency_pill', 'awareness', 'birth', 'wean', 'ignore'] as const, 'ignore', {
     初始化: 'init',
-    性行为: 'intercourse',
+    性行为: 'intercourse', 事后药: 'emergency_pill', 紧急避孕药: 'emergency_pill', 事后避孕: 'emergency_pill',
     知晓: 'awareness',
     分娩: 'birth',
     断奶: 'wean',

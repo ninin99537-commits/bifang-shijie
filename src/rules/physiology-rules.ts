@@ -289,6 +289,39 @@ export function applyPhysiologyEvents(
         meta.cycle_day = 1;
         meta.phase = computePhase(1, cycleLen);
         notes.push(`${entity.name}断奶→生理周期恢复`);
+      } else if (ev.kind === 'emergency_pill') {
+        if (meta.conception_day == null) {
+          notes.push(`${entity.name}服用紧急避孕药（当前未受孕，无需阻断）`);
+          continue;
+        }
+        const daysElapsed =
+          storyDay !== null && !meta.conception_unanchored
+            ? storyDay - meta.conception_day
+            : (meta.pregnancy_week ?? 0) * 7;
+        if (daysElapsed < 0 || daysElapsed > 3) {
+          notes.push(
+            `${entity.name}服用紧急避孕药：已超72小时窗口期（距受孕约${Math.max(0, daysElapsed)}天），阻断无效`,
+          );
+          continue;
+        }
+        const blockProb = daysElapsed <= 1 ? 0.9 : daysElapsed === 2 ? 0.85 : 0.7;
+        const roll = rng();
+        if (roll < blockProb) {
+          meta.conception_day = null;
+          meta.conception_unanchored = false;
+          meta.pregnancy_week = undefined;
+          meta.awareness = '未知';
+          const postOvDay = Math.min(cycleLen, Math.max(10, cycleLen - 14) + Math.max(1, daysElapsed));
+          meta.cycle_day = postOvDay;
+          meta.phase = computePhase(postOvDay, cycleLen);
+          notes.push(
+            `${entity.name}服用紧急避孕药：阻断成功（距受孕${daysElapsed}天，阻断率 ${pct(blockProb)}），已撤回受孕回归周期`,
+          );
+        } else {
+          notes.push(
+            `${entity.name}服用紧急避孕药：阻断失败（距受孕${daysElapsed}天，阻断率 ${pct(blockProb)}），仍维持受孕（本人未知）`,
+          );
+        }
       } else if (ev.kind === 'intercourse') {
         if (meta.conception_day != null || intercourseHandled || !highestRiskIntercourse) continue;
         intercourseHandled = true;
