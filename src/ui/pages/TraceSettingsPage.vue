@@ -1259,6 +1259,18 @@ function stage2Class(t: RunTrace): string {
           <div class="ew-set-body">
             <label class="ew-switch-row">
               <span class="ew-switch-text">
+                <b>幕后推演</b>
+                <span>开启后离场人物与世界暗线会随时间自主演化；关闭后仅保留现场纪要、档案更新与记忆召回。</span>
+              </span>
+              <input
+                type="checkbox"
+                class="ew-switch"
+                :checked="chat.switches.backstage_enabled ?? true"
+                @change="updateSwitch('backstage_enabled', ($event.target as HTMLInputElement).checked)"
+              />
+            </label>
+            <label class="ew-switch-row">
+              <span class="ew-switch-text">
                 <b>立场单轴</b>
                 <span>记录没有恋爱标记的人物对主角的距离。</span>
               </span>
@@ -1335,7 +1347,7 @@ function stage2Class(t: RunTrace): string {
                 @change="updateSwitch('skills', ($event.target as HTMLInputElement).checked)"
               />
             </label>
-            <div class="ew-field">
+            <div v-if="chat.switches.backstage_enabled !== false" class="ew-field">
               <span>幕后自主度</span>
               <div class="ew-row" role="group" aria-label="幕后自主度">
                 <button

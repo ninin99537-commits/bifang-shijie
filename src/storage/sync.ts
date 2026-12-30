@@ -123,6 +123,7 @@ function computeSyncDigest(
     a.localeCompare(b),
   );
   const avatarHash = hashText(JSON.stringify(avatarEntries));
+  const { backstage_enabled, ...baseSwitches } = chat.switches;
   const digest = contentDigest({
     head: chat.head_rev_id,
     title: chat.title,
@@ -130,7 +131,7 @@ function computeSyncDigest(
     comm: chat.comm_speed ?? null,
     boot: chat.bootstrapped_at ?? null,
     clear: chat.cleared_after_floor ?? null,
-    sw: chat.switches,
+    sw: backstage_enabled === false ? chat.switches : baseSwitches,
     av: avatarHash,
     headHash: headRev ? contentDigest(headRev) : null,
     memHash: memoriesHash,

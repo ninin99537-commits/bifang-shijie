@@ -1225,7 +1225,8 @@ export class WorldEngine {
           !interactiveRefs.has(e.name) &&
           !e.aliases.some((a) => interactiveRefs.has(a)),
       );
-      const factionTurnActive = isPluginEnabled('faction-turn', chat, s1Applied.snapshot, storyDay);
+      const backstageEnabled = chat.switches.backstage_enabled !== false;
+      const factionTurnActive = backstageEnabled && isPluginEnabled('faction-turn', chat, s1Applied.snapshot, storyDay);
       const lod = classifySimulationLod(
         s1Applied.snapshot, req.floor, offscreenNpcs.map((e) => e.entity_id),
         6, factionTurnActive, s1Applied.missedThreadIds,
@@ -1257,7 +1258,7 @@ export class WorldEngine {
       );
       const hasMacroWork = lod.peripheralFactionIds.length > 0 || activeNonPromiseThreads.length > 0;
       const isOpeningFloor = req.floor <= 0;
-      const hasBackstageTargets = !isOpeningFloor && (offscreenIds.length > 0 || hasMacroWork);
+      const hasBackstageTargets = backstageEnabled && !isOpeningFloor && (offscreenIds.length > 0 || hasMacroWork);
       const stage2MinTriggerHours =
         offscreenIds.length > 0 ? BACKSTAGE_MIN_TRIGGER_HOURS : BACKSTAGE_MACRO_ONLY_TRIGGER_HOURS;
       const clockStep = advanceBackstageClock({
@@ -1346,9 +1347,11 @@ export class WorldEngine {
       let scene: SceneRecord | null = null;
       let committedStage2Memories: MemoryRecord[] = [];
 
-      if (isOpeningFloor) {
+      if (!backstageEnabled) {
+        notes.push('已关闭幕后推演，仅保留现场记录与记忆召回，跳过 Stage 2');
+      } else if (isOpeningFloor) {
         notes.push('开场白建档仅提取现场事实，跳过 Stage 2 幕后推演');
-      } else if (offscreenIds.length === 0 && !hasMacroWork) {
+      } else if (!hasBackstageTargets) {
         notes.push('无纯幕后活跃角色或活跃暗线，跳过 Stage 2');
       } else if (!clockStep.shouldRunStage2) {
         const elapsedMin = Math.round(clockStep.pendingHours * 60);

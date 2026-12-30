@@ -1955,6 +1955,7 @@ export function applyStage1Output(
     // 按同类型查重：避免 Step 1 自动创建的同名 region（如「青云宗」）静默吞掉同名 faction
     const sameKindEntities = snap.entities.filter((e) => e.kind === ne.kind && e.status !== 'archived');
     const existingEnt = findEntity(sameKindEntities, cleanName);
+    if (existingEnt?.status === 'deceased') continue;
     if (existingEnt) {
       // 若同轮 Step 1 player_location 先建了同名地区空壳（或已有缺省旧档），无损补全本条新档案字段
       if (existingEnt.kind === ne.kind) {
@@ -1975,7 +1976,6 @@ export function applyStage1Output(
           'speech_habit',
           'core_boundary',
           'situation',
-          'controller',
           'faction_goal',
           'doctrine',
           'leverage',
@@ -2047,7 +2047,6 @@ export function applyStage1Output(
       speech_habit: ne.speech_habit ? ne.speech_habit.trim() : undefined,
       ...(derivedBirth ? { birth_date: derivedBirth } : {}),
       ...(ne.situation ? { situation: ne.situation.trim() } : {}),
-      ...(ne.controller ? { controller: ne.controller.trim() } : {}),
       ...(ne.faction_goal ? { faction_goal: ne.faction_goal.trim() } : {}),
       ...(ne.doctrine ? { doctrine: ne.doctrine.trim() } : {}),
       ...(ne.leverage ? { leverage: ne.leverage.trim() } : {}),
@@ -2079,7 +2078,7 @@ export function applyStage1Output(
       ent: createdEntity,
       parentName: ne.parent_name,
       regionName: ne.region_name,
-      controller: createdEntity.controller,
+      controller: ne.controller,
     });
     if (ne.kind === 'region' && ne.adjacent_names?.length) {
       pendingNewAdjacents.push({ reg: createdEntity, names: ne.adjacent_names });
@@ -2089,6 +2088,16 @@ export function applyStage1Output(
   // 延后二次连线：消除同轮 new_entities 中子地区/子组织排在父实体或统治组织之前导致的解析失败
   const allRegionsNow = snap.entities.filter((e) => e.kind === 'region' && e.status !== 'archived');
   const allFactionsNow = snap.entities.filter((e) => e.kind === 'faction' && e.status !== 'archived');
+  // 主事方名称和关联 ID 一起写入，建档与现场更新都不能让已消亡组织重新掌权。
+  function setRegionController(reg: EntityRecord, name: string, changed?: string[]) {
+    const controller = name.trim();
+    if (!controller || reg.locked_fields.includes('controller')) return;
+    const ruler = findEntity(allFactionsNow, controller);
+    if (ruler?.status === 'deceased') return;
+    if (controller !== reg.controller) changed?.push('controller');
+    reg.controller = controller;
+    reg.ruler_faction_id = ruler?.entity_id ?? null;
+  }
   for (const link of pendingEntityLinks) {
     const ent = link.ent;
     if (link.parentName && !ent.parent_id) {
@@ -2099,7 +2108,7 @@ export function applyStage1Output(
             ? [...allFactionsNow, ...allRegionsNow]
             : [];
       const parentEnt = findEntity(parentPool, link.parentName);
-      if (parentEnt && parentEnt.entity_id !== ent.entity_id) {
+      if (parentEnt && parentEnt.status !== 'deceased' && parentEnt.entity_id !== ent.entity_id) {
         ent.parent_id = parentEnt.entity_id;
       }
     }
@@ -2117,8 +2126,7 @@ export function applyStage1Output(
       }
     }
     if (ent.kind === 'region' && link.controller && !ent.ruler_faction_id) {
-      const ruler = findEntity(allFactionsNow, link.controller);
-      if (ruler) ent.ruler_faction_id = ruler.entity_id;
+      setRegionController(ent, ent.controller || link.controller);
     }
   }
   for (const item of pendingNewAdjacents) {
@@ -2284,14 +2292,7 @@ export function applyStage1Output(
       setProfile('appearance', u.appearance, 'append');
       setProfile('background', u.background, 'append');
       setProfile('situation', u.situation);
-      setProfile('controller', u.controller);
-      if (u.controller && !e.locked_fields.includes('controller')) {
-        const ruler = findEntity(
-          snap.entities.filter((x) => x.kind === 'faction' && x.status !== 'archived'),
-          u.controller,
-        );
-        e.ruler_faction_id = ruler?.entity_id ?? null;
-      }
+      if (u.controller) setRegionController(e, u.controller, changed);
       setProfile('external_relations', u.external_relations);
       if (u.adjacent_names?.length) linkRegionAdjacents(e, u.adjacent_names);
     } else if (e.kind === 'faction') {
@@ -2316,7 +2317,7 @@ export function applyStage1Output(
     const cleanOwnerName = p.owner_name.trim();
     const owner = cleanOwnerName && !isPlayerRef(cleanOwnerName, ctx.playerName)
       ? findEntity(snap.entities, cleanOwnerName) : undefined;
-    if (owner?.status === 'deceased') { notes.push(`防诈尸拦截:已故角色不可立新约(${owner.name})`); continue; }
+    if (owner?.status === 'deceased') { notes.push(`防诈尸拦截:${owner.kind === 'faction' ? '已消亡组织' : '已故角色'}不可立新约(${owner.name})`); continue; }
     if (cleanOwnerName && !owner && !isPlayerRef(cleanOwnerName, ctx.playerName)) continue;
     if (owner?.status === 'unintroduced' || !p.title.trim() || !p.content.trim()) continue;
     snap.threads.push({
@@ -2379,14 +2380,26 @@ export function applyStage1Output(
     }
   }
 
-  // 6. 已故报告（仅限 NPC，防诈尸权威锚点：清空主动交汇、中止未了个人暗线/日程、落里程碑死亡记忆）
+  // 6. 人物死亡和组织消亡共用退场状态，保留档案与历史，终止未了事务。
   for (const d of out.deceased_reports) {
     const e = findEntity(snap.entities, d.name);
-    if (!e || e.kind !== 'npc' || e.status === 'deceased') continue;
+    if (!e || (e.kind !== 'npc' && e.kind !== 'faction') || e.status === 'deceased') continue;
     e.status = 'deceased';
     e.deceased_at = d.deceased_at || ctx.storyTime;
     e.deceased_reason = d.reason;
     e.state.proactive_reach = null;
+    const dissolved = e.kind === 'faction';
+    const outcome = dissolved ? '已消亡' : '已故';
+    if (dissolved) {
+      for (const reg of allRegionsNow) {
+        if (reg.ruler_faction_id === e.entity_id) reg.ruler_faction_id = null;
+        if (reg.controller && findEntity(allFactionsNow, reg.controller) === e) delete reg.controller;
+      }
+      for (const child of allFactionsNow) {
+        if (child.parent_id === e.entity_id && child.status !== 'deceased') child.parent_id = null;
+      }
+      snap.metrics = snap.metrics.filter((m) => m.faction_id !== e.entity_id);
+    }
     for (const th of snap.threads) {
       if (
         th.owner_id === e.entity_id &&
@@ -2394,12 +2407,15 @@ export function applyStage1Output(
         (th.status === 'active' || th.status === 'incubating' || th.status === 'converging')
       ) {
         th.status = 'cancelled';
-        th.result = `因${e.name}已故中止`;
+        th.result = `因${e.name}${outcome}中止`;
         th.ended_day = ctx.storyDay;
+        th.ended_floor = ctx.floor;
         th.last_progress_time = ctx.storyTime;
       }
     }
-    const deathSummary = `${e.name}已确认离世（${e.deceased_at || '时间未明'}）：${e.deceased_reason || '死因未明'}`;
+    const deathSummary = dissolved
+      ? `${e.name}已确认消亡/解散（${e.deceased_at || '时间未明'}）：${e.deceased_reason || '原因未明'}`
+      : `${e.name}已确认离世（${e.deceased_at || '时间未明'}）：${e.deceased_reason || '死因未明'}`;
     memories.push({
       memory_id: makeId('mem'),
       chat_id: ctx.chatId,
@@ -2408,13 +2424,14 @@ export function applyStage1Output(
       entity_ids: [e.entity_id],
       focal_entity_ids: [e.entity_id],
       major_change: true,
-      concepts: ['死亡', '离世'],
+      concepts: dissolved ? ['消亡', '解散'] : ['死亡', '离世'],
       open_hooks: [],
       location: out.player_location || undefined,
       propagation_path: [],
       summary: deathSummary,
       source_type: 'witnessed',
-      source_detail: `第 ${ctx.floor} 楼确认死亡`,
+      source_detail: `第 ${ctx.floor} 楼确认${dissolved ? '消亡' : '死亡'}`,
+      visibility: e.visibility,
       salience: 'milestone',
       pinned: false,
       locked: false,
@@ -2426,7 +2443,7 @@ export function applyStage1Output(
       story_day: ctx.storyDay,
       created_at: Date.now(),
     });
-    notes.push(`已故:${e.name}`);
+    notes.push(`${outcome}:${e.name}`);
   }
 
   // 先采纳本轮明示的生日和生死变动，再为公历启用前建档的人物补生日。

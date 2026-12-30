@@ -192,7 +192,7 @@ const regions = computed(() =>
 const factions = computed(() =>
   allEntities.value.filter(
     (e) => e.kind === 'faction' && e.status !== 'archived' && (!props.immersive || e.visibility !== 'secret'),
-  ),
+  ).sort((a, b) => Number(a.status === 'deceased') - Number(b.status === 'deceased')),
 );
 const visibleNpcs = computed(() =>
   allEntities.value.filter(
@@ -316,6 +316,7 @@ function selectFaction(factionId: string): void {
 }
 
 function factionSubOf(f: EntityRecord): string {
+  if (f.status === 'deceased') return f.deceased_at || '消亡时间未知';
   const loc = visibleNameOf(f.state.location_region_id);
   const parts = [
     f.leader_name ? `首领：${f.leader_name}` : '',
@@ -885,7 +886,8 @@ function threadClass(status: string): string {
               <div class="ew-dir-item-body">
                 <div class="ew-dir-item-top">
                   <span class="ew-dir-name">{{ f.name }}</span>
-                  <span v-if="f.state.mood_state" class="ew-pill is-ok">{{ f.state.mood_state }}</span>
+                  <span v-if="f.status === 'deceased'" class="ew-pill is-warn">已消亡</span>
+                  <span v-else-if="f.state.mood_state" class="ew-pill is-ok">{{ f.state.mood_state }}</span>
                   <span v-else-if="f.visibility === 'secret'" class="ew-pill is-warn">保密</span>
                 </div>
                 <span class="ew-dir-sub">{{ factionSubOf(f) }}</span>
@@ -899,14 +901,16 @@ function threadClass(status: string): string {
             <button type="button" class="ew-btn ew-btn-sm" @click="factionMobileDetail = false">
               ← 返回组织列表 ({{ factions.length }})
             </button>
-            <span v-if="activeFaction.state.mood_state" class="ew-pill is-ok">{{ activeFaction.state.mood_state }}</span>
+            <span v-if="activeFaction.status === 'deceased'" class="ew-pill is-warn">已消亡</span>
+            <span v-else-if="activeFaction.state.mood_state" class="ew-pill is-ok">{{ activeFaction.state.mood_state }}</span>
           </div>
 
           <article class="ew-card">
             <div class="ew-slide-head">
               <h2 class="ew-slide-title">
                 {{ activeFaction.name }}
-                <span v-if="activeFaction.state.mood_state" class="ew-pill is-ok">{{ activeFaction.state.mood_state }}</span>
+                <span v-if="activeFaction.status === 'deceased'" class="ew-pill is-warn">已消亡</span>
+                <span v-else-if="activeFaction.state.mood_state" class="ew-pill is-ok">{{ activeFaction.state.mood_state }}</span>
               </h2>
               <div class="ew-row">
                 <button type="button" class="ew-btn ew-btn-sm" :disabled="busy" @click="openEntityEdit(activeFaction)">编辑</button>
@@ -914,6 +918,11 @@ function threadClass(status: string): string {
               </div>
             </div>
 
+            <div v-if="activeFaction.status === 'deceased'" class="ew-kv-list">
+              <div class="ew-kv-row"><span class="ew-kv-k">消亡时间</span><span class="ew-kv-v">{{ activeFaction.deceased_at || '未知' }}</span></div>
+              <div class="ew-kv-row"><span class="ew-kv-k">消亡原因</span><span class="ew-kv-v">{{ activeFaction.deceased_reason || '未记录' }}</span></div>
+              <p class="ew-muted">以下为消亡前的档案。</p>
+            </div>
             <div class="ew-row" style="margin-bottom:8px;">
               <span v-if="visibleNameOf(activeFaction.parent_id)" class="ew-pill">隶属 {{ visibleNameOf(activeFaction.parent_id) }}</span>
               <span v-else-if="visibleNameOf(activeFaction.state.location_region_id)" class="ew-pill">驻 {{ visibleNameOf(activeFaction.state.location_region_id) }}</span>

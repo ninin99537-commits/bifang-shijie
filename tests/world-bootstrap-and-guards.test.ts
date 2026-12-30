@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MemoryWorldRepository } from '@/storage/repository';
 import {
+  RevisionSchema,
   Stage1OutputSchema,
   WorldDeltaSchema,
+  WorldSnapshotSchema,
+  createDefaultChatMeta,
   createEmptySnapshot,
   hashText,
   type EntityRecord,
@@ -24,7 +27,8 @@ import {
 } from '@/engine/bootstrap';
 import { buildWorldLoreSourceFromCatalog, isCurrentChat, planWorldbookDiff, readCurrentChatContext, readWorldLoreCatalog } from '@/host/st-host';
 import { WorldEngine, stripReplyTags } from '@/engine/pipeline';
-import { buildStage2Turn0Messages } from '@/engine/prompts';
+import { buildStage1Messages, buildStage2Turn0Messages } from '@/engine/prompts';
+import { isPluginEnabled } from '@/rules/plugins';
 import { searchMemoriesL1 } from '@/memory/retrieval';
 import { clearDecisionScoreCache, searchMemoriesHybrid } from '@/memory/hybrid-retriever';
 import { projectWorldbookEntries } from '@/projection/worldbook';
@@ -222,6 +226,98 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
     expect(applied.snapshot.entities.find((e) => e.entity_id === 'npc_pending')?.status).toBe('active');
     // 绝不截断超过 200 字的完整句子
     expect(applied.memories[0].summary.length).toBeGreaterThan(240);
+  });
+
+  it('组织解散中止未了暗线、撤销管辖和专属刻度，重报、重建及势力决策都不能复活', () => {
+    const base = WorldSnapshotSchema.parse({
+      entities: [
+        { entity_id: 'f', kind: 'faction', name: '船工会', aliases: ['船会'], leader_name: '林叔',
+          state: { proactive_reach: { medium: '信件', message: '来议事' } } },
+        { entity_id: 'n', kind: 'npc', name: '林叔' },
+        { entity_id: 'r', kind: 'region', name: '北港', ruler_faction_id: 'f', controller: '船会' },
+        { entity_id: 's', kind: 'region', name: '南港', controller: '船工会' },
+        { entity_id: 'g', kind: 'faction', name: '渔业社', parent_id: 'f' },
+      ],
+      metrics: [
+        { metric_id: 'm1', name: '船会内讧', faction_id: 'f', kind: 'pressure', value: 90 },
+        { metric_id: 'm2', name: '港口建设', region_id: 'r', kind: 'growth', value: 30 },
+      ],
+      threads: ['active', 'incubating', 'converging', 'completed', 'active'].map((status, i) => ({
+        thread_id: 'T' + i, owner_id: 'f', title: '交接', content: '移交账簿', kind: i === 4 ? 'promise' : 'world_plot', status,
+      })),
+    });
+    const ctx = { chatId: 'c', revId: 'rev', floor: 4, storyDay: 5, storyTime: '第5天', storyOrder: 4, stanceEnabled: false };
+    const reports = [{ name: '船会', reason: '全体表决解散' }, { name: '北港', reason: '误报' }];
+    const { snapshot, memories, notes } = applyStage1Output(base, Stage1OutputSchema.parse({ deceased_reports: reports }), ctx);
+    expect(base.entities[0].status).toBe('active');
+    expect(snapshot.entities[0]).toMatchObject({
+      status: 'deceased', deceased_at: '第5天', deceased_reason: '全体表决解散', state: { proactive_reach: null },
+    });
+    expect(snapshot.threads.map(t => t.status)).toEqual(['cancelled', 'cancelled', 'cancelled', 'completed', 'active']);
+    expect(snapshot.threads[0].result).toBe('因船工会已消亡中止');
+    expect(snapshot.entities[2]).toMatchObject({ status: 'active', ruler_faction_id: null });
+    expect(snapshot.entities[2].controller).toBeUndefined();
+    expect(snapshot.entities[3].controller).toBeUndefined();
+    expect(snapshot.entities[4].parent_id).toBeNull();
+    expect(snapshot.metrics.map(m => m.metric_id)).toEqual(['m2']);
+    expect(memories).toMatchObject([{
+      kind: 'episodic', salience: 'milestone', owner_ids: ['f'], concepts: ['消亡', '解散'],
+      source_detail: '第 4 楼确认消亡', summary: '船工会已确认消亡/解散（第5天）：全体表决解散',
+    }]);
+    expect(notes).toContain('已消亡:船工会');
+
+    const retry = applyStage1Output(snapshot, Stage1OutputSchema.parse({
+      new_entities: [{ name: '船会', kind: 'faction', doctrine: '重新招募' }, { name: '新港', kind: 'region', controller: '船会' }],
+      presence_map: [{ name: '船工会', mode: 'on_scene' }],
+      on_scene_updates: [{ name: '船工会', doing: '复会' }, { name: '北港', controller: '船会' }],
+      deceased_reports: reports,
+    }), ctx);
+    expect(retry.memories).toHaveLength(0);
+    expect(retry.snapshot.entities.filter(e => e.kind === 'faction')).toHaveLength(2);
+    expect(retry.snapshot.entities[0]).toEqual(snapshot.entities[0]);
+    const delta = WorldDeltaSchema.parse({
+      faction_turn_ran: true, faction_decisions: [{ faction_id: 'f', actor_id: 'n', evidence: '会长指令' }],
+      entity_updates: [{ entity_id: 'f', doing: '发号施令' }, { entity_id: 'r', controller: '船工会' }],
+      metric_ops: [{ faction_id: 'f', name: '船会内讧', value: 80 }],
+    });
+    const after = applyWorldDelta(retry.snapshot, delta, { ...ctx, factionTurnEnabled: true }).snapshot;
+    expect(after.entities[0]).toEqual(snapshot.entities[0]);
+    expect(after.metrics).toEqual(snapshot.metrics);
+    for (const r of after.entities.filter(e => e.kind === 'region')) {
+      expect(r.controller).toBeUndefined();
+      expect(r.ruler_faction_id).toBeFalsy();
+    }
+    const chat = createDefaultChatMeta('c');
+    chat.switches.faction_turn = true;
+    const roster = buildStage1Messages({ chat, baseSnapshot: after, previousStoryDay: 5, previousStoryTime: '第5天', latestReply: '', userInput: '' });
+    expect(JSON.stringify(roster)).toContain('船工会(faction,已消亡');
+    const rev = RevisionSchema.parse({ chat_id: 'c', rev_id: 'rev', floor: 4, created_at: 1, snapshot: after });
+    const book = projectWorldbookEntries(rev).map(e => e.content).join('\n');
+    expect(book).toContain('【已知组织】\n- 渔业社');
+    expect(book).not.toContain('【组织·船工会】');
+    expect(book).toContain('【已消亡组织】\n- 船工会｜消亡时间：第5天｜原因：全体表决解散');
+    const alone = WorldSnapshotSchema.parse({ entities: [after.entities[0]] });
+    expect(isPluginEnabled('faction-turn', chat, alone, 10)).toBe(false);
+    const only = projectWorldbookEntries({ ...rev, snapshot: alone }).map(e => e.content).join('\n');
+    expect(only).toContain('【已消亡组织】');
+    expect(only).not.toContain('【已知组织】');
+  });
+
+  it('保密组织消亡不会通过世界书或召回泄密，已故人物也不能重新补档', () => {
+    const base = WorldSnapshotSchema.parse({ entities: [
+      { entity_id: 'f', name: '秘社', kind: 'faction', visibility: 'secret' },
+      { entity_id: 'n', name: '林叔', kind: 'npc', status: 'deceased' },
+    ] });
+    const { snapshot, memories } = applyStage1Output(base, Stage1OutputSchema.parse({
+      new_entities: [{ name: '林叔', kind: 'npc', background: '重开药铺' }],
+      deceased_reports: [{ name: '秘社', deceased_at: '第3天' }],
+    }), { chatId: 'c', revId: 'rev', floor: 4, storyDay: 5, storyTime: '第5天', storyOrder: 4, stanceEnabled: false });
+    expect(snapshot.entities[1]).toEqual(base.entities[1]);
+    expect(memories).toMatchObject([{ visibility: 'secret', summary: '秘社已确认消亡/解散（第3天）：原因未明' }]);
+    const rev = RevisionSchema.parse({ chat_id: 'c', rev_id: 'rev', floor: 4, story_order: 4, created_at: 1, snapshot });
+    const book = projectWorldbookEntries(rev, { recalledMemories: memories }).map(e => e.content).join('\n');
+    expect(book).toContain('【已故人物');
+    expect(book).not.toContain('秘社');
   });
 
   it('Stage 2 代码级封杀幽灵实体，并验证 Stage 1 模型别名入库、目录/回溯表头与去楼层出戏词', () => {
@@ -605,6 +701,60 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
 
     expect(calls).toBe(1); // 仅跑 Stage 1，直接跳过 Stage 2
     expect(res.revision.stage2_status).toBe('skipped');
+  });
+
+  it('关闭幕后后现场记录、召回与世界书照常工作，重开只推演新流逝的时间', async () => {
+    const repo = new MemoryWorldRepository();
+    const chatId = 'backstage-switch';
+    const backstage: string[] = [];
+    const usage = { prompt: 1, completion: 1, cached: 0 };
+    const summary = '苏晴在码头签收了药箱。';
+    const rounds = [
+      { story_time: '第1天 08:00', time_span_hours: 0.25, new_entities: [{ name: '林婉', kind: 'npc', identity_anchor: '掌柜' }] },
+      {
+        story_time: '第155天 08:00', time_span_hours: 0.25,
+        new_entities: [{ name: '苏晴', kind: 'npc', identity_anchor: '医师' }],
+        presence_map: [{ name: '苏晴', mode: 'on_scene' }],
+        chronicle_entry: { summary, entity_names: ['苏晴'] },
+        memory_events: [{ owner_names: ['苏晴'], summary: '封条上有红印。', source_type: 'witnessed', source_detail: '亲眼查看封条' }],
+      },
+      { story_time: '第155天 09:00', time_span_hours: 1 },
+    ];
+    const engine = new WorldEngine({
+      repo,
+      llm: async () => ({ content: JSON.stringify(rounds.shift()), tool_calls: [], usage }),
+      backstageLlm: async (req) => {
+        backstage.push(JSON.stringify(req.messages));
+        return { content: JSON.stringify({
+          narrative_note: '林婉开始核对账簿。', entity_updates: [{ name: '林婉', doing: '核对账簿' }],
+        }), tool_calls: [], usage };
+      },
+    });
+    const run = (floor: number) => engine.runRound({ chatId, floor, swipeId: 0, latestReply: '码头交接' + floor });
+    expect((await engine.ensureChat(chatId)).switches.backstage_enabled).toBe(true);
+    expect((await run(1)).revision.snapshot.backstage_clock?.pending_hours).toBe(0.25);
+    await engine.updateChatSwitches(chatId, { backstage_enabled: false });
+    const { revision, notes } = await run(2);
+    expect(backstage).toHaveLength(0);
+    expect(notes).toContain('已关闭幕后推演，仅保留现场记录与记忆召回，跳过 Stage 2');
+    expect(revision).toMatchObject({ stage1_ok: true, stage2_status: 'skipped' });
+    expect(revision.snapshot.entities.map(e => e.name)).toContain('苏晴');
+    expect((await repo.getRevision(revision.rev_id))?.snapshot.backstage_clock).toEqual({ pending_hours: 0, rhythm_hours: 0 });
+    expect((await repo.listMemories(chatId)).map(m => m.summary)).toContain('封条上有红印。');
+    const recall = await engine.prepareMainAiContext(chatId, '苏晴的药箱', { skipRecentChronicles: 0 });
+    expect(recall.chronicleIndex.map(m => m.summary)).toContain(summary);
+    expect(recall.recalledMemories.map(m => m.summary)).toContain(summary);
+    const book = projectWorldbookEntries(revision, recall).map(e => e.content).join('\n');
+    expect(book).toContain('苏晴');
+    expect(book).toContain(summary);
+
+    await engine.updateChatSwitches(chatId, { backstage_enabled: true });
+    const resumed = await run(3);
+    expect(resumed.revision.stage2_status).toBe('ok');
+    expect(resumed.revision.snapshot.entities.find(e => e.name === '林婉')?.state.doing).toBe('核对账簿');
+    expect(backstage).toHaveLength(1);
+    expect(backstage[0]).toContain('本轮流逝时长:1 小时');
+    expect(resumed.revision.snapshot.backstage_clock).toEqual({ pending_hours: 0, rhythm_hours: 1 });
   });
 
   it('Stage 1 与 Stage 2 支持配置不同模型并独立分流调用', async () => {
@@ -1289,33 +1439,7 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
 
     // 5. Stage 2 提示词包含停滞提醒、强制结账、节奏事实与 30 天已结束窗口裁剪
     const s2Msgs = buildStage2Turn0Messages({
-      chat: {
-        chat_id: 'c1',
-        title: '古风测试',
-        head_rev_id: null,
-        cleared_after_floor: null,
-        world_baseline: '朝廷与江湖',
-        comm_speed: 'ancient',
-        bootstrapped_at: null,
-        switches: {
-          auto_update: true,
-          lag_one_floor: false,
-          faction_turn: false,
-          physiology: false,
-          skills: false,
-          stance: true,
-          romance_auto: true,
-          romance_target_gender: 'opposite',
-          max_turns: 4,
-          min_reply_chars: 100,
-          update_every_n: 1,
-          strip_tags: ['think'],
-          autonomy: 'living',
-        },
-        entity_avatars: {},
-        sync_cursor: {},
-        updated_at: 1,
-      },
+      chat: { ...createDefaultChatMeta('c1', '古风测试'), world_baseline: '朝廷与江湖', comm_speed: 'ancient' },
       snapshot: applied.snapshot,
       storyTime: '第50天',
       storyDay: 50,

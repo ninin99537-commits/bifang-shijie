@@ -131,7 +131,7 @@ export function buildStage1Messages(input: {
       if (e.parent_id && entityNameById.has(e.parent_id)) {
         tags.push(`隶属:${entityNameById.get(e.parent_id)}`);
       }
-      if (e.status === 'deceased') tags.push('已故');
+      if (e.status === 'deceased') tags.push(e.kind === 'faction' ? '已消亡' : '已故');
       if (e.visibility === 'secret') tags.push('保密');
       if (e.name_provisional) tags.push('暂代名');
       if (e.kind === 'npc' && e.status !== 'deceased') {
@@ -208,7 +208,7 @@ export function buildStage1Messages(input: {
     '职责：只从本轮正文与玩家输入中精准提取客观现场事实，严禁编造未发生的情节，严禁预测幕后角色活动。',
     '铁律：',
     '1. 只输出一个合法 JSON 对象，字段名严格遵循下方契约；',
-    '2. 已故角色绝不复活；锁定字段不要改写；',
+    '2. 已故人物与已消亡组织绝不复活。正文明确确认人物死亡或组织消亡、解散时才填 deceased_reports，暂时失联或停摆不算。锁定字段不要改写。',
     '3. 建档准入门槛（严守）：',
     '   - 严禁给一次性功能路人/群演/纯背景板（如未互动的路过行人、普通围观者、无名摊贩/店员/车夫）建档；',
     '   - 不要把玩家主角本人建档为 NPC；',
@@ -276,7 +276,7 @@ export function buildStage1Messages(input: {
       '  "knowledge_propagations": [{"memory_id":"已有记忆编号","from_name":"转述者","to_name":"听者","medium":"当面/短信/传闻","is_public":false,"distorted_summary":"若传歪则填走样版本，如实转述省略"}],',
       '  "memory_events": [{"major_change":"仅重大变故填true","owner_names":[],"speaker_name":"","medium":"","entity_names":[],"focal_names":[],"concepts":[],"open_hooks":[],"summary":"","source_type":"witnessed|told|inferred|rumor","source_detail":"","salience":"milestone|high|normal|low","supersedes_id":""}],',
       `  "world_ripples": [{"title":"","content":"","visibility":"public|secret","channels":[],"mutated_text":"","origin_region_id":"","spread_scope":"${RUMOR_SCOPES.join('|')}","external_sign":""}],`,
-      '  "deceased_reports": [{"name":"","deceased_at":"","reason":""}]',
+    '  "deceased_reports": [{"name":"已故人物或已消亡/解散组织名","deceased_at":"","reason":""}]',
       '}',
     ].join('\n'),
   ].filter(Boolean).join('\n\n');
@@ -504,7 +504,7 @@ export function buildStage2Turn0Messages(input: {
     '6. 幕后纪要定位：commit_world_delta.narrative_note 只写冷峻客观的【幕后变动台账】（3~5 条要点，格式：主体 → 动作/决策 → 客观结果或痕迹；面向玩家阅读，只写中文名，严禁写出 npc_xxx / T_xxx 等内部 ID），严禁写成散文、心理描写或小说式正文；',
     '7. 舞台近况与写手控场底牌：公开人物的近况（位置、正在做什么、打算、情绪等）会展示给主 AI 用于衔接舞台；换动作时只报仍有效的下一步，不报会清掉旧打算。私下筹划与暗线计划写入 secret_scheme（对玩家见闻视角隐藏，对已出场公开人物会以“写手控场底牌”标给主 AI 把控对手戏逻辑，严禁提前泄底）。保密暗线推进、完结或冲突在当地留下可见物证时填 external_sign，人物露出的违和感填 anomaly_trace，被撞见的风声进 rumor_ops，这些公开迹象只写可观察表象，不泄露底牌。',
     GOAL_RULE + '私下计划明确收尾才用 clear_secret_scheme=true，不能由措辞推断完成。' + DEADLINE_RULE,
-    '8. 严禁复活已故角色。玩家约定 promise 只读，未到最后期限不得判失约，严禁替主角行动、答复、改期或履约。某项状态未实质变化时省略，严禁换词润色。传话双方限离场名单，须同处具体地点或原有联络渠道，不可凭本轮新建关系、挪动位置或自称公开绕过。proactive_reach 仅限离场角色经远程或异步渠道（短信/留言/纸条/书信/托人带口信等）主动联络主角，严禁填“当面吩咐/面对面/现场”。metric_ops 仅维护全图/地区/阵营级宏观刻度，个人困境用 personal_plot 时钟。',
+    '8. 严禁复活已故人物或已消亡组织。玩家约定 promise 只读，未到最后期限不得判失约，严禁替主角行动、答复、改期或履约。某项状态未实质变化时省略，严禁换词润色。传话双方限离场名单，须同处具体地点或原有联络渠道，不可凭本轮新建关系、挪动位置或自称公开绕过。proactive_reach 仅限离场角色经远程或异步渠道（短信/留言/纸条/书信/托人带口信等）主动联络主角，严禁填“当面吩咐/面对面/现场”。metric_ops 仅维护全图/地区/阵营级宏观刻度，个人困境用 personal_plot 时钟。',
   ]
     .filter(Boolean)
     .join('\n\n');

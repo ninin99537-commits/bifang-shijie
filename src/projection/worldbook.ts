@@ -483,6 +483,10 @@ export function projectWorldbookEntries(
     (e) => e.kind === 'region' && e.status === 'active' && e.entity_id !== playerRegion?.entity_id,
   );
   const publicFactions = entities.filter((e) => e.kind === 'faction' && e.status === 'active');
+  const deceasedFactions = entities.filter((e) => e.kind === 'faction' && e.status === 'deceased');
+  const visibleController = (reg: EntityRecord) =>
+    isSafePublicName(reg.controller) && (!reg.ruler_faction_id || publicEntityById.get(reg.ruler_faction_id)?.status === 'active')
+      ? reg.controller : '';
   const letters = unreadReaches(activeNpcs);
   const quietNpcs = [...unintroducedNpcs, ...sleepingNpcs];
   const recentRevealTag = (e: EntityRecord): string =>
@@ -508,6 +512,7 @@ export function projectWorldbookEntries(
     upcomingPublicThreads.length > 0 ||
     otherPublicRegions.length > 0 ||
     publicFactions.length > 0 ||
+    deceasedFactions.length > 0 ||
     activeNpcs.length > 0 ||
     letters.length > 0 ||
     quietNpcs.length > 0 ||
@@ -560,15 +565,12 @@ export function projectWorldbookEntries(
       const visibleAdj = (visibleCurrent.adjacent_region_ids ?? []).filter((id) =>
         isEntityPublicVisible(id),
       );
-      const visibleController = (reg: EntityRecord): string =>
-        !isSafePublicName(reg.controller) || (reg.ruler_faction_id && !isEntityPublicVisible(reg.ruler_faction_id))
-          ? ''
-          : reg.controller!;
+      const controller = visibleController(visibleCurrent);
       const localParts = [
         visibleCurrent.identity_anchor ? `概况：${visibleCurrent.identity_anchor}` : '',
         visibleCurrent.appearance ? `风貌：${visibleCurrent.appearance}` : '',
         visibleCurrent.background ? `渊源：${visibleCurrent.background}` : '',
-        visibleController(visibleCurrent) ? `主事：${visibleController(visibleCurrent)}` : '',
+        controller ? `主事：${controller}` : '',
         visibleCurrent.situation ? `此地局势：${visibleCurrent.situation}` : '',
         groupReputationOf(visibleCurrent.entity_id)
           ? `此地对你的风评：${groupReputationOf(visibleCurrent.entity_id)}`
@@ -647,7 +649,7 @@ export function projectWorldbookEntries(
 
   // 全部公开地区名录（父子缩进 + 同父归组，免去每行重复写「属:父地区」；除已在上方展开的当前所在地）
   emitGroupedTree('【已知地区】', otherPublicRegions, (reg, pTag) => {
-    const ctrl = isSafePublicName(reg.controller) && (!reg.ruler_faction_id || isEntityPublicVisible(reg.ruler_faction_id)) ? reg.controller! : '';
+    const ctrl = visibleController(reg);
     const meta = [pTag, ctrl ? `主事:${ctrl}` : ''].filter(Boolean).join('｜');
     const head = meta ? `${reg.name}（${meta}）` : reg.name;
     return reg.identity_anchor ? `${head}${recentRevealTag(reg)}：${reg.identity_anchor}` : `${head}${recentRevealTag(reg)}`;
@@ -702,13 +704,14 @@ export function projectWorldbookEntries(
     }
   }
 
-  // 已故人物蓝灯点名防诈尸（对齐彼方已故索引）
+  if (deceasedFactions.length > 0) {
+    overviewLines.push('【已消亡组织】');
+    for (const f of deceasedFactions) overviewLines.push(`- ${f.name}｜消亡时间：${f.deceased_at || '未知'}｜原因：${f.deceased_reason || '未记录'}`);
+  }
   if (deceasedNpcs.length > 0) {
     overviewLines.push('【已故人物·严禁当作在世角色写入出场】');
     for (const npc of deceasedNpcs) {
-      overviewLines.push(
-        `- ${npc.name}｜死亡时间：${npc.deceased_at || '未知'}｜死因：${npc.deceased_reason || '未记录'}`,
-      );
+      overviewLines.push(`- ${npc.name}｜死亡时间：${npc.deceased_at || '未知'}｜死因：${npc.deceased_reason || '未记录'}`);
     }
   }
 

@@ -40,9 +40,9 @@ export const CommSpeedSchema = z.enum(['ancient', 'early_modern', 'modern']);
 export const ChatSwitchesSchema = z.object({
   auto_update: z.boolean().default(true),
   lag_one_floor: z.boolean().default(false),
+  backstage_enabled: z.boolean().default(true),
   faction_turn: z.boolean().default(false),
   physiology: z.boolean().default(false),
-  /** 是否启用主角技能表（默认关闭：适合异能/西幻/修仙等题材，关闭时零提示词与世界书开销） */
   skills: z.boolean().default(false),
   stance: z.boolean().default(true),
   /** 是否允许 NPC 在满足自然晋升条件时自主激活情感线（仍受对象性别护栏与单人屏蔽约束） */
