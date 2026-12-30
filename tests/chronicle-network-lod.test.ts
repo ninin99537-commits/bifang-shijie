@@ -727,4 +727,121 @@ describe('正面剧情纪要（250 索引）、非对称关系网、知情传播
     expect(toolJson).toContain('远程/异步渠道');
     expect(toolJson).toContain('严禁填当面');
   });
+
+  it('世界书目录/铭刻/回溯统一带防全知导语与出场/知情署名，且绝不泄露保密或未登场人物', () => {
+    const snap = createEmptySnapshot();
+    const secretNpc = { ...mkNpc('npc_sec', '暗线接头人'), visibility: 'secret' as const };
+    snap.entities.push(
+      mkNpc('npc_a', '林清'),
+      mkNpc('npc_b', '周明'),
+      mkNpc('npc_c', '陈姨'),
+      mkNpc('npc_unintro', '未登场表哥', { status: 'unintroduced' }),
+      secretNpc,
+    );
+    const rev: Revision = {
+      rev_id: 'r5',
+      chat_id: 'c1',
+      floor: 5,
+      swipe_id: 0,
+      parent_rev_id: null,
+      story_time: '第3天 09:00',
+      story_day: 3,
+      story_order: 5,
+      floor_content_hash: 'h5',
+      player_region_id: null,
+      stage1_ok: true,
+      stage2_status: 'ok',
+      created_at: 5,
+      snapshot: snap,
+    };
+    const mkRec = (patch: Partial<MemoryRecord>): MemoryRecord => ({
+      memory_id: 'm1',
+      chat_id: 'c1',
+      kind: 'chronicle',
+      owner_ids: [],
+      entity_ids: [],
+      focal_entity_ids: [],
+      concepts: [],
+      open_hooks: [],
+      propagation_path: [],
+      summary: '摘要',
+      source_type: 'witnessed',
+      source_detail: '第 2 楼正面剧情纪要',
+      visibility: 'public',
+      salience: 'normal',
+      pinned: false,
+      locked: false,
+      reveal_order: 2,
+      created_rev_id: 'r2',
+      invalidated_rev_ids: [],
+      content_hash: 'hm1',
+      story_time: '第2天 23:00',
+      story_day: 2,
+      location: '走廊',
+      created_at: 2,
+      ...patch,
+    });
+
+    const chMem = mkRec({
+      memory_id: 'm_ch',
+      kind: 'chronicle',
+      summary: '深夜在走廊低声商议旧钥匙去向',
+      entity_ids: ['PLAYER', 'npc_a', 'npc_c', 'npc_sec', 'npc_unintro'],
+      focal_entity_ids: ['PLAYER', 'npc_a', 'npc_sec', 'npc_unintro'],
+    });
+    const pinnedMem = mkRec({
+      memory_id: 'm_pin',
+      kind: 'episodic',
+      pinned: true,
+      owner_ids: ['PLAYER', 'npc_a', 'npc_sec'],
+      summary: '深夜定下不向第三人透露仓库钥匙的口头约定',
+    });
+    const toldMem = mkRec({
+      memory_id: 'm_told',
+      kind: 'episodic',
+      source_type: 'told',
+      source_detail: '林清私下告知周明',
+      owner_ids: ['npc_b'],
+      summary: '周明私下得知阁楼门锁换过',
+    });
+    const guessMem = mkRec({
+      memory_id: 'm_guess',
+      kind: 'episodic',
+      source_type: 'inferred',
+      source_detail: '陈姨自行推断',
+      owner_ids: ['npc_c'],
+      summary: '陈姨怀疑昨晚有人进过柴房',
+    });
+
+    const wb = projectWorldbookEntries(rev, {
+      pinnedMemories: [pinnedMem],
+      chronicleIndex: [chMem],
+      recalledMemories: [chMem, toldMem, guessMem],
+    });
+
+    const pinned = wb.find((e) => e.id === 'pinned_memories')!.content;
+    const index = wb.find((e) => e.id === 'chronicle_index')!.content;
+    const recalled = wb.find((e) => e.id === 'recalled_memories')!.content;
+
+    // 1. 三块统一带防全知导语
+    expect(pinned).toContain('绝非全员共享记忆');
+    expect(index).toContain('绝非全员共享记忆');
+    expect(recalled).toContain('绝非全员共享记忆');
+    expect(recalled).toContain('严禁跨人全知');
+
+    // 2. 目录极简标出场人物（省主角、不列仅提及的陈姨、绝不泄保密/未登场人物）
+    expect(index).toContain('[第2天 23:00｜走廊｜出场:林清]');
+    expect(index).not.toContain('暗线接头人');
+    expect(index).not.toContain('未登场表哥');
+    expect(index).not.toContain('陈姨');
+
+    // 3. 铭刻与回溯按来源标清 出场 / 仅亲历人 / 仅听闻 / 仅推测，且零保密泄漏
+    expect(pinned).toContain('（仅亲历人 · 主角、林清）');
+    expect(pinned).not.toContain('暗线接头人');
+    expect(recalled).toContain('（出场：主角、林清）');
+    expect(recalled).toContain('（仅听闻：周明）');
+    expect(recalled).toContain('（仅推测：陈姨）');
+    expect(recalled).not.toContain('暗线接头人');
+    expect(recalled).not.toContain('未登场表哥');
+  });
 });

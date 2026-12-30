@@ -1039,31 +1039,35 @@ export function projectWorldbookEntries(
     });
   }
 
+  const resolvePublicNpcNames = (ids: readonly string[], includePlayer = false): string[] => {
+    const names = entities.filter((e) => e.kind === 'npc' && e.visibility !== 'secret' && e.status !== 'archived' && e.status !== 'unintroduced' &&
+      isSafePublicName(e.name) && (ids.includes(e.entity_id) || e.merged_from_ids?.some((mid) => ids.includes(mid)))).map((e) => e.name);
+    if (includePlayer && ids.includes('PLAYER')) names.unshift('主角');
+    return names;
+  };
   const formatMemoryBody = (m: MemoryRecord): string => {
-    const sum = m.summary.trim();
-    const full = m.full_text?.trim() ?? '';
+    const sum = m.summary.trim(), full = m.full_text?.trim() ?? '';
     const body = !full ? sum : !sum || full.includes(sum) ? full : `${sum} — ${full}`;
-    // 整楼的涉及人物不代表亲历。只按这一件事明确记录的知情人署名。
-    if (m.kind !== 'episodic' || m.visibility !== 'public' || m.source_type !== 'witnessed' || isUncertainMemory(m)) return body;
-    const witnesses = entities.filter(e => e.status !== 'archived' && e.status !== 'unintroduced' &&
-      isSafePublicName(e.name) && (m.owner_ids.includes(e.entity_id) || e.merged_from_ids?.some(id => m.owner_ids.includes(id))))
-      .map(e => e.name);
-    if (m.owner_ids.includes('PLAYER')) witnesses.unshift('主角');
-    return witnesses.length ? `${body}（亲历人 · ${witnesses.join('、')}）` : body;
+    if (m.visibility !== 'public' || m.source_type === 'system') return body;
+    // 剧情纪要只标本楼实际出场的公开人物，不等于全员知情同楼私密细节；单项记忆标明确知情/听闻/推测者。
+    if (isNarrativeRecord(m)) {
+      const present = resolvePublicNpcNames(m.focal_entity_ids, true);
+      return present.length ? `${body}（出场：${present.join('、')}）` : body;
+    }
+    if (m.kind !== 'episodic' && m.kind !== 'rumor') return body;
+    const knowers = resolvePublicNpcNames(m.owner_ids, true);
+    if (!knowers.length) return body;
+    const tag = m.source_type === 'told' ? '仅听闻：' : m.source_type === 'inferred' ? '仅推测：' : m.source_type === 'rumor' ? '仅听闻传闻：' : '仅亲历人 · ';
+    return `${body}（${tag}${knowers.join('、')}）`;
   };
   const formatDialogue = (m: MemoryRecord) => {
     const text = m.key_dialogue?.trim();
-    if (!text) return '';
-    return text.includes('\n') ? `\n  重要原话：\n${text}` : `\n  重要原话：「${text}」`;
+    return !text ? '' : text.includes('\n') ? `\n  重要原话：\n${text}` : `\n  重要原话：「${text}」`;
   };
 
   // 3.9 铭刻记忆（玩家手动铭刻或关系重大里程碑，直通主 AI 常驻槽位；自带失效检查）
   const pinnedRows = (opts?.pinnedMemories ?? []).filter(
-    (m) =>
-      m.pinned &&
-      m.kind !== 'reflection' &&
-      m.visibility !== 'secret' &&
-      m.reveal_order <= rev.story_order,
+    (m) => m.pinned && m.kind !== 'reflection' && m.visibility !== 'secret' && m.reveal_order <= rev.story_order,
   );
   const pinnedIdSet = new Set(pinnedRows.map((m) => m.memory_id));
   if (pinnedRows.length > 0) {
@@ -1078,7 +1082,7 @@ export function projectWorldbookEntries(
       keys: [],
       constant: true,
       content: [
-        '以下为铭刻记忆与核心里程碑。保留原有依据，未证实的内容只代表当事人当时的认知。',
+        '以下为作者核对前情的铭刻记忆与核心里程碑客观账本，绝非全员共享记忆；严禁角色全知：当时未出场或未列在知情名单中且事后未经转告的角色一律按不知情处理，未证实的内容只代表当事人当时的认知。',
         ...pinnedLines,
       ].join('\n'),
       role: 'chronicle_index',
@@ -1097,7 +1101,8 @@ export function projectWorldbookEntries(
     .slice(-CHRONICLE_INDEX_LIMIT);
   if (chronicleRows.length > 0) {
     const indexLines = chronicleRows.map((m) => {
-      const meta = [m.story_time || `序${m.reveal_order}`, m.location].filter(Boolean).join('｜');
+      const present = resolvePublicNpcNames(m.focal_entity_ids, false);
+      const meta = [m.story_time || `序${m.reveal_order}`, m.location, present.length ? `出场:${present.join('、')}` : ''].filter(Boolean).join('｜');
       return `- [${meta}] ${m.summary}`;
     });
     entries.push({
@@ -1106,7 +1111,7 @@ export function projectWorldbookEntries(
       keys: [],
       constant: true,
       content: [
-        '以下为已发生的剧情时间线目录（格式：[时刻｜地点] 概要；仅供承接前情，传闻与推测仅代表当时认知，切勿重复演绎）：',
+        '以下为已发生的剧情时间线目录（作者核对前情的客观账本，绝非全员共享记忆；格式：[时刻｜地点｜出场:当时在场的公开人物] 概要）。当时未出场且事后未经转告的角色一律按未知处理，传闻与推测仅代表当时认知，切勿重复演绎：',
         ...indexLines,
       ].join('\n'),
       role: 'chronicle_index',
@@ -1138,10 +1143,10 @@ export function projectWorldbookEntries(
       constant: true,
       content: [
         factLines.length > 0
-          ? ['以下为与当前语境相关的过往历史记忆与原话回溯（请尊重各人的知情范围，切勿重演）：', ...factLines].join('\n')
+          ? ['以下为与当前语境相关的过往历史记忆与原话回溯（作者核对前情的客观账本，绝非全员共享记忆；严禁角色全知：当时未出场或未列在知情名单中、且事后未经转告的角色一律按不知情处理，切勿重演）：', ...factLines].join('\n')
           : '',
         uncertainLines.length > 0
-          ? ['以下为尚未证实的推测、转述、传闻或计划。听过某种说法不等于内容已获证实。', ...uncertainLines].join('\n')
+          ? ['以下为尚未证实的推测、转述、传闻或计划（同样严禁跨人全知：仅限所标听闻/推测者本人知晓，听过某种说法也不等于内容已获证实）：', ...uncertainLines].join('\n')
           : '',
       ].filter(Boolean).join('\n\n'),
       role: 'memory',
