@@ -1,22 +1,25 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import {
+  buildEntityCanonicalMap,
   deadlineFields,
   formatPromiseTime,
   isCalendarDayMode,
   isEntityRecentlyRevealed,
   parseClockMinutes,
   parseStoryDay,
+  threadClockPatch,
   type ClueRecord,
   type CommSpeed,
   type EntityRecord,
+  type MemoryRecord,
   type Revision,
   type RumorRecord,
   type RumorStatus,
   type ThreadRecord,
   type WorldMetric,
 } from '@/storage/schema';
-import { buildSecretNameFilter } from '@/storage/visibility';
+import { buildSecretNameFilter, publicKnowledge } from '@/storage/visibility';
 import { clueTitleKey } from '@/storage/clues';
 import { collectReachablePublicRumors } from '@/projection/worldbook';
 import {
@@ -30,6 +33,7 @@ import {
 
 const props = defineProps<{
   revision: Revision | null;
+  decisions?: readonly MemoryRecord[];
   immersive: boolean;
   commSpeed?: CommSpeed;
   worldBaseline?: string;
@@ -194,6 +198,39 @@ const regions = computed(() =>
     (e) => e.kind === 'region' && e.status !== 'archived' && (!props.immersive || e.visibility !== 'secret'),
   ),
 );
+const factionHistory = computed(() => {
+  const latest = new Map<string, { record: MemoryRecord; signer: string; evidence: string }>();
+  const hiddenActivity = new Set<string>();
+  const rev = props.revision;
+  if (!rev || !props.decisions?.length) return { latest, hiddenActivity };
+  const view = props.immersive ? publicKnowledge(rev, props.commSpeed) : null;
+  const canonical = buildEntityCanonicalMap(allEntities.value);
+  const byId = new Map(allEntities.value.map(e => [e.entity_id, e]));
+  const resolve = (id: string) => canonical.get(id) ?? id;
+  for (const m of props.decisions) {
+    if (m.owner_ids.length !== 1 || m.reveal_order > rev.story_order) continue;
+    const id = resolve(m.owner_ids[0]);
+    const faction = byId.get(id);
+    if (faction?.kind !== 'faction') continue;
+    const evidence = m.summary.replace(/^.+?（.+?拍板）：/u, '');
+    const record = view ? view.projectMemory(m)[0] : m;
+    if (!record || record.entity_ids.length !== m.entity_ids.length) {
+      // 结算会把决策依据同步到动向。签署人转为保密后，两处须同时隐藏。
+      if (evidence === faction.state.doing) hiddenActivity.add(id);
+      continue;
+    }
+    const prev = latest.get(id)?.record;
+    if (prev && (prev.reveal_order > m.reveal_order ||
+        (prev.reveal_order === m.reveal_order && prev.created_at > m.created_at))) continue;
+    const actorId = m.entity_ids.map(resolve).find(key => key !== id);
+    const signer = actorId ? byId.get(actorId)?.name ?? '原签署人已归档' : '组织集体';
+    latest.set(id, { record, signer, evidence });
+  }
+  return { latest, hiddenActivity };
+});
+function hiddenActivity(f?: EntityRecord) {
+  return !!f && (hiddenText(f.state.doing) || factionHistory.value.hiddenActivity.has(f.entity_id));
+}
 const factions = computed(() =>
   allEntities.value.filter(
     (e) => e.kind === 'faction' && e.status !== 'archived' && (!props.immersive || e.visibility !== 'secret'),
@@ -203,9 +240,8 @@ const factions = computed(() =>
     for (const field of ['leader_name', 'identity_anchor', 'faction_goal', 'territory', 'background', 'appearance', 'external_relations'] as const) {
       if (hiddenText(f[field])) shown[field] = '';
     }
-    for (const field of ['doing', 'mood_state'] as const) {
-      if (hiddenText(f.state[field])) shown.state[field] = '';
-    }
+    if (hiddenActivity(f)) shown.state.doing = '';
+    if (hiddenText(f.state.mood_state)) shown.state.mood_state = '';
     return shown;
   }).sort((a, b) => Number(a.status === 'deceased') - Number(b.status === 'deceased')),
 );
@@ -276,6 +312,7 @@ const activeRegionGroup = computed(() => {
 });
 const activeFaction = computed(() => factions.value.find((f) => f.entity_id === activeFactionId.value) ?? factions.value[0] ?? null);
 const factionSource = computed(() => allEntities.value.find(e => e.entity_id === activeFaction.value?.entity_id));
+const latestDecision = computed(() => activeFaction.value && factionHistory.value.latest.get(activeFaction.value.entity_id));
 
 function matchesRegion(r: EntityRecord, q: string): boolean {
   return (
@@ -376,7 +413,7 @@ function saveEntityEdit(e: EntityRecord): void {
     if (hiddenText(source?.identity_anchor)) delete patch.identity_anchor;
     if (!hiddenText(source?.leader_name)) patch.leader_name = entityDraft.value.leader_name.trim() || undefined;
     if (!hiddenText(source?.faction_goal)) patch.faction_goal = entityDraft.value.faction_goal.trim() || undefined;
-    if (!hiddenText(source?.state.doing)) patch.state = { doing: entityDraft.value.doing.trim() };
+    if (!hiddenActivity(source)) patch.state = { doing: entityDraft.value.doing.trim() };
     if (!props.immersive) {
       patch.doctrine = entityDraft.value.doctrine.trim() || undefined;
       patch.leverage = entityDraft.value.leverage.trim() || undefined;
@@ -533,10 +570,13 @@ function saveThreadEdit(t: ThreadRecord): void {
   });
   editingThreadId.value = null;
 }
+function canAdvanceClock(t: ThreadRecord) {
+  return !props.busy && !t.frozen && ['active', 'incubating', 'converging'].includes(t.status);
+}
 function advanceClock(t: ThreadRecord): void {
-  if (!t.clock_steps || props.busy) return;
+  if (!t.clock_steps || !canAdvanceClock(t)) return;
   const next = ((t.clock_progress ?? 0) % t.clock_steps) + 1;
-  emit('update-thread', t.thread_id, { clock_progress: next });
+  emit('update-thread', t.thread_id, threadClockPatch(t, next, t.clock_steps));
 }
 function threadClass(status: string): string {
   if (status === 'missed') return 'is-bad';
@@ -960,7 +1000,7 @@ function threadClass(status: string): string {
                 <div v-if="!hiddenText(factionSource?.leader_name)" class="ew-field"><label>负责人<input v-model="entityDraft.leader_name" class="ew-input" /></label></div>
                 <div v-if="!hiddenText(factionSource?.identity_anchor)" class="ew-field"><label>定位<input v-model="entityDraft.identity_anchor" class="ew-input" /></label></div>
                 <div v-if="!hiddenText(factionSource?.faction_goal)" class="ew-field"><label>诉求<input v-model="entityDraft.faction_goal" class="ew-input" /></label></div>
-                <div v-if="!hiddenText(factionSource?.state.doing)" class="ew-field"><label>近期动向<input v-model="entityDraft.doing" class="ew-input" /></label></div>
+                <div v-if="!hiddenActivity(factionSource)" class="ew-field"><label>近期动向<input v-model="entityDraft.doing" class="ew-input" /></label></div>
                 <div v-if="!immersive" class="ew-field"><label>底线<input v-model="entityDraft.doctrine" class="ew-input" /></label></div>
                 <div v-if="!immersive" class="ew-field"><label>筹码<input v-model="entityDraft.leverage" class="ew-input" /></label></div>
                 <div v-if="!immersive" class="ew-field">
@@ -996,6 +1036,11 @@ function threadClass(status: string): string {
               <div v-if="activeFaction.external_relations" class="ew-kv-row"><span class="ew-kv-k">对外关系</span><span class="ew-kv-v">{{ activeFaction.external_relations }}</span></div>
               <div v-if="!immersive && activeFaction.doctrine" class="ew-kv-row"><span class="ew-kv-k">底线</span><span class="ew-kv-v">{{ activeFaction.doctrine }}</span></div>
               <div v-if="!immersive && activeFaction.leverage" class="ew-kv-row"><span class="ew-kv-k">筹码</span><span class="ew-kv-v">{{ activeFaction.leverage }}</span></div>
+            </div>
+            <div v-if="latestDecision" class="ew-soft-box">
+              <div class="ew-soft-label"><b>最近决策</b><span>{{ latestDecision.record.story_time }}</span></div>
+              <div class="ew-kv-row"><span class="ew-kv-k">签署人</span><span class="ew-kv-v">{{ latestDecision.signer }}</span></div>
+              <div class="ew-kv-row"><span class="ew-kv-k">决策依据</span><span class="ew-kv-v">{{ latestDecision.evidence }}</span></div>
             </div>
           </article>
         </section>
@@ -1151,7 +1196,7 @@ function threadClass(status: string): string {
               type="button"
               class="ew-pill ew-pill-btn"
               title="点此推进时钟"
-              :disabled="busy"
+              :disabled="!canAdvanceClock(t)"
               @click="advanceClock(t)"
             >
               <span class="ew-dot-clock">

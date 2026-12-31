@@ -1,4 +1,4 @@
-import { renderMemoryPrompt, type WorldbookEntrySpec } from '@/projection/worldbook';
+import { matchesKeywordInText, renderMemoryPrompt, type WorldbookEntrySpec } from '@/projection/worldbook';
 import {
   hashText,
   GlobalSettingsSchema,
@@ -909,8 +909,15 @@ function persistWrittenBooks(): void {
 
 let injectionChain: Promise<unknown> = Promise.resolve();
 let injectionGen = 0;
-function bookWriteGuard(chatId = currentChatId(), generation = injectionGen) {
-  return () => generation === injectionGen && chatId === currentChatId();
+function bookWriteGuard(expectedChatId?: string, generation = injectionGen) {
+  const initial = getSt()?.getContext?.();
+  const chatId = expectedChatId ?? initial?.chatId;
+  const charKey = initial && resolveCharMeta(initial).charKey;
+  return () => {
+    const current = getSt()?.getContext?.();
+    return generation === injectionGen && current?.chatId === chatId &&
+      (current && resolveCharMeta(current).charKey) === charKey;
+  };
 }
 
 async function clearTaggedEntriesInBook(
@@ -959,6 +966,7 @@ async function clearTaggedEntriesInBook(
     } else if (plan.changed) {
       await th.replaceWorldbook!(bookName, plan.nextEntries, { render: 'debounced' });
     }
+    if (!isCurrent()) return;
     writtenWorldbooks.delete(bookName);
     persistWrittenBooks();
   });
@@ -1004,6 +1012,7 @@ export async function syncWorldbookEntries(
     const plan = planWorldbookDiff(existing, entries, resolvedPlacement);
     if (plan.changed) {
       await th.replaceWorldbook!(bookName!, plan.nextEntries, { render: 'debounced' });
+      if (!isCurrent()) return false;
     }
     if (entries.length > 0) {
       writtenWorldbooks.add(bookName!);
@@ -1085,7 +1094,7 @@ export async function applyWorldInjection(
       if (!isCurrent()) return false;
       return syncMemoryPrompt(renderMemoryPrompt(entries, recentText, forceActivateIds), placement);
     }
-    // 语义强补亮的绿灯条目本轮经内存注入一次，同步从世界书写入中剔除防同轮双重注入；仅 memory 条目永不入世界书
+    // 绿灯保留在世界书，只有本轮未命中关键词的补亮条目才需要额外注入。
     const transientMemories = entries.filter(
       (e) => e.role === 'memory' || Boolean(forceActivateIds?.has(e.id)),
     );
@@ -1094,17 +1103,11 @@ export async function applyWorldInjection(
     if (!isCurrent()) return false;
     if (ok) {
       // 仅对“未被世界书关键词命中”的语义补亮条目与 memory 条目走内存注入，避免同一份档案在世界书和内存重复出现两遍
+      const haystack = recentText.toLowerCase();
       const dedupedTransient = transientMemories.filter(
-        (e) =>
-          e.role === 'memory' ||
-          !(e.keys.length > 0 && e.keys.some((k) => k && recentText.toLowerCase().includes(k.toLowerCase()))),
+        (e) => e.role === 'memory' || !e.keys.some((key) => matchesKeywordInText(haystack, key)),
       );
-      syncMemoryPrompt(
-        dedupedTransient.length > 0
-          ? renderMemoryPrompt(dedupedTransient, recentText, forceActivateIds)
-          : '',
-        placement,
-      );
+      syncMemoryPrompt(renderMemoryPrompt(dedupedTransient, recentText, forceActivateIds), placement);
     } else {
       syncMemoryPrompt('');
     }

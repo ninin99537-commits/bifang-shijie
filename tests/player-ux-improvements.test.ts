@@ -606,7 +606,7 @@ describe('玩家体验核心修复回归验证', () => {
     mems = await repo.listMemories('c1');
     expect(mems).toHaveLength(0);
 
-    const head = await repo.getRevision('rev_1');
+    const head = await repo.getRevision((await repo.getChat('c1'))!.head_rev_id!);
     expect(head?.snapshot.entities.some((e) => e.entity_id === 'npc_dup')).toBe(false);
     expect(head?.snapshot.entities.some((e) => e.entity_id === 'npc_extra')).toBe(false);
     const mergedLin = head?.snapshot.entities.find((e) => e.entity_id === 'npc_1');

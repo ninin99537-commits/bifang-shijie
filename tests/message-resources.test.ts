@@ -383,8 +383,9 @@ describe('读取本楼已经结算的 MVU 账目', () => {
     expect(await save()).toBeNull();
     expect((await repo.getRevision(rev.rev_id))!.snapshot.protagonist).toBeUndefined();
     chat[2].mes = '到校';
-    expect((await save())?.snapshot.protagonist?.resource_fields).toEqual([{ path, value: 0 }]);
-    await repo.commitRound({ revision: { ...rev, rev_id: 'other' }, expectedHeadRevId: rev.rev_id, memories: [] });
+    const saved = await save();
+    expect(saved?.snapshot.protagonist?.resource_fields).toEqual([{ path, value: 0 }]);
+    await repo.commitRound({ revision: { ...rev, rev_id: 'other' }, expectedHeadRevId: saved!.rev_id, memories: [] });
     expect(await save()).toBeNull();
     expect((await repo.getRevision('other'))!.snapshot.protagonist).toBeUndefined();
   });

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { publicKnowledge } from '@/storage/visibility';
-import { computeBirthdayReminder, computeDisplayAge, formatPromiseTime, formatThreadContent, isEntityRecentlyRevealed } from '@/storage/schema';
+import { computeBirthdayReminder, computeDisplayAge, formatPromiseTime, formatThreadContent, isEntityRecentlyRevealed, resolveRegionChain } from '@/storage/schema';
 import type {
   AttachmentStyle,
   CommSpeed,
@@ -111,11 +111,10 @@ function regionNameFor(regionId: string | null | undefined): string {
   return entityNameById.value.get(regionId) ?? '';
 }
 
+const view = computed(() => props.immersive && props.revision
+  ? publicKnowledge(props.revision, props.commSpeed).revision : props.revision);
 const allNpcs = computed(() => {
-  if (!props.revision) return [];
-  const entities = props.immersive
-    ? publicKnowledge(props.revision, props.commSpeed).entities
-    : props.revision.snapshot.entities;
+  const entities = view.value?.snapshot.entities ?? [];
   return entities.filter((e) => e.kind === 'npc' && e.status !== 'archived')
     .sort((a, b) => (STATUS_RANK[a.status] ?? 9) - (STATUS_RANK[b.status] ?? 9));
 });
@@ -274,14 +273,17 @@ function peerRelationsFor(entityId: string) {
     }));
 }
 
-function visibleThreads(entityId: string) {
-  return (props.revision?.snapshot.threads ?? []).filter(
-    (t) =>
-      t.owner_id === entityId &&
-      (t.status === 'active' || t.status === 'incubating' || t.status === 'converging') &&
-      (!props.immersive || t.visibility !== 'secret'),
-  );
-}
+const visibleThreads = computed(() => {
+  const rev = view.value, npc = selectedNpc.value;
+  if (!rev || !npc) return [];
+  return rev.snapshot.threads.filter(t => t.owner_id === npc.entity_id &&
+    (t.status === 'active' || t.status === 'incubating' || t.status === 'converging'));
+});
+const localRegions = computed(() => {
+  const rev = view.value;
+  const entities = new Map(rev?.snapshot.entities.map(e => [e.entity_id, e]));
+  return new Set(resolveRegionChain(rev?.player_region_id, entities).map(e => e.entity_id));
+});
 
 function reflectionsFor(entity: EntityRecord) {
   const idSet = new Set([entity.entity_id, ...(entity.merged_from_ids ?? [])]);
@@ -366,7 +368,11 @@ function submitEditForm(npc: EntityRecord): void {
     canEditPhysiology(npc) && editDraft.value.physio_mode && physioSig !== editDraft.value.physio_initial
       ? {
           mode: editDraft.value.physio_mode,
-          ...(editDraft.value.physio_mode === 'pregnant' ? { weeks: Number(editDraft.value.physio_weeks) || 0, awareness: editDraft.value.physio_awareness } : {}),
+          ...(editDraft.value.physio_mode === 'pregnant' ? {
+            ...(npc.physiology?.conception_day == null || Number(editDraft.value.physio_weeks) !== (npc.physiology.pregnancy_week ?? 0)
+              ? { weeks: Number(editDraft.value.physio_weeks) || 0 } : {}),
+            awareness: editDraft.value.physio_awareness,
+          } : {}),
           ...(editDraft.value.physio_mode === 'lactation' ? { months: Number(editDraft.value.physio_months) || 0 } : {}),
         }
       : undefined;
@@ -859,17 +865,31 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
           </div>
 
           <!-- 未了推进项 -->
-          <div v-if="visibleThreads(selectedNpc.entity_id).length > 0" class="ew-soft-box">
+          <div v-if="visibleThreads.length" class="ew-soft-box">
             <div class="ew-soft-label"><b>未了推进项</b></div>
-            <div v-for="t in visibleThreads(selectedNpc.entity_id)" :key="t.thread_id" style="margin-top:6px;">
+            <div v-for="t in visibleThreads" :key="t.thread_id" style="margin-top:6px;">
               <div class="ew-row">
                 <b>{{ THREAD_KIND_LABEL[t.kind] }} · {{ t.title }}</b>
-                <span class="ew-pill">{{ THREAD_STATUS_LABEL[t.status] }}</span>
+                <span class="ew-pill" :class="{ 'is-warn': t.status === 'converging' }">{{ THREAD_STATUS_LABEL[t.status] }}</span>
+                <span v-if="t.visibility === 'secret'" class="ew-pill is-bad">保密</span>
                 <span class="ew-spacer" />
                 <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="emit('update-thread', t.thread_id, { status: 'completed', result: '玩家手动结案' })">结案</button>
                 <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy" @click="emit('delete-thread', t.thread_id)">删</button>
               </div>
               <p class="ew-note">{{ formatThreadContent(t) }} {{ t.kind === 'promise' ? formatPromiseTime(t) : '' }}</p>
+              <template v-if="t.kind === 'personal_plot'">
+                <div v-if="t.clock_steps || t.due_label || t.due_day !== null" class="ew-row">
+                  <span v-if="t.clock_steps" class="ew-dot-clock">
+                    进度
+                    <i v-for="k in t.clock_steps" :key="k" :class="{ on: k <= (t.clock_progress ?? 0), urgent: t.status === 'converging' }" />
+                    {{ t.clock_progress ?? 0 }}/{{ t.clock_steps }}
+                  </span>
+                  <span v-if="t.due_label || t.due_day !== null" class="ew-note">期限{{ formatPromiseTime(t) }}</span>
+                </div>
+                <p v-if="t.external_sign && (!immersive || (t.location_region_id && localRegions.has(t.location_region_id)))" class="ew-note">
+                  <b>外部征兆</b> {{ t.external_sign }}
+                </p>
+              </template>
             </div>
           </div>
 

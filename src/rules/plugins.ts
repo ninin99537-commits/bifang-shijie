@@ -66,11 +66,8 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
       );
       if (!hasFactions) return false;
       const highPressure = snapshot.metrics.some((m) => m.kind === 'pressure' && m.value >= 75);
-      if (storyDay === null) {
-        // 无数值日历时仅在首轮或高压刻度触发，避免每轮无条件刷势力回合
-        return snapshot.last_faction_turn_day === null ? true : highPressure;
-      }
       if (snapshot.last_faction_turn_day === null) return true;
+      if (storyDay === null || storyDay === snapshot.last_faction_turn_day) return false;
       // 兼容：从无日历哨兵 0 首次进入 1970 年前负纪元日时放行，避免 elapsed < 0 永久锁死
       if (storyDay < 0 && snapshot.last_faction_turn_day === 0) return true;
       const elapsed = storyDay - snapshot.last_faction_turn_day;

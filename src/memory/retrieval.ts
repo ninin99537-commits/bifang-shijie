@@ -561,14 +561,17 @@ export function searchMemoriesL1(
     const priorScale = Math.min(1, core / 0.18);
     const prior = (SALIENCE_PRIOR[m.salience] + (m.pinned && hasQuerySignal ? 0.14 : 0)) * priorScale;
 
+    // 以当前分支的剧情序为时钟，40 序衰减 3%，最多衰减 6%。重要性与铭刻加成不衰减。
+    const age = Math.max(0, req.max_order - m.reveal_order);
+    const freshness = 0.06 / (1 + age / 40);
     const total =
       sortBy === 'rarity'
         ? rarityBoost * 1.4 + bm25Score * 0.4 + entityScore * 0.4 + graphScore * 0.2
-        : core + prior + rarityBoost * 0.08;
+        : core * (0.94 + freshness) + prior + rarityBoost * 0.08;
 
     if (queryTokens.length === 0 && expandedEntities.size === 0 && queryConcepts.size === 0) {
       const emptyPrior = SALIENCE_PRIOR[m.salience] + (m.pinned ? 0.25 : 0);
-      scored.push({ memory: m, score: emptyPrior + m.reveal_order * 0.002, reasons: ['近况先验'] });
+      scored.push({ memory: m, score: emptyPrior + freshness, reasons: ['近况先验'] });
     } else if (hasQuerySignal) {
       scored.push({ memory: m, score: total, reasons });
     }
@@ -577,7 +580,7 @@ export function searchMemoriesL1(
   scored.sort((a, b) => b.score - a.score || b.memory.reveal_order - a.memory.reveal_order);
 
   // 6. 时间桶均衡（diversity 模式）+ MMR 去重
-  let picked: MemorySearchHit[] = [];
+  let ranked = scored;
   if (sortBy === 'diversity' && scored.length > limit) {
     const minOrder = Math.min(...scored.map((s) => s.memory.reveal_order));
     const maxOrd = Math.max(...scored.map((s) => s.memory.reveal_order));
@@ -588,23 +591,13 @@ export function searchMemoriesL1(
       const bi = Math.min(bucketCount - 1, Math.floor((item.memory.reveal_order - minOrder) / span));
       buckets[bi].push(item);
     }
-    let round = 0;
-    while (picked.length < limit) {
-      let added = false;
-      for (const bk of buckets) {
-        if (bk[round] && picked.length < limit) {
-          picked.push(bk[round]);
-          added = true;
-        }
-      }
-      if (!added) break;
-      round++;
+    ranked = [];
+    for (let round = 0; ranked.length < scored.length; round++) {
+      for (const bucket of buckets) if (bucket[round]) ranked.push(bucket[round]);
     }
-  } else {
-    const idxById = new Map(visible.map((m, idx) => [m.memory_id, idx]));
-    picked = takeRanked(scored, limit, req.reserve, req.dedup === false
-      ? undefined : hit => docAllSets[idxById.get(hit.memory.memory_id)!]!);
   }
+  const tokens = req.dedup === false ? undefined : new Map(visible.map((m, idx) => [m, docAllSets[idx]]));
+  const picked = takeRanked(ranked, limit, req.reserve, tokens && (hit => tokens.get(hit.memory)!));
 
   // 7. 盲区雷达（绝不对非 ISO 中文时间硬做 .slice(0, 10) 拦腰截断）
   const bucketDist = new Map<string, number>();

@@ -200,7 +200,8 @@ describe('回复分支与推演队列', () => {
   it('暂停期间切到已有回复时直接注入匹配分支', async () => {
     const { committed, page, repo } = await workbench();
     ctx.messages = ctx.messages.slice(0, 3);
-    await repo.saveRevision({ ...seed('other', 2), swipe_id: 1, parent_rev_id: 'opening' }, false);
+    await repo.saveRevision({ ...seed('other', 2), swipe_id: 1, parent_rev_id: 'opening',
+      floor_content_hash: floorContentHash(buildFloorRangePayload(ctx.messages, 0, 2)) }, false);
     await repo.saveRevision({ ...seed('old', 2), parent_rev_id: 'opening' }, true);
     await page.onToggleEnabled(false);
     ctx.messages[2].swipeId = 1;

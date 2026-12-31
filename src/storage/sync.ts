@@ -112,20 +112,10 @@ function untaggedMemoryHash(memories: readonly MemoryRecord[]): string {
 
 /** 确定性本地状态指纹（不含时间戳）：用于检测原地编辑冲突与跳过零改动推送 */
 function computeSyncDigest(
-  chat: Pick<
-    ChatMeta,
-    | 'head_rev_id'
-    | 'title'
-    | 'world_baseline'
-    | 'comm_speed'
-    | 'bootstrapped_at'
-    | 'cleared_after_floor'
-    | 'switches'
-    | 'entity_avatars'
-  >,
+  chat: ChatMeta,
   headRev: Revision | null,
   memoriesHash: string,
-  ancestorCount: number,
+  ancestors: number | string[],
   sceneIds: readonly string[],
 ): string {
   const avatarEntries = Object.entries(chat.entity_avatars ?? {}).sort(([a], [b]) =>
@@ -144,23 +134,55 @@ function computeSyncDigest(
     av: avatarHash,
     headHash: headRev ? contentDigest(headRev) : null,
     memHash: memoriesHash,
-    anc: ancestorCount,
+    anc: ancestors,
     scenes: [...sceneIds].sort(),
   });
+  if (Array.isArray(ancestors)) return 'tree:' + digest;
   return memoriesHash.startsWith(FULL_DIGEST_PREFIX) ? FULL_DIGEST_PREFIX + digest : digest;
 }
 
-/** 一次读取同一时刻的存档，避免网络等待期间把不同进度的分片拼在一起。 */
+/** 按头至根的固定顺序比较整条分支，旁支手改不影响本次同步。 */
+function branchHashes(revs: Revision[], ids: Set<string>) {
+  const rows = new Map(revs.map(r => [r.rev_id, r]));
+  return [...ids].map(id => contentDigest(rows.get(id)));
+}
+
+/** 写后核验也可能早于另一台设备的迟到写入。下次拉取必须是本机上次提交的后继。 */
+async function descendsFrom(io: SyncTransport, manifest: SyncManifest, base?: string) {
+  if (!base?.startsWith('v_') || base === manifest.etag) return true;
+  const seen = new Set<string>();
+  let parent = manifest.parent_etag;
+  while (parent && !seen.has(parent)) {
+    if (parent === base) return true;
+    if (!/^v_[a-z0-9_]+$/.test(parent)) return false;
+    seen.add(parent);
+    const raw = await io.readJson<unknown>(`${safeChatDir(manifest.chat_id)}/${parent}/commit.json`);
+    const result = SyncManifestSchema.safeParse(raw);
+    if (!result.success || result.data.chat_id !== manifest.chat_id || result.data.etag !== parent ||
+        result.data.schema_ver !== 1) return false;
+    parent = result.data.parent_etag;
+  }
+  return false;
+}
 function currentBranch(bundle: ChatBackup) {
   const { chat, revisions } = bundle;
   const head = revisions.find((r) => r.rev_id === chat.head_rev_id) ?? null;
   const ids = completeBranchIds(revisions, chat.head_rev_id);
   if (!ids) return null;
-  const { memories, memoriesHash } = memoryPart(bundle.memories.filter((m) => ids.has(m.created_rev_id)));
+  const branchRows = bundle.memories.filter(m => ids.has(m.created_rev_id));
+  const { memories, memoriesHash } = memoryPart(branchRows.map(m => ({
+    ...m, invalidated_rev_ids: m.invalidated_rev_ids.filter(id => ids.has(id)),
+  })));
   const scenes = bundle.scenes.filter((s) => ids.has(s.rev_id));
   const sceneIds = scenes.map((s) => s.scene_id);
-  const digest = (hash = memoriesHash, meta = chat) => computeSyncDigest(meta, head, hash, ids.size, sceneIds);
-  return { head, ids, memories, scenes, memoriesHash, digest };
+  const hashes = branchHashes(revisions, ids);
+  const digest = (meta = chat) => computeSyncDigest(meta, head, memoriesHash, hashes, sceneIds);
+  const matches = (synced: string) => {
+    if (synced.startsWith('tree:')) return digest() === synced;
+    const hash = synced.startsWith(FULL_DIGEST_PREFIX) ? memoryPart(branchRows).memoriesHash : untaggedMemoryHash(branchRows);
+    return computeSyncDigest(chat, head, hash, ids.size, sceneIds) === synced;
+  };
+  return { ids, memories, scenes, memoriesHash, digest, matches };
 }
 
 function checkPart(path: string, expected: string | undefined, actual: string) {
@@ -169,13 +191,6 @@ function checkPart(path: string, expected: string | undefined, actual: string) {
   }
 }
 
-/**
- * 增量拉取远端数据到本地 IndexedDB：
- * - 严格校验所有必需分片（memories / revisions 缺失立刻抛错，绝不静默清空本地记忆）
- * - 支持新版按 rev_id 增量拉取（本地已有且哈希一致的旧楼层跳过下载）并平滑兼容旧版远端包
- * - 校验本地是否存在未推送的新楼层或原地编辑（synced_digest 漂移），防静默覆盖
- * - 全部校验完成后单事务原子落盘
- */
 export async function syncChatPull(
   repo: WorldRepository,
   transport: SyncTransport,
@@ -193,25 +208,16 @@ export async function syncChatPull(
   const synced = chat.sync_cursor.synced_digest;
   const untracked = !opts?.force && !synced && !!local &&
     Boolean(chat.head_rev_id || local.revisions.length || local.memories.length || local.scenes.length);
-  const verifyRows = branch && (untracked || (synced && !synced.startsWith(FULL_DIGEST_PREFIX)));
+  const verifyRows = branch && (untracked || (synced && !synced.startsWith('tree:') && !synced.startsWith(FULL_DIGEST_PREFIX)));
   const conflict: SyncResult = {
     status: 'conflict', local_head: chat.head_rev_id, remote_head: manifest.head_rev_id,
   };
   if (!opts?.force && (chat.sync_cursor.reset_pending || (local && !branch))) return conflict;
 
-  // 按存档记录的格式比对。无前缀标记只能证明部分字段未变，还需逐条核对本机记忆。
-  if (branch && synced) {
-    const hash = verifyRows ? untaggedMemoryHash(branch.memories) : branch.memoriesHash;
-    if (branch.digest(hash) !== synced) return conflict;
-  }
-  if (
-    !opts?.force &&
-    !verifyRows &&
-    chat.sync_cursor.remote_manifest_etag === manifest.etag &&
-    chat.head_rev_id === manifest.head_rev_id
-  ) {
-    return { status: 'noop' };
-  }
+  if (branch && synced && !branch.matches(synced)) return conflict;
+  if (!opts?.force && !await descendsFrom(transport, manifest, chat.sync_cursor.remote_manifest_etag)) return conflict;
+  if (!opts?.force && !verifyRows && chat.sync_cursor.remote_manifest_etag === manifest.etag &&
+      chat.head_rev_id === manifest.head_rev_id) return { status: 'noop' };
 
   // 1. 严格拉取远端数据分片（任一缺失/损坏立刻抛错，绝不半写入或静默置空）
   let count = 0;
@@ -409,14 +415,14 @@ export async function syncChatPull(
     }
   }
 
-  if (untracked && branch && branch.digest() !== branch.digest(undefined, chat)) return conflict;
+  if (untracked && branch && branch.digest() !== branch.digest(chat)) return conflict;
   chat.head_rev_id = remoteHead;
   const mergedSceneIds = [...new Set([...remoteSceneIds])];
   const syncedDigest = computeSyncDigest(
     chat,
     headRev,
     memoriesHash,
-    remoteAncestors.size,
+    branchHashes(allRemoteRevs, remoteAncestors),
     mergedSceneIds,
   );
   chat.sync_cursor = {
@@ -425,6 +431,12 @@ export async function syncChatPull(
     last_synced_at: Date.now(),
   };
   chat.updated_at = Date.now();
+  // 远端只含其祖先链，不能抹去本地其他 Swipe 的失效记录。
+  const localRows = new Map(local?.memories.map(m => [m.memory_id, m]));
+  for (const m of memories) {
+    const other = localRows.get(m.memory_id)?.invalidated_rev_ids.filter(id => localRevs.has(id) && !remoteAncestors.has(id));
+    m.invalidated_rev_ids = [...new Set([...m.invalidated_rev_ids.filter(id => remoteAncestors.has(id)), ...other ?? []])];
+  }
   const committed = await repo.commitSyncPull({
     expectedLocal,
     cleared: manifest.cleared,
@@ -458,32 +470,17 @@ export async function syncChatPush(
   const { chat } = local;
   const branch = currentBranch(local);
   if (!branch) throw new Error('本地当前版本缺失，已停止推送');
-  const { head: headRev, ids, memories, scenes, memoriesHash } = branch;
-  const etag = branch.digest();
+  const { ids, memories, scenes, memoriesHash } = branch;
+  const digest = branch.digest();
 
   const dir = safeChatDir(chatId);
   const remoteManifest = await readManifest(transport, chatId);
 
-  if (
-    !opts?.force &&
-    remoteManifest &&
-    remoteManifest.etag !== chat.sync_cursor.remote_manifest_etag
-  ) {
-    return {
-      status: 'conflict',
-      local_head: chat.head_rev_id,
-      remote_head: remoteManifest.head_rev_id,
-    };
-  }
-
-  if (
-    !opts?.force &&
-    remoteManifest &&
-    !chat.sync_cursor.reset_pending &&
-    remoteManifest.etag === etag &&
-    chat.sync_cursor.synced_digest === etag
-  ) {
-    return { status: 'noop' };
+  const conflict = (remote?: SyncManifest | null): SyncResult =>
+    ({ status: 'conflict', local_head: chat.head_rev_id, remote_head: remote?.head_rev_id ?? null });
+  if (!opts?.force && remoteManifest) {
+    if (remoteManifest.etag !== chat.sync_cursor.remote_manifest_etag) return conflict(remoteManifest);
+    if (!chat.sync_cursor.reset_pending && chat.sync_cursor.synced_digest === digest) return { status: 'noop' };
   }
 
   const previous = opts?.force ? undefined : remoteManifest?.files;
@@ -529,8 +526,8 @@ export async function syncChatPush(
     chat_id: chatId,
     schema_ver: 1,
     head_rev_id: chat.head_rev_id,
-    ...(!headRev && { cleared: true as const }),
-    etag,
+    ...(!chat.head_rev_id && { cleared: true as const }),
+    etag: version, parent_etag: remoteManifest?.etag ?? null,
     updated_at: Date.now(),
     files: {
       chat_meta: chatMetaFile,
@@ -543,35 +540,31 @@ export async function syncChatPush(
       scenes: scenePaths,
     },
   };
-  // 宿主没有条件写入。即使强制覆盖也只覆盖开始上传时看到的版本。
+  // 先保留独立提交，再发布唯一入口。写前、写后任一不一致，都不推进本机游标。
+  await upload('commit.json', nextManifest);
   const latest = await readManifest(transport, chatId);
-  if (JSON.stringify(latest) !== JSON.stringify(remoteManifest)) {
-    return { status: 'conflict', local_head: chat.head_rev_id, remote_head: latest?.head_rev_id ?? null };
-  }
+  if (JSON.stringify(latest) !== JSON.stringify(remoteManifest)) return conflict(latest);
   await transport.writeJson(`${dir}/manifest.json`, nextManifest);
   filesCount++;
-
+  const published = await readManifest(transport, chatId);
+  if (JSON.stringify(published) !== JSON.stringify(nextManifest)) return conflict(published);
   await repo.saveSyncCursor(chatId, {
-    remote_manifest_etag: etag,
-    synced_digest: etag,
+    remote_manifest_etag: version,
+    synced_digest: digest,
     last_synced_at: Date.now(),
   }, chat.head_rev_id);
 
   return { status: 'synced', direction: 'push', head_rev_id: chat.head_rev_id, files_count: filesCount };
 }
 
-/**
- * 轻量只读检查远端是否存在尚未拉取的更新（仅拉 1 个 manifest.json，绝不改动本地数据）。
- */
+/** 只检查清单，不拉取分片。 */
 export async function checkRemoteSyncUpdate(
   repo: WorldRepository,
   transport: SyncTransport,
   chatId: string,
 ): Promise<{ hasUpdate: boolean; remoteHead: string | null; remoteUpdatedAt: number | null }> {
   const manifest = await readManifest(transport, chatId);
-  if (!manifest) {
-    return { hasUpdate: false, remoteHead: null, remoteUpdatedAt: null };
-  }
+  if (!manifest) return { hasUpdate: false, remoteHead: null, remoteUpdatedAt: null };
   const chat = await repo.getChat(chatId);
   const sameEtag = Boolean(chat?.sync_cursor.remote_manifest_etag === manifest.etag);
   return {

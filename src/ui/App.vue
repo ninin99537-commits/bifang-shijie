@@ -9,7 +9,7 @@ import { publicKnowledge, unreadReaches } from '@/storage/visibility';
 import { collectAncestorRevIds, isMemoryInvalidatedInBranch } from '@/storage/repository';
 import type { MainAiRecallSnapshot } from '@/storage/events';
 import { createAutoSyncController } from '@/storage/sync';
-import { ChatBackupSchema, GlobalSettingsSchema, isNarrativeRecord, type BootstrapLoreCatalog, type BootstrapTemplate, type ChatMeta, type ChatSwitches, type ClueRecord, type CommSpeed, type GlobalSettings, type InjectionPosition, type InjectionRole, type KeyItemRecord, type LlmConfig, type MemoryKind, type MemoryRecord, type MemoryRuntimeConfig, type ProtagonistSkill, type ProtagonistState, type Revision, type RevisionHeader, type RumorRecord, type RunTrace, type SceneRecord, type ThreadRecord, type UiTheme, type WorldMetric, type WorldbookTarget } from '@/storage/schema';
+import { ChatBackupSchema, FACTION_DECISION_CONCEPT, GlobalSettingsSchema, isNarrativeRecord, type BootstrapLoreCatalog, type BootstrapTemplate, type ChatMeta, type ChatSwitches, type ClueRecord, type CommSpeed, type GlobalSettings, type InjectionPosition, type InjectionRole, type KeyItemRecord, type LlmConfig, type MemoryKind, type MemoryRecord, type MemoryRuntimeConfig, type ProtagonistSkill, type ProtagonistState, type Revision, type RevisionHeader, type RumorRecord, type RunTrace, type SceneRecord, type ThreadRecord, type UiTheme, type WorldMetric, type WorldbookTarget } from '@/storage/schema';
 import {
   applyWorldInjection,
   buildWorldLoreSourceFromCatalog,
@@ -273,6 +273,10 @@ const revision = computed<Revision | null>(() => {
   return changed ? { ...rev, snapshot: { ...rev.snapshot, entities } } : rev;
 });
 const memories = shallowRef<MemoryRecord[]>([]);
+const factionDecisions = computed(() => {
+  if (!chat.value?.switches.faction_turn) return [];
+  return memories.value.filter(m => !m.invalidated_rev_ids.length && m.concepts.includes(FACTION_DECISION_CONCEPT));
+});
 const scenes = shallowRef<SceneRecord[]>([]);
 const traces = shallowRef<RunTrace[]>([]);
 
@@ -1259,14 +1263,21 @@ async function onExportChat(): Promise<void> {
 async function onImportChat(file: File): Promise<void> {
   try {
     const raw = JSON.parse(await file.text());
-    const bundle = ChatBackupSchema.parse(raw);
+    const parsed = ChatBackupSchema.safeParse(raw);
+    if (!parsed.success) throw new Error(parsed.error.issues[0]?.message || '备份格式不正确');
+    const bundle = parsed.data;
+    const target = await props.engine.repo.getChat(bundle.chat.chat_id);
+    const title = target?.title || bundle.chat.title;
+    if (!window.confirm(`确认导入「${title}」？\n聊天编号：${bundle.chat.chat_id}\n` +
+      (target ? '将覆盖这个聊天的全部本地快照、记忆与纪要，无法撤销。' : '将为该聊天建立本地存档。'))) return;
     invalidateInFlight();
     props.engine.bumpChatEpoch(bundle.chat.chat_id);
     await props.engine.repo.importChatBundle(bundle);
     if (bundle.chat.chat_id === currentChatId()) {
       await props.engine.syncWorldbookForChat(bundle.chat.chat_id);
     }
-    syncCtrl.schedulePush(bundle.chat.chat_id, readCurrentChatContext()?.charKey);
+    const ctx = readCurrentChatContext();
+    syncCtrl.schedulePush(bundle.chat.chat_id, ctx?.chatId === bundle.chat.chat_id ? ctx.charKey : undefined);
     setProgress(`已导入 ${bundle.revisions.length} 个快照 / ${bundle.memories.length} 条记忆`);
     await refresh();
   } catch (err) {
@@ -2133,13 +2144,14 @@ onUnmounted(() => {
             />
             <CharactersPage
               v-else-if="activeTab === 'characters'"
-              :revision="revision" :memories="memories" :immersive="immersive"
+              :revision="revision" :memories="immersive ? [] : memories" :immersive="immersive"
               :comm-speed="chat?.comm_speed" :physiology-enabled="Boolean(chat?.switches.physiology)" :busy="busy" :focus-entity-id="focusCharacterId"
               @update-entity="onUpdateEntity" @merge-entities="onMergeEntities" @delete-entity="onDeleteEntity"
               @update-thread="onUpdateThread" @delete-thread="onDeleteThread"
             />
             <WorldPage
               v-else-if="activeTab === 'world'"
+              :decisions="factionDecisions"
               :revision="revision" :immersive="immersive" :comm-speed="chat?.comm_speed"
               :world-baseline="chat?.world_baseline ?? ''" :busy="busy"
               @save-world-baseline="onSaveWorldBaseline" @update-entity="onUpdateEntity" @delete-entity="onDeleteEntity"

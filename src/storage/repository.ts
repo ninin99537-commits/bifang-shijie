@@ -2,6 +2,7 @@ import { normalizeClues } from './clues';
 import {
   ChatBackupSchema,
   ChatSwitchesSchema,
+  completeBranchIds,
   createDefaultChatMeta,
   extractRevisionHeader,
   hashText,
@@ -257,6 +258,16 @@ export function collectAncestorRevIds(
   return result;
 }
 
+/** 当前分支与铭刻各自保留完整来路，不将旁支记忆移至当前分支。 */
+export function gcKeepIds(
+  headers: readonly Pick<RevisionHeader, 'rev_id' | 'parent_rev_id'>[],
+  head: string | null, requested: ReadonlySet<string>, pinned: readonly string[],
+): Set<string> {
+  const keep = completeBranchIds(headers, head, [...pinned, ...requested]);
+  if (!keep) throw new Error('保留分支不完整，已停止清理');
+  return keep;
+}
+
 /** 删楼后寻址：沿当前 head 祖先链回退到 floor <= maxFloor 的最近节点 */
 export function resolveRollbackOnDelete<
   T extends Pick<RevisionHeader, 'rev_id' | 'parent_rev_id' | 'floor'>,
@@ -494,8 +505,9 @@ export class MemoryWorldRepository implements WorldRepository {
 
   async gcOrphans(chatId: string, requested: Set<string>): Promise<GcResult> {
     const head = this.chats.get(chatId)?.head_rev_id ?? null;
-    const keepRevIds = collectAncestorRevIds([...this.revisions.values()].filter(r => r.chat_id === chatId), head);
-    for (const id of requested) keepRevIds.add(id);
+    const pins = [...this.memories.values()].filter(m => m.chat_id === chatId && (m.pinned || m.kind === 'pinned'));
+    const keepRevIds = gcKeepIds([...this.revisions.values()].filter(r => r.chat_id === chatId),
+      head, requested, pins.map(m => m.created_rev_id));
     let deletedRevisions = 0;
     let deletedMemories = 0;
     let deletedScenes = 0;

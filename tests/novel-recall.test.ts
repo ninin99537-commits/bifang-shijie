@@ -60,9 +60,9 @@ it('写到刷新邮箱时仅在精排断线后补回签字前因，未结约定�
   const small = await offline.prepareMainAiContextLocalFallback('story', rev, query, '超时', 4, 1, scanText);
   expect(ids(small.recalledMemories)).toEqual(['n3', 'n12', 'n68', 'n69', 'vthr:p']);
   const disabled = await local.prepareMainAiContext('story', query, { scanText });
-  expect(ids(disabled.recalledMemories)).toEqual(['n12', 'n68', 'n69', 'vthr:p']);
+  expect(ids(disabled.recalledMemories)).toEqual(['n3', 'n12', 'n68', 'n69', 'vthr:p']);
   const success = await normal.prepareMainAiContext('story', query, { scanText });
   expect(success.degradeReasons).toEqual([]);
-  expect(ids(success.recalledMemories)).toEqual(['n68', 'n69', 'vthr:p']);
+  expect(ids(success.recalledMemories)).toEqual(['n3', 'n68', 'n69', 'vthr:p']);
   expect(result.degradeReasons.join()).toContain('L3');
 });

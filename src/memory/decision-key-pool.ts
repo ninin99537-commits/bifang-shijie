@@ -75,32 +75,17 @@ export function parseDecisionKeys(raw: string): string[] {
 }
 
 export class DecisionKeyPool {
-  private readonly isolated: boolean;
-  private localCursor = 0;
-  private localCooldowns = new Map<string, number>();
+  private readonly local?: SharedDecisionState;
 
   constructor(opts?: { isolated?: boolean }) {
-    this.isolated = opts?.isolated ?? true;
+    if (opts?.isolated !== false) this.local = { roundRobinIndex: {}, cooldowns: {}, leases: {} };
   }
 
   acquire(keys: string[], now = Date.now(), bucket = 'default'): string | null {
     if (keys.length === 0) return null;
-    if (this.isolated) {
-      for (let i = 0; i < keys.length; i++) {
-        const idx = (this.localCursor + i) % keys.length;
-        const key = keys[idx];
-        if (now >= (this.localCooldowns.get(key) ?? 0)) {
-          this.localCursor = (idx + 1) % keys.length;
-          return key;
-        }
-      }
-      return null;
-    }
-
-    const shared = getSharedDecisionState();
+    const shared = this.local ?? getSharedDecisionState();
     const bucketKey = `p:ew:${decisionHash(`${bucket}:${keys.join('\u0000')}`)}`;
     const start = Number(shared.roundRobinIndex[bucketKey] ?? 0) || 0;
-    let leasedFallback: { key: string; idx: number } | null = null;
     for (let i = 0; i < keys.length; i++) {
       const idx = (start + i) % keys.length;
       const key = keys[idx];
@@ -108,39 +93,28 @@ export class DecisionKeyPool {
       const cd = shared.cooldowns[kid];
       if (cd && now < cd.until) continue;
       const lease = shared.leases[kid];
-      if (lease && now < lease.until) {
-        if (!leasedFallback) leasedFallback = { key, idx };
-        continue;
-      }
+      if (lease && now < lease.until) continue;
       shared.roundRobinIndex[bucketKey] = (idx + 1) % keys.length;
       return key;
-    }
-    if (leasedFallback) {
-      shared.roundRobinIndex[bucketKey] = (leasedFallback.idx + 1) % keys.length;
-      return leasedFallback.key;
     }
     return null;
   }
 
   lease(key: string, ms: number, owner: string, now = Date.now()): void {
-    if (this.isolated || !key) return;
-    const shared = getSharedDecisionState();
+    if (!key) return;
+    const shared = this.local ?? getSharedDecisionState();
     shared.leases[keySlotId(key)] = { until: now + ms, owner };
   }
 
   release(key: string, owner: string): void {
-    if (this.isolated || !key) return;
-    const shared = getSharedDecisionState();
+    if (!key) return;
+    const shared = this.local ?? getSharedDecisionState();
     const kid = keySlotId(key);
     if (shared.leases[kid]?.owner === owner) delete shared.leases[kid];
   }
 
   cool(key: string, ms: number, now = Date.now(), reason = 'cooldown'): void {
-    if (this.isolated) {
-      this.localCooldowns.set(key, now + ms);
-      return;
-    }
-    const shared = getSharedDecisionState();
+    const shared = this.local ?? getSharedDecisionState();
     shared.cooldowns[keySlotId(key)] = { until: now + ms, reason };
   }
 }

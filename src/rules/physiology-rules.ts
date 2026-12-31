@@ -51,6 +51,9 @@ export function applyManualPhysiologyPatch(
     };
   }
   if (patch.mode === 'pregnant') {
+    if (current?.conception_day != null && (patch.weeks === undefined || patch.weeks === current.pregnancy_week)) {
+      return { ...current, awareness: patch.awareness ?? current.awareness };
+    }
     const weeks = Math.max(0, Math.min(42, Math.round(patch.weeks ?? 0)));
     const awareness = patch.awareness ?? '未知';
     return {

@@ -70,40 +70,11 @@ function sanitizeEntityForPublic(e: EntityRecord): EntityRecord {
   return next;
 }
 
-function publicRumor({ rumor, relation }: ReturnType<typeof collectReachableRumorsSSOT>[number]): RumorRecord {
-  return { ...rumor, core_fact: '', external_sign: relation === 'local' ? rumor.external_sign : undefined };
-}
-
 function sanitizeRevisionForPublic(rev: Revision, commSpeed?: CommSpeed): Revision {
-  const { entities, reachable } = publicKnowledge(rev, commSpeed);
-  const visibleIds = new Set(['PLAYER', ...entities.map(e => e.entity_id)]);
+  const { revision, entities } = publicKnowledge(rev, commSpeed);
   return {
-    ...rev,
-    snapshot: {
-      ...rev.snapshot,
-      last_round_highlights: [],
-      entities: entities.map(sanitizeEntityForPublic),
-      rumors: reachable.map(publicRumor),
-      relations: rev.snapshot.relations
-        .filter(
-          (r) =>
-            r.visibility !== 'secret' &&
-            visibleIds.has(r.from_id) &&
-            visibleIds.has(r.to_id),
-        )
-        .map((r) => ({
-          ...r,
-          modifiers: (r.modifiers ?? []).filter((m) => m.visibility !== 'secret'),
-        })),
-      threads: rev.snapshot.threads.filter(
-        (t) => t.visibility !== 'secret' && (!t.owner_id || visibleIds.has(t.owner_id)),
-      ),
-      metrics: rev.snapshot.metrics.filter((m) => m.visibility !== 'secret'),
-      clues: rev.snapshot.clues.filter((c) => c.visibility !== 'secret'),
-      disclosure_edges: rev.snapshot.disclosure_edges.filter(
-        (d) => d.reveal_order <= rev.story_order && visibleIds.has(d.subject_id) && visibleIds.has(d.object_id),
-      ),
-    },
+    ...revision,
+    snapshot: { ...revision.snapshot, entities: entities.map(sanitizeEntityForPublic) },
   };
 }
 
@@ -140,13 +111,16 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
       const head = await repo.getRevision(chat.head_rev_id);
       if (!head) return [];
       const reg = regionId !== undefined ? regionId : head.player_region_id;
+      if (opts?.scope === 'public') {
+        return publicKnowledge({ ...head, player_region_id: reg }, chat.comm_speed).revision.snapshot.rumors;
+      }
       return collectReachableRumorsSSOT(
         head.snapshot.rumors,
         reg,
         head.snapshot.entities,
         head.story_day,
         chat.comm_speed,
-      ).map((entry) => opts?.scope === 'public' ? publicRumor(entry) : entry.rumor);
+      ).map(entry => entry.rumor);
     },
 
     async getRelations(chatId, entityId, opts) {
@@ -189,15 +163,14 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
         revIds: ancestorIds,
         maxRevealOrder: head.story_order,
       });
-      const mems = isPublic
-        ? rawMems.filter((m) => m.visibility !== 'secret' && m.kind !== 'reflection')
-        : rawMems;
-      const snapshot = isPublic ? sanitizeRevisionForPublic(head, chat.comm_speed).snapshot : head.snapshot;
+      const view = isPublic ? publicKnowledge(head, chat.comm_speed) : undefined;
+      const mems = view ? rawMems.flatMap(view.projectMemory) : rawMems;
+      const snapshot = (view?.revision ?? head).snapshot;
       return searchMemoriesL1(mems, snapshot.disclosure_edges, {
         query: req.query,
         entity_ids: req.entity_ids,
         entities: snapshot.entities,
-        kinds: isPublic ? req.kinds?.filter((k) => k !== 'reflection') : req.kinds,
+        kinds: req.kinds,
         limit: req.limit,
         max_order: head.story_order,
         ancestor_rev_ids: ancestorIds,

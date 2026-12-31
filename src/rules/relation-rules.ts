@@ -15,7 +15,7 @@ import {
   type WorldSnapshot,
 } from '@/storage/schema';
 
-import { findEntity, findLiveNpc, isBackstageEntity } from './social-contact';
+import { findEntity, findLiveNpc, isBackstageEntity, isFocusNpc } from './social-contact';
 
 // ── 立场单轴（非恋爱 NPC 对主角的距离） ────────────────────
 const STANCE_STAGES = [
@@ -1014,6 +1014,18 @@ export function applyRomanceEvents(
   return notes;
 }
 
+/** 首次公开只采纳明示的表面信息。秘密标签和旧文案不随关系一同曝光。 */
+export function publishRelationSurface(edge: RelationEdge): void {
+  if (edge.visibility === 'secret') {
+    delete edge.relation_type;
+    delete edge.impression;
+    edge.summary = '';
+    edge.tags = [];
+    for (const mod of edge.modifiers) mod.visibility ??= 'secret';
+  }
+  edge.visibility = 'public';
+}
+
 function resolveParticipantId(
   entities: EntityRecord[],
   ref: string,
@@ -1100,19 +1112,15 @@ export function applySocialRelationOps(
     }
     // 幕后仅允许写入新建/原本即 secret 的关系边定位与摘要；已公开关系边禁止被幕后覆写表面文案防剧透
     const canWriteSurfaceText = !ctx.isOffscreen || edge.visibility === 'secret';
+    if (!ctx.isOffscreen && (op.relation_type?.trim() || op.summary?.trim() || op.impression?.trim())) {
+      publishRelationSurface(edge);
+    }
     if (canWriteSurfaceText) {
-      if (op.relation_type?.trim()) {
-        edge.relation_type = op.relation_type.trim();
-        if (!ctx.isOffscreen) edge.visibility = 'public';
-      }
-      if (op.summary?.trim()) {
-        edge.summary = op.summary.trim();
-        if (!ctx.isOffscreen) edge.visibility = 'public';
-      }
+      if (op.relation_type?.trim()) edge.relation_type = op.relation_type.trim();
+      if (op.summary?.trim()) edge.summary = op.summary.trim();
     }
     if (op.impression?.trim() && (canWriteSurfaceText || toId === 'PLAYER')) {
       edge.impression = op.impression.trim();
-      if (!ctx.isOffscreen) edge.visibility = 'public';
     }
     if (typeof op.trust_delta === 'number' && Number.isFinite(op.trust_delta) && op.trust_delta !== 0) {
       const cur = edge.trust_value ?? 50;
@@ -1181,7 +1189,7 @@ export interface AutonomousRelationSignal {
 
 /** 情感信号、失联计数与自主行动共用同一条已开启的离场恋爱关系。 */
 function backstageRomanceEdge(npc: EntityRecord, relations: readonly RelationEdge[], offscreenIds: ReadonlySet<string>) {
-  if (npc.kind !== 'npc' || npc.status !== 'active' || !offscreenIds.has(npc.entity_id) || !isRomanceActive(npc)) return;
+  if (!isFocusNpc(npc, { allowedOffscreenIds: offscreenIds }) || !isRomanceActive(npc)) return;
   return relations.find(r => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
 }
 

@@ -36,6 +36,12 @@ export function isBackstageEntity(e: EntityRecord, scope: BackstageScope): boole
     (!scope.authorizedFactions || scope.authorizedFactions.has(e.entity_id)));
 }
 
+/** 人物独白、反思和投信的资格相同。显式外围即使进入候选集也不能细演。 */
+export function isFocusNpc(e: EntityRecord, scope: BackstageScope, focus?: ReadonlySet<string>): boolean {
+  return e.kind === 'npc' && e.sim_tier !== 'peripheral' && isBackstageEntity(e, scope) &&
+    (!focus || focus.has(e.entity_id));
+}
+
 /** 提示与结算共用同一份离场代表名单。先在完整名册消歧，再核对离场资格。 */
 export function factionRepresentatives(base: WorldSnapshot, group: EntityRecord, scope: BackstageScope) {
   const reps = new Map<string, { name: string; mandate?: string }>();

@@ -149,13 +149,25 @@ describe('推演期间的聊天变更', () => {
       { story_time: '十月十七日', days_elapsed: 2 },
       { story_time: '十月十八日', days_elapsed: 1 },
     ];
+    const repo = new MemoryWorldRepository();
     const turns: string[] = [];
     const engine = new WorldEngine({
-      repo: new MemoryWorldRepository(),
+      repo,
       llm: async () => ({ content: JSON.stringify(rounds.shift()), tool_calls: [], usage }),
       backstageLlm: async ({ messages }) => {
         turns.push(JSON.stringify(messages));
-        return { content: JSON.stringify({ narrative_note: '漕帮完成例行清点。', faction_turn_ran: true }), tool_calls: [], usage };
+        const headId = (await repo.getChat(chatId))?.head_rev_id;
+        const head = headId ? await repo.getRevision(headId) : null;
+        const factionId = head?.snapshot.entities.find((e) => e.name === '漕帮')?.entity_id ?? '';
+        return {
+          content: JSON.stringify({
+            narrative_note: '漕帮完成例行清点。',
+            faction_turn_ran: true,
+            faction_decisions: [{ faction_id: factionId, actor_id: factionId, evidence: '漕帮完成例行清点。' }],
+          }),
+          tool_calls: [],
+          usage,
+        };
       },
     });
     await engine.ensureChat(chatId);

@@ -36,11 +36,19 @@ export interface BootstrapSource {
 }
 
 export function computeBootstrapSourceHash(source: BootstrapSource, skillsEnabled = false): string {
-  return hashText(JSON.stringify([
-    source.charKey ?? '', source.charName, source.playerName ?? '', source.playerPersona ?? '',
+  const structure = hashText(JSON.stringify([
+    source.charKey ?? '', source.charName, source.playerName?.trim() ?? '', source.playerPersona?.trim() ?? '',
     source.description, source.scenario, source.openingText, skillsEnabled,
-    source.entries.map(e => [e.name, e.content, e.keys, e.constant]),
+    source.entries.map(e => [e.name, e.keys, e.constant]),
   ]));
+  return structure + ':' + hashText(JSON.stringify(source.entries.map(e => e.content)));
+}
+
+/** 只有选书与人物等结构一致时，才允许忽略世界书正文的小改动。 */
+export function reusableTemplate(tpl: BootstrapTemplate, hash: string, source: BootstrapSource, skills: boolean) {
+  if (tpl.source_hash) return tpl.source_hash.split(':')[0] === hash.split(':')[0];
+  return !skills && !source.playerName && !source.playerPersona && !source.description &&
+    !source.scenario && !source.openingText && !source.entries.length && !tpl.snapshot.skills.length;
 }
 
 export function buildBootstrapResultFromTemplate(
@@ -87,7 +95,6 @@ export function buildBootstrapTemplate(
     created_at: createdAt,
   };
 }
-
 export interface BootstrapResult {
   snapshot: WorldSnapshot;
   worldBaseline: string;
@@ -252,23 +259,12 @@ export async function selectWorldLoreEntriesWithAi(
   options?: { signal?: AbortSignal },
 ): Promise<BootstrapLoreAutoSelectResult> {
   if (candidates.length === 0) {
-    return {
-      selectedKeys: [],
-      excludedReasonsByKey: {},
-      totalCount: 0,
-      keptCount: 0,
-      usage: { prompt: 0, completion: 0, cached: 0 },
-    };
+    return { selectedKeys: [], excludedReasonsByKey: {}, totalCount: 0, keptCount: 0,
+      usage: { prompt: 0, completion: 0, cached: 0 } };
   }
   const messages = buildLoreAutoSelectMessages(candidates);
-  const resp = await llm({
-    messages,
-    signal: options?.signal,
-  });
-  const { selectedKeys, excludedReasonsByKey } = parseLoreAutoSelectResponse(
-    resp.content,
-    candidates,
-  );
+  const resp = await llm({ messages, signal: options?.signal });
+  const { selectedKeys, excludedReasonsByKey } = parseLoreAutoSelectResponse(resp.content, candidates);
   return {
     selectedKeys,
     excludedReasonsByKey,
@@ -1172,13 +1168,16 @@ export async function runWorldBootstrap(
     let lastBatchErr: unknown = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
       if (options?.signal?.aborted) throw new DOMException('已中断', 'AbortError');
+      if (attempt > 1) options?.onProgress?.(`世界冷启动 · 第 ${i + 1}/${effectiveBatches.length} 批格式重试中…`);
+      let resp;
       try {
-        if (attempt > 1) options?.onProgress?.(`世界冷启动 · 第 ${i + 1}/${effectiveBatches.length} 批重试中…`);
-        const resp = await llm({
-          messages,
-          cacheKey: options?.cacheKey,
-          signal: options?.signal,
-        });
+        resp = await llm({ messages, cacheKey: options?.cacheKey, signal: options?.signal });
+      } catch (err) {
+        if (options?.signal?.aborted) throw err;
+        lastBatchErr = err;
+        break; // 请求失败只由调用器决定是否重发，建档层只重试已完整返回的格式错误。
+      }
+      try {
         totalUsage.prompt += resp.usage.prompt;
         totalUsage.completion += resp.usage.completion;
         totalUsage.cached += resp.usage.cached;
@@ -1196,7 +1195,6 @@ export async function runWorldBootstrap(
       } catch (err) {
         if (options?.signal?.aborted) throw err;
         lastBatchErr = err;
-        if (err instanceof Error && (err.message.includes('请求超时') || err.message.includes('已停止自动重发'))) break;
       }
     }
 

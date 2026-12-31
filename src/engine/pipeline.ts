@@ -37,8 +37,9 @@ import {
   type WorldMetric,
 } from '@/storage/schema';
 import { WorldEventBus } from '@/storage/events';
-import { resolveStoryStep } from '@/rules/story-time';
-import { floorBoundary, floorContentHash, matchesFloorContent } from './floors';
+import { resolveStoryStep, storyMinutes } from '@/rules/story-time';
+import { findSwipeRevision, floorBoundary, floorContentHash, isCompleteRevision, mergedStripTags, stripReplyTags } from './floors';
+export { mergedStripTags, stripReplyTags } from './floors';
 import {
   BACKSTAGE_MACRO_ONLY_TRIGGER_HOURS,
   BACKSTAGE_MIN_TRIGGER_HOURS,
@@ -90,13 +91,14 @@ import {
   projectWorldbookEntries,
 } from '@/projection/worldbook';
 import type { MemoryRuntimeConfig } from '@/storage/schema';
-import { extractJsonObject, type LlmCaller, type LlmMessage } from './llm-client';
+import { extractJsonObject, toolArgumentError, type LlmCaller, type LlmMessage } from './llm-client';
 import { isBackstageEntity, isOpenFact } from '@/rules/social-contact';
 import { buildStage1Messages, buildStage2Tools, buildStage2Turn0Messages, formatBackstageMemory } from './prompts';
 import {
   buildBootstrapResultFromTemplate,
   buildBootstrapTemplate,
   computeBootstrapSourceHash,
+  reusableTemplate,
   runWorldBootstrap,
   selectWorldLoreEntriesWithAi,
   type BootstrapLoreAutoSelectResult,
@@ -167,20 +169,6 @@ export interface WorldEngineOptions {
 
 const PREVIEW_MAX_CHARS = 12_000;
 
-/** 内置始终剥离的常见酒馆元标签（大纲、选项、MVU 脚本等；保留 <time_start>/<time_end> 供精准提取时间与地点） */
-const BUILTIN_META_TAGS = [
-  'ink_plan',
-  'ink_draft',
-  'options',
-  'UpdateVariable',
-  'Analysis',
-  'StatusPlaceHolderImpl',
-] as const;
-
-export function mergedStripTags(userTags?: readonly string[]): string[] {
-  return [...new Set([...(userTags ?? ['think', 'thought', 'aftertalk']), ...BUILTIN_META_TAGS])];
-}
-
 export interface RecallQueryBundle {
   /** 专供 L1 本地四路检索与 L2 单向量 Embedding 使用的聚焦完整消息（绝不截断半句） */
   focusedQuery: string;
@@ -225,100 +213,6 @@ function truncatePreview(text: string): string {
   return `${text.slice(0, PREVIEW_MAX_CHARS)}\n…（已截断，总长 ${text.length} 字符）`;
 }
 
-/** 剥离成对 XML 风格标签块（如 <think>...</think>、<aftertalk>...</aftertalk>） */
-/**
- * 一次扫描 + 栈式配对标签过滤（移植老彼方/老烟火共用避坑逻辑）：
- * - 闭标签只配栈里最近的同名开标签，块内未闭合开标签随块作废，绝不会让思维链里一条 stray 开标签吞光正文；
- * - 配不上对的孤立开/闭标签与自闭合标签仅删除标签自身，绝不删到别处；
- * - 剥离 HTML 注释与 Subtext 思维链注释块，并按长名优先防短前缀误匹配。
- */
-export function stripReplyTags(text: string, tags: readonly string[]): string {
-  const input = String(text ?? '').replace(/<!--[\s\S]*?-->/g, '');
-  const normNames = [
-    ...new Set(
-      tags
-        .map((raw) => raw.trim().replace(/^<|>$/g, '').replace(/~+$/g, '').trim().toLowerCase())
-        .filter(Boolean),
-    ),
-  ].sort((a, b) => b.length - a.length);
-  if (normNames.length === 0) return input.trim();
-
-  const escaped = normNames.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
-  const tokenRe = new RegExp(
-    `<(\\/)?(${escaped})(?![a-zA-Z0-9_-])([^>]*)>`,
-    'gi',
-  );
-
-  interface OpenTok {
-    name: string;
-    start: number;
-    end: number;
-  }
-  const stack: OpenTok[] = [];
-  const removals: Array<[number, number]> = [];
-  let m: RegExpExecArray | null;
-
-  while ((m = tokenRe.exec(input)) !== null) {
-    const isClose = Boolean(m[1]);
-    const name = m[2].toLowerCase();
-    const tail = m[3] ?? '';
-    const start = m.index;
-    const end = start + m[0].length;
-    const selfClosing = !isClose && /\/\s*$/.test(tail);
-
-    if (selfClosing) {
-      removals.push([start, end]);
-      continue;
-    }
-    if (!isClose) {
-      stack.push({ name, start, end });
-      continue;
-    }
-    // 闭标签：从栈顶向栈底找最近的同名开标签
-    let hitIdx = -1;
-    for (let i = stack.length - 1; i >= 0; i--) {
-      if (stack[i].name === name) {
-        hitIdx = i;
-        break;
-      }
-    }
-    if (hitIdx >= 0) {
-      const openTok = stack[hitIdx];
-      // 块内未闭合的 stray 开标签随块一起作废，绝不跨块去吞后面的正文
-      stack.length = hitIdx;
-      removals.push([openTok.start, end]);
-    } else {
-      // 孤立闭标签：只删标签本身
-      removals.push([start, end]);
-    }
-  }
-  // 剩余未闭合的孤立开标签：只删标签本身
-  for (const stray of stack) {
-    removals.push([stray.start, stray.end]);
-  }
-  if (removals.length === 0) return input.trim();
-
-  // 合并重叠/嵌套区间后一次切出
-  removals.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
-  const merged: Array<[number, number]> = [];
-  for (const [s, e] of removals) {
-    const prev = merged[merged.length - 1];
-    if (prev && s <= prev[1]) {
-      if (e > prev[1]) prev[1] = e;
-    } else {
-      merged.push([s, e]);
-    }
-  }
-  let out = '';
-  let cursor = 0;
-  for (const [s, e] of merged) {
-    if (s > cursor) out += input.slice(cursor, s);
-    cursor = e;
-  }
-  if (cursor < input.length) out += input.slice(cursor);
-  return out.trim();
-}
-
 const EMPTY_USAGE: TokenUsage = { prompt: 0, completion: 0, cached: 0 };
 
 const MEMORY_MODE_RANK: Record<RunTrace['memory_mode'], number> = {
@@ -350,14 +244,16 @@ function planMainRecall(
   const byTime = (a: MemoryRecord, b: MemoryRecord) => a.reveal_order - b.reveal_order || a.created_at - b.created_at;
   const rows = visible.filter(m => m.visibility !== 'secret' && m.kind !== 'reflection').sort(byTime);
   const pinnedMemories = rows.filter(m => m.pinned);
-  const visibleChronicles = rows.filter(isNarrativeRecord);
+  const visibleChronicles = rows.filter(m => !m.pinned && isNarrativeRecord(m));
   const skip = Math.max(0, Math.round(skipRecentChronicles));
   // 窗口按当前分支的正文楼计算，没写纪要的楼也占一席。单个存档承载整段历史时才按条数估算。
   const floors = headers.filter(h => ancestors.has(h.rev_id) && h.floor > 0).sort((a, b) => b.floor - a.floor);
-  const inWindow = visibleFromFloor === undefined ? floors.slice(0, skip) : floors.filter(h => h.floor >= visibleFromFloor);
+  const floorNumbers = [...new Set(floors.map(h => h.floor))];
+  const recentFloors = new Set(floorNumbers.slice(0, skip));
+  const inWindow = floors.filter(h => visibleFromFloor === undefined ? recentFloors.has(h.floor) : h.floor >= visibleFromFloor);
   const recent = new Set(inWindow.map(h => h.rev_id));
-  const eligible = visibleChronicles.filter((m, i) => !m.pinned && (visibleFromFloor !== undefined || floors.length > 1
-    ? !recent.has(m.created_rev_id) : i < visibleChronicles.length - skip));
+  const eligible = visibleChronicles.filter((m, i) => visibleFromFloor !== undefined || floorNumbers.length > 1
+    ? !recent.has(m.created_rev_id) : i < visibleChronicles.length - skip);
   const fixedCount = eligible.length <= detailLimit ? eligible.length : Math.min(detailLimit, recentDetailFixed);
   const split = eligible.length - fixedCount;
   const fixed = eligible.slice(split);
@@ -414,6 +310,80 @@ function planMainRecall(
   return { visibleChronicles, pinnedMemories, fixedIds, pool, request, pendingIds, select };
 }
 
+/** 台账只取本轮结算后确实改变的记录；若有提案被拒，降级为纯已生效变更台账防把被拒动作写回历史。 */
+function settledScene(base: Revision, result: ReturnType<typeof applyWorldDelta>): SceneRecord | null {
+  const prev = base.snapshot, next = result.snapshot;
+  const origHighlights = [...next.last_round_highlights];
+  next.last_round_highlights = [];
+  if (!result.roundNote) return null;
+  const lines = new Set<string>(), participants = new Set<string>();
+  const names = new Map(next.entities.map(e => [e.entity_id, e.name]));
+  const name = (id?: string | null) => id === 'PLAYER' ? '主角' : id && names.get(id);
+  function add(text: string, ...ids: (string | null | undefined)[]) {
+    if (!text) return;
+    lines.add(text);
+    for (const id of ids) if (id && names.has(id)) participants.add(id);
+  }
+  function changed<T>(before: T[], after: T[], key: (item: T) => string, record: (item: T, old?: T) => void) {
+    const prior = new Map(before.map(item => [key(item), item]));
+    for (const item of after) {
+      const old = prior.get(key(item));
+      if (JSON.stringify(item) !== JSON.stringify(old)) record(item, old);
+    }
+  }
+  changed(prev.entities, next.entities, e => e.entity_id, (e, old) => {
+    const state = e.state, was = old?.state;
+    const parts: string[] = [];
+    const fields = {
+      doing: '动向', next_intent: '打算', location_detail: '位置', mood_state: '情绪', current_goal: '目标',
+      inner_burden: '顾虑', resources: '筹码', secret_scheme: '计划', anomaly_trace: '迹象', afterglow_note: '余波',
+    } as const;
+    for (const key of Object.keys(fields) as (keyof typeof fields)[]) {
+      if (state[key] !== was?.[key]) parts.push(fields[key] + '：' + (state[key] || '已清除'));
+    }
+    if (state.location_region_id !== was?.location_region_id) parts.push('地区：' + (name(state.location_region_id) || '未定'));
+    if (state.proactive_reach?.message !== was?.proactive_reach?.message) parts.push(state.proactive_reach ? '已发来信' : '来信已清除');
+    if (state.last_voice_snippet !== was?.last_voice_snippet) parts.push('心声已更新');
+    if (e.visibility !== old?.visibility) parts.push('身份已公开');
+    for (const key of ['situation', 'doctrine', 'leverage', 'faction_goal', 'territory', 'leader_name', 'controller', 'external_relations'] as const) {
+      if (e[key] && e[key] !== old?.[key]) parts.push(e[key]);
+    }
+    if (JSON.stringify(e.scars) !== JSON.stringify(old?.scars)) parts.push('新增经历留痕');
+    if (parts.length) add(e.name + ' → ' + parts.join('；'), e.entity_id);
+  });
+  changed(prev.threads, next.threads, t => t.thread_id, (t, old) => {
+    const progress = t.clock_steps ? `（${t.clock_progress ?? 0}/${t.clock_steps}）` : '';
+    const verb = t.status === 'completed' ? '完成' : t.status === 'cancelled' ? '取消' : old ? '更新' : '新增';
+    add(`${name(t.owner_id) || '世界'} → ${verb}「${t.title}」${progress}：${t.result || t.content}`, t.owner_id);
+  });
+  changed(prev.metrics, next.metrics, m => m.metric_id, m => add(`${m.name} → ${m.value}/100`, m.faction_id));
+  changed(prev.rumors, next.rumors, r => r.rumor_id, r => add('风声更新 → ' + (r.mutated_text || r.core_fact), ...r.channels));
+  changed(prev.disclosure_edges, next.disclosure_edges, d => d.edge_id, d =>
+    add(`${name(d.subject_id)} → ${d.relation}${name(d.object_id)}（${d.reveal_order <= base.story_order ? '已揭晓' : '未揭晓'}）`, d.subject_id, d.object_id));
+  changed(prev.relations, next.relations, r => JSON.stringify([r.from_id, r.to_id]), (r, old) => {
+    const summary = (x?: RelationEdge) => [x?.relation_type, x?.summary, x?.impression, x?.trust_value, x?.modifiers, x?.emotion_state, x?.formal_title];
+    if (JSON.stringify(summary(r)) !== JSON.stringify(summary(old)))
+      add(`${name(r.from_id)}对${name(r.to_id)} → 关系更新${r.summary ? '：' + r.summary : ''}`, r.from_id, r.to_id);
+  });
+  changed(prev.clues, next.clues, c => c.clue_id, c => add('线索更新 → ' + c.title));
+  for (const c of prev.clues) if (!next.clues.some(n => n.clue_id === c.clue_id)) add('线索结案 → ' + c.title);
+  for (const m of result.memories) {
+    if (m.created_rev_id === base.rev_id) add(m.kind === 'reflection' ? '反思已记录 → ' + m.owner_ids.map(name).join('、') : m.summary, ...m.owner_ids);
+  }
+  const facts = [...lines];
+  if (!facts.length) return null;
+  const blocked = result.notes.some(n => /拦截|无效|未获|未授权|未更正|丢弃|跳过/.test(n));
+  next.last_round_highlights = blocked ? facts.slice(0, origHighlights.length) : origHighlights;
+  const markdown = blocked ? facts.join('\n') : result.roundNote;
+  const summary = blocked ? facts[0] : (origHighlights[0] ?? result.roundNote.split(/\r?\n/)[0] ?? facts[0]);
+  return {
+    scene_id: makeId('scn'), chat_id: base.chat_id, rev_id: base.rev_id, kind: 'round_note',
+    title: `第 ${base.floor} 楼 · ${base.story_time || '幕后纪要'}`, summary,
+    focal_highlights: next.last_round_highlights, participant_ids: [...participants], location_region_id: null,
+    visibility: 'secret', narrative_markdown: markdown, created_at: Date.now(),
+  };
+}
+
 export class WorldEngine {
   readonly repo: WorldRepository;
   readonly events: WorldEventBus;
@@ -433,7 +403,6 @@ export class WorldEngine {
   private chatRunQueues = new Map<string, Promise<unknown>>();
   /** 按 chatId 维护重置/导入代际号：防止被清空或重导的聊天被在途中断的 runRound catch 块写回旧轨迹或旧 head */
   private chatEpochs = new Map<string, number>();
-  private chatHeadVersions = new Map<string, number>();
   /** 按 chatId 跟踪在途 LLM 请求的 AbortController：代际推进（删楼/回滚/切分支/清聊）时立刻真正中止在途网络请求 */
   private activeControllers = new Map<string, Set<AbortController>>();
 
@@ -482,7 +451,6 @@ export class WorldEngine {
 
   bumpChatEpoch(chatId: string): void {
     this.chatEpochs.set(chatId, this.getChatEpoch(chatId) + 1);
-    this.chatHeadVersions.delete(chatId);
     const ctrls = this.activeControllers.get(chatId);
     if (ctrls) {
       for (const c of [...ctrls]) {
@@ -650,7 +618,8 @@ export class WorldEngine {
     return this.enqueueChatRun(req.chatId, () => this.bootstrapWorldImpl({ ...req, expectedHeadRevId }, epoch));
   }
 
-  private async bootstrapWorldImpl(req: BootstrapRequest, bootEpoch: number): Promise<{ revision: Revision; result: BootstrapResult; reused?: boolean }> {
+  private async bootstrapWorldImpl(req: BootstrapRequest, bootEpoch: number, openingSwipeId = 0):
+    Promise<{ revision: Revision; result: BootstrapResult; reused: boolean; trace: RunTrace }> {
     const expectedHeadRevId = req.expectedHeadRevId ?? null;
     const checkHead = (head: string | null = expectedHeadRevId) => {
       if (req.signal?.aborted || this.getChatEpoch(req.chatId) !== bootEpoch || head !== expectedHeadRevId) {
@@ -667,7 +636,8 @@ export class WorldEngine {
     const effectiveSource: BootstrapSource = { ...req.source, openingText: cleanOpening || req.source.openingText };
     const charKey = (req.source.charKey || req.source.charName || '').trim();
     const sourceHash = computeBootstrapSourceHash(effectiveSource, Boolean(chat.switches.skills));
-    const existingTpl = req.reuseTemplate && charKey ? await this.repo.getBootstrapTemplate(charKey) : null;
+    const tpl = req.reuseTemplate && charKey ? await this.repo.getBootstrapTemplate(charKey) : null;
+    const existingTpl = tpl && reusableTemplate(tpl, sourceHash, effectiveSource, Boolean(chat.switches.skills)) ? tpl : null;
     const reused = Boolean(existingTpl);
     const result = existingTpl
       ? buildBootstrapResultFromTemplate(existingTpl, sourceHash, req.source.charName)
@@ -680,7 +650,7 @@ export class WorldEngine {
       rev_id: revId,
       chat_id: req.chatId,
       floor: 0,
-      swipe_id: 0,
+      swipe_id: openingSwipeId,
       parent_rev_id: null,
       story_time: result.storyTime,
       story_day: result.storyDay,
@@ -693,7 +663,7 @@ export class WorldEngine {
       snapshot: result.snapshot,
     };
 
-    await this.enqueueChatMutation(req.chatId, async () => {
+    const trace = await this.enqueueChatMutation(req.chatId, async () => {
       const latestChat = await this.repo.getChat(req.chatId);
       if (!latestChat) throw new DOMException('聊天已删除', 'AbortError');
       checkHead(latestChat.head_rev_id);
@@ -708,12 +678,12 @@ export class WorldEngine {
       if (!reused && charKey) {
         await this.repo.saveBootstrapTemplate(buildBootstrapTemplate(charKey, req.source.charName, sourceHash, result));
       }
-      await this.repo.saveRunTrace({
+      const record: RunTrace = {
         run_id: makeId('run'),
         chat_id: req.chatId,
         rev_id: revId,
         floor: 0,
-        swipe_id: 0,
+        swipe_id: openingSwipeId,
         ...(this.modelName ? { model: this.modelName } : {}),
         created_at: Date.now(),
         duration_ms: Date.now() - started,
@@ -722,8 +692,10 @@ export class WorldEngine {
         memory_mode: 'fallback_local',
         degrade_reasons: [],
         notes: result.notes,
-      });
+      };
+      await this.repo.saveRunTrace(record);
       await this.onWorldCommitted?.(rev, req.chatId);
+      return record;
     });
 
     this.events.emit('world:bootstrapped', {
@@ -731,19 +703,12 @@ export class WorldEngine {
       revId,
       entityCount: result.snapshot.entities.length,
     });
-    return { revision: rev, result, reused };
+    return { revision: rev, result, reused, trace };
     } finally {
       cleanupSignal();
     }
   }
 
-  /**
-   * 为主 AI 装配双轨记忆上下文（对齐 shujuku 双轨、零二次压缩）：
-   * - 轨道 A（宏观时间线目录）：正面剧情纪要 <=250 条全量按序返回；>250 条时固定保底最近 50 条，
-   *   其余 200 个名额从更早纪要中走混合召回精选，合并后按剧情序升序排好；
-   * - 轨道 B（详情原貌回溯）：跳过最新 1 条（已在聊天底部）、固定保底倒数第 2~3 条正面纪要，
-   *   其余名额走混合召回补齐完整详情与重要原话台词（纯寒暄自动 0 命中不硬塞）。
-   */
   async prepareMainAiContext(
     chatId: string,
     recentText: string,
@@ -980,13 +945,6 @@ export class WorldEngine {
     };
   }
 
-  /**
-   * 自动触发幂等守卫：
-   * - 屏蔽 0 楼开场白与过短回复
-   * - 仅屏蔽已位于当前分支祖先链内的同 (floor, swipeId, content_hash)（不误拦截中断回滚或检出旧版留下的孤儿修订）
-   * - 屏蔽非最新楼层
-   * - 放行新楼层、重 roll（新 swipeId）或正文被编辑（哈希变化）
-   */
   async shouldAutoRun(req: {
     chatId: string;
     floor: number;
@@ -1024,7 +982,7 @@ export class WorldEngine {
         req.swipeId,
         anc,
       );
-      if (existing && existing.stage1_ok && existing.floor_content_hash === (req.contentHash ?? hashText(req.text))) {
+      if (existing && isCompleteRevision(existing) && existing.floor_content_hash === (req.contentHash ?? hashText(req.text))) {
         return { ok: false, reason: '该楼层与当前分支已推演过' };
       }
       const head = allHeaders.find((r) => r.rev_id === chat.head_rev_id);
@@ -1044,26 +1002,28 @@ export class WorldEngine {
     const { signal: runSignal, cleanup: cleanupSignal } = this.createRunSignal(req.chatId, req.signal);
     const notes: string[] = [];
     let baseRevCommitted: Revision | null = null;
-    let baseHeadVersion: number | undefined;
-    const headEdited = () => this.chatHeadVersions.get(req.chatId) !== baseHeadVersion;
     let committedStage1MemoryIds: string[] = [];
-    let chat = await this.ensureChat(req.chatId);
     try {
-    // 若该聊天尚未建档且提供了角色卡/世界书源资料，自动先跑一次世界冷启动（不强演幕后）
+    let chat = await this.ensureChat(req.chatId);
     if (!chat.head_rev_id && !chat.bootstrapped_at && req.bootstrapSource) {
-      const hasLore =
-        req.bootstrapSource.entries.length > 0 ||
-        Boolean(req.bootstrapSource.description.trim() || req.bootstrapSource.scenario.trim());
-      if (hasLore) {
+      const changedPlayer = req.playerName !== undefined && req.playerName.trim() !== req.bootstrapSource.playerName?.trim();
+      const opening = req.latestFloorRawText ?? req.latestReply;
+      const src = { ...req.bootstrapSource,
+        playerName: req.playerName ?? req.bootstrapSource.playerName,
+        playerPersona: req.playerPersona ?? (changedPlayer ? undefined : req.bootstrapSource.playerPersona),
+        openingText: req.floor === 0 && opening.trim() ? opening : req.bootstrapSource.openingText,
+      };
+      if (src.entries.length || src.description.trim() || src.scenario.trim() || src.openingText.trim()) {
         const boot = await this.bootstrapWorldImpl({
           chatId: req.chatId,
           title: chat.title,
-          source: req.bootstrapSource,
+          source: src,
           reuseTemplate: true,
           maxBatchChars: req.bootstrapMaxBatchChars,
           signal: runSignal,
           onProgress: req.onProgress,
-        }, runEpoch);
+        }, runEpoch, req.floor === 0 ? req.swipeId : 0);
+        if (req.floor === 0) return { revision: boot.revision, scene: null, notes: boot.result.notes, trace: boot.trace };
         notes.push(...boot.result.notes);
         chat = (await this.repo.getChat(req.chatId)) ?? chat;
       }
@@ -1077,6 +1037,15 @@ export class WorldEngine {
     // 平行 swipe 时挂回上一楼祖先，否则挂当前 head
     const { parent: parentHeader } = floorBoundary(allHeaders, chat, req.floor);
     const prevRev = prevHeader ? await this.repo.getRevision(prevHeader.rev_id) : null;
+    // 第 0 楼就是建档结果，不能再从第 -1 楼的空快照重算。
+    if (req.floor === 0 && prevRev) {
+      if (prevRev.floor !== 0) throw new Error('已有后续剧情，不能用开场白覆盖');
+      return { revision: prevRev, scene: null, notes, trace: {
+        run_id: makeId('run'), chat_id: req.chatId, rev_id: prevRev.rev_id, floor: 0, swipe_id: prevRev.swipe_id,
+        created_at: started, duration_ms: Date.now() - started, stage1_usage: { ...EMPTY_USAGE },
+        stage2_turns: [], memory_mode: 'fallback_local', degrade_reasons: [], notes,
+      } };
+    }
     const parentRev =
       parentHeader && parentHeader.rev_id === prevRev?.rev_id
         ? prevRev
@@ -1240,6 +1209,7 @@ export class WorldEngine {
           !interactiveRefs.has(e.name) &&
           !e.aliases.some((a) => interactiveRefs.has(a)),
       );
+      chat = (await this.repo.getChat(req.chatId)) ?? chat;
       const backstageEnabled = chat.switches.backstage_enabled !== false;
       const factionTurnActive = backstageEnabled && isPluginEnabled('faction-turn', chat, s1Applied.snapshot, storyDay);
       const lod = classifySimulationLod(
@@ -1247,37 +1217,34 @@ export class WorldEngine {
         6, factionTurnActive, s1Applied.missedThreadIds,
       );
       const offscreenIds = [...lod.focusNpcIds, ...lod.peripheralNpcIds];
-      const offscreenIdSet = new Set(offscreenIds);
+      const scope = { allowedOffscreenIds: new Set(offscreenIds), factionTurnEnabled: factionTurnActive };
 
       // 计算幕后双轨时间累加器（仅把归属活跃幕后方或公共世界线的线程计入急件/宏观工作，彻底隔离待登场/在场/关闭的势力线程）
       const entityByIdS1 = new Map(s1Applied.snapshot.entities.map((e) => [e.entity_id, e]));
       const activeNonPromiseThreads = s1Applied.snapshot.threads.filter((t) => {
         if (
-          t.kind === 'promise' ||
+          t.frozen || t.kind === 'promise' ||
           (t.status !== 'active' && t.status !== 'incubating' && t.status !== 'converging')
         ) {
           return false;
         }
         if (!t.owner_id) return t.kind !== 'personal_plot';
         const owner = entityByIdS1.get(t.owner_id);
-        if (!owner || owner.status !== 'active') return false;
-        if (owner.kind === 'faction' && !factionTurnActive) return false;
-        if (owner.kind === 'npc' && t.kind === 'personal_plot' && !offscreenIdSet.has(owner.entity_id)) {
-          return false;
-        }
-        return true;
+        return owner && isBackstageEntity(owner, scope);
       });
       const metricCrises = detectMetricCrises(s1Applied.snapshot.metrics.filter(m => factionTurnActive || !m.faction_id), storyDay, chat.switches.autonomy);
       const hasUrgentThread = activeNonPromiseThreads.some(
-        (t) => t.status === 'converging' || (t.due_day !== null && storyDay !== null && t.due_day <= storyDay),
+        (t) => t.status === 'converging' || (t.clock_steps != null && (t.clock_progress ?? 0) >= t.clock_steps) ||
+          (t.due_day !== null && storyDay !== null && t.due_day <= storyDay),
       );
-      const hasMacroWork = lod.peripheralFactionIds.length > 0 || activeNonPromiseThreads.length > 0;
+      const hasMacroWork = lod.peripheralFactionIds.length > 0 || activeNonPromiseThreads.length > 0 || metricCrises.length > 0;
       const isOpeningFloor = req.floor <= 0;
       const hasBackstageTargets = backstageEnabled && !isOpeningFloor && (offscreenIds.length > 0 || hasMacroWork);
       const stage2MinTriggerHours =
         offscreenIds.length > 0 ? BACKSTAGE_MIN_TRIGGER_HOURS : BACKSTAGE_MACRO_ONLY_TRIGGER_HOURS;
       const clockStep = advanceBackstageClock({
         prevClock: s1Applied.snapshot.backstage_clock,
+        prevStoryTime: parentRev?.story_time, storyTime: clampedTime.storyTime,
         dayAdvanced,
         timeSpanHours,
         prevStoryDay: parentRev?.story_day ?? null,
@@ -1308,7 +1275,8 @@ export class WorldEngine {
         floor_content_hash: contentHash,
         player_region_id: s1Applied.playerRegionId ?? parentRev?.player_region_id ?? null,
         stage1_ok: true,
-        stage2_status: 'skipped',
+        // 幕后尚未提交时禁止作为已完成的回复复用，成功或明确降级后再开放。
+        stage2_status: hasBackstageTargets && clockStep.shouldRunStage2 ? 'failed' : 'skipped',
         created_at: Date.now(),
         snapshot: s1Applied.snapshot,
       };
@@ -1326,7 +1294,7 @@ export class WorldEngine {
         }
         await this.repo.commitRound({
           revision: baseRev,
-          expectedHeadRevId: chat.head_rev_id,
+          expectedHeadRevId: prevHeader?.rev_id ?? null,
           advanceHead: true,
           memories: s1Applied.memories,
         });
@@ -1334,7 +1302,6 @@ export class WorldEngine {
           .filter((m) => m.created_rev_id === revId)
           .map((m) => m.memory_id);
         baseRevCommitted = baseRev;
-        baseHeadVersion = this.chatHeadVersions.get(req.chatId);
       });
       if (runSignal.aborted || this.getChatEpoch(req.chatId) !== runEpoch) {
         throw new DOMException('已中断', 'AbortError');
@@ -1362,7 +1329,33 @@ export class WorldEngine {
       let scene: SceneRecord | null = null;
       let committedStage2Memories: MemoryRecord[] = [];
 
-      if (!backstageEnabled) {
+      // 同楼手改是现场版本的后继。无论幕后是否运行，最终交付都以该后继为准。
+      const keepManualEdit = async (headId: string | null | undefined) => {
+        if (headId === finalRev.rev_id) return false;
+        const edited = headId && await this.repo.getRevision(headId);
+        if (!edited || edited.floor !== baseRev.floor ||
+            !collectAncestorRevIds(await this.repo.listRevisionHeaders(req.chatId), headId).has(revId)) {
+          throw new DOMException('已中断', 'AbortError');
+        }
+        finalRev = edited;
+        notes.push('推演期间已手动修改当前楼，保留手改');
+        return true;
+      };
+      if (backstageEnabled && baseRev.stage2_status === 'failed') {
+        await this.chatLocks.get(req.chatId);
+        chat = (await this.repo.getChat(req.chatId)) ?? chat;
+        if (!chat.switches.backstage_enabled) {
+          await this.enqueueChatMutation(req.chatId, async () => {
+            runSignal.throwIfAborted();
+            if (await keepManualEdit((await this.repo.getChat(req.chatId))?.head_rev_id)) return;
+            finalRev = { ...baseRev, stage2_status: 'skipped', snapshot: {
+              ...baseRev.snapshot, backstage_clock: { pending_hours: 0, rhythm_hours: 0 },
+            } };
+            await this.repo.commitRound({ revision: finalRev, expectedHeadRevId: revId, memories: [] });
+          });
+        }
+      }
+      if (!chat.switches.backstage_enabled) {
         notes.push('已关闭幕后推演，仅保留现场记录与记忆召回，跳过 Stage 2');
       } else if (isOpeningFloor) {
         notes.push('开场白建档仅提取现场事实，跳过 Stage 2 幕后推演');
@@ -1375,24 +1368,17 @@ export class WorldEngine {
             ? `无离场活跃人物，宏观暗线累计仅流逝 ${elapsedMin} 分钟（纯宏观满 ${stage2MinTriggerHours} 小时或跨日才推演），已暂存时间并跳过 Stage 2`
             : `幕后累计仅流逝 ${elapsedMin} 分钟（未满 30 分钟且无急件），已暂存时间并跳过 Stage 2`,
         );
-      } else {
+      } else if (!await keepManualEdit(chat.head_rev_id)) {
         const commitStage2 = (next: Revision, memories?: MemoryRecord[], note: SceneRecord | null = null) =>
           this.enqueueChatMutation(req.chatId, async () => {
             const latestChat = await this.repo.getChat(req.chatId);
-            if (runSignal.aborted || this.getChatEpoch(req.chatId) !== runEpoch || latestChat?.head_rev_id !== baseRev.rev_id) {
+            if (runSignal.aborted || this.getChatEpoch(req.chatId) !== runEpoch || !latestChat?.head_rev_id) {
               throw new DOMException('已中断', 'AbortError');
             }
-            if (headEdited()) {
-              notes.push('幕后推演期间已手动修改当前楼，保留手改并跳过幕后写入');
-              return false;
-            }
-            if (memories) {
-              await this.repo.commitRound({ revision: next, expectedHeadRevId: baseRev.rev_id, advanceHead: true, memories, scene: note });
-              committedStage2Memories = memories;
-              scene = note;
-            } else {
-              await this.repo.saveRevision(next, true);
-            }
+            if (await keepManualEdit(latestChat.head_rev_id)) return false;
+            await this.repo.commitRound({ revision: next, expectedHeadRevId: revId, memories: memories ?? [], scene: note });
+            committedStage2Memories = memories ?? [];
+            scene = note;
             finalRev = next;
             return true;
           });
@@ -1403,7 +1389,6 @@ export class WorldEngine {
             maxRevealOrder: storyOrder,
           });
           // 只向幕后展示有人知悉的记忆和过往公共事实。提及一个人不等于他在场听到了。
-          const scope = { allowedOffscreenIds: offscreenIdSet, factionTurnEnabled: factionTurnActive };
           const backstageEntities = s1Applied.snapshot.entities.filter((e) => isBackstageEntity(e, scope));
           const participants = new Set(backstageEntities.map((e) => e.entity_id));
           const owners = new Set(backstageEntities.flatMap((e) => [e.entity_id, ...(e.merged_from_ids ?? [])]));
@@ -1433,7 +1418,7 @@ export class WorldEngine {
                   // 方案 A：幕后开场预筛仅走本地+向量（零点几秒低成本），将昂贵的 L3 精排留给主 AI 发消息前
                   skipL3: true,
                   fetchFn: this.fetchFn,
-                  signal: req.signal,
+                  signal: runSignal,
                 })
               : {
                   hits: [],
@@ -1454,7 +1439,8 @@ export class WorldEngine {
             lod.focusNpcIds,
             ancestorIds,
           );
-          const autonomousRelationSignals = detectAutonomousRelationSignals(s1Applied.snapshot, offscreenIds);
+          const romanceEnabled = isPluginEnabled('romance', chat, s1Applied.snapshot, storyDay);
+          const autonomousRelationSignals = romanceEnabled ? detectAutonomousRelationSignals(s1Applied.snapshot, offscreenIds) : [];
           const consequenceEchoes = pickConsequenceEchoes(allMemories, {
             storyDay,
             storyOrder,
@@ -1481,7 +1467,8 @@ export class WorldEngine {
           const backstageLlm = this.getBackstageLlm();
           const prevPendingHours = parentRev?.snapshot.backstage_clock?.pending_hours ?? 0;
           const displayTimeSpanHours =
-            timeSpanHours === null && clockStep.dayAdvanced === 0 && prevPendingHours === 0
+            timeSpanHours === null && clockStep.dayAdvanced === 0 && prevPendingHours === 0 &&
+              (storyMinutes(parentRev?.story_time ?? '') === null || storyMinutes(clampedTime.storyTime) === null)
               ? null
               : clockStep.stage2SpanHours;
 
@@ -1512,6 +1499,7 @@ export class WorldEngine {
           });
           const tools = buildStage2Tools({
             factionTurnEnabled: factionTurnActive,
+            romanceEnabled,
           });
           const commitOnlyTools = tools.filter((t) => t.function.name === 'commit_world_delta');
           const maxTurns = chat.switches.max_turns;
@@ -1521,12 +1509,18 @@ export class WorldEngine {
             messages.map((m) => `[${m.role}]\n${m.content ?? ''}`).join('\n\n---\n\n'),
           );
           const parseCommit = (raw: unknown) => {
+            const error = toolArgumentError(commitOnlyTools[0], raw);
+            if (error) throw new Error(error);
             const parsed = WorldDeltaSchema.parse(raw);
-            if (!parsed.narrative_note.trim()) throw new Error('幕后提交缺少 narrative_note');
-            if (parsed.autonomous_relation_ops.some((op) => !op.action || !op.entity_name.trim())) {
-              throw new Error(
-                'autonomous_relation_ops 包含无效 action（仅限 cold_war|solitude|crisis_warning|rupture_leave|ease_mood）或空 entity_name，请修正后重新提交',
-              );
+            if (parsed.thread_ops.some(op => op.op === 'add' ? !op.title || !op.content : !op.thread_id))
+              throw new Error('thread_ops 新增须填 title 和 content，其他操作须填 thread_id');
+            if (parsed.rumor_ops.some(op => op.op === 'add' ? !op.core_fact : !op.rumor_id))
+              throw new Error('rumor_ops 新增须填 core_fact，其他操作须填 rumor_id');
+            for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+              const output = parsed[key as keyof WorldDelta];
+              if (Array.isArray(value) && value.some(item => typeof item === 'object') && (!Array.isArray(output) || output.length !== value.length)) {
+                throw new Error(key + ' 包含无效变更，请修正后提交');
+              }
             }
             return parsed;
           };
@@ -1634,10 +1628,8 @@ export class WorldEngine {
 
               let resultText = '';
               let summary = '';
-              const invalidFilter = fnName === 'query_memory' && ['entity_ids', 'kinds'].find(key => {
-                const value = parsedArgs[key];
-                return value !== undefined && (!Array.isArray(value) || value.some(item => typeof item !== 'string'));
-              });
+              const definition = activeTools.find(t => t.function.name === fnName);
+              const invalid = fnName === 'commit_world_delta' ? undefined : toolArgumentError(definition, parsedArgs);
 
               if (argsParseError) {
                 resultText = JSON.stringify({
@@ -1645,8 +1637,8 @@ export class WorldEngine {
                   error: '工具参数 JSON 解析失败（可能被截断或格式非法），请重新输出完整合法 JSON',
                 });
                 summary = '参数JSON解析失败';
-              } else if (invalidFilter) {
-                summary = `${invalidFilter} 必须是字符串数组，请修正或省略该字段后重试`;
+              } else if (invalid) {
+                summary = invalid;
                 resultText = JSON.stringify({ ok: false, error: summary });
               } else if (fnName === 'query_memory') {
                 const res = await searchMemoriesHybrid({
@@ -1674,7 +1666,7 @@ export class WorldEngine {
                   // 方案 A：幕后主动查旧账走本地+向量（精准且快），不重复触发昂贵的 L3 远程精排
                   skipL3: true,
                   fetchFn: this.fetchFn,
-                  signal: req.signal,
+                  signal: runSignal,
                 });
                 trace.memory_mode = mergeMemoryMode(trace.memory_mode, res.mode);
                 if (res.degrade_reasons.length) {
@@ -1822,6 +1814,7 @@ export class WorldEngine {
                 summary,
                 ms: Date.now() - cStart,
               });
+              if (committedDelta) break;
             }
 
             trace.stage2_turns.push({
@@ -1857,25 +1850,7 @@ export class WorldEngine {
             });
             applied2.snapshot.backstage_clock = clockStep.clockAfterStage2;
 
-            const cleanNote = applied2.roundNote;
-            const cleanHighlights = applied2.snapshot.last_round_highlights;
-            const candidateScene: SceneRecord | null = cleanNote
-                ? {
-                    scene_id: makeId('scn'),
-                    chat_id: req.chatId,
-                    rev_id: revId,
-                    kind: 'round_note',
-                    title: `第 ${req.floor} 楼 · ${clampedTime.storyTime || '幕后纪要'}`,
-                    summary: cleanHighlights[0] ?? cleanNote.split(/\r?\n/)[0] ?? '幕后状态变动',
-                    focal_highlights: cleanHighlights,
-                    participant_ids: offscreenIds.slice(0, 8),
-                    location_region_id: s1Applied.playerRegionId,
-                    // 幕后变动台账包含暗线与秘密动向，默认保密防沉浸见闻剧透（上帝视角全量可阅）
-                    visibility: 'secret',
-                    narrative_markdown: cleanNote,
-                    created_at: Date.now(),
-                  }
-                : null;
+            const candidateScene = settledScene(baseRev, applied2);
 
             const committed = await commitStage2(
               { ...baseRev, stage2_status: 'ok', snapshot: applied2.snapshot }, applied2.memories, candidateScene,
@@ -1907,19 +1882,14 @@ export class WorldEngine {
       if (req.signal?.aborted || this.getChatEpoch(req.chatId) !== runEpoch) {
         throw new DOMException('已中断', 'AbortError');
       }
-      trace.notes = [...notes];
       trace.degrade_reasons = [...new Set(trace.degrade_reasons)];
       trace.duration_ms = Date.now() - started;
       let finalized = false;
       await this.enqueueChatMutation(req.chatId, async () => {
         if (req.signal?.aborted || this.getChatEpoch(req.chatId) !== runEpoch) return;
         const latestChat = await this.repo.getChat(req.chatId);
-        if (!latestChat || latestChat.head_rev_id !== finalRev.rev_id) return;
-        if (headEdited()) {
-          const edited = await this.repo.getRevision(revId);
-          if (!edited) return;
-          finalRev = edited;
-        }
+        await keepManualEdit(latestChat?.head_rev_id);
+        trace.notes = [...notes];
         await this.repo.saveRunTrace(trace);
         await this.onWorldCommitted?.(finalRev, req.chatId);
         finalized = true;
@@ -1966,7 +1936,7 @@ export class WorldEngine {
         // 若推演期间本聊被清空/重导/回滚，严禁把过期轨迹或旧指针写回
         if (this.getChatEpoch(req.chatId) !== runEpoch) return;
         await this.repo.saveRunTrace(trace).catch(() => undefined);
-        if (baseRevCommitted && !headEdited()) {
+        if (baseRevCommitted) {
           const isAbort = Boolean(req.signal?.aborted);
           const latestChat = await this.repo.getChat(req.chatId).catch(() => null);
           if (latestChat && latestChat.head_rev_id === baseRevCommitted.rev_id) {
@@ -2026,7 +1996,7 @@ export class WorldEngine {
     chatId: string,
     floor: number,
     swipeId: number,
-    content?: string | Parameters<typeof matchesFloorContent>[1],
+    content?: Parameters<typeof findSwipeRevision>[4],
   ): Promise<{ revision: Revision | null; matched: boolean }> {
     this.bumpChatEpoch(chatId);
     return this.enqueueChatMutation(chatId, async () => {
@@ -2039,12 +2009,7 @@ export class WorldEngine {
       // 只有前情一致的同楼回复才可复用，正文相同也不能跨分支。
       const boundary = floorBoundary(headers, chat, floor);
       const { parent } = boundary;
-      const targetHeader = headers
-        .filter((r) => r.floor === floor && r.swipe_id === swipeId && r.stage1_ok &&
-          r.parent_rev_id === (parent?.rev_id ?? null))
-        .sort((a, b) => b.created_at - a.created_at)
-        .find(r => !content ? !r.floor_content_hash.includes(':') : typeof content === 'string'
-          ? r.floor_content_hash === content : matchesFloorContent(r, content, boundary));
+      const targetHeader = findSwipeRevision(headers, boundary, floor, swipeId, content);
       if (targetHeader) {
         const target = await this.repo.getRevision(targetHeader.rev_id);
         chat.head_rev_id = target?.rev_id ?? null;
@@ -2135,10 +2100,17 @@ export class WorldEngine {
       if (!chat?.head_rev_id || (expectedRevId !== undefined && chat.head_rev_id !== expectedRevId)) return null;
       const head = await this.repo.getRevision(chat.head_rev_id);
       if (!head) return null;
-      const nextRev = await mutate(head);
-      if (!nextRev) return null;
-      await this.repo.saveRevision(nextRev, false);
-      this.chatHeadVersions.set(chatId, (this.chatHeadVersions.get(chatId) ?? 0) + 1);
+      // 操作需要原父版本（撤销）及新版本编号（关系历史），完成后再接到当前版本之后。
+      const changed = await mutate({ ...head, rev_id: makeId('rev') });
+      if (!changed) return null;
+      const nextRev: Revision = { ...changed, parent_rev_id: head.rev_id,
+        created_at: Math.max(Date.now(), head.created_at + 1),
+        stage2_status: head.stage2_status === 'failed' ? 'skipped' : head.stage2_status };
+      const [scene] = await this.repo.listScenes(chatId, head.rev_id, 1);
+      await this.repo.commitRound({
+        revision: nextRev, expectedHeadRevId: head.rev_id, advanceHead: true, memories: [],
+        scene: scene ? { ...scene, rev_id: nextRev.rev_id, scene_id: makeId('scn') } : null,
+      });
       await this.onWorldCommitted?.(nextRev, chatId);
       return nextRev;
     });

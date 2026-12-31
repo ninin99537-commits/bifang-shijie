@@ -150,25 +150,25 @@ describe('IndexedDB 6 表存储与指针回滚', () => {
     expect(editRes.invalidated).toBe(true);
     expect(editRes.target?.rev_id).toBe('r1');
 
-    // GC 仅保留 r1, r2：r3a/r3b 及其衍生记忆（含废弃分支自动置顶项）一并清理，主干置顶保留
+    // GC 仅显式保留 r1, r2；但 r3a 持有铭刻记忆 mpin_orphan，按「保留铭刻」规则连同其祖先链一起保留，仅清理 r3b 及其衍生记忆
     await repo.saveChat({ ...(await repo.getChat(chatId))!, head_rev_id: afterDel!.rev_id });
     const gcRes = await repo.gcOrphans(chatId, new Set(['r1', 'r2']));
-    expect(gcRes.deletedRevisions).toBe(2);
-    expect(gcRes.deletedMemories).toBe(3);
+    expect(gcRes.deletedRevisions).toBe(1);
+    expect(gcRes.deletedMemories).toBe(1);
     const leftRevs = await repo.listRevisions(chatId);
-    expect(leftRevs.map((r) => r.rev_id)).toEqual(['r1', 'r2']);
+    expect(leftRevs.map((r) => r.rev_id)).toEqual(['r1', 'r2', 'r3a']);
     const leftMems = await repo.listMemories(chatId);
-    expect(leftMems.map((m) => m.memory_id).sort()).toEqual(['m1', 'mpin_main']);
+    expect(leftMems.map((m) => m.memory_id).sort()).toEqual(['m1', 'm3a', 'mpin_main', 'mpin_orphan']);
 
     // export / reset / import 闭环
     const bundle = await repo.exportChatBundle(chatId);
     expect(bundle).not.toBeNull();
-    expect(bundle!.revisions).toHaveLength(2);
+    expect(bundle!.revisions).toHaveLength(3);
     await repo.resetChatData(chatId, 4);
     expect(await repo.listRevisions(chatId)).toHaveLength(0);
     expect((await repo.getChat(chatId))?.cleared_after_floor).toBe(4);
     await repo.importChatBundle(bundle!);
-    expect(await repo.listRevisions(chatId)).toHaveLength(2);
+    expect(await repo.listRevisions(chatId)).toHaveLength(3);
     expect((await repo.getChat(chatId))?.head_rev_id).toBe('r2');
 
     // run_traces 自动滚动保留最近 30 条，支持清空

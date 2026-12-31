@@ -9,6 +9,7 @@ import {
   type MemoryVector,
 } from '@/storage/schema';
 import type { WorldRepository } from '@/storage/repository';
+import { publicAccess, publicKnowledge } from '@/storage/visibility';
 import {
   expandEntitiesWithDisclosures,
   filterVisibleMemories,
@@ -211,8 +212,8 @@ export const FINE_BATCH_SIZE = 8;
 const COARSE_PASS_THRESHOLD = 0.5;
 const GREENLIGHT_DEFAULT_MAX_HITS = 2;
 const GREENLIGHT_HARD_MAX_HITS = 3;
-const DECISION_BASE_CONCURRENCY = 4;
-const DECISION_MAX_CONCURRENCY = 6;
+// 同一轮最多按可轮换的密钥数并行；仅用通用模型时维持四路。
+const decisionConcurrency = (keys: string[]) => Math.min(6, keys.length || 4);
 const DECISION_CACHE_MAX = 48;
 const GREENLIGHT_CACHE_MAX = 24;
 
@@ -296,53 +297,26 @@ async function runWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
   worker: (item: T, index: number, batchSignal: AbortSignal) => Promise<R>,
-  externalSignal?: AbortSignal,
-  allowPartial = false,
-): Promise<{ results: Array<R | undefined>; failedCount: number; firstError: unknown }> {
-  if (items.length === 0) return { results: [], failedCount: 0, firstError: null };
-  const controller = new AbortController();
-  if (externalSignal?.aborted) {
-    controller.abort(externalSignal.reason ?? new DOMException('已中断', 'AbortError'));
-    throw controller.signal.reason;
-  }
-  const onExternalAbort = () => controller.abort(externalSignal?.reason);
-  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
-
+  signal = new AbortController().signal,
+) {
   const results = new Array<R | undefined>(items.length);
+  const failed: T[] = [];
   let nextIdx = 0;
-  let firstError: unknown = null;
-  let failedCount = 0;
-
-  const workerCount = Math.max(1, Math.min(concurrency, items.length));
-  try {
-    await Promise.all(
-      Array.from({ length: workerCount }, async () => {
-        while (!controller.signal.aborted) {
-          const idx = nextIdx++;
-          if (idx >= items.length) return;
-          try {
-            results[idx] = await worker(items[idx], idx, controller.signal);
-          } catch (err) {
-            failedCount++;
-            if (firstError === null) firstError = err;
-            if (!allowPartial || externalSignal?.aborted) {
-              controller.abort(err);
-              return;
-            }
-          }
-        }
-      }),
-    );
-    if (externalSignal?.aborted) {
-      throw externalSignal.reason ?? new DOMException('已中断', 'AbortError');
+  let firstError: unknown;
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (!signal.aborted && nextIdx < items.length) {
+      const idx = nextIdx++;
+      try {
+        results[idx] = await worker(items[idx], idx, signal);
+      } catch (err) {
+        firstError ??= err;
+        failed.push(items[idx]);
+      }
     }
-    if (failedCount === items.length || (!allowPartial && failedCount > 0)) {
-      throw firstError;
-    }
-    return { results, failedCount, firstError };
-  } finally {
-    externalSignal?.removeEventListener('abort', onExternalAbort);
-  }
+  }));
+  signal.throwIfAborted();
+  if (failed.length && failed.length === items.length) throw firstError;
+  return { results, failed };
 }
 
 const RETRYABLE_DECISION_HTTP = new Set([408, 500, 502, 503, 504, 520, 522, 524]);
@@ -373,7 +347,7 @@ async function runDecisionBatch(
     if (signal?.aborted) throw signal.reason ?? new DOMException('已中断', 'AbortError');
     const key = keyPool.acquire(keys, Date.now(), bucket);
     if (!key) {
-      lastErr = '全部 Decisions Key 冷却中';
+      lastErr = '全部 Decisions Key 冷却中或正在使用';
       break;
     }
     const leaseOwner = `ew_${attempt}_${Math.random().toString(36).slice(2, 7)}`;
@@ -458,17 +432,22 @@ async function rerankWithDecisions(
   signal?: AbortSignal,
   onProgress?: (stage: string) => void,
   reserve?: MemorySearchRequest['reserve'],
-): Promise<{ hits: MemorySearchHit[]; partialWarnings: string[] }> {
+) {
   const keys = parseDecisionKeys(cfg.keysRaw);
   const endpoint = normalizeDecisionsUrl(cfg.baseUrl);
   if (!decisionsReady(cfg)) {
     throw new Error('Decisions Key 池或地址为空');
   }
-  const batchConcurrency = Math.min(
-    DECISION_MAX_CONCURRENCY,
-    Math.max(DECISION_BASE_CONCURRENCY, keys.length),
-  );
+  const batchConcurrency = decisionConcurrency(keys);
   const partialWarnings: string[] = [];
+  const unscored = new Set<string>();
+  function recordFailures(stage: string, failed: MemorySearchHit[][], total: number) {
+    if (!failed.length) return;
+    for (const batch of failed) for (const hit of batch) unscored.add(hit.memory.memory_id);
+    partialWarnings.push(`语义${stage}有 ${failed.length}/${total} 批失败，已保留其余批次结果，失败批次沿用原检索顺序`);
+  }
+  const scoreBatch = (input: string, questions: Record<string, unknown>, batchSignal: AbortSignal) =>
+    runDecisionBatch(cfg, endpoint, keys, input, questions, fetchFn, keyPool, batchSignal, onProgress);
 
   // 排序后再算内容指纹，避免候选顺序微调造成缓存穿透
   const fingerprint = hashText(
@@ -517,17 +496,7 @@ async function rerankWithDecisions(
               criteria: [...DECISION_SCORE_CRITERIA],
             };
           });
-          const answers = await runDecisionBatch(
-            cfg,
-            endpoint,
-            keys,
-            input,
-            questions,
-            fetchFn,
-            keyPool,
-            batchSignal,
-            onProgress,
-          );
+          const answers = await scoreBatch(input, questions, batchSignal);
           const pairs: Array<[string, number]> = [];
           batch.forEach((h, i) => {
             const score = answers[`c${i}`]?.score;
@@ -539,11 +508,8 @@ async function rerankWithDecisions(
           return pairs;
         },
         signal,
-        true,
       );
-      if (coarseRun.failedCount > 0) {
-        partialWarnings.push(`语义粗筛有 ${coarseRun.failedCount}/${coarseChunks.length} 批波动，已保留其余批次结果`);
-      }
+      recordFailures('粗筛', coarseRun.failed, coarseChunks.length);
 
       const coarseScores = new Map<string, number>();
       for (const pairs of coarseRun.results) {
@@ -600,17 +566,7 @@ async function rerankWithDecisions(
               criteria: [...DECISION_SCORE_CRITERIA],
             };
           });
-          const answers = await runDecisionBatch(
-            cfg,
-            endpoint,
-            keys,
-            input,
-            questions,
-            fetchFn,
-            keyPool,
-            batchSignal,
-            onProgress,
-          );
+          const answers = await scoreBatch(input, questions, batchSignal);
           const entries: Array<[string, { score: number; confidence: number }]> = [];
           batch.forEach((h, i) => {
             const ans = answers[`q${i}`];
@@ -630,11 +586,8 @@ async function rerankWithDecisions(
           return entries;
         },
         signal,
-        true,
       );
-      if (fineRun.failedCount > 0) {
-        partialWarnings.push(`语义细评有 ${fineRun.failedCount}/${fineChunks.length} 批波动，已保留其余批次结果`);
-      }
+      recordFailures('细评', fineRun.failed, fineChunks.length);
 
       for (const entries of fineRun.results) {
         if (!entries) continue;
@@ -672,7 +625,7 @@ async function rerankWithDecisions(
   }
   return {
     hits: results.sort((a, b) => b.score - a.score),
-    partialWarnings,
+    partialWarnings, unscored,
   };
 }
 
@@ -724,10 +677,7 @@ export async function selectSemanticGreenlightEntries(opts: {
   const effectiveMin =
     opts.minScore ??
     Math.min(2.8, Math.max(2.4, (cfg.minScore ?? DEFAULT_DECISIONS_MIN_SCORE) + 0.5));
-  const batchConcurrency = Math.min(
-    DECISION_MAX_CONCURRENCY,
-    Math.max(DECISION_BASE_CONCURRENCY, keys.length),
-  );
+  const batchConcurrency = decisionConcurrency(keys);
 
   // 超 45 条时按类型（重逢 / 物品 / 人物）均衡截选，防止大世界 NPC 过多把重要物品永久切出
   const MAX_GREENLIGHT_CANDIDATES = 45;
@@ -821,7 +771,6 @@ export async function selectSemanticGreenlightEntries(opts: {
           return pairs;
         },
         opts.signal,
-        true,
       );
       for (const pairs of chunkRun.results) {
         if (!pairs) continue;
@@ -859,7 +808,11 @@ export async function selectSemanticGreenlightEntries(opts: {
 
 const VIRTUAL_MEM_RE = /^(?:vrum|vthr):/;
 const L2_MIN_SIMILARITY = 0.25;
-const canScoreRemotely = (m: MemoryRecord) => m.visibility !== 'secret' && m.kind !== 'reflection';
+async function storedAccess(repo: WorldRepository, chatId: string) {
+  const chat = await repo.getChat(chatId);
+  const head = chat?.head_rev_id && await repo.getRevision(chat.head_rev_id);
+  return head ? publicKnowledge(head, chat.comm_speed) : publicAccess();
+}
 const currentVector = (v: MemoryVector | undefined, m: MemoryRecord, dimension?: number): v is MemoryVector =>
   !!v && v.content_hash === m.content_hash && (dimension === undefined || v.dimension === dimension);
 
@@ -948,7 +901,8 @@ export async function prewarmMemoryVectors(opts: {
 }): Promise<number> {
   const embCfg = opts.config?.embedding;
   if (!embCfg?.baseUrl?.trim() || !embCfg.model.trim()) return 0;
-  const realMems = opts.memories.filter(m => !isVirtualMemoryId(m.memory_id) && canScoreRemotely(m));
+  const { projectMemory } = await storedAccess(opts.repo, opts.chatId);
+  const realMems = opts.memories.filter(m => !isVirtualMemoryId(m.memory_id)).flatMap(projectMemory);
   if (realMems.length === 0) return 0;
   const fetchFn = opts.fetchFn ?? fetch;
   const modelKey = embCfg.model.trim();
@@ -999,7 +953,11 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
 
   const decCfg = opts.config?.decisions;
   const effectiveL3Query = (opts.l3Query ?? opts.request.query).trim();
-  const decReady = !opts.skipL3 && effectiveL3Query && decisionsReady(decCfg);
+  const useDecisions = !opts.skipL3 && !!effectiveL3Query && decisionsReady(decCfg);
+  const needsPublic = opts.pendingIds || useDecisions || opts.config?.embedding?.baseUrl.trim();
+  const access = !needsPublic ? undefined : opts.request.entities
+    ? publicAccess(opts.request.entities) : await storedAccess(opts.repo, opts.chatId);
+  const decReady = useDecisions && access?.visible(effectiveL3Query);
   const preFetchLimit = Math.min(300, Math.max(limit * 2, decReady ? 80 : 24));
 
   // 若调用方显式限定了 entity_ids（与 L1 同源口径），先过滤一次并直接复用，不再重复过滤第二遍
@@ -1026,8 +984,9 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
         [...m.owner_ids, ...m.entity_ids].some((id) => scopedEntityIds.has(id)),
       )
     : allVisible;
-  const remoteMems = visibleMems.filter(canScoreRemotely);
-  const l1 = searchMemoriesL1(visibleMems, opts.disclosureEdges, {
+  const remoteMems = access ? visibleMems.flatMap(access.projectMemory) : [];
+  // 主 AI 的约定池只能使用公开副本。幕后查询仍在本地保留私密记忆。
+  const l1 = searchMemoriesL1(opts.pendingIds ? remoteMems : visibleMems, opts.disclosureEdges, {
     ...opts.request,
     strict_entity_scope: false,
     limit: preFetchLimit,
@@ -1046,7 +1005,7 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
   if (
     embCfg?.baseUrl?.trim() &&
     embCfg.model.trim() &&
-    opts.request.query.trim() &&
+    access?.visible(opts.request.query) &&
     remoteMems.length > 0
   ) {
     try {
@@ -1134,14 +1093,15 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
 
   // 语义筛选补齐至多 240 个候选，让无字面命中的相关旧事有机会进入细评。
   // 严禁原地修改 baseCandidates，确保 L3 降级时绝不把 0 分未命中补全塞给主 AI。
-  // 让语义模型看见旧约及其立约原话。只补入已通过分支和可见性校验的候选，不保证入选。
+  const pending = opts.pendingIds?.size ? remoteMems.filter(m => opts.pendingIds!.has(m.memory_id)) : [];
   let l3Input: MemorySearchHit[] = [];
   if (decReady && remoteMems.length > 0) {
+    const remoteById = new Map(remoteMems.map(m => [m.memory_id, m]));
     const ranked = new Map<string, MemorySearchHit>();
-    const pending = opts.pendingIds?.size ? remoteMems.filter(m => opts.pendingIds!.has(m.memory_id)).slice(-32) : [];
     for (const memory of pending) ranked.set(memory.memory_id, { memory, score: 0, reasons: ['未结事项'] });
     for (const hit of baseCandidates) {
-      if (canScoreRemotely(hit.memory)) ranked.set(hit.memory.memory_id, hit);
+      const memory = remoteById.get(hit.memory.memory_id);
+      if (memory) ranked.set(memory.memory_id, { ...hit, memory });
     }
     const supplement = remoteMems.filter(m => !ranked.has(m.memory_id));
     if (remoteMems.length > FULL_COARSE_LIMIT) {
@@ -1155,7 +1115,7 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
   }
 
   // L3 Gemini Decisions 两阶段原文精排
-  let l3Ok = false;
+  let l3: 'off' | 'partial' | 'complete' = 'off';
   if (decReady && l3Input.length > 0 && decCfg) {
     try {
       const effectiveMin = opts.minDecisionScore ?? decCfg.minScore ?? 0;
@@ -1174,30 +1134,44 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
         opts.onProgress,
         opts.request.reserve,
       );
+      l3 = reranked.unscored.size ? 'partial' : 'complete';
+      degradeReasons.push(...reranked.partialWarnings);
       finalCandidates = reranked.hits;
-      if (reranked.partialWarnings.length > 0) {
-        degradeReasons.push(...reranked.partialWarnings);
+      if (l3 === 'partial') {
+        // 两种分数不在同一量纲。交错取两路原序，只恢复实际命中，绝不拿零分语义补全凑数。
+        const fallback = baseCandidates.filter(h => reranked.unscored.has(h.memory.memory_id));
+        finalCandidates = [];
+        for (let i = 0; i < Math.max(reranked.hits.length, fallback.length); i++) {
+          if (reranked.hits[i]) finalCandidates.push(reranked.hits[i]);
+          if (fallback[i]) finalCandidates.push(fallback[i]);
+        }
       }
-      l3Ok = true;
     } catch (err) {
       degradeReasons.push(`L3降级: ${err instanceof Error ? err.message : String(err)}`);
       finalCandidates = baseCandidates;
     }
   }
 
-  const mode: MemorySearchResult['mode'] =
-    l2Ok && l3Ok
-      ? 'full'
-      : l2Ok && !l3Ok
-        ? 'degraded_no_l3'
-        : !l2Ok && l3Ok
-          ? 'degraded_no_l2'
-          : 'fallback_local';
+  // 约定及其原话独立保底。名额不足时先保留已命中的约定，再按新近程度补入，其余仍按分组配额分配。
+  if (pending.length) {
+    const guaranteed = finalCandidates.filter(h => opts.pendingIds!.has(h.memory.memory_id));
+    const seen = new Set(guaranteed.map(h => h.memory.memory_id));
+    pending.sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at).reverse();
+    for (const memory of pending) {
+      if (seen.has(memory.memory_id)) continue;
+      guaranteed.push({ memory, score: 0, reasons: ['未结事项'] });
+      seen.add(memory.memory_id);
+    }
+    finalCandidates = guaranteed.concat(finalCandidates.filter(h => !opts.pendingIds!.has(h.memory.memory_id)));
+  }
+  const mode: MemorySearchResult['mode'] = l2Ok
+    ? l3 === 'complete' ? 'full' : 'degraded_no_l3'
+    : l3 === 'off' ? 'fallback_local' : 'degraded_no_l2';
 
   return {
     hits: takeRanked(finalCandidates, limit, opts.request.reserve),
     mode,
     degrade_reasons: degradeReasons,
-    radar: `${l1.radar}｜通道=${mode}`,
+    radar: `${l1.radar}｜通道=${mode}${l3 === 'partial' ? '（精排部分成功）' : ''}`,
   };
 }

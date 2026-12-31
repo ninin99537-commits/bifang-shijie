@@ -1152,7 +1152,7 @@ describe('全维度深度审计回归测试集', () => {
     expect(dRes.snapshot.threads[0].external_sign).toBe('窗棂留焦痕');
     expect(dRes.snapshot.threads[0].ended_floor).toBe(3);
     expect(dRes.revealedEdges).toHaveLength(1);
-    expect(dRes.snapshot.last_faction_turn_day).toBe(0);
+    expect(dRes.snapshot.last_faction_turn_day).toBeNull();
 
     // 7. 传闻同城兄弟子区按 adjacent 计算而非 far
     const capital: EntityRecord = { ...mkNpc('reg_cap', '京城'), kind: 'region' };

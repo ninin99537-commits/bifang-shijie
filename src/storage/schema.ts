@@ -717,17 +717,25 @@ export const GlobalSettingsSchema = z.object({
   bootstrap_lore_selection: z.record(z.string(), z.array(z.string())).default({}), // 按卡记忆勾选键
 });
 
-/** 导入与同步必须能从清单头完整回溯至根，缺失、重号或循环均拒绝。 */
-export function completeBranchIds(revisions: readonly Revision[], head: string | null): Set<string> | null {
+/** 导入、同步和清理都必须从指定节点完整回溯到根。重复经过的公共祖先只查一次。 */
+export function completeBranchIds(
+  revisions: readonly Pick<RevisionHeader, 'rev_id' | 'parent_rev_id'>[],
+  head: string | null, additional: readonly string[] = [],
+): Set<string> | null {
   const parents = new Map(revisions.map(r => [r.rev_id, r.parent_rev_id]));
   if (parents.size !== revisions.length) return null;
   const ids = new Set<string>();
-  let id = head;
-  while (id !== null) {
-    const parent = parents.get(id);
-    if (!id || ids.has(id) || parent === undefined) return null;
-    ids.add(id);
-    id = parent;
+  for (const start of [head, ...additional]) {
+    if (start === null || ids.has(start)) continue;
+    const path = new Set<string>();
+    let id: string | null = start;
+    while (id !== null && !ids.has(id)) {
+      const parent = parents.get(id);
+      if (!id?.trim() || parent === undefined || path.has(id)) return null;
+      path.add(id);
+      id = parent;
+    }
+    for (const key of path) ids.add(key);
   }
   return ids;
 }
@@ -750,8 +758,22 @@ export const ChatBackupSchema = z
         });
       });
     }
-    if (!completeBranchIds(data.revisions, data.chat.head_rev_id)) {
-      ctx.addIssue({ code: 'custom', path: ['chat', 'head_rev_id'], message: '备份头版本或祖先链不完整' });
+    const valid = completeBranchIds(data.revisions, data.chat.head_rev_id, data.revisions.map(r => r.rev_id));
+    const fail = (message: string) => ctx.addIssue({ code: 'custom', message });
+    if (!cid.trim()) return fail('备份聊天编号为空');
+    if (!valid) return fail('备份头版本或祖先链不完整、循环，或版本编号重复');
+    const memories = new Set<string>(), scenes = new Set<string>();
+    for (const m of data.memories) {
+      if (!m.memory_id.trim() || memories.has(m.memory_id)) return fail('备份记忆编号为空或重复');
+      if (!valid.has(m.created_rev_id) || m.invalidated_rev_ids.some(id => !valid.has(id))) {
+        return fail('备份记忆的创建或失效版本不存在');
+      }
+      memories.add(m.memory_id);
+    }
+    for (const s of data.scenes) {
+      if (!s.scene_id.trim() || scenes.has(s.scene_id)) return fail('备份纪要编号为空或重复');
+      if (!valid.has(s.rev_id)) return fail('备份纪要所属版本不存在');
+      scenes.add(s.scene_id);
     }
   });
 
@@ -761,6 +783,7 @@ export const SyncManifestSchema = z.object({
   head_rev_id: z.string().nullable(),
   cleared: z.literal(true).optional(),
   etag: z.string(),
+  parent_etag: z.string().nullable().optional(),
   updated_at: z.number(),
   files: z.object({
     chat_meta: z.string().optional(),
@@ -982,93 +1005,49 @@ function normalizeDueObject(v: unknown): unknown {
 }
 
 const SOURCE_TYPE_ALIASES: Record<string, z.infer<typeof MemorySourceTypeSchema>> = {
-  亲历: 'witnessed',
-  目击: 'witnessed',
-  听某人说: 'told',
-  听说: 'told',
-  转述: 'told',
-  推测: 'inferred',
-  推断: 'inferred',
-  传闻: 'rumor',
-  流言: 'rumor',
-  系统: 'system',
+  亲历: 'witnessed', 目击: 'witnessed', 听某人说: 'told', 听说: 'told',
+  转述: 'told', 推测: 'inferred', 推断: 'inferred', 传闻: 'rumor',
+  流言: 'rumor', 系统: 'system',
 };
 
 const VISIBILITY_ALIASES: Record<string, z.infer<typeof VisibilitySchema>> = {
-  公开: 'public',
-  保密: 'secret',
-  私密: 'secret',
-  隐秘: 'secret',
+  公开: 'public', 保密: 'secret', 私密: 'secret', 隐秘: 'secret',
   暗线: 'secret',
 };
 
 const SALIENCE_ALIASES: Record<string, 'milestone' | 'high' | 'normal' | 'low'> = {
-  medium: 'normal',
-  mid: 'normal',
-  一般: 'normal',
-  重要: 'high',
-  关键: 'milestone',
-  里程碑: 'milestone',
-  低: 'low',
+  medium: 'normal', mid: 'normal', 一般: 'normal', 重要: 'high',
+  关键: 'milestone', 里程碑: 'milestone', 低: 'low',
 };
 
 const PRESENCE_ALIASES: Record<string, 'on_scene' | 'mentioned' | 'remote'> = {
-  在场: 'on_scene',
-  同场: 'on_scene',
-  仅提及: 'mentioned',
-  提及: 'mentioned',
-  远端联络: 'remote',
-  远端: 'remote',
-  传讯: 'remote',
+  在场: 'on_scene', 同场: 'on_scene', 仅提及: 'mentioned', 提及: 'mentioned',
+  远端联络: 'remote', 远端: 'remote', 传讯: 'remote',
 };
 
 const ENTITY_KIND_ALIASES: Record<string, z.infer<typeof EntityKindSchema>> = {
-  人物: 'npc',
-  角色: 'npc',
-  组织: 'faction',
-  势力: 'faction',
-  地区: 'region',
-  地点: 'region',
+  人物: 'npc', 角色: 'npc', 组织: 'faction', 势力: 'faction',
+  地区: 'region', 地点: 'region',
 };
 
 const THREAD_KIND_ALIASES: Record<string, z.infer<typeof ThreadKindSchema>> = {
-  承诺: 'promise',
-  约定: 'promise',
-  个人暗线: 'personal_plot',
-  暗线: 'personal_plot',
-  世界暗线: 'world_plot',
-  日程: 'schedule',
+  承诺: 'promise', 约定: 'promise', 个人暗线: 'personal_plot', 暗线: 'personal_plot',
+  世界暗线: 'world_plot', 日程: 'schedule',
 };
 
 const RISK_ALIASES: Record<string, z.infer<typeof RiskLevelSchema>> = {
-  低: 'low',
-  中: 'mid',
-  medium: 'mid',
-  高: 'high',
+  低: 'low', 中: 'mid', medium: 'mid', 高: 'high',
 };
 
 const TREND_ALIASES: Record<string, 'rising' | 'stable' | 'falling'> = {
-  上升: 'rising',
-  涨: 'rising',
-  平稳: 'stable',
-  稳定: 'stable',
-  下降: 'falling',
-  跌: 'falling',
+  上升: 'rising', 涨: 'rising', 平稳: 'stable', 稳定: 'stable',
+  下降: 'falling', 跌: 'falling',
 };
 
 const STRENGTH_ALIASES: Record<string, '微' | '小' | '中' | '大'> = {
-  轻微: '微',
-  极微: '微',
-  轻: '微',
-  tiny: '微',
-  较小: '小',
-  small: '小',
-  中等: '中',
-  适中: '中',
-  medium: '中',
-  强烈: '大',
-  强: '大',
-  重大: '大',
+  轻微: '微', 极微: '微', 轻: '微', tiny: '微',
+  较小: '小', small: '小', 中等: '中', 适中: '中',
+  medium: '中', 强烈: '大', 强: '大', 重大: '大',
   large: '大',
 };
 
@@ -1556,6 +1535,7 @@ const ThreadOpInputSchema = z.preprocess(
   }),
 );
 
+export const FACTION_DECISION_CONCEPT = '组织决策';
 export const FactionDecisionSchema = z.object({
   faction_id: z.string().trim().min(1),
   actor_id: z.string().trim().min(1),
@@ -2025,6 +2005,14 @@ export function formatThreadContent(t: ThreadRecord): string {
   return t.kind === 'promise' && t.status === 'active' && t.result
     ? '原约「' + t.content + '」｜当前进展（以此为准）' + t.result
     : t.content;
+}
+
+/** 手动调格和幕后推进共用同一条满格、回退规则。 */
+export function threadClockPatch(t: ThreadRecord, progress: number, steps: number) {
+  const clock_progress = Math.max(0, Math.min(steps, progress));
+  const status: ThreadStatus = clock_progress === steps ? 'converging'
+    : t.status === 'converging' ? 'active' : t.status;
+  return { clock_steps: steps, clock_progress, status };
 }
 
 /** 仅接受 24 小时制时间。说明文字与相对日期一律由模型结合剧情判定。 */

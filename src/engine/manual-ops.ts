@@ -3,6 +3,7 @@ import {
   makeId,
   resourceFieldKey,
   resourceFieldName,
+  threadClockPatch,
   type ClueRecord,
   type EntityRecord,
   type KeyItemRecord,
@@ -379,6 +380,11 @@ export function applyManualThreadPatch(
         const isEnded =
           nextStatus === 'completed' || nextStatus === 'missed' || nextStatus === 'cancelled';
         const next: ThreadRecord = { ...t, ...patch };
+        if (!isEnded && !t.frozen && t.kind !== 'promise' && next.clock_steps != null &&
+            (patch.clock_progress !== undefined || patch.clock_steps !== undefined)) {
+          const steps = Math.max(2, Math.min(12, Math.round(next.clock_steps)));
+          Object.assign(next, threadClockPatch(next, Math.round(next.clock_progress ?? 0), steps));
+        }
         if (t.kind === 'promise' && (next.due_label !== t.due_label || next.due_day !== t.due_day || next.due_minute !== t.due_minute)) {
           // 手填的是绝对日期/剧情日。只更换原话时清除旧锚点，不能把旧钟点移到新日期。
           if (next.due_label !== t.due_label && patch.due_day === undefined) next.due_day = null;

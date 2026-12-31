@@ -1434,7 +1434,7 @@ function stage2Class(t: RunTrace): string {
           </div>
           <div class="ew-set-body">
             <div class="ew-danger">
-              <p>清理孤儿分支会删掉当前指针之外的快照、记忆与纪要，铭刻的记忆会保留。</p>
+              <p>保留当前分支和所有铭刻记忆所在的快照及其祖先。其余快照、记忆与纪要将永久删除。</p>
               <button
                 v-if="!confirmGc"
                 type="button"

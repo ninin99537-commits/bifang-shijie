@@ -387,6 +387,53 @@ function originKeyOf(url: string): string {
   }
 }
 
+/** 直接读取本轮下发的工具契约，阻止宽松解析把错误的变更列表清空。 */
+export function toolArgumentError(tool: LlmToolDef | undefined, input: unknown): string | undefined {
+  if (!tool) return '该工具在本轮不可用';
+  function check(schema: Record<string, unknown>, value: unknown, path: string): string | undefined {
+    if (Array.isArray(schema.anyOf)) {
+      if (schema.anyOf.some(branch => !check(branch, value, path))) return;
+      return path + ' 格式无效';
+    }
+    if (schema.type === 'array') {
+      const item = schema.items as Record<string, unknown>;
+      if (!Array.isArray(value) || (item.type === 'string' && value.some(v => typeof v !== 'string'))) {
+        return path + (item.type === 'string' ? ' 必须是字符串数组' : ' 必须是数组');
+      }
+      if (value.length < Number(schema.minItems)) return path + ' 条目不足';
+      for (const [i, v] of value.entries()) {
+        const err = check(item, v, `${path}[${i}]`);
+        if (err) return err;
+      }
+    } else if (schema.type === 'object') {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return path + ' 必须是对象';
+      const props = schema.properties as Record<string, Record<string, unknown>>;
+      const data = value as Record<string, unknown>;
+      for (const [key, v] of Object.entries(data)) {
+        if (!Object.hasOwn(props, key)) return key + ' 不在本轮工具契约中';
+        const err = check(props[key], v, path ? path + '.' + key : key);
+        if (err) return err;
+      }
+      for (const key of (schema.required ?? []) as string[]) {
+        if (!Object.hasOwn(data, key) || (typeof data[key] === 'string' && !data[key].trim())) {
+          return (path ? path + '.' : '') + key + ' 必填';
+        }
+      }
+    } else if (schema.type === 'integer' ? !Number.isInteger(value) : typeof value !== schema.type) {
+      return path + ' 类型错误';
+    } else if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+      return path + ' 须选 ' + schema.enum.join('|');
+    } else if (typeof value === 'string' && (value.trim().length < Number(schema.minLength) ||
+        (typeof schema.pattern === 'string' && !new RegExp(schema.pattern).test(value)))) {
+      return path + ' 格式无效';
+    } else if (typeof value === 'number' && (value < Number(schema.minimum) || value > Number(schema.maximum))) {
+      return path + ' 超出允许范围';
+    }
+    return undefined;
+  }
+  return check(tool.function.parameters, input, '');
+}
+
 function normalizeToolCalls(rawList: unknown): LlmToolCall[] {
   if (!Array.isArray(rawList)) return [];
   return rawList
@@ -439,6 +486,8 @@ function parseSseAccumulator() {
   let completed = false;
   let sseError: OpenAiPayload['error'];
   const toolMap = new Map<number, { id: string; name: string; arguments: string }>();
+  const indexById = new Map<string, number>();
+  let lastIndex = -1;
 
   const feedLine = (rawLine: string): boolean => {
     const line = rawLine.trim();
@@ -486,15 +535,16 @@ function parseSseAccumulator() {
       for (const rawTc of delta.tool_calls) {
         if (!rawTc || typeof rawTc !== 'object') continue;
         const tc = rawTc as { index?: unknown; id?: unknown; function?: { name?: unknown; arguments?: unknown } };
-        const hasId = typeof tc.id === 'string' && tc.id.length > 0;
-        const idx =
-          typeof tc.index === 'number' && Number.isInteger(tc.index)
-            ? tc.index
-            : !hasId && toolMap.size > 0
-              ? toolMap.size - 1
-              : toolMap.size;
+        const id = typeof tc.id === 'string' ? tc.id.trim() : '';
+        const explicit = typeof tc.index === 'number' && Number.isInteger(tc.index) ? tc.index : undefined;
+        const idx = (id ? indexById.get(id) : undefined) ?? explicit ??
+          (!id && lastIndex >= 0 ? lastIndex : Math.max(-1, ...toolMap.keys()) + 1);
+        lastIndex = idx;
         const slot = toolMap.get(idx) ?? { id: '', name: '', arguments: '' };
-        if (hasId) slot.id = tc.id as string;
+        if (id) {
+          slot.id = id;
+          indexById.set(id, idx);
+        }
         if (typeof tc.function?.name === 'string' && tc.function.name) {
           if (!slot.name || slot.name !== tc.function.name) slot.name += tc.function.name;
         }
@@ -603,6 +653,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
       const usedBreakpoints = !usePlainStrings && /claude/i.test(config.model) && req.messages.length >= 2;
       const sendStreamOptions = !noStreamOptionsOriginModels.has(originModelKey);
 
+      let receivedResponse = false;
       try {
         const body: Record<string, unknown> = {
           model: config.model.trim(),
@@ -626,6 +677,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
           body: JSON.stringify(body),
           signal: ctrl.signal,
         });
+        receivedResponse = true;
         if (!res.ok) {
           const text = await res.text().catch(() => '');
           if (
@@ -639,7 +691,8 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
             noStreamOptionsOriginModels.add(originModelKey);
             continue;
           }
-          if (res.status === 400 && usedBreakpoints && !plainFallbackUsed && !req.signal?.aborted) {
+          if (res.status === 400 && usedBreakpoints && !plainFallbackUsed && !req.signal?.aborted &&
+              /cache_control|\bephemeral\b|content.{0,60}(?:\bstring\b|\barray\b|\bblocks?\b|字符串|数组)|\b(?:string|array)\b.{0,40}content/i.test(text)) {
             plainFallbackUsed = true;
             plainMessageOriginModels.add(originModelKey);
             continue;
@@ -674,24 +727,15 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         if (choice?.finish_reason === 'content_filter' && !contentStr.trim() && toolCalls.length === 0) {
           throw new Error('模型输出被安全策略拦截（content_filter），请稍后重试或调整模型');
         }
-        const hasBrokenToolArgs = toolCalls.some((tc) => {
-          try {
-            JSON.parse(tc.function.arguments || '{}');
-            return false;
-          } catch {
-            return true;
-          }
-        });
-        if (!req.allowTruncated && choice?.finish_reason === 'length' && (toolCalls.length === 0 || hasBrokenToolArgs)) {
+        if (!req.allowTruncated && choice?.finish_reason === 'length') {
           throw new Error(
             `模型输出达到 max_tokens(${body.max_tokens}) 上限被截断，请在「轨迹与设置」调大最大输出 Token 后重试`,
           );
         }
+        const reasoning = msg?.reasoning_content || msg?.reasoning;
         return {
           content: contentStr,
-          ...(typeof msg?.reasoning_content === 'string' && msg.reasoning_content
-            ? { reasoning_content: msg.reasoning_content }
-            : {}),
+          ...(typeof reasoning === 'string' && reasoning ? { reasoning_content: reasoning } : {}),
           tool_calls: toolCalls,
           usage: extractTokenUsage(data.usage),
           raw: data,
@@ -706,6 +750,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
           throw new DOMException('已中断', 'AbortError');
         }
         if (err instanceof TypeError) {
+          if (receivedResponse) throw new Error('响应传输中断，已停止自动重发以免重复扣费');
           const elapsedMs = Date.now() - attemptStartedAt;
           if (elapsedMs >= 15_000) {
             throw new Error(

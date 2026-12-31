@@ -403,6 +403,7 @@ describe('Agent 级四大世界仿真机制与宏观刻度收口', () => {
     expect(res.revision.snapshot.relations.some((r) => r.to_id === 'PLAYER' && r.relation_type === '留意')).toBe(
       true,
     );
-    expect(res.scene?.narrative_markdown).toBe('1. 罗德里格斯在旧泳池截获铁盒帮一批烟弹\n2. 铁盒帮被迫收缩');
+    expect(res.scene?.narrative_markdown).toContain('罗德里格斯对主角 → 关系更新：记住了这个新生');
+    expect(res.scene?.narrative_markdown).not.toContain('铁盒帮被迫收缩');
   });
 });

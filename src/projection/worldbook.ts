@@ -84,12 +84,10 @@ function formatRelationAnchorLine(
   npc: EntityRecord,
   rel: RelationEdge | undefined,
   stanceEnabled = true,
-  isSafe: (text?: string) => boolean = () => true,
 ): string {
   const romanceOn = isEntityRomanceActive(npc);
   const impression = rel?.impression?.trim();
-  const safeImpression = impression && isSafe(impression) ? impression : '';
-  if (!romanceOn && !stanceEnabled && !safeImpression) return '';
+  if (!romanceOn && !stanceEnabled && !impression) return '';
   if (!rel && !npc.core_boundary) return '';
   const attach = npc.attachment_style ? `（${ATTACHMENT_LABEL[npc.attachment_style]}）` : '';
   const parts: string[] = [];
@@ -129,8 +127,8 @@ function formatRelationAnchorLine(
   if (rel?.tags?.length) {
     parts.push(`关系印象：${rel.tags.slice(0, 4).join('、')}`);
   }
-  if (safeImpression) {
-    parts.push(`对主角印象：${safeImpression}`);
+  if (impression) {
+    parts.push(`对主角印象：${impression}`);
   }
   if (npc.core_boundary?.trim()) {
     parts.push(`底线：${npc.core_boundary.trim()}`);
@@ -148,18 +146,19 @@ function recentlyCompleted(t: ThreadRecord, day: number | null, floor?: number):
 const ongoing = (t: ThreadRecord) => t.status === 'active' || t.status === 'incubating' || t.status === 'converging';
 
 /** 当地只留下能观察到的表象，不带出暗线内情。 */
-function localSigns(snap: WorldSnapshot, regionIds: ReadonlySet<string>, day: number | null, floor?: number): string[] {
+function localSigns(snap: WorldSnapshot, regionIds: ReadonlySet<string>, day: number | null,
+  floor?: number, visible = buildSecretNameFilter(snap.entities)): string[] {
   const active: string[] = [];
   const completed: string[] = [];
   for (const t of snap.threads) {
     const sign = t.external_sign?.trim();
-    if (!sign || !t.location_region_id || !regionIds.has(t.location_region_id)) continue;
+    if (!sign || !visible(sign) || !t.location_region_id || !regionIds.has(t.location_region_id)) continue;
     if (ongoing(t)) active.push(sign);
     else if (recentlyCompleted(t, day, floor)) completed.push(`近期残迹：${sign}`);
   }
   const signs = new Set([...active, ...completed.slice(-2)]);
   for (const r of snap.rumors) {
-    if (r.status === 'ripe' && r.external_sign?.trim() && r.origin_region_id && regionIds.has(r.origin_region_id)) {
+    if (r.status === 'ripe' && r.external_sign && visible(r.external_sign) && r.origin_region_id && regionIds.has(r.origin_region_id)) {
       signs.add(r.external_sign.trim());
     }
   }
@@ -194,7 +193,8 @@ export function projectBackstageEnvironment(
 
 /** 公开传闻按实际所在地判断，地区路径只在展示时倒序。 */
 export function collectReachablePublicRumors(rev: Revision, commSpeed?: CommSpeed) {
-  return partitionRumors(rev, reachableRumorsAt(rev.snapshot.rumors, rev.player_region_id, rev.snapshot.entities, rev.story_day, commSpeed));
+  const view = publicKnowledge(rev, commSpeed);
+  return partitionRumors(view.revision, view.reachable);
 }
 
 function partitionRumors(rev: Revision, reachable: ReturnType<typeof reachableRumorsAt>) {
@@ -226,8 +226,12 @@ export function partitionPublicWorldThreads(
   rev: Revision,
   playerRegionIdSet: ReadonlySet<string>,
 ): { ambientBlueLight: ThreadRecord[]; recallable: ThreadRecord[] } {
+  return partitionThreads(publicKnowledge(rev).revision, playerRegionIdSet);
+}
+
+function partitionThreads(rev: Revision, playerRegionIdSet: ReadonlySet<string>) {
   const scored = rev.snapshot.threads
-    .filter(t => t.visibility === 'public' && (t.kind === 'schedule' || t.kind === 'world_plot') &&
+    .filter(t => (t.kind === 'schedule' || t.kind === 'world_plot') &&
       (ongoing(t) || (t.kind === 'world_plot' && recentlyCompleted(t, rev.story_day, rev.floor))))
     .map((t) => {
       let score = 0;
@@ -252,14 +256,15 @@ export function buildSnapshotRecallCandidates(rev: Revision, commSpeed?: CommSpe
   return partitionSnapshotRecall(rev, commSpeed).candidates;
 }
 
-export function partitionSnapshotRecall(rev: Revision, commSpeed?: CommSpeed) {
-  const { playerRegionChain, recallable: recallRumors } = collectReachablePublicRumors(rev, commSpeed);
+export function partitionSnapshotRecall(source: Revision, commSpeed?: CommSpeed) {
+  const { revision: rev, reachable } = publicKnowledge(source, commSpeed);
+  const { playerRegionChain, recallable: recallRumors } = partitionRumors(rev, reachable);
   const playerRegionIdSet = new Set(playerRegionChain.map((r) => r.entity_id));
-  const { recallable: recallThreads, ambientBlueLight } = partitionPublicWorldThreads(rev, playerRegionIdSet);
+  const { recallable: recallThreads, ambientBlueLight } = partitionThreads(rev, playerRegionIdSet);
   const entityById = new Map(rev.snapshot.entities.map((e) => [e.entity_id, e]));
   const isPublicEntity = (id: string): boolean => {
     const e = entityById.get(id);
-    return Boolean(e && e.status !== 'archived' && e.visibility !== 'secret');
+    return Boolean(e && e.status !== 'archived');
   };
   const out: MemoryRecord[] = [];
 
@@ -307,11 +312,7 @@ export function partitionSnapshotRecall(rev: Revision, commSpeed?: CommSpeed) {
     });
   }
 
-  const safe = buildSecretNameFilter(rev.snapshot.entities);
-  const pending = rev.snapshot.threads.filter((t) => t.kind === 'promise' && t.status === 'active' &&
-    t.visibility === 'public' && (!t.owner_id || isPublicEntity(t.owner_id)) &&
-    t.counterparty_ids.every((id) => id === 'PLAYER' || isPublicEntity(id)) &&
-    safe([t.title, t.content, t.due_label, t.result].join(' ')));
+  const pending = rev.snapshot.threads.filter(t => t.kind === 'promise' && t.status === 'active');
   for (const t of [...pending, ...recallThreads]) {
     const promise = t.kind === 'promise';
     const owner = t.owner_id ? entityById.get(t.owner_id)?.name : undefined;
@@ -352,7 +353,7 @@ export function partitionSnapshotRecall(rev: Revision, commSpeed?: CommSpeed) {
       reveal_order: rev.story_order,
       created_rev_id: rev.rev_id,
       invalidated_rev_ids: [],
-      content_hash: hashText(`thread:${t.thread_id}:${summary}`),
+      content_hash: hashText(JSON.stringify([t.thread_id, summary, t.catalyst, regName])),
       story_time: t.last_progress_time || rev.story_time,
       story_day: rev.story_day,
       created_at: rev.created_at,
@@ -365,35 +366,15 @@ export function partitionSnapshotRecall(rev: Revision, commSpeed?: CommSpeed) {
 function visibleAliasesForEntity(
   entity: EntityRecord,
   rev: Revision,
-  entityById?: ReadonlyMap<string, EntityRecord>,
+  entityById: ReadonlyMap<string, EntityRecord>,
 ): string[] {
   const names = new Set([entity.name, ...entity.aliases]);
-  const map = entityById ?? new Map(rev.snapshot.entities.map((e) => [e.entity_id, e]));
-  // 仅合并已到达 reveal_order 的身份等价揭晓边（实为/曝光为），严禁串触发隶属组织或泄露 secret/unintroduced/archived 实体名
+  // 公开快照已按揭晓顺序过滤，只有身份等价边可以串联关键词。
   for (const edge of rev.snapshot.disclosure_edges) {
-    if (edge.reveal_order > rev.story_order) continue;
     if (edge.relation !== '实为' && edge.relation !== '曝光为') continue;
-    if (edge.subject_id === entity.entity_id) {
-      const target = map.get(edge.object_id);
-      if (
-        target &&
-        target.visibility !== 'secret' &&
-        target.status !== 'archived' &&
-        target.status !== 'unintroduced'
-      ) {
-        names.add(target.name);
-      }
-    } else if (edge.object_id === entity.entity_id) {
-      const src = map.get(edge.subject_id);
-      if (
-        src &&
-        src.visibility !== 'secret' &&
-        src.status !== 'archived' &&
-        src.status !== 'unintroduced'
-      ) {
-        names.add(src.name);
-      }
-    }
+    const peer = edge.subject_id === entity.entity_id ? entityById.get(edge.object_id)
+      : edge.object_id === entity.entity_id ? entityById.get(edge.subject_id) : undefined;
+    if (peer && peer.status !== 'archived' && peer.status !== 'unintroduced') names.add(peer.name);
   }
   return [...names].filter(Boolean);
 }
@@ -418,31 +399,27 @@ export interface WorldbookOptions {
 
 /** 纯函数：从不可变 Revision 快照投影出零剧透的世界书条目 */
 export function projectWorldbookEntries(
-  rev: Revision,
+  source: Revision,
   opts?: WorldbookOptions,
 ): WorldbookEntrySpec[] {
+  const { revision: rev, entities, reachable, visible, projectMemory } = publicKnowledge(source, opts?.commSpeed);
   const snap = rev.snapshot;
   const entries: WorldbookEntrySpec[] = [];
-  const entityById = new Map(snap.entities.map((e) => [e.entity_id, e]));
-  const nameById = new Map(snap.entities.map((e) => [e.entity_id, e.name]));
-  const secretEntityIds = new Set(
-    snap.entities.filter((e) => e.visibility === 'secret').map((e) => e.entity_id),
-  );
-  const isSafePublicName = buildSecretNameFilter(snap.entities);
+  const entityById = new Map(entities.map(e => [e.entity_id, e]));
+  const schemes = new Map(source.snapshot.entities.map(e => [e.entity_id, e.state.secret_scheme]));
+  const safeScheme = buildSecretNameFilter(source.snapshot.entities);
   const relationsByFrom = new Map<string, RelationEdge[]>();
   for (const r of snap.relations) {
-    if (r.visibility === 'secret') continue;
     const arr = relationsByFrom.get(r.from_id) ?? [];
     arr.push(r);
     relationsByFrom.set(r.from_id, arr);
   }
   const isEntityPublicVisible = (id: string): boolean => {
     if (id === 'PLAYER') return true;
-    if (secretEntityIds.has(id)) return false;
     const ent = entityById.get(id);
-    return !ent || ent.status !== 'archived';
+    return !!ent && ent.status !== 'archived';
   };
-  const nameOf = (id: string) => (id === 'PLAYER' ? '你' : (nameById.get(id) ?? id));
+  const nameOf = (id: string) => (id === 'PLAYER' ? '你' : (entityById.get(id)?.name ?? id));
   const groupReputationOf = (entityId: string): string => {
     const edge = (relationsByFrom.get(entityId) ?? []).find(
       (r) => r.to_id === 'PLAYER',
@@ -451,19 +428,17 @@ export function projectWorldbookEntries(
     const parts = [edge.relation_type?.trim(), edge.summary?.trim()].filter(Boolean);
     return parts.join('·');
   };
-  const { entities, reachable } = publicKnowledge(rev, opts?.commSpeed);
   const npcs = entities.filter((e) => e.kind === 'npc');
   const activeNpcs = npcs.filter((e) => e.status === 'active');
   const unintroducedNpcs = npcs.filter((e) => e.status === 'unintroduced');
   const sleepingNpcs = npcs.filter((e) => e.status === 'sleeping_auto' || e.status === 'sleeping_manual');
   const deceasedNpcs = npcs.filter((e) => e.status === 'deceased');
-  const publicEntityById = new Map(entities.map((e) => [e.entity_id, e]));
-  const playerRegion = rev.player_region_id ? publicEntityById.get(rev.player_region_id) : undefined;
+  const playerRegion = rev.player_region_id ? entityById.get(rev.player_region_id) : undefined;
 
   const { playerRegionChain, ambientBlueLight: ambientRumors } = partitionRumors(rev, reachable);
   const playerRegionIdSet = new Set(playerRegionChain.map((r) => r.entity_id));
-  const { ambientBlueLight: publicThreads } = partitionPublicWorldThreads(rev, playerRegionIdSet);
-  const publicMetrics = snap.metrics.filter((m) => m.visibility === 'public');
+  const { ambientBlueLight: publicThreads } = partitionThreads(rev, playerRegionIdSet);
+  const publicMetrics = snap.metrics;
   const activeContinuation = (snap.continuation_points ?? []).map((s) => s.trim()).filter(Boolean);
   const proto = snap.protagonist;
   const activeProtoStatus =
@@ -486,7 +461,7 @@ export function projectWorldbookEntries(
   const publicFactions = entities.filter((e) => e.kind === 'faction' && e.status === 'active');
   const deceasedFactions = entities.filter((e) => e.kind === 'faction' && e.status === 'deceased');
   const visibleController = (reg: EntityRecord) =>
-    isSafePublicName(reg.controller) && (!reg.ruler_faction_id || publicEntityById.get(reg.ruler_faction_id)?.status === 'active')
+    reg.controller && (!reg.ruler_faction_id || entityById.get(reg.ruler_faction_id)?.status === 'active')
       ? reg.controller : '';
   const letters = unreadReaches(activeNpcs);
   const quietNpcs = [...unintroducedNpcs, ...sleepingNpcs];
@@ -553,9 +528,7 @@ export function projectWorldbookEntries(
     if (resources) pLines.push(`- 资源：${resources}`);
     overviewLines.push(pLines.join('\n'));
   }
-  const visiblePlayerRegionChain = playerRegionChain
-    .map((r) => publicEntityById.get(r.entity_id))
-    .filter((r): r is EntityRecord => r !== undefined && isEntityPublicVisible(r.entity_id));
+  const visiblePlayerRegionChain = playerRegionChain.filter(r => isEntityPublicVisible(r.entity_id));
   if (visiblePlayerRegionChain.length > 0) {
     const visibleCurrent =
       playerRegion && isEntityPublicVisible(playerRegion.entity_id) ? playerRegion : undefined;
@@ -587,14 +560,16 @@ export function projectWorldbookEntries(
     }
   }
 
-  const localAnomalies = localSigns(snap, playerRegionIdSet, rev.story_day, rev.floor);
+  const localAnomalies = localSigns(source.snapshot, playerRegionIdSet, rev.story_day, rev.floor, visible);
   if (localAnomalies.length > 0) {
     overviewLines.push('【本地异象（仅表象，内情未明）】\n' + localAnomalies.map((s) => `- ${s}`).join('\n'));
   }
   if (publicMetrics.length > 0) {
-    const metricTier = (v: number): string => (v >= 80 ? '高危临界' : v >= 60 ? '趋紧' : v >= 35 ? '中等' : '平稳');
+    const metricTier = ({ kind, value: v }: WorldSnapshot['metrics'][number]) => kind === 'growth'
+      ? v >= 100 ? '已完成' : v >= 80 ? '接近完成' : v >= 35 ? '稳步推进' : '起步阶段'
+      : v >= 80 ? '高危临界' : v >= 60 ? '趋紧' : v >= 35 ? '中等' : '平稳';
     const trendZh: Record<string, string> = { rising: '走高', stable: '持平', falling: '回落' };
-    overviewLines.push('局势风向：' + publicMetrics.map((m) => `${m.name}（${metricTier(m.value)}·${trendZh[m.trend] ?? '持平'}）`).join('；'));
+    overviewLines.push('局势风向：' + publicMetrics.map((m) => `${m.name}（${metricTier(m)}·${trendZh[m.trend] ?? '持平'}）`).join('；'));
   }
   if (ambientRumors.length > 0) {
     overviewLines.push('【本地风声】\n' + ambientRumors.map(({ rumor, delayDays }) => (delayDays > 0 ? `- ${rumor.mutated_text}（外地传来 · 约${delayDays}天前的消息）` : `- ${rumor.mutated_text}`)).join('\n'));
@@ -658,8 +633,7 @@ export function projectWorldbookEntries(
 
   // 全部公开组织名录（同属一地归组缩进 + 子派系挂母组织下；保密组织严禁泄出）
   emitGroupedTree('【已知组织】', publicFactions, (fac, pTag) => {
-    const leader = isSafePublicName(fac.leader_name) ? fac.leader_name : '';
-    const meta = [pTag, leader, fac.territory || ''].filter(Boolean).join('｜');
+    const meta = [pTag, fac.leader_name, fac.territory].filter(Boolean).join('｜');
     const head = meta ? `${fac.name}（${meta}）` : fac.name;
     const tail = fac.state.doing || fac.faction_goal || fac.identity_anchor;
     const rep = groupReputationOf(fac.entity_id);
@@ -721,8 +695,8 @@ export function projectWorldbookEntries(
     for (const it of keyItems) {
       const ownerLabel = normalizePlayerLabel(it.owner);
       const meta = [
-        isSafePublicName(ownerLabel) ? `属:${ownerLabel}` : '',
-        isSafePublicName(it.location) ? `存:${it.location.trim()}` : '',
+        ownerLabel ? `属:${ownerLabel}` : '',
+        it.location ? `存:${it.location.trim()}` : '',
         it.status || '',
       ]
         .filter(Boolean)
@@ -755,7 +729,7 @@ export function projectWorldbookEntries(
   }
 
   // 1.5 独立蓝灯：未解线索与信息差（严格过滤 secret 幕后秘密，仅输出公开/主角已察觉线索与知情边界）
-  const publicClues = normalizeClues((snap.clues ?? []).filter(c => c.visibility === 'public'));
+  const publicClues = normalizeClues(snap.clues);
   if (publicClues.length > 0) {
     const clueKindZh: Record<string, string> = {
       clue: '线索',
@@ -766,12 +740,10 @@ export function projectWorldbookEntries(
       '以下为尚未结案的线索与角色间信息差。叙事须严格遵守「知情者 / 未知者」边界，切勿让不知情角色凭空知晓真相：',
     ];
     for (const c of publicClues) {
-      const visibleKnowers = c.knowers.filter((n) => isSafePublicName(n));
-      const visibleMisinformed = c.misinformed.filter((n) => isSafePublicName(n));
       const parts = [
         `[${clueKindZh[c.kind] ?? '线索'}] ${c.title}：${c.question}`,
-        visibleKnowers.length ? `知情：${visibleKnowers.join('、')}` : '',
-        visibleMisinformed.length ? `未知/误解：${visibleMisinformed.join('、')}` : '',
+        c.knowers.length ? `知情：${c.knowers.join('、')}` : '',
+        c.misinformed.length ? `未知/误解：${c.misinformed.join('、')}` : '',
         c.confirmed_facts.length ? `已确认：${c.confirmed_facts.join('；')}` : '',
         c.next_step ? `待推进：${c.next_step}` : '',
       ].filter(Boolean);
@@ -801,19 +773,14 @@ export function projectWorldbookEntries(
       .filter((r) => isEntityPublicVisible(r.to_id))
       .flatMap((r) =>
         (r.modifiers ?? [])
-          .filter((m) => m.unresolved && m.visibility !== 'secret')
+          .filter((m) => m.unresolved)
           .map((m) => `对${nameOf(r.to_id)}：${m.label}`),
       );
     const publicPromises = snap.threads.filter(
-      (t) =>
-        t.kind === 'promise' &&
-        t.owner_id === npc.entity_id &&
-        t.status === 'active' &&
-        t.visibility === 'public' &&
-        isSafePublicName(formatThreadContent(t)) && (!t.due_label || isSafePublicName(t.due_label)),
+      t => t.kind === 'promise' && t.owner_id === npc.entity_id && t.status === 'active',
     );
-    const rawSecretScheme = entityById.get(npc.entity_id)?.state.secret_scheme?.trim() || '';
-    const directorScheme = rawSecretScheme && isSafePublicName(rawSecretScheme) ? rawSecretScheme : '';
+    const rawSecretScheme = schemes.get(npc.entity_id)?.trim() || '';
+    const directorScheme = safeScheme(rawSecretScheme) ? rawSecretScheme : '';
     // 蓝灯【活跃众人近况】已包含 位置/在做/打算，绿灯只补充深度静态档案、深层状态与写手控场底牌，不再重复输出
     const lines = [
       `【${npc.name}】${npc.identity_anchor || ''}`,
@@ -836,7 +803,7 @@ export function projectWorldbookEntries(
       npc.state.resources ? `筹码：${npc.state.resources}` : '',
       npc.state.injury_stamina ? `身体：${npc.state.injury_stamina}` : '',
       npc.state.attire_items ? `随身：${npc.state.attire_items}` : '',
-      formatRelationAnchorLine(npc, rel, opts?.stanceEnabled !== false, isSafePublicName),
+      formatRelationAnchorLine(npc, rel, opts?.stanceEnabled !== false),
       peerRels.length > 0
         ? `人际：${peerRels.slice(0, 6).map((r) => `${nameOf(r.to_id)}(${r.relation_type || r.summary})`).join('；')}`
         : '',
@@ -949,7 +916,6 @@ export function projectWorldbookEntries(
     const peerRels = (relationsByFrom.get(npc.entity_id) ?? []).filter(
       (r) =>
         r.to_id !== 'PLAYER' &&
-        r.visibility !== 'secret' &&
         isEntityPublicVisible(r.to_id) &&
         (r.relation_type || r.summary),
     );
@@ -1046,7 +1012,7 @@ export function projectWorldbookEntries(
 
   const formatPublicNames = (ids: readonly string[]) => {
     const names = npcs.filter((e) => e.status !== 'archived' && e.status !== 'unintroduced' &&
-      isSafePublicName(e.name) && (ids.includes(e.entity_id) || e.merged_from_ids?.some((mid) => ids.includes(mid)))).map((e) => e.name);
+      (ids.includes(e.entity_id) || e.merged_from_ids?.some((mid) => ids.includes(mid)))).map((e) => e.name);
     if (ids.includes('PLAYER')) names.unshift('主角');
     return names.join('、');
   };
@@ -1073,10 +1039,11 @@ export function projectWorldbookEntries(
 
   // 3.9 铭刻记忆（玩家手动铭刻或关系重大里程碑，直通主 AI 常驻槽位；自带失效检查）
   const onBranch = (id: string) => id === rev.rev_id || opts?.ancestorRevIds?.has(id);
-  const visibleMemory = (m: MemoryRecord) => m.kind !== 'reflection' && m.visibility !== 'secret' &&
-    m.reveal_order <= rev.story_order && (!opts?.ancestorRevIds || onBranch(m.created_rev_id)) &&
-    !m.invalidated_rev_ids.some(onBranch);
-  const pinnedRows = (opts?.pinnedMemories ?? []).filter(m => m.pinned && visibleMemory(m));
+  const visibleMemories = (rows: readonly MemoryRecord[] = []) => rows
+    .filter(m => m.reveal_order <= rev.story_order && (!opts?.ancestorRevIds || onBranch(m.created_rev_id)) &&
+      !m.invalidated_rev_ids.some(onBranch))
+    .flatMap(projectMemory);
+  const pinnedRows = visibleMemories(opts?.pinnedMemories).filter(m => m.pinned);
   const pinnedIdSet = new Set(pinnedRows.map((m) => m.memory_id));
   if (pinnedRows.length > 0) {
     const pinnedLines = pinnedRows.map((m) => {
@@ -1098,8 +1065,8 @@ export function projectWorldbookEntries(
   }
 
   // 4. 宏观时间线目录索引（<=250 全量 / >250 混合精选，自带失效检查，跳过已在铭刻栏全量展开的纪要防重复）
-  const chronicleRows = (opts?.chronicleIndex ?? [])
-    .filter(m => isNarrativeRecord(m) && visibleMemory(m) && !pinnedIdSet.has(m.memory_id))
+  const chronicleRows = visibleMemories(opts?.chronicleIndex)
+    .filter(m => isNarrativeRecord(m) && !pinnedIdSet.has(m.memory_id))
     .slice(-CHRONICLE_INDEX_LIMIT);
   if (chronicleRows.length > 0) {
     const indexLines = chronicleRows.map((m) => {
@@ -1121,7 +1088,7 @@ export function projectWorldbookEntries(
   }
 
   // 5. 相关历史记忆完整详情回流（含重要原话台词，零剧透过滤隐藏反思、保密记忆、失效旧账与超前揭晓序，并跳过已常驻铭刻项防重复）
-  const recalled = (opts?.recalledMemories ?? []).filter(m => visibleMemory(m) && !pinnedIdSet.has(m.memory_id));
+  const recalled = visibleMemories(opts?.recalledMemories).filter(m => !pinnedIdSet.has(m.memory_id));
   if (recalled.length > 0) {
     const isUncertain = (m: MemoryRecord) => isUncertainMemory(m) || m.source_type === 'told' || m.memory_id.startsWith('vthr:');
     const formatLine = (m: MemoryRecord) => {

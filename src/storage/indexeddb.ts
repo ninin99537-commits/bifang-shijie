@@ -1,4 +1,4 @@
-import { MAX_RUN_TRACES_PER_CHAT, advanceRoundHead, cursorAfterPush, normalizeChatMeta, normalizeMemoryRecord, normalizeRevision, pruneInvalidatedRevs, resetChatMeta, syncStamp, type GcResult, type RoundCommitPayload, type SyncPullCommitPayload, type WorldRepository } from './repository';
+import { MAX_RUN_TRACES_PER_CHAT, advanceRoundHead, cursorAfterPush, gcKeepIds, normalizeChatMeta, normalizeMemoryRecord, normalizeRevision, pruneInvalidatedRevs, resetChatMeta, syncStamp, type GcResult, type RoundCommitPayload, type SyncPullCommitPayload, type WorldRepository } from './repository';
 import { ChatBackupSchema, extractRevisionHeader } from './schema';
 import { normalizeClues } from './clues';
 import type { BootstrapTemplate, ChatBackup, ChatMeta, MemoryRecord, MemoryVector, Revision, RevisionHeader, RunTrace, SceneRecord } from './schema';
@@ -455,22 +455,27 @@ export class IndexedDbWorldRepository implements WorldRepository {
         // 其他窗口可能已推进或切换分支，必须在删除事务内沿实际头指针回溯。
         const chat: ChatMeta | undefined = await reqToPromise(tx.objectStore('chats').get(chatId));
         const revisions = tx.objectStore('revisions');
-        const keepRevIds = new Set<string>();
-        let id = chat?.head_rev_id;
-        while (id && !keepRevIds.has(id)) {
-          const rev: Revision | undefined = await reqToPromise(revisions.get(id));
-          if (!rev || rev.chat_id !== chatId) throw new Error('当前分支不完整，已停止清理');
-          keepRevIds.add(id);
-          id = rev.parent_rev_id;
-        }
-        for (const extra of requested) keepRevIds.add(extra);
+        const headers: RevisionHeader[] = await reqToPromise(tx.objectStore('revision_headers').index('chat_id').getAll(chatId));
+        const memStore = tx.objectStore('memories');
+        const pins: string[] = [];
+        await new Promise<void>((resolve, reject) => {
+          const req = memStore.index('chat_id').openCursor(chatId);
+          req.onerror = () => reject(req.error);
+          req.onsuccess = () => {
+            const cursor = req.result;
+            if (!cursor) return resolve();
+            const m = cursor.value as MemoryRecord;
+            if (m.pinned || m.kind === 'pinned') pins.push(m.created_rev_id);
+            cursor.continue();
+          };
+        });
+        const keepRevIds = gcKeepIds(headers, chat?.head_rev_id ?? null, requested, pins);
         const orphan = (pk: IDBValidKey) => !keepRevIds.has(String(pk));
         const deletedRevisions = await deleteByIndexKeyCursor(revisions, 'chat_id', chatId, orphan);
         await deleteByIndexKeyCursor(tx.objectStore('revision_headers'), 'chat_id', chatId, orphan);
 
         let deletedMemories = 0;
         const liveMemIds = new Set<string>();
-        const memStore = tx.objectStore('memories');
         await new Promise<void>((resolve, reject) => {
           const req = memStore.index('chat_id').openCursor(chatId);
           req.onsuccess = () => {

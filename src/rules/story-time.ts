@@ -3,7 +3,7 @@ import { isCalendarDayMode, parseClockMinutes, parseStoryDay, type ThreadRecord,
 // 时辰取中点（子时 00:00、丑时 02:00），仅用于按时长估算跨日。
 const SHICHEN = ['子时', '丑时', '寅时', '卯时', '辰时', '巳时', '午时', '未时', '申时', '酉时', '戌时', '亥时'];
 
-function storyMinutes(text: string): number | null {
+export function storyMinutes(text: string): number | null {
   const clock = text.match(/(?<!\d)\d{1,2}:\d{2}(?!\d)/);
   if (clock) return parseClockMinutes(clock[0]);
   const index = SHICHEN.findIndex((name) => text.includes(name));
@@ -50,8 +50,9 @@ export function resolveStoryStep(input: StoryStep) {
   const elapsed = elapsedDays(input);
   const unknown = prev === null && !storyTime.trim() && daysElapsed == null && timeSpanHours == null;
   const storyDay = unknown ? null : parseStoryDay(storyTime, (prev ?? 1) + elapsed);
-  const calendarShift = prev !== null && storyDay !== null && !isCalendarDayMode(prevStoryTime, prev)
-    && isCalendarDayMode(storyTime, storyDay) ? storyDay - prev - elapsed : undefined;
+  const calendarShift = prev !== null && storyDay !== null && parseStoryDay(storyTime) !== null &&
+    isCalendarDayMode(prevStoryTime, prev) !== isCalendarDayMode(storyTime, storyDay)
+    ? storyDay - prev - elapsed : undefined;
   const dayAdvanced = prev === null || storyDay === null || calendarShift !== undefined
     ? elapsed : Math.max(0, storyDay - prev);
   return { storyDay, dayAdvanced, calendarShift };
@@ -69,7 +70,7 @@ export function rebaseSnapshotDays(snap: WorldSnapshot, shift: number, time: str
   if (snap.protagonist?.status_until_day != null) snap.protagonist.status_until_day += shift;
   for (const m of snap.metrics) if (m.last_burst_day != null) m.last_burst_day += shift;
   for (const t of snap.threads) {
-    if (t.due_day != null && !isCalendarDayMode(t.last_progress_time, null)) {
+    if (t.due_day != null && (!isCalendarDayMode(time, null) || !isCalendarDayMode(t.last_progress_time, null))) {
       t.due_day += shift;
       t.last_progress_time = time;
     }
