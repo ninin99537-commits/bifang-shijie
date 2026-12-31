@@ -8,7 +8,9 @@ import {
   WorldSnapshotSchema,
   createDefaultChatMeta,
   createEmptySnapshot,
+  formatPromiseTime,
   hashText,
+  isCalendarDayMode,
   type EntityRecord,
   type MemoryRecord,
 } from '@/storage/schema';
@@ -18,7 +20,7 @@ import {
   clampStoryTime,
   parseStoryDay,
 } from '@/rules/world-rules';
-import { advanceStoryDay } from '@/rules/story-time';
+import { advanceStoryDay, resolveSafeDay } from '@/rules/story-time';
 import {
   BootstrapBatchError,
   partitionLoreEntries,
@@ -60,6 +62,44 @@ function mkNpc(id: string, name: string, status: EntityRecord['status'] = 'activ
 }
 
 describe('跨历法剧情日', () => {
+  it('现场提取只在非公历且已有日序时标注上一轮剧情日', () => {
+    const prompt = (previousStoryTime: string, previousStoryDay: number | null) => buildStage1Messages({
+      chat: createDefaultChatMeta('c'), baseSnapshot: createEmptySnapshot(), previousStoryTime, previousStoryDay,
+      latestReply: '三天后赴约。', userInput: '',
+    }).map(m => m.content).join('\n');
+    const ancient = prompt('开元二十二年十月十七日 15:40', 6);
+    expect(ancient).toContain('【上一轮权威时间】开元二十二年十月十七日 15:40（剧情日：第 6 天）');
+    expect(ancient).toContain('本轮剧情日=上轮剧情日+days_elapsed');
+    expect(ancient).toContain('三天后填9');
+    expect(prompt('2024-09-22', parseStoryDay('2024-09-22'))).not.toContain('（剧情日：第');
+    expect(prompt('', null)).not.toContain('（剧情日：第');
+  });
+
+  it('闭关千日后仍用剧情日显示期限、结算旧约与过期传闻', () => {
+    const storyTime = '开元二十五年十月十二日';
+    for (const time of [storyTime, '星历9年3月14日', '新纪元', '霜月初雪', '第1500天', 'Day 1500']) {
+      expect(isCalendarDayMode(time, 1500)).toBe(false);
+      expect(resolveSafeDay(3, 1500, time)).toBe(3);
+    }
+    expect(isCalendarDayMode('公元10002年7月1日', 6)).toBe(true);
+    expect(isCalendarDayMode('15:40', -1500)).toBe(true);
+    expect(isCalendarDayMode('', 1500)).toBe(true);
+    expect(resolveSafeDay(3, 1500, '15:40')).toBe(1503);
+    const base = WorldSnapshotSchema.parse({
+      threads: [1505, 3].map(due_day => ({
+        thread_id: 'T' + due_day, kind: 'promise', title: '赴约', content: '西市见', due_day, last_progress_time: storyTime,
+      })),
+      rumors: [{ rumor_id: 'r', core_fact: '封路', mutated_text: '西市封路', earliest_reveal_day: 3, ttl_days: 7 }],
+    });
+    expect(formatPromiseTime(base.threads[0])).toBe('（截至第1505天）');
+    const result = applyStage1Output(base, Stage1OutputSchema.parse({}), {
+      chatId: 'c', revId: 'r', floor: 24, storyOrder: 24, storyTime, storyDay: 1500, stanceEnabled: false,
+    });
+    expect(result.missedThreadIds).toEqual(['T3']);
+    expect(result.snapshot.threads[0].status).toBe('active');
+    expect(result.snapshot.rumors[0].status).toBe('dead');
+  });
+
   it('公历和明示的第几天始终优先，保留早年、纪元日零和远未来日期', () => {
     const advance = (storyTime: string) => advanceStoryDay({ storyTime, prevStoryDay: 12, daysElapsed: 3, timeSpanHours: 48 });
     for (const [time, iso] of [
@@ -110,6 +150,27 @@ describe('跨历法剧情日', () => {
 });
 
 describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与主 AI 回流', () => {
+  it('开局状态只收身体或异常情况，后续现场可清除误存的旧地点和开场动作', async () => {
+    let bootstrapPrompt = '';
+    await runWorldBootstrap(async ({ messages }) => {
+      bootstrapPrompt = messages.map(m => m.content).join('\n');
+      return { content: '{"protagonist":{"identity":"书生"}}', tool_calls: [], usage: { prompt: 1, completion: 1, cached: 0 } };
+    }, { charName: '长安', description: '', scenario: '', openingText: '在驿站下马。', entries: [] });
+    expect(bootstrapPrompt).toContain('正常健康务必留空，禁填位置、正在做什么或开场经过');
+    const baseSnapshot = WorldSnapshotSchema.parse({ protagonist: { identity: '书生', status: '在驿站下马' } });
+    const prompt = buildStage1Messages({
+      chat: createDefaultChatMeta('c'), baseSnapshot, previousStoryTime: '开元二十二年十月十七日', previousStoryDay: 6,
+      userInput: '', latestReply: '已离开驿站。',
+    }).map(m => m.content).join('\n');
+    expect(prompt).toContain('状态:在驿站下马');
+    expect(prompt).toMatch(/旧地点.*开场动作.*clear_status=true/);
+    const facts = Stage1OutputSchema.parse({ protagonist_update: { clear_status: true } });
+    const { snapshot } = applyStage1Output(baseSnapshot, facts, {
+      chatId: 'c', revId: 'r', floor: 24, storyOrder: 24, storyTime: '十月十七日', storyDay: 6, stanceEnabled: false,
+    });
+    expect(snapshot.protagonist).toMatchObject({ identity: '书生', status: '' });
+  });
+
   it('同名卡按头像或编号区分，群资料未就绪时不借用角色模板', async () => {
     const characters = ['a.png', 'b.png', '', ''].map((avatar) => ({ avatar, name: '同名' }));
     const ctx = { chatId: '甲', chat: [], characters, characterId: 0, groupId: null as string | null, groups: [] as { id: string }[] };

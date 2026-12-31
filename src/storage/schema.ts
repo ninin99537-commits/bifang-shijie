@@ -894,9 +894,9 @@ export function formatStoryTimeWithWeekday(storyTime: string): string {
 
 /** 明示纪年优先。只有时分、没有日期时才用纪元日大小推断。 */
 export function isCalendarDayMode(time: string | undefined, day: number | null): boolean {
-  if (day === null) return false;
-  if (time && parseStoryDay(time) !== null) return CALENDAR_YMD_RE.test(time);
-  return Math.abs(day) > 1000;
+  if (time && CALENDAR_YMD_RE.test(time)) return true;
+  if (time && (parseStoryDay(time) !== null || /[年月日历纪]/.test(time))) return false;
+  return day !== null && Math.abs(day) > 1000;
 }
 
 /** 公历优先于同一句中的「第几天」，提取契约和剧情时钟共用。 */

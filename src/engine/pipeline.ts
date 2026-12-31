@@ -1447,11 +1447,7 @@ export class WorldEngine {
             lod.focusNpcIds,
             ancestorIds,
           );
-          const autonomousRelationSignals = detectAutonomousRelationSignals(
-            s1Applied.snapshot,
-            offscreenIds,
-            chat.switches.stance,
-          );
+          const autonomousRelationSignals = detectAutonomousRelationSignals(s1Applied.snapshot, offscreenIds);
           const consequenceEchoes = pickConsequenceEchoes(allMemories, {
             storyDay,
             storyOrder,

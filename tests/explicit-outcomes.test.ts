@@ -3,6 +3,7 @@ import {
   EntityRecordSchema, RelationEdgeSchema, Stage1OutputSchema, WorldDeltaSchema, createEmptySnapshot, createDefaultChatMeta,
 } from '@/storage/schema';
 import { applyStage1Output, applyWorldDelta, resolveConflict } from '@/rules/world-rules';
+import { factionRepresentatives } from '@/rules/social-contact';
 import { buildStage1Messages, buildStage2Tools, buildStage2Turn0Messages } from '@/engine/prompts';
 
 const ctx = {
@@ -42,6 +43,54 @@ describe('组织授权与非对称互动', () => {
       social_relation_ops: [{ from_name: '船行', to_name: '乙', trust_delta: 8 }],
     });
   }
+  it('待登场负责人可授权组织推进，不能借授权更新其个人档案', () => {
+    const snap = guild();
+    snap.entities[0].status = 'unintroduced';
+    const away = { ...scope, allowedOffscreenIds: new Set(['b']), focusNpcIds: new Set(['b']) };
+    expect([...factionRepresentatives(snap, snap.entities[2], away).keys()]).toEqual(['a']);
+    const first = applyWorldDelta(snap, decide('a'), away).snapshot;
+    expect(first.entities[2].leverage).toBe('一艘船');
+    expect(first.threads[0].owner_id).toBe('f');
+    const updated = applyWorldDelta(first, WorldDeltaSchema.parse({
+      faction_decisions: [{ faction_id: 'f', actor_id: 'a', evidence: '负责人批准调船' }],
+      thread_ops: [{ op: 'update', thread_id: first.threads[0].thread_id, content: '救援船已出港' }],
+      entity_updates: [{ entity_id: 'a', doing: '亲自登船' }],
+    }), away).snapshot;
+    expect(updated.threads[0].content).toBe('救援船已出港');
+    expect(updated.entities[0]).toEqual(snap.entities[0]);
+  });
+
+  it('没有具名负责人和受托人时可用组织编号集体决策，权限名单与结算一致', () => {
+    const snap = guild();
+    delete snap.entities[2].leader_name;
+    const reps = factionRepresentatives(snap, snap.entities[2], scope);
+    expect([...reps]).toEqual([['f', { name: '船行高层', mandate: '组织集体决策' }]]);
+    const chat = createDefaultChatMeta('demo');
+    chat.switches.faction_turn = true;
+    const prompt = buildStage2Turn0Messages({
+      chat, snapshot: snap, storyDay: 2, storyTime: ctx.storyTime, storyOrder: 2, timeSpanHours: 2,
+      focusNpcIds: ['b'], hotMemories: [],
+    }).map(m => m.content).join('\n');
+    expect(prompt).toContain('船行高层(id=f)：组织集体决策');
+    expect(prompt).toContain('集体决策的 actor_id 填组织自身编号');
+    expect(applyWorldDelta(snap, decide('f'), scope).snapshot.threads[0].owner_id).toBe('f');
+    expect(applyWorldDelta(snap, decide('b'), scope).snapshot.threads).toHaveLength(0);
+    expect(applyWorldDelta(snap, decide('f', ' '), scope).snapshot.threads).toHaveLength(0);
+    expect(applyWorldDelta(delegate(snap, 'grant'), decide('f'), scope).snapshot.threads).toHaveLength(0);
+  });
+
+  it('在场、已故、归档的具名负责人不能授权，也不能改用组织编号或普通成员绕过', () => {
+    const restricted = { ...scope, allowedOffscreenIds: new Set(['b']) };
+    for (const status of ['active', 'deceased', 'archived'] as const) {
+      const snap = guild();
+      snap.entities[0].status = status;
+      expect(factionRepresentatives(snap, snap.entities[2], restricted).size).toBe(0);
+      for (const actor of ['a', 'b', 'f']) {
+        expect(applyWorldDelta(snap, decide(actor), restricted).snapshot.threads).toHaveLength(0);
+      }
+    }
+  });
+
   it('同轮不能自己提拔自己；有授权才可调船，撤销、缺证据、在场或关闭后均拒绝', () => {
     const refused = (snap: ReturnType<typeof scene>, actor: string, context = scope, evidence?: string) => {
       const after = applyWorldDelta(snap, decide(actor, evidence), context).snapshot;

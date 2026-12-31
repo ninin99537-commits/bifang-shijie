@@ -35,12 +35,18 @@ export function factionRepresentatives(base: WorldSnapshot, group: EntityRecord,
   const reps = new Map<string, { name: string; mandate?: string }>();
   if (group.kind !== 'faction' || !isBackstageEntity(group, scope)) return reps;
   const npcs = base.entities.filter(e => e.kind === 'npc');
-  const leader = findEntity(npcs, group.leader_name);
-  if (leader && isBackstageEntity(leader, scope)) reps.set(leader.entity_id, { name: leader.name });
+  // 已归档的负责人仍是具名人选，不能绕过其资格限制改用集体决策。
+  const leader = findEntity(npcs, group.leader_name, true);
+  if (leader && (isBackstageEntity(leader, scope) || leader.status === 'unintroduced')) {
+    reps.set(leader.entity_id, { name: leader.name });
+  }
   for (const edge of base.relations) {
     if (edge.from_id !== group.entity_id || !edge.mandate?.trim()) continue;
     const actor = npcs.find(e => e.entity_id === edge.to_id);
     if (actor && isBackstageEntity(actor, scope)) reps.set(actor.entity_id, { name: actor.name, mandate: edge.mandate });
+  }
+  if (!leader && !reps.size) {
+    reps.set(group.entity_id, { name: `${group.name}高层`, mandate: '组织集体决策' });
   }
   return reps;
 }

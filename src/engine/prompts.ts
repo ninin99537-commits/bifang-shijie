@@ -2,8 +2,7 @@ import { z } from 'zod';
 import {
   type DialogueLineSchema, FactionDecisionSchema, GoalOutcomeSchema,
   formatPromiseTime, formatStoryTimeWithWeekday, formatThreadContent,
-  isEntityRomanceActive,
-  isNarrativeRecord, isUncertainMemory,
+  isCalendarDayMode, isEntityRomanceActive, isNarrativeRecord, isUncertainMemory,
   PROMISE_ACTIONS,
   RUMOR_SCOPES,
   type ChatMeta,
@@ -78,7 +77,7 @@ function formatNpcPlayerTag(
 
 const GOAL_RULE = '对照本人原有目标。确有得失才在该人物更新附 goal_outcome，target 指原目标所在字段，change 指本次发生实际变化并同时填写的字段，evidence 说明事件、得失与下一次机会。受阻但无损失、改写、等候不报。改道必须更新原目标。已有个人线用时钟净进退或结案，不重复造线。';
 
-const DEADLINE_RULE = 'due_label 保留原话。结合立约当日、备选与宽限给最后期限 due_day（公历 YYYY-MM-DD 或剧情日序号），确切钟点另给 due_minute（0至1439，16:00为960）。含糊、周期或条件未定时省略相应数字。';
+const DEADLINE_RULE = 'due_label 保留原话。结合立约当日、备选与宽限给最后期限 due_day。公历填 YYYY-MM-DD，非公历按剧情日序号推算（本轮剧情日=上轮剧情日+days_elapsed，如本轮第6天，三天后填9）。确切钟点另给 due_minute（0至1439，16:00为960）。含糊、周期或条件未定时省略相应数字。';
 
 const goalFields = z.toJSONSchema(GoalOutcomeSchema);
 const dialogueLine = { speaker_name: '说话人姓名或稳定称谓，玩家填PLAYER', text: '连续逐字原话，不含外层引号。被动作或旁白隔开时分条署名，即使同一人也不要合并' } satisfies z.infer<typeof DialogueLineSchema>;
@@ -254,7 +253,7 @@ export function buildStage1Messages(input: {
     '  "continuation_ops": [{"op":"add|keep|wait|completed|invalidated","point_id":"C1","text":"","condition":"","evidence":""}],',
     input.chat.switches.romance_auto && input.chat.switches.romance_target_gender === 'opposite' && !proto?.gender
       ? '  "player_gender": "female|male|other（仅人设或正文明确时填，无依据省略）",' : '',
-      `  "protagonist_update": {"identity":"仅新头衔/身份变化时填","outfit":"仅衣着变化时填","status":"仅伤病/疲劳/异常状态变化时填(恢复另填 clear_status=true)","status_until_label":"预计恢复时间/天数(选填)","status_until_day":null,"resource_changes":[{"name":"新建用简短名，改删照抄原名或编号R1","value":"当前余量或状态(失去/交还填null)"}]${pendingNote ? ',"note_resources":[{"name":"旧备注中的资源名","value":"原余量含单位"}]' : ''}},`,
+      `  "protagonist_update": {"identity":"仅新头衔/身份变化时填","outfit":"仅衣着变化时填","status":"仅伤病/疲劳/异常状态变化时填。已恢复或【主角当前动态】的状态误留旧地点、已结束的开场动作时填 clear_status=true","status_until_label":"预计恢复时间/天数(选填)","status_until_day":"自动恢复日，按 due_day 规则推算","resource_changes":[{"name":"新建用简短名，改删照抄原名或编号R1","value":"当前余量或状态(失去/交还填null)"}]${pendingNote ? ',"note_resources":[{"name":"旧备注中的资源名","value":"原余量含单位"}]' : ''}},`,
       '  "item_ops": [{"op":"upsert|remove","name":"关键物品名","aliases":["常用简称(选填)"],"owner":"主角或角色名","location":"存放处","brief":"≤20字一句话简介","detail":"仅需记住详细来历或效果时填(将作绿灯)","status":"如已装备/破损/遗失(选填)","quantity":1}],',
       '  "clue_ops": [{"op":"upsert|resolve","clue_id":"更新或结案已有线索时填","title":"线索简短称呼","kind":"clue|info_gap|foreshadow(严格三选一禁自造词：线索填clue，信息差/隐情填info_gap，伏笔填foreshadow)","visibility":"public|secret","question":"≤60字核心问题","related_names":[],"knowers":["知情者具体名"],"misinformed":["未知或误解者具体名"],"confirmed_facts":["已核实事实"],"replace_facts":false,"next_step":"触发条件或下一步(选填)","resolution":"仅op=resolve时填一句话结案结果"}],',
       ...(input.chat.switches.skills
@@ -280,9 +279,10 @@ export function buildStage1Messages(input: {
       '}',
     ].join('\n'),
   ].filter(Boolean).join('\n\n');
-
+  const day = input.previousStoryDay;
+  const dayHint = day != null && !isCalendarDayMode(input.previousStoryTime, day) ? `（剧情日：第 ${day} 天）` : '';
   const dynamicUser = [
-    `【上一轮权威时间】${input.previousStoryTime ? formatStoryTimeWithWeekday(input.previousStoryTime) : '未知'}`,
+    `【上一轮权威时间】${input.previousStoryTime ? formatStoryTimeWithWeekday(input.previousStoryTime) : '未知'}${dayHint}`,
     input.baseSnapshot.continuation_points?.length ? '【待接续，检查条件与完成情况】' + input.baseSnapshot.continuation_points.map((s, i) => `C${i + (input.baseSnapshot.continuation_start ?? 1)} ${s}`).join('；') : '',
     protoLine ? `【主角当前动态】${protoLine}` : '',
     proto?.story_resources?.length ? '【已有剧情资源（改删时 name 照抄引号内原名或填编号）】' + proto.story_resources.map((r, i) => `R${i + 1} ${JSON.stringify(r.name)}=${JSON.stringify(r.value)}`).join('；') : '',
@@ -985,7 +985,7 @@ export function buildStage2Tools(options?: {
           autonomous_relation_ops: {
             type: 'array',
             description:
-              '幕后活跃角色对主角的自主情绪态与底线反应（冷战/独处缓冲/裂痕摊牌预警/长期失联≥10轮主动留信离开/情绪平复）',
+              '仅限已开启恋爱线的幕后角色对主角的自主情绪态与底线反应（冷战/独处缓冲/裂痕摊牌预警/长期失联≥10轮主动留信离开/情绪平复）',
             items: {
               type: 'object',
               properties: {

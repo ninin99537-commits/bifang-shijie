@@ -87,7 +87,7 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
         );
       return [
         '【本轮触发：势力博弈回合】',
-        '组织与成员分别权衡利益。只有下列组织的离场负责人或明确受托人能在权限内代表组织行动，成员的提议、私交与个人得失不算组织决定。组织有实际变动才填 faction_decisions，照抄组织与决策人编号，evidence 写清权限依据、取舍、实际得失。没有依据可不行动。回合结束标记 faction_turn_ran=true。',
+        '组织与成员分别权衡利益。只按本轮权限名单采用离场负责人、受托人或组织集体决策，成员提议与私交不算组织决定。有实际变动才填 faction_decisions，照抄组织和代表编号，集体决策的 actor_id 填组织自身编号。evidence 写清权限依据、取舍、实际得失。没有依据可不行动。回合结束标记 faction_turn_ran=true。',
         ...lines,
       ].join('\n');
     },

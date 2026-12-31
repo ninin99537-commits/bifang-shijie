@@ -1189,21 +1189,22 @@ export interface AutonomousRelationSignal {
   directive: string;
 }
 
+/** 情感信号、失联计数与自主行动共用同一条已开启的离场恋爱关系。 */
+function backstageRomanceEdge(npc: EntityRecord, relations: readonly RelationEdge[], offscreenIds: ReadonlySet<string>) {
+  if (npc.kind !== 'npc' || npc.status !== 'active' || !offscreenIds.has(npc.entity_id) || !isRomanceActive(npc)) return;
+  return relations.find(r => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
+}
+
 /** 纯代码计算幕后情感自主驱动信号（0 token，供 Stage 2 Turn 0 雷达提示） */
 export function detectAutonomousRelationSignals(
   snapshot: WorldSnapshot,
   offscreenNpcIds: readonly string[],
-  stanceEnabled = true,
 ): AutonomousRelationSignal[] {
   const offSet = new Set(offscreenNpcIds);
   const out: AutonomousRelationSignal[] = [];
   for (const npc of snapshot.entities) {
-    if (npc.kind !== 'npc' || npc.status !== 'active' || !offSet.has(npc.entity_id)) continue;
-    const edge = snapshot.relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
+    const edge = backstageRomanceEdge(npc, snapshot.relations, offSet);
     if (!edge) continue;
-    const romanceOn = isRomanceActive(npc);
-    const highStance = stanceEnabled && (edge.stance_value ?? 0) >= 68;
-    if (!romanceOn && !highStance) continue;
 
     const neglect = edge.neglect_rounds ?? 0;
     const state = edge.emotion_state ?? 'normal';
@@ -1240,7 +1241,7 @@ export function detectAutonomousRelationSignals(
     out.push({
       entity_id: npc.entity_id,
       name: npc.name,
-      stage: romanceOn ? (edge.affection_stage ?? '认识') : (edge.stance_stage ?? '交好'),
+      stage: edge.affection_stage ?? '认识',
       attachment_style: npc.attachment_style,
       core_boundary: npc.core_boundary,
       neglect_rounds: neglect,
@@ -1263,20 +1264,13 @@ export function applyAutonomousStage2RelationOps(
 ): string[] {
   const notes: string[] = [];
 
-  // 1. 幕后活跃的情感线 / 交好以上 NPC 按有效时间步累计忽视轮数（非恋爱情绪递减已由 Stage 1 统一执行，避免同轮双扣）
-  const stanceOn = ctx.stanceEnabled !== false;
+  // 1. 恋爱线按有效时间步累计忽视轮数。
   const rhythmSteps = Math.max(0, Math.round(ctx.rhythmSteps ?? 1));
   if (rhythmSteps > 0) {
     for (const npc of entities) {
-      if (npc.kind !== 'npc' || npc.status !== 'active' || !offscreenNpcIds.has(npc.entity_id)) {
-        continue;
-      }
-      const edge = relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
+      const edge = backstageRomanceEdge(npc, relations, offscreenNpcIds);
       if (!edge || edge.emotion_state === 'ruptured') continue;
-      const romanceOn = isRomanceActive(npc);
-      if (romanceOn || (stanceOn && npc.romance_mode !== 'blocked' && (edge.stance_value ?? 0) >= 68)) {
-        edge.neglect_rounds = (edge.neglect_rounds ?? 0) + rhythmSteps;
-      }
+      edge.neglect_rounds = (edge.neglect_rounds ?? 0) + rhythmSteps;
     }
   }
 
@@ -1284,12 +1278,9 @@ export function applyAutonomousStage2RelationOps(
   for (const op of ops) {
     if (!op.action) continue;
     const npc = findLiveNpc(entities, op.entity_name);
-    if (!npc || !offscreenNpcIds.has(npc.entity_id)) continue;
-    const edge = relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
-    const romanceOn = isRomanceActive(npc);
-    const eligible =
-      romanceOn || (stanceOn && npc.romance_mode !== 'blocked' && (edge?.stance_value ?? 0) >= 68);
-    if (!edge || !eligible) continue;
+    if (!npc) continue;
+    const edge = backstageRomanceEdge(npc, relations, offscreenNpcIds);
+    if (!edge) continue;
 
     if (op.attachment_style && !npc.attachment_style) npc.attachment_style = op.attachment_style;
     if (op.core_boundary?.trim() && !npc.core_boundary) {
@@ -1326,19 +1317,14 @@ export function applyAutonomousStage2RelationOps(
       const ignoredReach = Boolean(npc.state.proactive_reach && npc.state.proactive_reach.unanswered_rounds >= 1);
       // 严守“长期彻底失联(≥10轮且主动试探被无视)”才允许幕后留信离开，否则自动降级为裂痕摊牌预警，把分手一幕留到正面正文
       if (neglect >= 10 && ignoredReach) {
-        const prevTitle =
-          edge.formal_title && edge.formal_title !== '无'
-            ? edge.formal_title
-            : romanceOn
-              ? edge.affection_stage
-              : edge.stance_stage;
+        const prevTitle = edge.formal_title && edge.formal_title !== '无' ? edge.formal_title : edge.affection_stage;
         if (prevTitle) edge.former_title = prevTitle;
         edge.formal_title = '无';
         edge.emotion_state = 'ruptured';
         edge.emotion_turns_left = 0;
         edge.crisis_strikes = 0;
         edge.trust_value = Math.min(edge.trust_value ?? 15, 10);
-        if (romanceOn && edge.affection_value !== undefined) {
+        if (edge.affection_value !== undefined) {
           edge.affection_value = Math.min(edge.affection_value, 28);
           edge.affection_stage = stageForValue(edge.affection_value, AFFECTION_STAGES);
           pushPoint(
@@ -1349,11 +1335,8 @@ export function applyAutonomousStage2RelationOps(
             `长期失联主动告别(${op.reason || '彻底失望离开'})`,
             ctx,
           );
-        } else if (!romanceOn && edge.stance_value !== undefined) {
-          edge.stance_value = Math.min(edge.stance_value, 12);
-          edge.stance_stage = stageForValue(edge.stance_value, STANCE_STAGES);
         }
-        const leaveDesc = romanceOn ? '主动告别并断联' : '失望断交并疏远';
+        const leaveDesc = '主动告别并断联';
         notes.push(`幕后长期失联${leaveDesc}:${npc.name}(失联${neglect}轮)`);
         ctx.milestoneDrafts?.push({
           entityId: npc.entity_id,

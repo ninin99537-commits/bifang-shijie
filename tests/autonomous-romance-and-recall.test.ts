@@ -264,6 +264,32 @@ describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩�
     expect(rels[0].trust_locked).toBe(false);
   });
 
+  it('高立场母子关系不累计恋爱失联，也不因已有失联记录触发自主情绪或分手', () => {
+    const snap = createEmptySnapshot();
+    const mother = makeNpc('mother', '崔氏', { romance_mode: 'auto' });
+    mother.state.proactive_reach = { medium: '家书', message: '近日可好？', stage: 'escalated', unanswered_rounds: 2 };
+    snap.entities.push(mother);
+    const edge = RelationEdgeSchema.parse({ from_id: 'mother', to_id: 'PLAYER', relation_type: '母子', stance_value: 92 });
+    snap.relations.push(edge);
+    const ctx = {
+      chatId: 'c', revId: 'r', floor: 24, storyOrder: 24, storyDay: 6, storyTime: '十月十七日',
+      stanceEnabled: true, allowedOffscreenIds: new Set(['mother']), rhythmSteps: 2,
+    };
+    expect(applyWorldDelta(snap, WorldDeltaSchema.parse({}), ctx).snapshot.relations[0]).toEqual(edge);
+    edge.neglect_rounds = 10;
+    expect(detectAutonomousRelationSignals(snap, ['mother'])).toEqual([]);
+    for (const action of ['solitude', 'cold_war', 'crisis_warning', 'rupture_leave', 'ease_mood']) {
+      edge.emotion_state = action === 'ease_mood' ? 'solitude' : 'normal';
+      const delta = WorldDeltaSchema.parse({
+        autonomous_relation_ops: [{ entity_name: '崔氏', action, reason: '未回家书', core_boundary: '不能冷落' }],
+      });
+      const after = applyWorldDelta(snap, delta, ctx);
+      expect(after.snapshot.relations[0]).toEqual(edge);
+      expect(after.snapshot.entities[0].core_boundary).toBeUndefined();
+      expect(after.memories).toEqual([]);
+    }
+  });
+
   it('3. 幕后忽视度与防秒分手护栏：失联不足10轮降级为摊牌预警，≥10轮且忽略联系才落锤破局并支持弥补重开', () => {
     const snap = createEmptySnapshot();
     const npc = makeNpc('npc_m', '麦克斯', {
