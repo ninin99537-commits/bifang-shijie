@@ -298,6 +298,9 @@ function physioDisplay(npc: EntityRecord): string {
   return p.phase + (unconfirmed ? `（本人${p.awareness}）` : '');
 }
 
+function canEditPhysiology(npc: EntityRecord) {
+  return !props.immersive && props.physiologyEnabled && npc.gender !== 'male';
+}
 function openEditForm(npc: EntityRecord): void {
   editDraft.value = {
     name: npc.name,
@@ -321,7 +324,7 @@ function openEditForm(npc: EntityRecord): void {
     relation_stage: (isRomanceOn(npc) ? relFor(npc)?.affection_stage : relFor(npc)?.stance_stage) || '',
     visibility: npc.visibility ?? 'public',
     ...(() => {
-      const p = npc.physiology;
+      const p = canEditPhysiology(npc) ? npc.physiology : undefined;
       const mode: '' | ManualPhysiologyPatch['mode'] = !p ? ''
         : !p.applicable ? 'inapplicable'
         : p.conception_day != null ? 'pregnant'
@@ -360,7 +363,7 @@ function submitEditForm(npc: EntityRecord): void {
   const nextStage = editDraft.value.relation_stage.trim();
   const physioSig = `${editDraft.value.physio_mode}|${editDraft.value.physio_weeks}|${editDraft.value.physio_awareness}|${editDraft.value.physio_months}`;
   const manualPhysio: ManualPhysiologyPatch | undefined =
-    props.physiologyEnabled && npc.gender !== 'male' && editDraft.value.physio_mode && physioSig !== editDraft.value.physio_initial
+    canEditPhysiology(npc) && editDraft.value.physio_mode && physioSig !== editDraft.value.physio_initial
       ? {
           mode: editDraft.value.physio_mode,
           ...(editDraft.value.physio_mode === 'pregnant' ? { weeks: Number(editDraft.value.physio_weeks) || 0, awareness: editDraft.value.physio_awareness } : {}),
@@ -710,7 +713,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
                     </select>
                   </label>
                 </div>
-                <div v-if="physiologyEnabled && selectedNpc.gender !== 'male'" class="ew-field">
+                <div v-if="canEditPhysiology(selectedNpc)" class="ew-field">
                   <label>生理状态
                     <select v-model="editDraft.physio_mode" class="ew-select">
                       <option value="">保持当前</option>
@@ -723,10 +726,10 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
                     </select>
                   </label>
                 </div>
-                <div v-if="physiologyEnabled && selectedNpc.gender !== 'male' && editDraft.physio_mode === 'pregnant'" class="ew-field">
+                <div v-if="canEditPhysiology(selectedNpc) && editDraft.physio_mode === 'pregnant'" class="ew-field">
                   <label>孕周（0~42）<input v-model.number="editDraft.physio_weeks" type="number" min="0" max="42" class="ew-input" /></label>
                 </div>
-                <div v-if="physiologyEnabled && selectedNpc.gender !== 'male' && editDraft.physio_mode === 'pregnant'" class="ew-field">
+                <div v-if="canEditPhysiology(selectedNpc) && editDraft.physio_mode === 'pregnant'" class="ew-field">
                   <label>怀孕知晓
                     <select v-model="editDraft.physio_awareness" class="ew-select">
                       <option value="未知">本人未知</option>
@@ -735,7 +738,7 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
                     </select>
                   </label>
                 </div>
-                <div v-if="physiologyEnabled && selectedNpc.gender !== 'male' && editDraft.physio_mode === 'lactation'" class="ew-field">
+                <div v-if="canEditPhysiology(selectedNpc) && editDraft.physio_mode === 'lactation'" class="ew-field">
                   <label>哺乳月数（0~36）<input v-model.number="editDraft.physio_months" type="number" min="0" max="36" step="0.5" class="ew-input" /></label>
                 </div>
                 <div class="ew-field"><label>核心底线<input v-model="editDraft.core_boundary" class="ew-input" /></label></div>

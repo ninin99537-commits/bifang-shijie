@@ -37,12 +37,14 @@ import {
   type WorldMetric,
 } from '@/storage/schema';
 import { WorldEventBus } from '@/storage/events';
-import { advanceStoryDay } from '@/rules/story-time';
+import { resolveStoryStep } from '@/rules/story-time';
+import { buildFloorRangePayload, floorBoundary, floorContentHash } from './floors';
 import {
   BACKSTAGE_MACRO_ONLY_TRIGGER_HOURS,
   BACKSTAGE_MIN_TRIGGER_HOURS,
   advanceBackstageClock,
   applyStage1Output,
+  publicThreadResultSource,
   applyWorldDelta,
   assessNarrativePacing,
   clampStoryTime,
@@ -82,7 +84,7 @@ import {
 } from '@/memory/hybrid-retriever';
 import { isPluginEnabled } from '@/rules/plugins';
 import {
-  buildSnapshotRecallCandidates,
+  partitionSnapshotRecall,
   CHRONICLE_INDEX_LIMIT,
   collectUnmatchedGreenlightCandidates,
   projectWorldbookEntries,
@@ -132,6 +134,9 @@ export interface RunRoundResult {
   notes: string[];
 }
 
+interface RecallWindow { skipRecentChronicles?: number; visibleFromFloor?: number }
+type WorldbookSyncOptions = RecallWindow & { runRecall?: boolean };
+
 export interface WorldEngineOptions {
   readMessageResources?: (chatId: string, floor: number, swipeId: number, hash: string) => ResourceField[];
   repo: WorldRepository;
@@ -145,7 +150,7 @@ export interface WorldEngineOptions {
   onWorldCommitted?: (
     rev: Revision | null,
     chatId: string,
-    options?: { runRecall?: boolean; skipRecentChronicles?: number },
+    options?: WorldbookSyncOptions,
   ) => Promise<void> | void;
   rng?: () => number;
   fetchFn?: typeof fetch;
@@ -327,10 +332,10 @@ function planMainRecall(
   ancestors: Set<string>,
   headers: Awaited<ReturnType<WorldRepository['listRevisionHeaders']>>,
   memories: MemoryRecord[],
-  virtual: MemoryRecord[],
+  { candidates: virtual, ambientBlueLight }: ReturnType<typeof partitionSnapshotRecall>,
   detailLimit: number,
   recentDetailFixed: number,
-  skipRecentChronicles = 1,
+  { skipRecentChronicles = 1, visibleFromFloor }: RecallWindow = {},
 ) {
   const visible = filterVisibleMemories(memories, ancestors, rev.story_order);
   const byTime = (a: MemoryRecord, b: MemoryRecord) => a.reveal_order - b.reveal_order || a.created_at - b.created_at;
@@ -340,8 +345,9 @@ function planMainRecall(
   const skip = Math.max(0, Math.round(skipRecentChronicles));
   // 窗口按当前分支的正文楼计算，没写纪要的楼也占一席。单个存档承载整段历史时才按条数估算。
   const floors = headers.filter(h => ancestors.has(h.rev_id) && h.floor > 0).sort((a, b) => b.floor - a.floor);
-  const recent = new Set(floors.slice(0, skip).map(h => h.rev_id));
-  const eligible = visibleChronicles.filter((m, i) => !m.pinned && (floors.length > 1
+  const inWindow = visibleFromFloor === undefined ? floors.slice(0, skip) : floors.filter(h => h.floor >= visibleFromFloor);
+  const recent = new Set(inWindow.map(h => h.rev_id));
+  const eligible = visibleChronicles.filter((m, i) => !m.pinned && (visibleFromFloor !== undefined || floors.length > 1
     ? !recent.has(m.created_rev_id) : i < visibleChronicles.length - skip));
   const fixedCount = eligible.length <= detailLimit ? eligible.length : Math.min(detailLimit, recentDetailFixed);
   const split = eligible.length - fixedCount;
@@ -359,7 +365,9 @@ function planMainRecall(
         text?.split(/[。；\n]/u).some(line => line.trim() === fact || line.trim().startsWith(fact + '，'))));
   }
   const direct = [...fixed, ...pinnedMemories.filter(isNarrativeRecord)];
-  const supplements = rows.filter(m => !m.pinned && !isNarrativeRecord(m) && !covered(m, direct)).concat(virtual);
+  const shown = new Set(ambientBlueLight.filter(t => t.status === 'completed').map(t => publicThreadResultSource(t.thread_id)));
+  const supplements = rows.filter(m => !m.pinned && !isNarrativeRecord(m) && !covered(m, direct)
+    && !(m.source_type === 'system' && shown.has(m.source_detail))).concat(virtual);
   const directOthers = supplements.length <= EXTRA_RECALL_LIMIT ? supplements : [];
   const otherPool = supplements.length <= EXTRA_RECALL_LIMIT ? [] : supplements;
   const reserve = { chronicles, others: otherPool.length ? EXTRA_RECALL_LIMIT : 0 };
@@ -406,11 +414,7 @@ export class WorldEngine {
   private stage2ModelName = '';
   private memoryConfig?: MemoryRuntimeConfig;
   private defaultChatSwitches?: Partial<ChatSwitches>;
-  private onWorldCommitted?: (
-    rev: Revision | null,
-    chatId: string,
-    options?: { runRecall?: boolean; skipRecentChronicles?: number },
-  ) => Promise<void> | void;
+  private onWorldCommitted?: WorldEngineOptions['onWorldCommitted'];
   private rng: () => number;
   private fetchFn?: typeof fetch;
   private readonly readMessageResources?: WorldEngineOptions['readMessageResources'];
@@ -741,7 +745,7 @@ export class WorldEngine {
   async prepareMainAiContext(
     chatId: string,
     recentText: string,
-    options?: {
+    options?: RecallWindow & {
       /** 专供 L3 Decisions 与绿灯语义补亮的完整分段上下文（不传时沿用 recentText） */
       l3Query?: string;
       /** 专供绿灯关键词扫描与未命中筛选的完整文本（不传时沿用 recentText） */
@@ -752,8 +756,6 @@ export class WorldEngine {
       indexLimit?: number;
       recentIndexFixed?: number;
       recentDetailFixed?: number;
-      /** 跳过酒馆可见窗口内最近 N 个正文楼的纪要（默认 1） */
-      skipRecentChronicles?: number;
       onProgress?: (stage: string) => void;
       signal?: AbortSignal;
     },
@@ -804,10 +806,10 @@ export class WorldEngine {
       revIds: ancestorIds,
       maxRevealOrder: head.story_order,
     });
-    const virtualSnapshotCandidates = buildSnapshotRecallCandidates(head, chat.comm_speed);
+    const snapshotRecall = partitionSnapshotRecall(head, chat.comm_speed);
     if (
       allMemories.length === 0 &&
-      virtualSnapshotCandidates.length === 0 &&
+      snapshotRecall.candidates.length === 0 &&
       unmatchedGreenlight.length === 0
     ) {
       return empty;
@@ -819,7 +821,7 @@ export class WorldEngine {
     const recentDetailFixed = Math.max(0, Math.min(detailLimit, options?.recentDetailFixed ?? 2));
 
     const plan = planMainRecall(head, ancestorIds, allHeaders, allMemories,
-      virtualSnapshotCandidates, detailLimit, recentDetailFixed, options?.skipRecentChronicles);
+      snapshotRecall, detailLimit, recentDetailFixed, options);
     const { pinnedMemories, visibleChronicles, fixedIds } = plan;
 
     // 轨道 A：时间线目录，超限时最近 50 条保底，其余从更早纪要中精选。
@@ -950,13 +952,14 @@ export class WorldEngine {
     detailLimit = this.memoryConfig?.detailLimit ?? 20,
     skipRecentChronicles?: number,
     scanText = focusedQuery,
+    visibleFromFloor?: number,
   ): Promise<Awaited<ReturnType<WorldEngine['prepareMainAiContext']>>> {
     const allHeaders = await this.repo.listRevisionHeaders(chatId).catch(() => []);
     const anc = collectAncestorRevIds(allHeaders, rev.rev_id);
     const allMems = await this.repo.listMemories(chatId, { revIds: anc, maxRevealOrder: rev.story_order }).catch(() => []);
     const chat = await this.repo.getChat(chatId).catch(() => null);
     const plan = planMainRecall(rev, anc, allHeaders, allMems,
-      buildSnapshotRecallCandidates(rev, chat?.comm_speed), Math.max(1, detailLimit), 2, skipRecentChronicles);
+      partitionSnapshotRecall(rev, chat?.comm_speed), Math.max(1, detailLimit), 2, { skipRecentChronicles, visibleFromFloor });
     const hits = focusedQuery && plan.pool.length
       ? searchMemoriesL1(plan.pool, rev.snapshot.disclosure_edges, {
           query: focusedQuery, entities: rev.snapshot.entities, ...plan.request,
@@ -987,6 +990,7 @@ export class WorldEngine {
     floor: number;
     swipeId: number;
     text: string;
+    contentHash?: string;
     unprocessedAiCount?: number;
   }): Promise<{ ok: true } | { ok: false; reason: string }> {
     if (req.floor <= 0) return { ok: false, reason: '开场白不自动触发' };
@@ -1018,7 +1022,7 @@ export class WorldEngine {
         req.swipeId,
         anc,
       );
-      if (existing && existing.stage1_ok && existing.floor_content_hash === hashText(req.text)) {
+      if (existing && existing.stage1_ok && existing.floor_content_hash === (req.contentHash ?? hashText(req.text))) {
         return { ok: false, reason: '该楼层与当前分支已推演过' };
       }
       const head = allHeaders.find((r) => r.rev_id === chat.head_rev_id);
@@ -1069,7 +1073,7 @@ export class WorldEngine {
       null;
 
     // 平行 swipe 时挂回上一楼祖先，否则挂当前 head
-    const parentHeader = resolveRollbackOnDelete(allHeaders, prevHeader?.rev_id ?? null, req.floor - 1);
+    const { parent: parentHeader } = floorBoundary(allHeaders, chat, req.floor);
     const prevRev = prevHeader ? await this.repo.getRevision(prevHeader.rev_id) : null;
     const parentRev =
       parentHeader && parentHeader.rev_id === prevRev?.rev_id
@@ -1175,7 +1179,7 @@ export class WorldEngine {
       const clampedTime = clampStoryTime(s1Parsed.story_time, parentRev?.story_time ?? '');
       if (clampedTime.note) notes.push(clampedTime.note);
       const timeSpanHours = s1Parsed.time_span_hours ?? null;
-      const storyDay = advanceStoryDay({
+      const { storyDay, calendarShift, dayAdvanced } = resolveStoryStep({
         storyTime: clampedTime.storyTime,
         prevStoryTime: parentRev?.story_time,
         prevStoryDay: parentRev?.story_day ?? null,
@@ -1184,7 +1188,8 @@ export class WorldEngine {
       });
 
       // MVU 在正文生成后落入楼层变量。现场提取结束再读，补录合批也只认末楼原文。
-      const floorHash = hashText(req.latestFloorRawText ?? req.latestReply);
+      const contentHash = floorContentHash(req);
+      const [floorHash] = contentHash.split(':');
       const applyCtx = {
         resourceFields: baseSnapshot.protagonist?.resource_fields
           ? this.readMessageResources?.(req.chatId, req.floor, req.swipeId, floorHash) : undefined,
@@ -1206,7 +1211,7 @@ export class WorldEngine {
         rng: this.rng,
       };
       const s1Applied = applyStage1Output(baseSnapshot, s1Parsed, {
-        ...applyCtx, dialogueSources: [cleanedUserInput, cleanedReply],
+        ...applyCtx, calendarShift, dialogueSources: [cleanedUserInput, cleanedReply],
       });
       notes.push(...s1Applied.notes);
       if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
@@ -1271,6 +1276,7 @@ export class WorldEngine {
         offscreenIds.length > 0 ? BACKSTAGE_MIN_TRIGGER_HOURS : BACKSTAGE_MACRO_ONLY_TRIGGER_HOURS;
       const clockStep = advanceBackstageClock({
         prevClock: s1Applied.snapshot.backstage_clock,
+        dayAdvanced,
         timeSpanHours,
         prevStoryDay: parentRev?.story_day ?? null,
         storyDay,
@@ -1297,8 +1303,7 @@ export class WorldEngine {
         story_time: clampedTime.storyTime,
         story_day: storyDay,
         story_order: storyOrder,
-        floor_content_hash: req.isMultiFloorBatch
-          ? `${floorHash}:${hashText(JSON.stringify([req.latestReply, req.userInput ?? '']))}` : floorHash,
+        floor_content_hash: contentHash,
         player_region_id: s1Applied.playerRegionId ?? parentRev?.player_region_id ?? null,
         stage1_ok: true,
         stage2_status: 'skipped',
@@ -2019,7 +2024,7 @@ export class WorldEngine {
     chatId: string,
     floor: number,
     swipeId: number,
-    floorContentHash?: string,
+    content?: string | Parameters<typeof buildFloorRangePayload>[0],
   ): Promise<{ revision: Revision | null; matched: boolean }> {
     this.bumpChatEpoch(chatId);
     return this.enqueueChatMutation(chatId, async () => {
@@ -2030,11 +2035,13 @@ export class WorldEngine {
         ? (headers.find((r) => r.rev_id === chat.head_rev_id) ?? null)
         : null;
       // 只有前情一致的同楼回复才可复用，正文相同也不能跨分支。
-      const parent = resolveRollbackOnDelete(headers, chat.head_rev_id, floor - 1);
+      const { parent, from } = floorBoundary(headers, chat, floor);
+      const expected = typeof content === 'string' || !content ? content
+        : floorContentHash(buildFloorRangePayload(content, from, floor));
       const targetHeader = headers
         .filter((r) => r.floor === floor && r.swipe_id === swipeId && r.stage1_ok &&
           r.parent_rev_id === (parent?.rev_id ?? null) &&
-          (floorContentHash ? r.floor_content_hash === floorContentHash : !r.floor_content_hash.includes(':')))
+          (expected ? r.floor_content_hash === expected : !r.floor_content_hash.includes(':')))
         .sort((a, b) => b.created_at - a.created_at)[0];
       if (targetHeader) {
         const target = await this.repo.getRevision(targetHeader.rev_id);
@@ -2108,7 +2115,7 @@ export class WorldEngine {
 
   async syncWorldbookForChat(
     chatId: string,
-    options?: { runRecall?: boolean; skipRecentChronicles?: number },
+    options?: WorldbookSyncOptions,
   ): Promise<void> {
     const chat = await this.repo.getChat(chatId);
     const head = chat?.head_rev_id ? await this.repo.getRevision(chat.head_rev_id) : null;

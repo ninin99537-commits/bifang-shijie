@@ -53,7 +53,7 @@ export { detectAutonomousRelationSignals, type AutonomousRelationSignal };
 import { alreadyKnows, authorizeFactionDecisions, buildSocialContacts, findEntity, isBackstageEntity, isOpenFact, ownsMemory } from './social-contact';
 export { detectCoLocationCollisions, findEntity, type CoLocationCollision } from './social-contact';
 import { applyPhysiologyEvents } from './physiology-rules';
-import { promiseDeadline, resolveSafeDay } from './story-time';
+import { promiseDeadline, rebaseSnapshotDays, resolveSafeDay, sameDayClockRegressed } from './story-time';
 export { isCalendarDayMode, parseStoryDay };
 
 // ── 时间解析与边界守卫 ───────────────────────────────────────
@@ -64,16 +64,12 @@ export function clampStoryTime(candidate: string, previous: string): { storyTime
   }
   const prevDay = parseStoryDay(previous, null);
   const nextDay = parseStoryDay(next, null);
-  if (prevDay !== null && nextDay !== null) {
-    if (nextDay < prevDay) {
+  if (isCalendarDayMode(previous, prevDay) === isCalendarDayMode(next, nextDay)) {
+    if (prevDay !== null && nextDay !== null && nextDay < prevDay) {
       return { storyTime: previous, note: `检测到剧情时间倒退（${next} < ${previous}），已沿用上轮时间` };
     }
-    if (nextDay === prevDay) {
-      const prevMin = parseClockMinutes(previous);
-      const nextMin = parseClockMinutes(next);
-      if (prevMin !== null && nextMin !== null && nextMin < prevMin) {
-        return { storyTime: previous, note: `检测到同日时刻倒退（${next} < ${previous}），已沿用上轮时间` };
-      }
+    if (sameDayClockRegressed(previous, next)) {
+      return { storyTime: previous, note: `检测到同日时刻倒退（${next} < ${previous}），已沿用上轮时间` };
     }
   }
   return { storyTime: next };
@@ -113,15 +109,14 @@ export function advanceBackstageClock(input: {
   timeSpanHours: number | null;
   prevStoryDay: number | null;
   storyDay: number | null;
+  dayAdvanced?: number;
   hasUrgentEvent: boolean;
   minTriggerHours?: number;
 }): BackstageClockStep {
   const prevPending = Math.max(0, Number(input.prevClock?.pending_hours ?? 0) || 0);
   const prevRhythm = Math.max(0, Number(input.prevClock?.rhythm_hours ?? 0) || 0);
-  const dayAdvanced =
-    input.prevStoryDay !== null && input.storyDay !== null && input.storyDay > input.prevStoryDay
-      ? input.storyDay - input.prevStoryDay
-      : 0;
+  const dayAdvanced = input.dayAdvanced ?? (input.prevStoryDay !== null && input.storyDay !== null
+    ? Math.max(0, input.storyDay - input.prevStoryDay) : 0);
 
   const hasSpan =
     input.timeSpanHours !== null && Number.isFinite(input.timeSpanHours) && input.timeSpanHours >= 0;
@@ -998,6 +993,7 @@ function applyMetricChange(
 
 // ── Stage 1 确定性落地 ───────────────────────────────────────
 export interface ApplyContext {
+  calendarShift?: number;
   resourceFields?: ResourceField[];
   chatId: string;
   revId: string;
@@ -1784,6 +1780,7 @@ export function applyStage1Output(
   missedThreadIds: string[];
 } {
   const snap = cloneSnapshot(base);
+  if (ctx.calendarShift !== undefined) rebaseSnapshotDays(snap, ctx.calendarShift, ctx.storyTime);
   const outcomes = new Map<string, GoalOutcome>();
   // 焦点与人物变动只属于本轮，跳过或未完成幕后时也不能继承上轮焦点。
   snap.last_round_highlights = [];
@@ -2789,6 +2786,8 @@ function settleGoalProgress(
 const IN_PERSON_MEDIA = new Set(['当面', '面对面', '现场', '亲口当面', '当面吩咐']);
 
 // ── Stage 2 DiffApplier（白名单 + 冻结 + 锁定 + 防诈尸） ──────
+export const publicThreadResultSource = (threadId: string) => `公开线索 ${threadId} 结算`;
+
 export function applyWorldDelta(
   base: WorldSnapshot,
   delta: WorldDelta,
@@ -2954,11 +2953,13 @@ export function applyWorldDelta(
     const fac = snap.entities.find(e => e.entity_id === d.faction_id && e.kind === 'faction' && e.status === 'active');
     if (!fac) continue;
     const evidence = d.evidence.trim();
+    const actor = snap.entities.find(e => e.entity_id === d.actor_id);
+    const hiddenDecision = fac.visibility !== 'secret' && actor?.visibility === 'secret';
     const summary = `${fac.name}（${actorName}拍板）：${evidence}`;
     const content_hash = hashText(summary);
     if (decisionHashes.has(content_hash)) continue;
     decisionHashes.add(content_hash);
-    if (!explicitFactionDoing.has(fac.entity_id) && !fac.locked_fields.includes('doing')) {
+    if (!hiddenDecision && !explicitFactionDoing.has(fac.entity_id) && !fac.locked_fields.includes('doing')) {
       fac.state.doing = evidence;
       if (!fac.state.changed_fields.includes('doing')) fac.state.changed_fields.push('doing');
     }
@@ -2968,8 +2969,8 @@ export function applyWorldDelta(
       owner_ids: [fac.entity_id], focal_entity_ids: [fac.entity_id],
       entity_ids: d.actor_id === fac.entity_id ? [fac.entity_id] : [fac.entity_id, d.actor_id],
       concepts: ['势力博弈', '组织决策'], summary, content_hash,
-      location: activeRegions.find(r => r.entity_id === fac.state.location_region_id)?.name,
-      visibility: fac.visibility === 'secret' ? 'secret' : 'public', salience: 'high', major_change: true,
+      location: activeRegions.find(r => r.entity_id === fac.state.location_region_id && r.visibility !== 'secret')?.name,
+      visibility: fac.visibility === 'secret' || hiddenDecision ? 'secret' : 'public', salience: 'high', major_change: true,
       source_type: 'witnessed', source_detail: `第 ${ctx.floor} 楼势力博弈决策`,
       created_rev_id: ctx.revId, reveal_order: ctx.storyOrder, created_at: Date.now(),
       story_time: ctx.storyTime, story_day: ctx.storyDay,
@@ -3196,7 +3197,7 @@ export function applyWorldDelta(
             propagation_path: [],
             summary,
             source_type: 'system',
-            source_detail: `公开线索 ${t.thread_id} 结算`,
+            source_detail: publicThreadResultSource(t.thread_id),
             visibility: 'public',
             salience: t.kind === 'world_plot' ? 'high' : 'normal',
             pinned: false,

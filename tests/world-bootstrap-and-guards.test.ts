@@ -20,7 +20,7 @@ import {
   clampStoryTime,
   parseStoryDay,
 } from '@/rules/world-rules';
-import { advanceStoryDay, resolveSafeDay } from '@/rules/story-time';
+import { advanceStoryDay, resolveSafeDay, resolveStoryStep } from '@/rules/story-time';
 import {
   BootstrapBatchError,
   partitionLoreEntries,
@@ -62,6 +62,28 @@ function mkNpc(id: string, name: string, status: EntityRecord['status'] = 'activ
 }
 
 describe('跨历法剧情日', () => {
+  it('同一星历日禁止钟点和时辰倒退，次日与纯钟点不误拦', () => {
+    const date = '星历9年3月15日';
+    for (const [early, late] of [[' 18:00', ' 19:00'], ['辰时', '午时']]) {
+      expect(clampStoryTime(date + early, date + late)).toMatchObject({ storyTime: date + late, note: expect.stringContaining('倒退') });
+      expect(clampStoryTime('星历9年3月16日' + early, date + late).note).toBeUndefined();
+    }
+    expect(clampStoryTime('01:00', '23:00').note).toBeUndefined();
+  });
+
+  it('换历按实际时长跨午夜，未经过自然日时不清空天气', () => {
+    const input = { prevStoryTime: '第6天 23:00', prevStoryDay: 6, storyTime: '2025-01-01 01:00' };
+    const day = parseStoryDay(input.storyTime)!;
+    expect(resolveStoryStep({ ...input, timeSpanHours: 2 })).toEqual({ storyDay: day, dayAdvanced: 1, calendarShift: day - 7 });
+    const step = resolveStoryStep(input);
+    expect(step.dayAdvanced).toBe(0);
+    const snap = WorldSnapshotSchema.parse({ weather: '晴', weather_day: 6 });
+    const result = applyStage1Output(snap, Stage1OutputSchema.parse({ story_time: input.storyTime }), {
+      ...step, chatId: 'switch', floor: 2, revId: 'r2', storyTime: input.storyTime, storyOrder: 2, stanceEnabled: false,
+    });
+    expect(result.snapshot).toMatchObject({ weather: '晴', weather_day: day });
+    expect(snap.weather_day).toBe(6);
+  });
   it('现场提取只在非公历且已有日序时标注上一轮剧情日', () => {
     const prompt = (previousStoryTime: string, previousStoryDay: number | null) => buildStage1Messages({
       chat: createDefaultChatMeta('c'), baseSnapshot: createEmptySnapshot(), previousStoryTime, previousStoryDay,

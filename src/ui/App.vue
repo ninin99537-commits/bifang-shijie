@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onErrorCaptured, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import type { WorldEngine } from '@/engine/pipeline';
+import { buildFloorRangePayload, floorBoundary, floorContentHash } from '@/engine/floors';
 import { BootstrapBatchError, bootstrapCheckpoint, type BootstrapCheckpoint, computeBootstrapSourceHash, type BootstrapSource } from '@/engine/bootstrap';
 import { createOpenAiCaller, fetchModelList } from '@/engine/llm-client';
 import { projectWorldbookEntries } from '@/projection/worldbook';
@@ -8,7 +9,7 @@ import { publicKnowledge, unreadReaches } from '@/storage/visibility';
 import { collectAncestorRevIds, isMemoryInvalidatedInBranch } from '@/storage/repository';
 import type { MainAiRecallSnapshot } from '@/storage/events';
 import { createAutoSyncController } from '@/storage/sync';
-import { ChatBackupSchema, GlobalSettingsSchema, hashText, isNarrativeRecord, type BootstrapLoreCatalog, type BootstrapTemplate, type ChatMeta, type ChatSwitches, type ClueRecord, type CommSpeed, type GlobalSettings, type InjectionPosition, type InjectionRole, type KeyItemRecord, type LlmConfig, type MemoryKind, type MemoryRecord, type MemoryRuntimeConfig, type ProtagonistSkill, type ProtagonistState, type Revision, type RevisionHeader, type RumorRecord, type RunTrace, type SceneRecord, type ThreadRecord, type UiTheme, type WorldMetric, type WorldbookTarget } from '@/storage/schema';
+import { ChatBackupSchema, GlobalSettingsSchema, isNarrativeRecord, type BootstrapLoreCatalog, type BootstrapTemplate, type ChatMeta, type ChatSwitches, type ClueRecord, type CommSpeed, type GlobalSettings, type InjectionPosition, type InjectionRole, type KeyItemRecord, type LlmConfig, type MemoryKind, type MemoryRecord, type MemoryRuntimeConfig, type ProtagonistSkill, type ProtagonistState, type Revision, type RevisionHeader, type RumorRecord, type RunTrace, type SceneRecord, type ThreadRecord, type UiTheme, type WorldMetric, type WorldbookTarget } from '@/storage/schema';
 import {
   applyWorldInjection,
   buildWorldLoreSourceFromCatalog,
@@ -25,7 +26,6 @@ import {
   saveGlobalSettings,
   saveOrbPosition,
   subscribeHostEvents,
-  type HostChatContext,
   type OrbPosition,
 } from '@/host/st-host';
 import NowPage from './pages/NowPage.vue';
@@ -422,60 +422,6 @@ function syncEngineLlmCallers(settings: GlobalSettings): void {
   props.engine.setMemoryConfig(settings.memory);
 }
 
-/** 打包单楼或多楼连续剧情（修 update_every_n > 1 跳楼丢档 & 供老存档批量补录共用） */
-function buildFloorRangePayload(
-  messages: HostChatContext['messages'],
-  fromFloorExclusive: number,
-  toFloorInclusive: number,
-): {
-  latestReply: string;
-  latestFloorRawText: string;
-  userInput: string;
-  recentContext: string;
-  isMultiFloorBatch: boolean;
-} {
-  const rangeMsgs = messages.filter(
-    (m) => m.floor > fromFloorExclusive && m.floor <= toFloorInclusive,
-  );
-  const aiInRange = rangeMsgs.filter((m) => !m.isUser);
-  const targetAi = aiInRange[aiInRange.length - 1];
-  const latestFloorRawText = targetAi?.text ?? '';
-
-  if (aiInRange.length <= 1) {
-    const prevUser = [...messages]
-      .reverse()
-      .find((m) => m.isUser && m.floor < (targetAi?.floor ?? toFloorInclusive));
-    const recentContext = messages
-      .filter((m) => m.floor < (targetAi?.floor ?? toFloorInclusive) && m.floor !== prevUser?.floor)
-      .slice(-3)
-      .map((m) => `${m.isUser ? '玩家' : '正文'}（第 ${m.floor} 楼）：${m.text}`)
-      .join('\n\n');
-    return {
-      latestReply: latestFloorRawText,
-      latestFloorRawText,
-      userInput: prevUser?.text ?? '',
-      recentContext,
-      isMultiFloorBatch: false,
-    };
-  }
-
-  const combined = rangeMsgs
-    .map((m) => `【第 ${m.floor} 楼 · ${m.isUser ? '玩家输入' : 'AI 正文'}】\n${m.text}`)
-    .join('\n\n');
-  const recentContext = messages
-    .filter((m) => m.floor <= fromFloorExclusive)
-    .slice(-3)
-    .map((m) => `${m.isUser ? '玩家' : '正文'}（第 ${m.floor} 楼）：${m.text}`)
-    .join('\n\n');
-  return {
-    latestReply: combined,
-    latestFloorRawText,
-    userInput: '',
-    recentContext,
-    isMultiFloorBatch: true,
-  };
-}
-
 function probeRemoteSync(chatId: string, pushIfClean = false): void {
   const ctx = readCurrentChatContext();
   void syncCtrl.syncOnEnter(chatId, ctx?.chatId === chatId ? ctx.charKey : undefined, { pushIfClean });
@@ -591,9 +537,11 @@ async function runUpdate(manual = true): Promise<void> {
     const latestAi = targetList[targetList.length - 1];
     if (!latestAi) return;
 
-    const headRev = meta.head_rev_id ? await props.engine.repo.getRevision(meta.head_rev_id) : null;
+    const headers = await props.engine.repo.listRevisionHeaders(startedChatId);
     if (ticket !== epoch || currentChatId() !== startedChatId) return;
-    const baseFloor = Math.max(headRev?.floor ?? 0, meta.cleared_after_floor ?? 0);
+    const { from: packFromFloor } = floorBoundary(headers, meta, latestAi.floor);
+    const floorPayload = buildFloorRangePayload(ctx.messages, packFromFloor, latestAi.floor);
+    const baseFloor = Math.max(headers.find(h => h.rev_id === meta.head_rev_id)?.floor ?? 0, meta.cleared_after_floor ?? 0);
     const unprocessedAi = targetList.filter((m) => m.floor > 0 && m.floor > baseFloor);
 
     // 自动触发走严格幂等守卫（开场白 / 字数闸 / 频率闸 / 重复楼层 / 非最新楼层）
@@ -603,6 +551,7 @@ async function runUpdate(manual = true): Promise<void> {
         floor: latestAi.floor,
         swipeId: latestAi.swipeId,
         text: latestAi.text,
+        contentHash: floorContentHash(floorPayload),
         unprocessedAiCount: unprocessedAi.length,
       });
       if (ticket !== epoch || currentChatId() !== startedChatId) return;
@@ -616,9 +565,6 @@ async function runUpdate(manual = true): Promise<void> {
       lastSkip.value = null;
     }
 
-    // 当 update_every_n > 1 且存在多楼未处理时，把 baseFloor 之后所有楼层完整合批喂给 Stage 1，彻底防止跳楼丢剧情
-    const packFromFloor = unprocessedAi.length > 1 ? baseFloor : latestAi.floor - 1;
-    const floorPayload = buildFloorRangePayload(ctx.messages, packFromFloor, latestAi.floor);
     const needBootstrap = !meta.head_rev_id && !meta.bootstrapped_at;
 
     setProgress('正在准备推演…');
@@ -1853,7 +1799,7 @@ onMounted(() => {
           targetChatId,
           floor,
           swipeId,
-          swipedMsg ? hashText(swipedMsg.text) : undefined,
+          swipedMsg ? ctx.messages : undefined,
         );
         if (pendingSwipe !== swipe || currentChatId() !== targetChatId) return;
         await refresh();
@@ -1871,7 +1817,7 @@ onMounted(() => {
       if (ctx) {
         await props.engine.syncWorldbookForChat(ctx.chatId, {
           runRecall: true,
-          skipRecentChronicles: info?.skipRecentChronicles,
+          ...info,
         });
       }
     },

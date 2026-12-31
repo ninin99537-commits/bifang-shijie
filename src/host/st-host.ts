@@ -100,28 +100,42 @@ export interface CoreChatMessageLike {
   mes?: string;
 }
 
-/** 发送前仅在本次 coreChat 副本上裁剪至最近 N 条，并统计实际发给 AI 的可见 AI 回复层数 */
+/** 只裁剪发送副本。按原聊天楼号定位可见正文，不把一条回复等同于一个存档。 */
 export function applyVisibleMessageWindow(
   coreChat: CoreChatMessageLike[],
-  options: { visibleMessageLimit?: number; hasSystemHidden?: boolean } = {},
-): { trimmed: boolean; skipRecentChronicles?: number } {
+  options: { visibleMessageLimit?: number; hasSystemHidden?: boolean; sourceChat?: CoreChatMessageLike[] } = {},
+): { trimmed: boolean; visibleFromFloor?: number; skipRecentChronicles?: number } {
   const limit = Math.max(0, Math.round(Number(options.visibleMessageLimit) || 0));
+  const originalLength = coreChat.length;
   const trimmed = limit > 0 && coreChat.length > limit;
   if (trimmed) coreChat.splice(0, coreChat.length - limit);
   const firstNonEmpty = coreChat.findIndex((m) => String(m?.mes ?? '').trim().length > 0);
   const hasWipedPrefix = coreChat.length > 0 && (firstNonEmpty > 0 || firstNonEmpty === -1);
   if (!trimmed && !hasWipedPrefix && !options.hasSystemHidden) return { trimmed: false };
-  const visibleAiCount = coreChat.filter(
-    (m) => !m?.is_user && !m?.is_system && String(m?.mes ?? '').trim().length > 0,
-  ).length;
-  return { trimmed, skipRecentChronicles: visibleAiCount };
+  const isReply = (m: CoreChatMessageLike) => !m?.is_user && !m?.is_system && !!m?.mes?.trim();
+  const source = options.sourceChat;
+  if (!source) return { trimmed, skipRecentChronicles: coreChat.filter(isReply).length };
+  const first = coreChat.findIndex(isReply);
+  if (first < 0) return { trimmed, visibleFromFloor: Math.max(source.length, originalLength) };
+  const offset = originalLength - coreChat.length + first;
+  if (source.length === originalLength || source === coreChat) return { trimmed, visibleFromFloor: offset };
+  const floors = source.flatMap((m, i) => m.is_system ? [] : [i]);
+  if (floors.length === originalLength) return { trimmed, visibleFromFloor: floors[offset] };
+  const replies = coreChat.filter(isReply);
+  let visibleFromFloor = source.length;
+  for (let i = source.length - 1, j = replies.length - 1; i >= 0 && j >= 0; i--) {
+    if (source[i].is_user || source[i].is_system || source[i].mes !== replies[j].mes) continue;
+    visibleFromFloor = i;
+    j--;
+  }
+  return { trimmed, visibleFromFloor };
 }
 
 export interface HostEvents {
   onMessageReceived?: (floor: number) => void;
   onMessageDeleted?: (maxFloor: number) => void;
   onMessageSwiped?: (floor: number, swipeId: number) => void;
-  onBeforeGenerate?: (info?: { skipRecentChronicles?: number }) => Promise<void> | void;
+  onBeforeGenerate?: (info?: { visibleFromFloor?: number; skipRecentChronicles?: number }) => Promise<void> | void;
   onChatChanged?: (chatId: string | null) => void;
 }
 
@@ -1187,10 +1201,10 @@ export function subscribeHostEvents(handlers: HostEvents): () => void {
         const win = Array.isArray(coreChat)
           ? applyVisibleMessageWindow(coreChat as CoreChatMessageLike[], {
               visibleMessageLimit: settings.memory.visibleMessageLimit,
-              hasSystemHidden,
+              hasSystemHidden, sourceChat: stChat,
             })
           : { trimmed: false };
-        await handlers.onBeforeGenerate?.({ skipRecentChronicles: win.skipRecentChronicles });
+        await handlers.onBeforeGenerate?.({ skipRecentChronicles: win.skipRecentChronicles, visibleFromFloor: win.visibleFromFloor });
       };
     }
     bind(types.CHAT_CHANGED, () => {

@@ -168,6 +168,7 @@ function bootstrap(): void {
             l3Query: queryBundle.fullContextQuery,
             scanText: queryBundle.scanText,
             skipRecentChronicles: options?.skipRecentChronicles,
+            visibleFromFloor: options?.visibleFromFloor,
             l2TimeoutMs: timeouts.l2TimeoutMs,
             l3TimeoutMs: timeouts.l3TimeoutMs,
             onProgress: (stage) => {
@@ -192,6 +193,7 @@ function bootstrap(): void {
             undefined,
             options?.skipRecentChronicles,
             queryBundle.scanText,
+            options?.visibleFromFloor,
           );
         } finally {
           clearTimeout(recallTimer);

@@ -180,7 +180,7 @@ export function applyPhysiologyEvents(
     if (storyDay !== null) {
       // 无日历受孕首次进入公历日时，用当前剧情日安全锚定 conception_day，防止 0 → 42 周一夜暴跳
       if (meta.conception_day != null && meta.conception_unanchored) {
-        meta.conception_day = storyDay;
+        meta.conception_day = storyDay - (meta.pregnancy_week ?? 0) * 7;
         meta.conception_unanchored = false;
         meta.pregnancy_week = meta.pregnancy_week ?? 0;
         meta.phase = `孕${meta.pregnancy_week}周`;

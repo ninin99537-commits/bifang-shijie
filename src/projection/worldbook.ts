@@ -248,13 +248,14 @@ export function partitionPublicWorldThreads(
 }
 
 /** 将未入蓝灯的可达公开传闻与公开世界线投影为混合召回候选 */
-export function buildSnapshotRecallCandidates(
-  rev: Revision,
-  commSpeed?: CommSpeed,
-): MemoryRecord[] {
+export function buildSnapshotRecallCandidates(rev: Revision, commSpeed?: CommSpeed): MemoryRecord[] {
+  return partitionSnapshotRecall(rev, commSpeed).candidates;
+}
+
+export function partitionSnapshotRecall(rev: Revision, commSpeed?: CommSpeed) {
   const { playerRegionChain, recallable: recallRumors } = collectReachablePublicRumors(rev, commSpeed);
   const playerRegionIdSet = new Set(playerRegionChain.map((r) => r.entity_id));
-  const { recallable: recallThreads } = partitionPublicWorldThreads(rev, playerRegionIdSet);
+  const { recallable: recallThreads, ambientBlueLight } = partitionPublicWorldThreads(rev, playerRegionIdSet);
   const entityById = new Map(rev.snapshot.entities.map((e) => [e.entity_id, e]));
   const isPublicEntity = (id: string): boolean => {
     const e = entityById.get(id);
@@ -358,7 +359,7 @@ export function buildSnapshotRecallCandidates(
     });
   }
 
-  return out;
+  return { candidates: out, ambientBlueLight };
 }
 
 function visibleAliasesForEntity(

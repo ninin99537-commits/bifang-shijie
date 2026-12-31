@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { h } from 'vue';
+import { createSSRApp, h } from 'vue';
 import { renderToString } from 'vue/server-renderer';
 import NowPage from '@/ui/pages/NowPage.vue';
 import CharactersPage from '@/ui/pages/CharactersPage.vue';
+import WorldPage from '@/ui/pages/WorldPage.vue';
 import { applyManualSnapshotUpsert } from '@/engine/manual-ops';
 import { createWorldReadAPI } from '@/director-bridge/api';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
@@ -35,6 +36,7 @@ import {
 import { MemoryWorldRepository } from '@/storage/repository';
 import {
   GlobalSettingsSchema,
+  RevisionSchema,
   SceneRecordSchema,
   createDefaultChatMeta,
   createEmptySnapshot,
@@ -49,6 +51,74 @@ import {
   readWorldLoreCatalog,
   syncMemoryPrompt,
 } from '@/host/st-host';
+
+describe('沉浸模式编辑只改可见内容', () => {
+  const revision = RevisionSchema.parse({ rev_id: 'r', chat_id: 'c', floor: 2, created_at: 1, snapshot: {
+    entities: [
+      { entity_id: 'a', name: '隐名', kind: 'npc', visibility: 'secret', aliases: ['影子'] },
+      { entity_id: 'f', name: '船队', kind: 'faction', leader_name: '隐名', state: { doing: '影子签约' } },
+      { entity_id: 'n', name: '乙', kind: 'npc', gender: 'female',
+        physiology: { conception_day: 1, pregnancy_week: 12, phase: '孕12周', awareness: '未知' } },
+    ],
+    clues: [{ clue_id: 'c', title: '行船', question: '谁在？', knowers: ['隐名', '乙'], misinformed: ['影子'] }],
+  } });
+
+  it('公开线索可修改已显示的知情人，保留两份名单中被隐藏的人', async () => {
+    const onUpsertClue = vi.fn();
+    const app = createSSRApp(WorldPage, { revision, immersive: true, onUpsertClue });
+    app.mixin({ created() {
+      if (this.$parent) return;
+      const page = Reflect.get(this.$, 'setupState');
+      page.openClueEdit(page.clueGroups[0][0]);
+      expect(page.clueDraft.knowersText).toBe('乙');
+      expect(page.clueDraft.misinformedText).toBe('');
+      page.clueDraft.knowersText = '丙';
+      page.saveClueEdit();
+    } });
+    await renderToString(app);
+    expect(onUpsertClue).toHaveBeenCalledWith(expect.objectContaining({ knowers: ['丙', '隐名'], misinformed: ['影子'] }));
+  });
+
+  it('公开组织不暴露秘密负责人，保存时不覆盖受保护字段', async () => {
+    const onUpdateEntity = vi.fn();
+    const app = createSSRApp(WorldPage, { revision, immersive: true, onUpdateEntity });
+    app.mixin({ created() {
+      if (this.$parent) return;
+      const page = Reflect.get(this.$, 'setupState');
+      page.activeTab = 'factions';
+      page.factionSearch = '隐名';
+      expect(page.filteredFactions).toHaveLength(0);
+      page.factionSearch = '';
+      page.openEntityEdit(page.activeFaction);
+      expect(page.entityDraft).toMatchObject({ leader_name: '', doing: '' });
+      page.saveEntityEdit(page.activeFaction);
+    } });
+    const html = await renderToString(app);
+    expect(html).toContain('船队');
+    expect(html).not.toMatch(/隐名|影子/);
+    expect(onUpdateEntity.mock.calls[0][1]).not.toHaveProperty('leader_name');
+    expect(onUpdateEntity.mock.calls[0][1]).not.toHaveProperty('state');
+  });
+
+  it('未确认孕情不回填表单，不显示编辑控件，不随其他字段保存', async () => {
+    const onUpdateEntity = vi.fn();
+    const app = createSSRApp(CharactersPage, { revision, immersive: true, memories: [], physiologyEnabled: true, onUpdateEntity });
+    app.mixin({ created() {
+      if (this.$parent) return;
+      const page = Reflect.get(this.$, 'setupState');
+      page.manageOpenId = page.selectedNpc.entity_id;
+      page.openEditForm(page.selectedNpc);
+      expect(page.editDraft).toMatchObject({ physio_mode: '', physio_weeks: 0 });
+      page.editDraft.name = '乙改';
+      page.submitEditForm(page.selectedNpc);
+      page.openEditForm(page.selectedNpc);
+    } });
+    const html = await renderToString(app);
+    expect(html).toContain('收起编辑');
+    expect(html).not.toMatch(/孕周|已怀孕|孕12/);
+    expect(onUpdateEntity.mock.calls[0][1]).not.toHaveProperty('manual_physiology');
+  });
+});
 
 function makeSeedRev(chatId = 'c1'): Revision {
   const snap = createEmptySnapshot();

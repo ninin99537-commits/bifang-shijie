@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyPhysiologyEvents } from '@/rules/physiology-rules';
+import { applyManualPhysiologyPatch, applyPhysiologyEvents } from '@/rules/physiology-rules';
 import { applyManualEntityPatch } from '@/engine/manual-ops';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 import {
@@ -34,6 +34,14 @@ function mkNpc(id: string, name: string): EntityRecord {
 }
 
 describe('生理监测与防剧透投影', () => {
+  it('无日期时手填孕周，首次获知日期保留孕周，七天后正常递增', () => {
+    const npc = mkNpc('n', '甲');
+    npc.physiology = applyManualPhysiologyPatch(undefined, { mode: 'pregnant', weeks: 12 }, null);
+    applyPhysiologyEvents([npc], [], 20000);
+    expect(npc.physiology).toMatchObject({ conception_day: 19916, pregnancy_week: 12, conception_unanchored: false });
+    applyPhysiologyEvents([npc], [], 20007);
+    expect(npc.physiology?.pregnancy_week).toBe(13);
+  });
   it('生理监测按代码掷骰受孕、未知防护跳过判定、未确认孕期不泄密给世界书', () => {
     const npc = mkNpc('npc_1', '苏璃');
     const warnNotes = applyPhysiologyEvents(

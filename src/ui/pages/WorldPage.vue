@@ -155,6 +155,11 @@ watch(activeTab, () => {
 });
 
 const allEntities = computed(() => props.revision?.snapshot.entities ?? []);
+const isSafePublicText = computed(() => buildSecretNameFilter(allEntities.value));
+const hiddenText = (text?: string) => props.immersive && !!text && !isSafePublicText.value(text);
+function mergeVisibleNames(edited: string[], original: string[] = []) {
+  return [...new Set([...edited.filter(s => !hiddenText(s)), ...original.filter(hiddenText)])];
+}
 const nameById = computed(() => new Map(allEntities.value.map((e) => [e.entity_id, e.name])));
 const hiddenEntityIds = computed(() => {
   const set = new Set<string>();
@@ -176,7 +181,7 @@ const reputationByEntityId = computed(() => {
   for (const r of props.revision?.snapshot.relations ?? []) {
     if (r.to_id !== 'PLAYER' || (props.immersive && r.visibility === 'secret') || map.has(r.from_id)) continue;
     const text = [r.relation_type?.trim(), r.summary?.trim()].filter(Boolean).join('·');
-    if (text) map.set(r.from_id, text);
+    if (text && !hiddenText(text)) map.set(r.from_id, text);
   }
   return map;
 });
@@ -192,7 +197,17 @@ const regions = computed(() =>
 const factions = computed(() =>
   allEntities.value.filter(
     (e) => e.kind === 'faction' && e.status !== 'archived' && (!props.immersive || e.visibility !== 'secret'),
-  ).sort((a, b) => Number(a.status === 'deceased') - Number(b.status === 'deceased')),
+  ).map(f => {
+    if (!props.immersive) return f;
+    const shown = { ...f, state: { ...f.state }, aliases: f.aliases.filter(isSafePublicText.value) };
+    for (const field of ['leader_name', 'identity_anchor', 'faction_goal', 'territory', 'background', 'appearance', 'external_relations'] as const) {
+      if (hiddenText(f[field])) shown[field] = '';
+    }
+    for (const field of ['doing', 'mood_state'] as const) {
+      if (hiddenText(f.state[field])) shown.state[field] = '';
+    }
+    return shown;
+  }).sort((a, b) => Number(a.status === 'deceased') - Number(b.status === 'deceased')),
 );
 const visibleNpcs = computed(() =>
   allEntities.value.filter(
@@ -260,6 +275,7 @@ const activeRegionGroup = computed(() => {
   return regionGroups.value.find((g) => g.root.entity_id === curId || g.subs.some((s) => s.entity_id === curId)) ?? regionGroups.value[0] ?? null;
 });
 const activeFaction = computed(() => factions.value.find((f) => f.entity_id === activeFactionId.value) ?? factions.value[0] ?? null);
+const factionSource = computed(() => allEntities.value.find(e => e.entity_id === activeFaction.value?.entity_id));
 
 function matchesRegion(r: EntityRecord, q: string): boolean {
   return (
@@ -355,9 +371,12 @@ function saveEntityEdit(e: EntityRecord): void {
     patch.controller = entityDraft.value.controller.trim() || undefined;
     patch.situation = entityDraft.value.situation.trim() || undefined;
   } else if (e.kind === 'faction') {
-    patch.leader_name = entityDraft.value.leader_name.trim() || undefined;
-    patch.faction_goal = entityDraft.value.faction_goal.trim() || undefined;
-    patch.state = { doing: entityDraft.value.doing.trim() };
+    const source = factionSource.value;
+    patch.aliases = mergeVisibleNames(aliases, source?.aliases);
+    if (hiddenText(source?.identity_anchor)) delete patch.identity_anchor;
+    if (!hiddenText(source?.leader_name)) patch.leader_name = entityDraft.value.leader_name.trim() || undefined;
+    if (!hiddenText(source?.faction_goal)) patch.faction_goal = entityDraft.value.faction_goal.trim() || undefined;
+    if (!hiddenText(source?.state.doing)) patch.state = { doing: entityDraft.value.doing.trim() };
     if (!props.immersive) {
       patch.doctrine = entityDraft.value.doctrine.trim() || undefined;
       patch.leverage = entityDraft.value.leverage.trim() || undefined;
@@ -427,7 +446,6 @@ const rumors = computed(() => {
   if (!props.immersive) return props.revision.snapshot.rumors ?? [];
   return collectReachablePublicRumors(props.revision, props.commSpeed).reachable.map((x) => x.rumor);
 });
-const isSafePublicText = computed(() => buildSecretNameFilter(allEntities.value));
 function visibleControllerOf(e: EntityRecord): string {
   if (!e.controller) return '';
   if (props.immersive && ((e.ruler_faction_id && hiddenEntityIds.value.has(e.ruler_faction_id)) || !isSafePublicText.value(e.controller))) return '';
@@ -481,11 +499,13 @@ function openClueEdit(c?: ClueRecord): void {
 }
 function saveClueEdit(): void {
   if (!clueDraft.value.title.trim() || !clueDraft.value.question.trim()) return;
+  const source = props.revision?.snapshot.clues.find(c => c.clue_id === clueDraft.value.clue_id);
   const splitList = (s: string) => s.split(/[,，、;；]/).map((x) => x.trim()).filter(Boolean);
   emit('upsert-clue', {
     clue_id: clueDraft.value.clue_id, title: clueDraft.value.title.trim(), kind: clueDraft.value.kind,
-    question: clueDraft.value.question.trim(), knowers: splitList(clueDraft.value.knowersText),
-    misinformed: splitList(clueDraft.value.misinformedText),
+    question: clueDraft.value.question.trim(),
+    knowers: mergeVisibleNames(splitList(clueDraft.value.knowersText), source?.knowers),
+    misinformed: mergeVisibleNames(splitList(clueDraft.value.misinformedText), source?.misinformed),
     confirmed_facts: clueDraft.value.confirmedText.split(/[;；\n]/).map((x) => x.trim()).filter(Boolean),
     next_step: clueDraft.value.next_step.trim() || undefined,
   });
@@ -936,10 +956,10 @@ function threadClass(status: string): string {
               <div class="ew-fields">
                 <div class="ew-field"><label>组织名<input v-model="entityDraft.name" class="ew-input" /></label></div>
                 <div class="ew-field"><label>别名/绿灯词<input v-model="entityDraft.aliasesText" class="ew-input" /></label></div>
-                <div class="ew-field"><label>负责人<input v-model="entityDraft.leader_name" class="ew-input" /></label></div>
-                <div class="ew-field"><label>定位<input v-model="entityDraft.identity_anchor" class="ew-input" /></label></div>
-                <div class="ew-field"><label>诉求<input v-model="entityDraft.faction_goal" class="ew-input" /></label></div>
-                <div class="ew-field"><label>近期动向<input v-model="entityDraft.doing" class="ew-input" /></label></div>
+                <div v-if="!hiddenText(factionSource?.leader_name)" class="ew-field"><label>负责人<input v-model="entityDraft.leader_name" class="ew-input" /></label></div>
+                <div v-if="!hiddenText(factionSource?.identity_anchor)" class="ew-field"><label>定位<input v-model="entityDraft.identity_anchor" class="ew-input" /></label></div>
+                <div v-if="!hiddenText(factionSource?.faction_goal)" class="ew-field"><label>诉求<input v-model="entityDraft.faction_goal" class="ew-input" /></label></div>
+                <div v-if="!hiddenText(factionSource?.state.doing)" class="ew-field"><label>近期动向<input v-model="entityDraft.doing" class="ew-input" /></label></div>
                 <div v-if="!immersive" class="ew-field"><label>底线<input v-model="entityDraft.doctrine" class="ew-input" /></label></div>
                 <div v-if="!immersive" class="ew-field"><label>筹码<input v-model="entityDraft.leverage" class="ew-input" /></label></div>
                 <div v-if="!immersive" class="ew-field">

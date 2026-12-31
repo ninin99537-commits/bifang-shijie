@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryWorldRepository } from '@/storage/repository';
 import { WorldEngine, stripReplyTags } from '@/engine/pipeline';
+import { buildFloorRangePayload, floorBoundary } from '@/engine/floors';
+import { applyWorldDelta } from '@/rules/world-rules';
 import { projectWorldbookEntries, renderMemoryPrompt } from '@/projection/worldbook';
 import { createWorldReadAPI } from '@/director-bridge/api';
 import {
@@ -12,11 +14,130 @@ import {
   type LlmResponse,
 } from '@/engine/llm-client';
 import { buildStage2Tools, buildStage2Turn0Messages } from '@/engine/prompts';
-import { applyWorldInjection, syncWorldbookEntries } from '@/host/st-host';
-import { GlobalSettingsSchema, MemoryRecordSchema, RevisionSchema, createDefaultChatMeta, createEmptySnapshot, hashText } from '@/storage/schema';
+import { applyVisibleMessageWindow, applyWorldInjection, syncWorldbookEntries } from '@/host/st-host';
+import { GlobalSettingsSchema, MemoryRecordSchema, RevisionSchema, WorldDeltaSchema, createDefaultChatMeta, createEmptySnapshot, hashText, parseStoryDay } from '@/storage/schema';
 
 describe('推演期间的聊天变更', () => {
   const usage = { prompt: 1, completion: 1, cached: 0 };
+
+  it('手动重算沿用祖先之后的完整批次，切回时核验整批而非末楼', async () => {
+    const repo = new MemoryWorldRepository();
+    const engine = new WorldEngine({ repo, llm: async () => ({ usage, tool_calls: [], content: '{"story_time":"第1天"}' }) });
+    const chatId = 'batch-restore';
+    await engine.ensureChat(chatId);
+    await repo.saveRevision(RevisionSchema.parse({
+      chat_id: chatId, rev_id: 'opening', floor: 0, story_order: 0, created_at: 1, snapshot: createEmptySnapshot(),
+    }));
+    const messages = ['开场', '刷卡', '上车', '等候', '到站'].map((text, floor) => ({ text, floor, isUser: floor % 2 === 1 }));
+    const pack = async () => {
+      const chat = await engine.ensureChat(chatId);
+      const { from } = floorBoundary(await repo.listRevisionHeaders(chatId), chat, 4);
+      return buildFloorRangePayload(messages, from, 4);
+    };
+    const run = async () => (await engine.runRound({ chatId, floor: 4, swipeId: 0, ...await pack() })).revision;
+    const first = await run();
+    expect((await pack()).latestReply).toMatch(/刷卡[\s\S]*上车[\s\S]*到站/);
+    const second = await run();
+    expect(second.parent_rev_id).toBe('opening');
+    expect(second.floor_content_hash).toBe(first.floor_content_hash);
+    await engine.switchSwipe(chatId, 4, 1, messages);
+    expect((await engine.switchSwipe(chatId, 4, 0, messages)).matched).toBe(true);
+    messages[1].text = '投币';
+    expect((await engine.switchSwipe(chatId, 4, 0, messages)).matched).toBe(false);
+  });
+
+  it('首次跨三天即使没有旧日序和时长也能触发纯宏观推演', async () => {
+    const repo = new MemoryWorldRepository();
+    const engine = new WorldEngine({ repo,
+      llm: async () => ({ usage, tool_calls: [], content: '{"story_time":"开元年间","days_elapsed":3}' }),
+      backstageLlm: async () => ({ usage, tool_calls: [], content: '{"narrative_note":"港口开市。"}' }),
+    });
+    const chatId = 'first-jump';
+    await engine.ensureChat(chatId);
+    await repo.saveRevision(RevisionSchema.parse({
+      chat_id: chatId, rev_id: 'root', floor: 0, story_order: 0, created_at: 1, story_day: null,
+      snapshot: { threads: [{ thread_id: 'T1', kind: 'world_plot', title: '开市', content: '准备营业' }] },
+    }));
+    const result = await engine.runRound({ chatId, floor: 2, swipeId: 0, latestReply: '三天后。' });
+    expect(result.revision).toMatchObject({ story_day: 4, stage2_status: 'ok' });
+  });
+
+  it('第六天切公历只推进一天，旧档不变，期限与生理时钟保持相对距离', async () => {
+    const repo = new MemoryWorldRepository();
+    const engine = new WorldEngine({ repo, llm: async () => ({
+      usage, tool_calls: [], content: '{"story_time":"2025-01-01 12:00","days_elapsed":1}',
+    }) });
+    const chatId = 'calendar-switch';
+    await engine.ensureChat(chatId);
+    await engine.updateChatSwitches(chatId, { physiology: true, backstage_enabled: false });
+    const prior = RevisionSchema.parse({
+      chat_id: chatId, rev_id: 'six', floor: 2, story_order: 1, created_at: 1, story_day: 6, story_time: '第6天',
+      snapshot: {
+        last_faction_turn_day: 5, last_major_change_day: 4, protagonist: { status: '发烧', status_until_day: 8 },
+        entities: [{ entity_id: 'n', name: '甲', kind: 'npc', gender: 'female', state: {}, last_mentioned_day: 6, revealed_at_day: 3,
+          physiology: { conception_day: 0, last_checked_day: 6, last_intercourse_day: 0, pregnancy_week: 0 } }],
+        threads: [{ thread_id: 'T1', kind: 'promise', title: '见面', content: '城门见', due_day: 9, last_progress_time: '第6天' },
+          { thread_id: 'T2', kind: 'world_plot', title: '开市', content: '营业', status: 'completed', ended_day: 5 }],
+        rumors: [{ rumor_id: 'r', core_fact: '事实', mutated_text: '传言', earliest_reveal_day: 8, created_day: 5 }],
+        metrics: [{ metric_id: 'm', name: '水位', kind: 'pressure', value: 30, last_burst_day: 5 }],
+        relations: [{ from_id: 'n', to_id: 'PLAYER', last_interaction_day: 5, last_stance_decay_day: 6, last_desire_decay_day: 6,
+          modifiers: [{ modifier_id: 'mod', label: '旧事', expires_day: 10 }] }],
+      },
+    });
+    await repo.saveRevision(prior);
+    const original = await repo.getRevision('six');
+    const { revision } = await engine.runRound({ chatId, floor: 4, swipeId: 0, latestReply: '次日见到日历。' });
+    const day = parseStoryDay('2025-01-01')!;
+    expect(revision.snapshot).toMatchObject({
+      last_faction_turn_day: day - 2, last_major_change_day: day - 3, protagonist: { status_until_day: day + 1 },
+      entities: [{ last_mentioned_day: day - 1, revealed_at_day: day - 4,
+        physiology: { pregnancy_week: 1, conception_day: day - 7, last_checked_day: day, last_intercourse_day: day - 7 } }],
+      threads: [{ due_day: day + 2, status: 'active' }, { ended_day: day - 2 }],
+      rumors: [{ created_day: day - 2, earliest_reveal_day: day + 1, status: 'latent' }],
+      metrics: [{ last_burst_day: day - 2 }],
+      relations: [{ last_interaction_day: day - 2, modifiers: [{ expires_day: day + 3 }] }],
+    });
+    expect(await repo.getRevision('six')).toEqual(original);
+  });
+
+  it('可见楼号对齐滞后一楼与合批存档，正常与降级召回一致', async () => {
+    const chatId = 'window', repo = new MemoryWorldRepository();
+    const engine = new WorldEngine({ repo, llm: async () => { throw new Error('无需模型'); } });
+    await engine.ensureChat(chatId);
+    for (const floor of [2, 6]) {
+      await repo.saveRevision(RevisionSchema.parse({
+        chat_id: chatId, rev_id: 'r' + floor, parent_rev_id: floor === 6 ? 'r2' : null,
+        floor, story_order: floor, created_at: floor, snapshot: createEmptySnapshot(),
+      }));
+      await engine.addManualMemory(chatId, { summary: '纪要' + floor });
+    }
+    const head = (await repo.getRevision('r6'))!;
+    const sourceChat = Array.from({ length: 10 }, (_, i) => ({ is_user: !!(i % 2), mes: String(i), is_system: i === 4 }));
+    for (const [limit, oldest, expected] of [[2, 8, ['纪要2', '纪要6']], [4, 6, ['纪要2']]] as const) {
+      const win = applyVisibleMessageWindow(sourceChat.filter(m => !m.is_system), { sourceChat, visibleMessageLimit: limit });
+      expect(win.visibleFromFloor).toBe(oldest);
+      const main = await engine.prepareMainAiContext(chatId, '', win);
+      const local = await engine.prepareMainAiContextLocalFallback(chatId, head, '', '超时', 20, undefined, '', win.visibleFromFloor);
+      for (const result of [main, local]) expect(result.recalledMemories.map(m => m.summary)).toEqual(expected);
+    }
+  });
+
+  it('蓝灯刚爆发的公开事件不重复召回，过期后仍能查到结算记录', async () => {
+    const chatId = 'erupted', repo = new MemoryWorldRepository();
+    const engine = new WorldEngine({ repo, llm: async () => { throw new Error('无需模型'); } });
+    await engine.ensureChat(chatId);
+    const rev = RevisionSchema.parse({ chat_id: chatId, rev_id: 'eruption', floor: 2, story_day: 1, story_order: 1, created_at: 1,
+      snapshot: { threads: [{ thread_id: 'T1', title: '洪水', content: '河水上涨', kind: 'world_plot' }] } });
+    const done = applyWorldDelta(rev.snapshot, WorldDeltaSchema.parse({ thread_ops: [{ op: 'complete', thread_id: 'T1', result: '封桥' }] }),
+      { chatId, revId: rev.rev_id, floor: 2, storyDay: 1, storyTime: '第1天', storyOrder: 1, stanceEnabled: false });
+    rev.snapshot = done.snapshot;
+    await repo.saveRevision(rev);
+    await repo.upsertMemories(done.memories);
+    expect(projectWorldbookEntries(rev).map(e => e.content).join('')).toContain('【刚爆发】洪水');
+    expect((await engine.prepareMainAiContext(chatId, '')).recalledMemories).toHaveLength(0);
+    await repo.saveRevision({ ...rev, rev_id: 'later', parent_rev_id: rev.rev_id, story_day: 5, floor: 4 });
+    expect((await engine.prepareMainAiContext(chatId, '')).recalledMemories[0].summary).toContain('封桥');
+  });
 
   it('开元纪年从开场第 1 天起算，势力每过三天才再次行动', async () => {
     const chatId = 'kaiyuan';

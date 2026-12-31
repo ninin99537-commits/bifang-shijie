@@ -116,6 +116,25 @@ describe('组织授权与非对称互动', () => {
     expect(separate.notes).toContain('未授权组织推进:T');
   });
 
+  it('保密签署人的决策不覆盖公开动向，秘密驻地不进地点栏，公开待登场首领可署名', () => {
+    const snap = guild();
+    snap.entities.push(EntityRecordSchema.parse({ entity_id: 'port', name: '隐港', kind: 'region', visibility: 'secret' }));
+    const [leader, , faction] = snap.entities;
+    faction.state.location_region_id = 'port';
+    faction.state.doing = '守港';
+    leader.visibility = 'secret';
+    const delta = WorldDeltaSchema.parse({ faction_decisions: [{ faction_id: 'f', actor_id: 'a', evidence: '调走旗舰' }] });
+    const hidden = applyWorldDelta(snap, delta, scope);
+    expect(hidden.memories[0].visibility).toBe('secret');
+    expect(hidden.memories[0].location).toBeUndefined();
+    expect(hidden.snapshot.entities[2].state.doing).toBe('守港');
+    leader.visibility = 'public';
+    leader.status = 'unintroduced';
+    const open = applyWorldDelta(snap, delta, scope);
+    expect(open.memories[0]).toMatchObject({ visibility: 'public', summary: '船行（甲拍板）：调走旗舰' });
+    expect(open.memories[0].location).toBeUndefined();
+  });
+
   it('待登场负责人可授权组织推进，不能借授权更新其个人档案', () => {
     const snap = guild();
     snap.entities[0].status = 'unintroduced';
