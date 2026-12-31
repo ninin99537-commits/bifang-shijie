@@ -138,21 +138,24 @@ function formatRelationAnchorLine(
   return parts.join('｜');
 }
 
-/** 当地只留下能观察到的表象。结案后的物证按剧情日计时，无日历时按楼层计时。 */
+function recentlyCompleted(t: ThreadRecord, day: number | null, floor?: number): boolean {
+  if (t.status !== 'completed') return false;
+  return day != null && t.ended_day != null
+    ? day >= t.ended_day && day - t.ended_day <= 3
+    : floor != null && t.ended_floor != null && floor >= t.ended_floor && floor - t.ended_floor <= 6;
+}
+
+const ongoing = (t: ThreadRecord) => t.status === 'active' || t.status === 'incubating' || t.status === 'converging';
+
+/** 当地只留下能观察到的表象，不带出暗线内情。 */
 function localSigns(snap: WorldSnapshot, regionIds: ReadonlySet<string>, day: number | null, floor?: number): string[] {
   const active: string[] = [];
   const completed: string[] = [];
   for (const t of snap.threads) {
     const sign = t.external_sign?.trim();
-    if (!sign || t.visibility !== 'secret' || !t.location_region_id || !regionIds.has(t.location_region_id)) continue;
-    if (t.status === 'completed') {
-      const recent = day != null && t.ended_day != null
-        ? day >= t.ended_day && day - t.ended_day <= 3
-        : floor != null && t.ended_floor != null && floor >= t.ended_floor && floor - t.ended_floor <= 6;
-      if (recent) completed.push(`近期残迹：${sign}`);
-    } else if (t.status === 'active' || t.status === 'incubating' || t.status === 'converging') {
-      active.push(sign);
-    }
+    if (!sign || !t.location_region_id || !regionIds.has(t.location_region_id)) continue;
+    if (ongoing(t)) active.push(sign);
+    else if (recentlyCompleted(t, day, floor)) completed.push(`近期残迹：${sign}`);
   }
   const signs = new Set([...active, ...completed.slice(-2)]);
   for (const r of snap.rumors) {
@@ -213,18 +216,19 @@ function partitionRumors(rev: Revision, reachable: ReturnType<typeof reachableRu
   return { playerRegionChain, reachable, ambientBlueLight, recallable };
 }
 
-/** 统一划分公开世界日程/事件线：最紧迫的 3 条进蓝灯，其余进入混合召回池 */
+function formatWorldThread(t: ThreadRecord): string {
+  return t.status === 'completed' ? `【刚爆发】${t.title}：${t.result || t.content}`
+    : `${t.title}${t.due_label ? `（${t.due_label}）` : ''}：${t.content}`;
+}
+
+/** 刚爆发的公开事件优先入蓝灯，其余按紧迫程度分配，超出名额的进入召回池。 */
 export function partitionPublicWorldThreads(
   rev: Revision,
   playerRegionIdSet: ReadonlySet<string>,
 ): { ambientBlueLight: ThreadRecord[]; recallable: ThreadRecord[] } {
-  const candidates = rev.snapshot.threads.filter(
-    (t) =>
-      t.visibility === 'public' &&
-      (t.kind === 'schedule' || t.kind === 'world_plot') &&
-      (t.status === 'active' || t.status === 'incubating' || t.status === 'converging'),
-  );
-  const scored = candidates
+  const scored = rev.snapshot.threads
+    .filter(t => t.visibility === 'public' && (t.kind === 'schedule' || t.kind === 'world_plot') &&
+      (ongoing(t) || (t.kind === 'world_plot' && recentlyCompleted(t, rev.story_day, rev.floor))))
     .map((t) => {
       let score = 0;
       if (t.status === 'converging') score += 50;
@@ -236,7 +240,7 @@ export function partitionPublicWorldThreads(
       if (t.kind === 'schedule') score += 10;
       return { t, score };
     })
-    .sort((a, b) => b.score - a.score);
+    .sort((a, b) => Number(b.t.status === 'completed') - Number(a.t.status === 'completed') || b.score - a.score);
 
   const ambientBlueLight = scored.slice(0, UPCOMING_PUBLIC_THREAD_LIMIT).map((x) => x.t);
   const recallable = scored.slice(UPCOMING_PUBLIC_THREAD_LIMIT).map((x) => x.t);
@@ -248,10 +252,7 @@ export function buildSnapshotRecallCandidates(
   rev: Revision,
   commSpeed?: CommSpeed,
 ): MemoryRecord[] {
-  const { playerRegionChain, recallable: recallRumors } = collectReachablePublicRumors(
-    rev,
-    commSpeed,
-  );
+  const { playerRegionChain, recallable: recallRumors } = collectReachablePublicRumors(rev, commSpeed);
   const playerRegionIdSet = new Set(playerRegionChain.map((r) => r.entity_id));
   const { recallable: recallThreads } = partitionPublicWorldThreads(rev, playerRegionIdSet);
   const entityById = new Map(rev.snapshot.entities.map((e) => [e.entity_id, e]));
@@ -315,7 +316,7 @@ export function buildSnapshotRecallCandidates(
     const owner = t.owner_id ? entityById.get(t.owner_id)?.name : undefined;
     const summary = promise
       ? `未了约定·${owner || '主角'}「${t.title}」${formatThreadContent(t)}${formatPromiseTime(t)}`
-      : `${t.title}${t.due_label ? `（${t.due_label}）` : ''}：${t.content}`;
+      : formatWorldThread(t);
     const regName =
       t.location_region_id && isPublicEntity(t.location_region_id)
         ? entityById.get(t.location_region_id)?.name
@@ -458,10 +459,7 @@ export function projectWorldbookEntries(
 
   const { playerRegionChain, ambientBlueLight: ambientRumors } = partitionRumors(rev, reachable);
   const playerRegionIdSet = new Set(playerRegionChain.map((r) => r.entity_id));
-  const { ambientBlueLight: upcomingPublicThreads } = partitionPublicWorldThreads(
-    rev,
-    playerRegionIdSet,
-  );
+  const { ambientBlueLight: publicThreads } = partitionPublicWorldThreads(rev, playerRegionIdSet);
   const publicMetrics = snap.metrics.filter((m) => m.visibility === 'public');
   const activeContinuation = (snap.continuation_points ?? []).map((s) => s.trim()).filter(Boolean);
   const proto = snap.protagonist;
@@ -509,7 +507,7 @@ export function projectWorldbookEntries(
     activeSkills.length > 0 ||
     publicMetrics.length > 0 ||
     ambientRumors.length > 0 ||
-    upcomingPublicThreads.length > 0 ||
+    publicThreads.length > 0 ||
     otherPublicRegions.length > 0 ||
     publicFactions.length > 0 ||
     deceasedFactions.length > 0 ||
@@ -598,8 +596,8 @@ export function projectWorldbookEntries(
   if (ambientRumors.length > 0) {
     overviewLines.push('【本地风声】\n' + ambientRumors.map(({ rumor, delayDays }) => (delayDays > 0 ? `- ${rumor.mutated_text}（外地传来 · 约${delayDays}天前的消息）` : `- ${rumor.mutated_text}`)).join('\n'));
   }
-  if (upcomingPublicThreads.length > 0) {
-    overviewLines.push('【近期公开日程与事态】\n' + upcomingPublicThreads.map((t) => `- ${t.title}${t.due_label ? `（${t.due_label}）` : ''}：${t.content}`).join('\n'));
+  if (publicThreads.length > 0) {
+    overviewLines.push('【近期公开日程与事态】\n' + publicThreads.map(t => `- ${formatWorldThread(t)}`).join('\n'));
   }
 
   const emitGroupedTree = (

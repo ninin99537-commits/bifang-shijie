@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
-  EntityRecordSchema, RelationEdgeSchema, Stage1OutputSchema, WorldDeltaSchema, createEmptySnapshot, createDefaultChatMeta,
+  EntityRecordSchema, RelationEdgeSchema, RevisionSchema, Stage1OutputSchema, ThreadRecordSchema, WorldDeltaSchema,
+  createEmptySnapshot, createDefaultChatMeta, hashText,
 } from '@/storage/schema';
 import { applyStage1Output, applyWorldDelta, resolveConflict } from '@/rules/world-rules';
 import { factionRepresentatives } from '@/rules/social-contact';
+import { buildSnapshotRecallCandidates, projectWorldbookEntries } from '@/projection/worldbook';
 import { buildStage1Messages, buildStage2Tools, buildStage2Turn0Messages } from '@/engine/prompts';
 
 const ctx = {
@@ -43,6 +45,77 @@ describe('组织授权与非对称互动', () => {
       social_relation_ops: [{ from_name: '船行', to_name: '乙', trust_delta: 8 }],
     });
   }
+  it('仅凭有效决策即可更新动向并留下记忆，同轮重复、冒签与保密决策不会混入公开投影', () => {
+    const snap = guild();
+    snap.entities.push(EntityRecordSchema.parse({ entity_id: 'port', kind: 'region', name: '东港' }),
+      EntityRecordSchema.parse({ entity_id: 's', kind: 'faction', name: '密社', visibility: 'secret' }));
+    snap.entities[2].state.location_region_id = 'port';
+    const valid = { faction_id: 'f', actor_id: 'a', evidence: '  调船救援  ' };
+    const summary = '船行（甲拍板）：调船救援';
+    const delta = WorldDeltaSchema.parse({
+      faction_decisions: [valid, valid, { ...valid, actor_id: 'b', evidence: '冒签调令' },
+        { faction_id: 's', actor_id: 's', evidence: '藏起账册' }],
+      memory_appends: [{ summary, owner_ids: ['f'], source_type: 'witnessed', source_detail: '重复上报' }],
+    });
+    const { snapshot, memories } = applyWorldDelta(snap, delta, scope);
+    expect(snap.entities[2].state.doing).toBe('');
+    expect(snapshot.entities[2].state).toMatchObject({ doing: '调船救援', changed_fields: ['doing'] });
+    expect(snapshot.entities[4].state.doing).toBe('藏起账册');
+    expect(memories).toMatchObject([{
+      summary, content_hash: hashText(summary), kind: 'episodic', visibility: 'public', salience: 'high', major_change: true,
+      owner_ids: ['f'], focal_entity_ids: ['f'], entity_ids: ['f', 'a'], concepts: ['势力博弈', '组织决策'],
+      source_type: 'witnessed', source_detail: '第 2 楼势力博弈决策', location: '东港', created_rev_id: 'r2', reveal_order: 2,
+    }, { summary: '密社（密社高层拍板）：藏起账册', owner_ids: ['s'], entity_ids: ['s'], visibility: 'secret' }]);
+    const rev = RevisionSchema.parse({ chat_id: 'demo', rev_id: 'r2', floor: 2, story_order: 2, created_at: 1, snapshot });
+    const entries = projectWorldbookEntries(rev, { recalledMemories: memories });
+    expect(entries.find(e => e.id === 'overview')?.content).toContain('【已知组织】\n- 船行（甲）：调船救援');
+    expect(entries.find(e => e.id === 'recalled_memories')?.content).toContain(summary);
+    expect(JSON.stringify(entries)).not.toMatch(/密社|藏起账册|冒签调令/);
+  });
+
+  it('动向已明确上报或被锁定时只记决策，不覆盖动向。冒签、无依据和关闭时不留记忆', () => {
+    const snap = guild();
+    snap.entities[2].state.doing = '守港';
+    const valid = { faction_id: 'f', actor_id: 'a', evidence: '准许调船' };
+    const delta = WorldDeltaSchema.parse({ faction_decisions: [valid], entity_updates: [{ name: '船行', doing: '守港' }] });
+    const explicit = applyWorldDelta(snap, delta, scope);
+    expect(explicit.snapshot.entities[2].state.doing).toBe('守港');
+    expect(explicit.memories).toHaveLength(1);
+    delta.entity_updates = [];
+    for (const invalid of [{ ...valid, actor_id: 'b' }, { ...valid, evidence: ' ' }]) {
+      const result = applyWorldDelta(snap, { ...delta, faction_decisions: [invalid] }, scope);
+      expect(result.snapshot.entities[2].state.doing).toBe('守港');
+      expect(result.memories).toHaveLength(0);
+    }
+    expect(applyWorldDelta(snap, delta, { ...scope, factionTurnEnabled: false }).memories).toHaveLength(0);
+    snap.entities[2].locked_fields.push('doing');
+    const locked = applyWorldDelta(snap, delta, scope);
+    expect(locked.snapshot.entities[2].state.doing).toBe('守港');
+    expect(locked.memories).toHaveLength(1);
+  });
+
+  it('下级决策仅在同一负责人也能代表上级时推进上级暗线，不替上级编造决策', () => {
+    const snap = guild();
+    snap.entities[0].name = '张九龄';
+    snap.entities[1].name = '李林甫';
+    Object.assign(snap.entities[2], { name: '清流文臣派', parent_id: 'p', leader_name: '张九龄' });
+    snap.entities.push(EntityRecordSchema.parse({ entity_id: 'p', kind: 'faction', name: '政事堂', leader_name: '张九龄' }));
+    snap.threads.push(ThreadRecordSchema.parse({ thread_id: 'T', kind: 'world_plot', owner_id: 'p', title: '议政', content: '待议' }));
+    const run = (actor_id: string) => applyWorldDelta(snap, WorldDeltaSchema.parse({
+      faction_decisions: [{ faction_id: 'f', actor_id, evidence: '呈交奏疏' }],
+      thread_ops: [{ op: 'update', thread_id: 'T', content: '已议定' }],
+    }), scope);
+    const shared = run('a');
+    expect(shared.snapshot.threads[0].content).toBe('已议定');
+    expect(shared.snapshot.entities[3].state.doing).toBe('');
+    expect(shared.memories).toMatchObject([{ owner_ids: ['f'] }]);
+    snap.entities[2].leader_name = '李林甫';
+    const separate = run('b');
+    expect(separate.snapshot.entities[2].state.doing).toBe('呈交奏疏');
+    expect(separate.snapshot.threads[0].content).toBe('待议');
+    expect(separate.notes).toContain('未授权组织推进:T');
+  });
+
   it('待登场负责人可授权组织推进，不能借授权更新其个人档案', () => {
     const snap = guild();
     snap.entities[0].status = 'unintroduced';
@@ -162,6 +235,39 @@ describe('组织授权与非对称互动', () => {
     expect(after.entities[0].state.core_stagnant_rounds).toBe(5);
   });
 });
+describe('公开事态与当地可见的表象', () => {
+  const plot = { kind: 'world_plot', location_region_id: 'r', title: '封港', content: '准备封港' };
+  const ended = { ...plot, thread_id: 'done', status: 'completed', result: '码头停运', ended_day: 6, ended_floor: 24 };
+  const revision = (story_day: number | null, floor: number, threads: object[]) => RevisionSchema.parse({
+    rev_id: 'r', chat_id: 'demo', floor, story_day, created_at: 1, player_region_id: 'r',
+    snapshot: { entities: [{ entity_id: 'r', kind: 'region', name: '东港' }], threads },
+  });
+  const overview = (rev: ReturnType<typeof revision>) => projectWorldbookEntries(rev).find(e => e.id === 'overview')!.content;
+
+  it('本地可见公开与保密线索的表象，保密内情与外地表象不外泄', () => {
+    const text = overview(revision(6, 24, [
+      { ...plot, thread_id: 'open', external_sign: '街头贴出告示' },
+      { ...ended, thread_id: 'hidden', visibility: 'secret', title: '内应', content: '伪造文书', result: '密谋得逞', external_sign: '印泥散落' },
+      { ...plot, thread_id: 'far', location_region_id: 'other', external_sign: '远处火光' },
+    ]));
+    expect(text).toContain('【本地异象（仅表象，内情未明）】\n- 街头贴出告示\n- 近期残迹：印泥散落');
+    expect(text).not.toMatch(/内应|伪造文书|密谋得逞|远处火光/);
+  });
+
+  it('刚爆发的公开世界事件优先展示结果，三天或无日期时六楼后退出，超额仍能召回', () => {
+    const schedules = [1, 2, 3].map(i => ({ ...plot, thread_id: 's' + i, title: '日程' + i, content: '轮班', kind: 'schedule', status: 'converging', due_day: 9 }));
+    const threads = [...schedules, ended, { ...ended, thread_id: 'closed', kind: 'schedule', title: '已结束日程' }];
+    const now = revision(9, 30, threads);
+    expect(overview(now)).toContain('【近期公开日程与事态】\n- 【刚爆发】封港：码头停运');
+    expect(overview(now)).not.toMatch(/准备封港|已结束日程|日程3/);
+    expect(buildSnapshotRecallCandidates(now).map(m => m.summary)).toEqual(['日程3：轮班']);
+    for (const [day, floor] of [[10, 25], [5, 25], [null, 31], [null, 23]] as const) {
+      expect(overview(revision(day, floor, [ended]))).not.toContain('【刚爆发】');
+    }
+    expect(overview(revision(null, 30, [{ ...ended, result: '' }]))).toContain('【刚爆发】封港：准备封港');
+  });
+});
+
 describe('以本轮有依据的结果结算目标', () => {
   const outcome = { target: 'current_goal', result: 'advanced', change: 'resources', evidence: '主管批了六小时' };
   function backstage(update: object, snap = scene()) {

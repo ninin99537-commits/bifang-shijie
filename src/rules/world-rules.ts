@@ -10,6 +10,7 @@ import {
   isUncertainMemory,
   isCalendarDayMode,
   makeId,
+  MemoryRecordSchema,
   parseClockMinutes,
   parseGregorianYmd,
   parseStoryDay,
@@ -2810,7 +2811,9 @@ export function applyWorldDelta(
   const snap = cloneSnapshot(base);
   const outcomes = new Map<string, GoalOutcome>();
   const rhythmSteps = Math.max(0, Math.round(ctx.rhythmSteps ?? 1));
-  const authorizedFactions = authorizeFactionDecisions(base, delta.faction_decisions, ctx);
+  const decisions = delta.faction_decisions ?? [];
+  const decisionActors = new Map<typeof decisions[number], string>();
+  const authorizedFactions = authorizeFactionDecisions(base, decisions, ctx, decisionActors);
   ctx = { ...ctx, authorizedFactions };
   const memories: MemoryRecord[] = [];
   const notes: string[] = [];
@@ -2818,6 +2821,7 @@ export function applyWorldDelta(
 
   // 1. 实体状态更新（锁定、名单与组织授权）
   const updatedEntityIds = new Set<string>();
+  const explicitFactionDoing = new Set<string>();
   const reachTouchedEntityIds = new Set<string>();
   const rhythmTargetIds = ctx.focusNpcIds ?? ctx.allowedOffscreenIds;
   const canReach = (e: EntityRecord) =>
@@ -2920,6 +2924,7 @@ export function applyWorldDelta(
       }
     }
     if (e.kind === 'faction') {
+      if (u.doing !== undefined) explicitFactionDoing.add(e.entity_id);
       setTop('doctrine', u.doctrine);
       setTop('leverage', u.leverage);
       setTop('faction_goal', u.faction_goal);
@@ -2941,6 +2946,34 @@ export function applyWorldDelta(
     if (changed.length > 0) {
       e.state.changed_fields = [...new Set([...e.state.changed_fields, ...changed])];
     }
+  }
+
+  // 只落本人签署的决策。上级获准推进暗线，不继承下级的动向或记忆。
+  const decisionHashes = new Set<string>();
+  for (const [d, actorName] of decisionActors) {
+    const fac = snap.entities.find(e => e.entity_id === d.faction_id && e.kind === 'faction' && e.status === 'active');
+    if (!fac) continue;
+    const evidence = d.evidence.trim();
+    const summary = `${fac.name}（${actorName}拍板）：${evidence}`;
+    const content_hash = hashText(summary);
+    if (decisionHashes.has(content_hash)) continue;
+    decisionHashes.add(content_hash);
+    if (!explicitFactionDoing.has(fac.entity_id) && !fac.locked_fields.includes('doing')) {
+      fac.state.doing = evidence;
+      if (!fac.state.changed_fields.includes('doing')) fac.state.changed_fields.push('doing');
+    }
+    hadMajorWorldChange = true;
+    memories.push(MemoryRecordSchema.parse({
+      memory_id: makeId('mem'), chat_id: ctx.chatId, kind: 'episodic',
+      owner_ids: [fac.entity_id], focal_entity_ids: [fac.entity_id],
+      entity_ids: d.actor_id === fac.entity_id ? [fac.entity_id] : [fac.entity_id, d.actor_id],
+      concepts: ['势力博弈', '组织决策'], summary, content_hash,
+      location: activeRegions.find(r => r.entity_id === fac.state.location_region_id)?.name,
+      visibility: fac.visibility === 'secret' ? 'secret' : 'public', salience: 'high', major_change: true,
+      source_type: 'witnessed', source_detail: `第 ${ctx.floor} 楼势力博弈决策`,
+      created_rev_id: ctx.revId, reveal_order: ctx.storyOrder, created_at: Date.now(),
+      story_time: ctx.storyTime, story_day: ctx.storyDay,
+    }));
   }
 
   // 仅对焦点人物递增未回应来信步数
@@ -3328,6 +3361,8 @@ export function applyWorldDelta(
   for (const m of delta.memory_appends) {
     const cleanSummary = m.summary.trim();
     if (!cleanSummary) continue;
+    const content_hash = hashText(`${cleanSummary}${m.full_text ?? ''}`);
+    if (decisionHashes.has(content_hash)) continue;
     if (m.source_type === 'told' || (m.source_type === 'witnessed' && !m.source_detail.trim())) {
       notes.push(`丢弃无来源幕后记忆:${cleanSummary.slice(0, 16)}`);
       continue;
@@ -3381,7 +3416,7 @@ export function applyWorldDelta(
         reveal_order: ctx.storyOrder,
         created_rev_id: ctx.revId,
         invalidated_rev_ids: [],
-        content_hash: hashText(`${cleanSummary}${m.full_text ?? ''}`),
+        content_hash,
         story_time: ctx.storyTime,
         story_day: ctx.storyDay,
         created_at: Date.now(),

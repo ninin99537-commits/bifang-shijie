@@ -51,13 +51,26 @@ export function factionRepresentatives(base: WorldSnapshot, group: EntityRecord,
   return reps;
 }
 
+/** 组织权限可以向上逐级核验，签署人只记录在本人通过核验的原决策上。 */
 export function authorizeFactionDecisions(
   base: WorldSnapshot, decisions: WorldDelta['faction_decisions'], scope: BackstageScope,
+  decisionActors?: Map<NonNullable<WorldDelta['faction_decisions']>[number], string>,
 ): Set<string> {
   const allowed = new Set<string>();
   for (const d of decisions ?? []) {
-    const group = base.entities.find(e => e.entity_id === d.faction_id && e.kind === 'faction');
-    if (group && factionRepresentatives(base, group, scope).has(d.actor_id)) allowed.add(group.entity_id);
+    if (!d.evidence.trim()) continue;
+    const visited = new Set<string>();
+    let id: string | null | undefined = d.faction_id;
+    while (id && !visited.has(id)) {
+      const group = base.entities.find(e => e.entity_id === id && e.kind === 'faction');
+      if (!group) break;
+      const actor = factionRepresentatives(base, group, scope).get(d.actor_id);
+      if (!actor) break;
+      if (id === d.faction_id) decisionActors?.set(d, actor.name);
+      allowed.add(id);
+      visited.add(id);
+      id = group.parent_id;
+    }
   }
   return allowed;
 }
