@@ -8,7 +8,7 @@ import { publicKnowledge, unreadReaches } from '@/storage/visibility';
 import { collectAncestorRevIds, isMemoryInvalidatedInBranch } from '@/storage/repository';
 import type { MainAiRecallSnapshot } from '@/storage/events';
 import { createAutoSyncController } from '@/storage/sync';
-import { ChatBackupSchema, GlobalSettingsSchema, hashText, isNarrativeRecord, type BootstrapLoreCatalog, type BootstrapTemplate, type ChatMeta, type ClueRecord, type CommSpeed, type GlobalSettings, type InjectionPosition, type InjectionRole, type KeyItemRecord, type LlmConfig, type MemoryKind, type MemoryRecord, type MemoryRuntimeConfig, type ProtagonistSkill, type ProtagonistState, type Revision, type RevisionHeader, type RumorRecord, type RunTrace, type SceneRecord, type ThreadRecord, type UiTheme, type WorldMetric, type WorldbookTarget } from '@/storage/schema';
+import { ChatBackupSchema, GlobalSettingsSchema, hashText, isNarrativeRecord, type BootstrapLoreCatalog, type BootstrapTemplate, type ChatMeta, type ChatSwitches, type ClueRecord, type CommSpeed, type GlobalSettings, type InjectionPosition, type InjectionRole, type KeyItemRecord, type LlmConfig, type MemoryKind, type MemoryRecord, type MemoryRuntimeConfig, type ProtagonistSkill, type ProtagonistState, type Revision, type RevisionHeader, type RumorRecord, type RunTrace, type SceneRecord, type ThreadRecord, type UiTheme, type WorldMetric, type WorldbookTarget } from '@/storage/schema';
 import {
   applyWorldInjection,
   buildWorldLoreSourceFromCatalog,
@@ -60,6 +60,9 @@ const progressText = ref('');
 const progressIsError = ref(false);
 const testingLlm = ref(false);
 const globalSettings = ref<GlobalSettings>(loadGlobalSettings());
+watch(globalSettings, (settings) => props.engine.setDefaultChatSwitches(settings.default_chat_switches), {
+  immediate: true, flush: 'sync',
+});
 const uiTheme = computed<UiTheme>(() => globalSettings.value.ui_theme ?? 'auto');
 const pluginEnabled = computed(() => globalSettings.value.enabled !== false);
 const llmConfig = computed<LlmConfig>(() => globalSettings.value.llm);
@@ -1217,12 +1220,24 @@ async function onTestLlm(cfg: LlmConfig): Promise<void> {
   }
 }
 
-async function onSaveSwitches(switches: ChatMeta['switches']): Promise<void> {
+function onSaveDefaultChatSwitches(switches: ChatSwitches): void {
+  const message = '已将当前设置与过滤标签存为新聊天默认';
+  if (persistSettings({ ...globalSettings.value, default_chat_switches: switches }, message)) showToast(message);
+}
+
+async function onSaveSwitches(patch: Partial<ChatSwitches>): Promise<void> {
   if (!chat.value) return;
   const chatId = chat.value.chat_id;
   await runUiAction('保存单聊规则', async () => {
+    const switches = { ...chat.value!.switches, ...patch };
     chat.value = { ...chat.value!, switches, updated_at: Date.now() };
-    const saved = await props.engine.updateChatSwitches(chatId, switches);
+    const saved = await props.engine.updateChatSwitches(chatId, patch);
+    if (saved && patch.strip_tags) {
+      persistSettings({
+        ...globalSettings.value,
+        default_chat_switches: { ...globalSettings.value.default_chat_switches, strip_tags: saved.switches.strip_tags },
+      });
+    }
     if (saved && chat.value?.chat_id === chatId) {
       chat.value = saved;
     }
@@ -2240,7 +2255,8 @@ onUnmounted(() => {
               @save-memory-cfg="onSaveMemoryCfg" @save-worldbook-target="onSaveWorldbookTarget"
               @save-preset="onSavePreset" @load-preset="onLoadPreset" @delete-preset="onDeletePreset"
               @fetch-models="onFetchModels" @fetch-backstage-models="onFetchBackstageModels"
-              @save-switches="onSaveSwitches" @checkout-rev="onCheckoutRev" @gc-orphans="onGcOrphans"
+              @save-switches="onSaveSwitches" @save-default-switches="onSaveDefaultChatSwitches"
+              @checkout-rev="onCheckoutRev" @gc-orphans="onGcOrphans"
               @export-chat="onExportChat" @import-chat="onImportChat" @clear-chat="onClearChat"
               @clear-traces="onClearTraces" @copy-report="onCopyReport" @sync-pull="onSyncPull"
               @sync-push="onSyncPush" @toggle-auto-sync="onToggleAutoSync" @test-llm="onTestLlm"

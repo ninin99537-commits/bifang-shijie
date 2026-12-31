@@ -11,10 +11,10 @@ import {
   type TokenUsage,
   type WorldSnapshot,
 } from '@/storage/schema';
-import { clampStoryTime, parseStoryDay, updateStoryResources } from '@/rules/world-rules';
+import { clampStoryTime, updateStoryResources } from '@/rules/world-rules';
 import { stanceMidpointForStage } from '@/rules/relation-rules';
 import { normalizePlayerLabel, upsertClue } from '@/storage/clues';
-import { promiseDeadline } from '@/rules/story-time';
+import { advanceStoryDay, promiseDeadline } from '@/rules/story-time';
 import { extractJsonObject, type LlmCaller, type LlmMessage } from './llm-client';
 
 export interface BootstrapLoreEntry {
@@ -60,7 +60,7 @@ export function buildBootstrapResultFromTemplate(
     worldBaseline: tpl.world_baseline,
     commSpeed: tpl.comm_speed,
     storyTime: tpl.story_time,
-    storyDay: tpl.story_day,
+    storyDay: tpl.story_day ?? advanceStoryDay({ storyTime: tpl.story_time, prevStoryDay: null }),
     playerRegionId: tpl.player_region_id,
     batchCount: 0,
     usage: { prompt: 0, completion: 0, cached: 0 },
@@ -511,6 +511,7 @@ export function mergeBootstrapOutputs(
     }
   }
 
+  const storyDay = advanceStoryDay({ storyTime, prevStoryDay: null });
   for (const b of batches) {
     if (b.world_baseline_fragment.trim()) {
       baselineParts.push(b.world_baseline_fragment.trim());
@@ -958,7 +959,7 @@ export function mergeBootstrapOutputs(
         visibility: th.visibility,
         status: 'active',
         ...(th.catalyst ? { catalyst: th.catalyst } : {}),
-        ...promiseDeadline(th, parseStoryDay(storyTime), storyTime),
+        ...promiseDeadline(th, storyDay, storyTime),
         ...(th.external_sign ? { external_sign: th.external_sign } : {}),
         ...(steps !== undefined ? { clock_steps: steps, clock_progress: progress } : {}),
         last_progress_time: storyTime,
@@ -1024,7 +1025,6 @@ export function mergeBootstrapOutputs(
   });
   snap.metrics.push(...macroCandidates.slice(0, MACRO_METRIC_LIMIT));
 
-  const storyDay = parseStoryDay(storyTime, null);
   for (const rm of snap.rumors) {
     if (storyDay !== null) {
       rm.earliest_reveal_day = storyDay;

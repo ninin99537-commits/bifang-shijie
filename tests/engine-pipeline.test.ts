@@ -18,6 +18,68 @@ import { GlobalSettingsSchema, MemoryRecordSchema, RevisionSchema, createDefault
 describe('推演期间的聊天变更', () => {
   const usage = { prompt: 1, completion: 1, cached: 0 };
 
+  it('开元纪年从开场第 1 天起算，势力每过三天才再次行动', async () => {
+    const chatId = 'kaiyuan';
+    const opening = '开元二十二年十月十二日 14:48';
+    const rounds = [
+      { initial_story_time: opening, factions: [{ name: '漕帮', identity_anchor: '经营水运' }] },
+      { story_time: '开元二十二年十月十二日 19:48', days_elapsed: 0, time_span_hours: 5 },
+      { story_time: '十月十五日', days_elapsed: 3 },
+      { story_time: '十月十七日', days_elapsed: 2 },
+      { story_time: '十月十八日', days_elapsed: 1 },
+    ];
+    const turns: string[] = [];
+    const engine = new WorldEngine({
+      repo: new MemoryWorldRepository(),
+      llm: async () => ({ content: JSON.stringify(rounds.shift()), tool_calls: [], usage }),
+      backstageLlm: async ({ messages }) => {
+        turns.push(JSON.stringify(messages));
+        return { content: JSON.stringify({ narrative_note: '漕帮完成例行清点。', faction_turn_ran: true }), tool_calls: [], usage };
+      },
+    });
+    await engine.ensureChat(chatId);
+    await engine.updateChatSwitches(chatId, { faction_turn: true });
+    const boot = await engine.bootstrapWorld({
+      chatId, source: { charName: '长安', description: '漕帮经营水运', scenario: '', openingText: opening, entries: [] },
+    });
+    expect(boot.revision).toMatchObject({ floor: 0, story_day: 1 });
+    const run = async (floor: number) => (await engine.runRound({ chatId, floor, swipeId: 0, latestReply: '行船日志' + floor })).revision;
+    expect((await run(1)).snapshot.last_faction_turn_day).toBe(1);
+    expect(await run(2)).toMatchObject({ story_day: 4, stage2_status: 'ok', snapshot: { last_faction_turn_day: 4 } });
+    expect(await run(3)).toMatchObject({ story_day: 6, stage2_status: 'skipped', snapshot: { last_faction_turn_day: 4 } });
+    expect(await run(4)).toMatchObject({ story_day: 7, stage2_status: 'ok', snapshot: { last_faction_turn_day: 7 } });
+    expect(turns).toHaveLength(3);
+    for (const prompt of turns) expect(prompt).toContain('势力博弈回合');
+  });
+
+  it('星历按钟点跨日，足够推演的时间也不会把仅被提及的待登场人物送到幕后', async () => {
+    const chatId = 'star';
+    const rounds = [
+      { initial_story_time: '星历9年3月14日 23:30', npcs: [{ name: '崔氏', identity_anchor: '远方的母亲', appeared_in_opening: false }] },
+      { story_time: '星历9年3月15日 00:30', time_span_hours: 1, presence_map: [{ name: '崔氏', mode: 'mentioned' }] },
+      { story_time: '星历9年3月15日未时', days_elapsed: 0, presence_map: [{ name: '崔氏', mode: 'remote' }] },
+      { story_time: '星历9年3月16日辰时', time_span_hours: 18 },
+    ];
+    let backstageCalls = 0;
+    const engine = new WorldEngine({
+      repo: new MemoryWorldRepository(),
+      llm: async () => ({ content: JSON.stringify(rounds.shift()), tool_calls: [], usage }),
+      backstageLlm: async () => {
+        backstageCalls++;
+        return { content: '{"narrative_note":"崔氏已寄出包裹。"}', tool_calls: [], usage };
+      },
+    });
+    await engine.bootstrapWorld({ chatId, source: { charName: '星港', description: '母亲住在别的行星', scenario: '', openingText: '', entries: [] } });
+    const run = (floor: number, latestReply: string) => engine.runRound({ chatId, floor, swipeId: 0, latestReply });
+    const mention = await run(1, '想起了母亲崔氏做的银饼。');
+    expect(mention.revision).toMatchObject({ story_day: 2, stage2_status: 'skipped' });
+    expect(mention.revision.snapshot.entities[0]).toMatchObject({ status: 'unintroduced', last_mentioned_day: 2 });
+    expect((await run(2, '接通了崔氏的来电。')).notes).toContain('登场:崔氏');
+    expect(backstageCalls).toBe(0);
+    expect((await run(3, '独自出港。')).revision).toMatchObject({ story_day: 3, stage2_status: 'ok' });
+    expect(backstageCalls).toBe(1);
+  });
+
   it('合批末楼相同，前文或玩家输入有改动时不能复用旧回复', async () => {
     const engine = new WorldEngine({
       repo: new MemoryWorldRepository(), llm: async () => ({ usage, tool_calls: [], content: '{"story_time":"第1天"}' }),

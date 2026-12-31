@@ -21,6 +21,7 @@ import {
   type BootstrapLoreCandidate,
   type BootstrapTemplate,
   type ChatMeta,
+  type ChatSwitches,
   type CommSpeed,
   type MemoryMode,
   type MemoryRecord,
@@ -37,6 +38,7 @@ import {
   type WorldMetric,
 } from '@/storage/schema';
 import { WorldEventBus } from '@/storage/events';
+import { advanceStoryDay } from '@/rules/story-time';
 import {
   BACKSTAGE_MACRO_ONLY_TRIGGER_HOURS,
   BACKSTAGE_MIN_TRIGGER_HOURS,
@@ -51,7 +53,6 @@ import {
   detectCoLocationCollisions,
   detectMetricCrises,
   findEntity,
-  parseStoryDay,
   pickConsequenceEchoes,
   replaceContinuations,
   resolveConflict,
@@ -405,6 +406,7 @@ export class WorldEngine {
   private modelName = '';
   private stage2ModelName = '';
   private memoryConfig?: MemoryRuntimeConfig;
+  private defaultChatSwitches?: Partial<ChatSwitches>;
   private onWorldCommitted?: (
     rev: Revision | null,
     chatId: string,
@@ -577,10 +579,14 @@ export class WorldEngine {
     this.memoryConfig = cfg;
   }
 
+  setDefaultChatSwitches(defaults?: Partial<ChatSwitches>): void {
+    this.defaultChatSwitches = defaults;
+  }
+
   async ensureChat(chatId: string, title?: string) {
     const existing = await this.repo.getChat(chatId);
     if (existing) return existing;
-    const fresh = createDefaultChatMeta(chatId, title ?? chatId);
+    const fresh = createDefaultChatMeta(chatId, title, this.defaultChatSwitches);
     await this.repo.saveChat(fresh);
     return fresh;
   }
@@ -1169,11 +1175,14 @@ export class WorldEngine {
 
       const clampedTime = clampStoryTime(s1Parsed.story_time, parentRev?.story_time ?? '');
       if (clampedTime.note) notes.push(clampedTime.note);
-      const storyDay = parseStoryDay(clampedTime.storyTime, parentRev?.story_day ?? null);
-      const timeSpanHours =
-        typeof s1Parsed.time_span_hours === 'number' && Number.isFinite(s1Parsed.time_span_hours)
-          ? s1Parsed.time_span_hours
-          : null;
+      const timeSpanHours = s1Parsed.time_span_hours ?? null;
+      const storyDay = advanceStoryDay({
+        storyTime: clampedTime.storyTime,
+        prevStoryTime: parentRev?.story_time,
+        prevStoryDay: parentRev?.story_day ?? null,
+        daysElapsed: s1Parsed.days_elapsed,
+        timeSpanHours,
+      });
 
       // MVU 在正文生成后落入楼层变量。现场提取结束再读，补录合批也只认末楼原文。
       const floorHash = hashText(req.latestFloorRawText ?? req.latestReply);

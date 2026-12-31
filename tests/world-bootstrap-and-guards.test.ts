@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MemoryWorldRepository } from '@/storage/repository';
 import {
+  BootstrapBatchOutputSchema,
   RevisionSchema,
   Stage1OutputSchema,
   WorldDeltaSchema,
@@ -17,6 +18,7 @@ import {
   clampStoryTime,
   parseStoryDay,
 } from '@/rules/world-rules';
+import { advanceStoryDay } from '@/rules/story-time';
 import {
   BootstrapBatchError,
   partitionLoreEntries,
@@ -56,6 +58,56 @@ function mkNpc(id: string, name: string, status: EntityRecord['status'] = 'activ
     },
   };
 }
+
+describe('跨历法剧情日', () => {
+  it('公历和明示的第几天始终优先，保留早年、纪元日零和远未来日期', () => {
+    const advance = (storyTime: string) => advanceStoryDay({ storyTime, prevStoryDay: 12, daysElapsed: 3, timeSpanHours: 48 });
+    for (const [time, iso] of [
+      ['0050-05-01', '0050-05-01'], ['137年6月12日', '0137-06-12'], ['0137年6月12日', '0137-06-12'],
+      ['1970-01-01 第9天', '1970-01-01'], ['12640-03-01', '+012640-03-01'],
+      ['公元10002年7月1日', '+010002-07-01'], ['10002-07-01', '+010002-07-01'], ['100002-07-01', '+100002-07-01'],
+    ]) {
+      const expected = Date.parse(iso + 'T00:00:00Z') / 86_400_000;
+      expect(parseStoryDay(time, 99)).toBe(expected);
+      expect(advance(time)).toBe(expected);
+    }
+    expect(advance('第7天')).toBe(7);
+    expect(advance('Day 8')).toBe(8);
+    expect(parseStoryDay('星历9年3月14日', 99)).toBe(99);
+  });
+
+  it('冷启动只在毫无时间信息时留空，跨日数优先于小时数并限制异常跳跃', () => {
+    const start = (initial_story_time: string) =>
+      mergeBootstrapOutputs([BootstrapBatchOutputSchema.parse({ initial_story_time })]).storyDay;
+    expect(start('  ')).toBeNull();
+    expect(start('星历9年3月14日')).toBe(1);
+    expect(start('霜月初雪')).toBe(1);
+    expect(start('14:48')).toBe(1);
+    expect(start('第8天')).toBe(8);
+    expect(start('公元10002年7月1日')).toBe(parseStoryDay('10002-07-01'));
+    const empty = { storyTime: '', prevStoryDay: null };
+    expect(advanceStoryDay({ ...empty, timeSpanHours: 0 })).toBe(1);
+    expect(advanceStoryDay({ ...empty, daysElapsed: 180 })).toBe(181);
+    const same = { storyTime: '霜月初雪', prevStoryDay: 6 };
+    expect(advanceStoryDay(same)).toBe(6);
+    expect(advanceStoryDay({ ...same, daysElapsed: 0, timeSpanHours: 72 })).toBe(6);
+    expect(advanceStoryDay({ ...same, daysElapsed: 3.9 })).toBe(9);
+    expect(advanceStoryDay({ ...same, daysElapsed: 50_000 })).toBe(36_506);
+    expect(advanceStoryDay({ ...same, daysElapsed: NaN, timeSpanHours: Infinity })).toBe(6);
+  });
+
+  it('两端有钟点或时辰才按前一时刻算跨午夜，否则只算完整的 24 小时', () => {
+    const advance = (prevStoryTime: string, storyTime: string, timeSpanHours: number) =>
+      advanceStoryDay({ prevStoryTime, storyTime, prevStoryDay: 5, daysElapsed: -1, timeSpanHours });
+    expect(advance('星历9年3月14日 23:45', '星历9年3月15日 00:00', 0.25)).toBe(6);
+    expect(advance('23:45', '23:59', 0.2)).toBe(5);
+    expect(advance('十月十二日未时', '十月十三日辰时', 18)).toBe(6);
+    expect(advance('未时', '辰时', 42)).toBe(7);
+    expect(advance('23:45', '夜深', 1)).toBe(5);
+    expect(advance('夜深', '辰时', 47)).toBe(6);
+    expect(advance('', '', 48)).toBe(7);
+  });
+});
 
 describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与主 AI 回流', () => {
   it('同名卡按头像或编号区分，群资料未就绪时不借用角色模板', async () => {
@@ -174,6 +226,27 @@ describe('冷启动分批、建档收紧、幽灵实体拦截、记忆演化与�
     expect(overview).toContain('叛者橄榄球队');
     expect(wb.some((e) => e.comment === '【彼方世界】未照面档案·凯特琳' && !e.constant)).toBe(true);
     expect(wb.some((e) => e.comment === '【彼方世界】组织动态·叛者橄榄球队' && !e.constant)).toBe(true);
+  });
+
+  it('提及可公开身份但不激活，见面、远程互动或明确在场更新才登场或唤醒', () => {
+    const base = createEmptySnapshot();
+    base.entities.push({ ...mkNpc('mother', '崔氏', 'unintroduced'), visibility: 'secret' }, mkNpc('poet', '李白', 'sleeping_auto'));
+    const ctx = { chatId: 'c', revId: 'r', floor: 7, storyTime: '十月十五日', storyDay: 4, storyOrder: 7, stanceEnabled: false };
+    const presence = (mode: string) => Stage1OutputSchema.parse({ presence_map: base.entities.map(({ name }) => ({ name, mode })) });
+    const mentioned = applyStage1Output(base, presence('mentioned'), ctx);
+    expect(mentioned.snapshot.entities).toMatchObject([
+      { status: 'unintroduced', visibility: 'public', revealed_at_floor: 7, last_mentioned_floor: 7, last_mentioned_day: 4 },
+      { status: 'sleeping_auto', last_mentioned_floor: 7, last_mentioned_day: 4 },
+    ]);
+    expect(mentioned.notes).not.toContain('登场:崔氏');
+    expect(mentioned.notes).not.toContain('唤醒:李白');
+    for (const mode of ['on_scene', 'remote']) {
+      const met = applyStage1Output(mentioned.snapshot, presence(mode), ctx);
+      expect(met.snapshot.entities.map(e => e.status)).toEqual(['active', 'active']);
+      expect(met.notes).toEqual(expect.arrayContaining(['登场:崔氏', '唤醒:李白']));
+    }
+    const update = Stage1OutputSchema.parse({ on_scene_updates: [{ name: '崔氏', doing: '递来银饼' }] });
+    expect(applyStage1Output(base, update, ctx).snapshot.entities[0].status).toBe('active');
   });
 
   it('暂代名揭晓真名自动合并 + 待登场角色首次出场自动激活', () => {

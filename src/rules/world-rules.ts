@@ -2133,19 +2133,17 @@ export function applyStage1Output(
     linkRegionAdjacents(item.reg, item.names);
   }
 
-  // 3. 在场/提及标记 + 自动唤醒休眠/待登场角色 + 保密实体正文曝光转公开（支持别名命中）
+  // 3. 提及可曝光身份，只有在场或远程互动才激活角色。
   const stage1RevealedIds = new Set<string>();
   for (const p of out.presence_map) {
     const e = findEntity(snap.entities, p.name);
     if (!e || e.status === 'deceased' || e.status === 'archived') continue;
     e.last_mentioned_floor = ctx.floor;
     e.last_mentioned_day = ctx.storyDay ?? e.last_mentioned_day;
-    if (e.status === 'sleeping_auto') {
+    const interacting = p.mode === 'on_scene' || p.mode === 'remote';
+    if (interacting && (e.status === 'sleeping_auto' || e.status === 'unintroduced')) {
+      notes.push(`${e.status === 'sleeping_auto' ? '唤醒' : '登场'}:${e.name}`);
       e.status = 'active';
-      notes.push(`唤醒:${e.name}`);
-    } else if (e.status === 'unintroduced') {
-      e.status = 'active';
-      notes.push(`登场:${e.name}`);
     }
     if (e.visibility === 'secret' && !newlyCreatedSecretIds.has(e.entity_id)) {
       const modeHint =
@@ -2161,11 +2159,7 @@ export function applyStage1Output(
         stage1RevealedIds.add(e.entity_id);
       }
     }
-    if (
-      (p.mode === 'on_scene' || p.mode === 'remote') &&
-      e.state.proactive_reach &&
-      !e.locked_fields.includes('proactive_reach')
-    ) {
+    if (interacting && e.state.proactive_reach && !e.locked_fields.includes('proactive_reach')) {
       e.state.proactive_reach = null;
     }
   }

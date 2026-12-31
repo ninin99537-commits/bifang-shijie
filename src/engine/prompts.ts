@@ -214,7 +214,7 @@ export function buildStage1Messages(input: {
     '   - 不要把玩家主角本人建档为 NPC；',
     '   - 建档看持续作用。报过姓名、点名、一次答疑或履行日常职责都不足以建档。未报真名但反复参与、承担待履行责任或掌握关键线索者，才用可辨认的稳定称呼暂代并置 name_provisional: true；',
     '   - 若先前以暂代名建档的角色在本轮揭晓真名，必须写入 entity_renames，绝不另建重复档案；',
-    '   - 若「待登场设定实体」中的人物/组织在本轮正文出现，直接在 presence_map 用其正式名登记即可自动激活，不要重复建档；',
+    '   - 「待登场设定实体」用正式名登记 presence_map，不重复建档。当面登场填 on_scene，远程互动填 remote，仅提及填 mentioned，不填 on_scene_updates；',
     '   - 新建有持续戏份的人物时逐项核对身份、处事方式、说话习惯、目标、顾虑和可用资源。身份写清他是谁、平时负责什么、眼下为什么做这件事。再出场用 on_scene_updates 补缺或细化过短的旧档。只写本轮有依据的增量，不抄已有描述，不因名单标了缺项就替离场者补档。新人物在场或远程互动也要报告当下状态。',
     '   - 可以从实际称呼、说话方式、连续选择和付出的代价归纳人物特点。用具体情境和行为写完整短句，例如“谈价总先问谁担损失，再开价”，不要只填“谨慎”。单次情绪不定性，临时动作不当长期目标。没有证据就省略，尤其不能猜年龄、外貌、身世、绝对底线或秘密。',
     '4. 只提取新立的承诺，owner_name 必须明确填写与主角相约的建档对方，仅主角自己的计划填 PLAYER。content 冻结保留原约、物品和地点，禁止塞入临时比分或进度。' + DEADLINE_RULE,
@@ -237,8 +237,7 @@ export function buildStage1Messages(input: {
     `9. ${stanceOn || romanceOn ? '立场与恋爱只报方向/类型/强度/依据，严禁输出数字；' : ''}current_goal / inner_burden / resources 缺失时可依据本轮明确言行首次归纳；已有值仅在确有长期变化时更新，禁止用琐事、衣物、猜测或“无”覆盖。anomaly_trace 只写可观察异常。未实质变动的字段直接省略，严禁换词润色。`,
     pluginPrompts,
   ]
-    .filter(Boolean)
-    .join('\n\n');
+    .filter(Boolean).join('\n\n');
 
   // 固定基线与契约置顶，动态本轮字段放后，最大化前缀缓存复用
   const staticUser = [
@@ -249,6 +248,7 @@ export function buildStage1Messages(input: {
       '{',
       '  "story_time": "字符串（若正文未推进时间则沿用上一轮）",',
       '  "time_span_hours": "本轮经过的小时数(数字，同分钟未推进填0，无法判断省略)",',
+      '  "days_elapsed": "自上轮跨过的自然日数（非负整数，同日0，次日1，三天后3，闭关半年180，无法判断省略）",',
       '  "weather": "仅正文明确提及天气/天时变化时填10字内短语如阴雨微凉/暴雨，未提务必省略",',
       '  "player_location": "大地区 / 具体细处（用 / 分隔，勿用 ·）",',
     '  "continuation_ops": [{"op":"add|keep|wait|completed|invalidated","point_id":"C1","text":"","condition":"","evidence":""}],',

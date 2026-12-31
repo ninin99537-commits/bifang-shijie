@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { describe, expect, it, vi } from 'vitest';
 import { WorldEngine } from '@/engine/pipeline';
+import { loadGlobalSettings, saveGlobalSettings } from '@/host/st-host';
 import { IndexedDbWorldRepository } from '@/storage/indexeddb';
 import { MemoryWorldRepository } from '@/storage/repository';
 import {
@@ -14,6 +15,7 @@ import {
   type SyncTransport,
 } from '@/storage/sync';
 import {
+  GlobalSettingsSchema,
   createDefaultChatMeta,
   createEmptySnapshot,
   hashText,
@@ -86,6 +88,45 @@ function makeMem(memId: string, revId: string, summary: string, chatId = 'chat_s
 }
 
 describe('ST Files 跨端真增量同步协议与安全护栏', () => {
+  it('记住过滤标签或整套开关只影响新聊天，旧聊天的同步标记与分片保持不动', async () => {
+    const { transport, writeOrder } = createMemTransport();
+    const repo = new MemoryWorldRepository();
+    const engine = new WorldEngine({ repo, llm: async () => { throw new Error('无需调用模型'); } });
+    const id = 'chat_sync';
+    const original = await engine.ensureChat(id);
+    await repo.saveRevision(makeRev('r1', 1, null), true);
+    await syncChatPush(repo, transport, id);
+    const before = await repo.getChat(id);
+    const writes = writeOrder.length;
+
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+    });
+    try {
+      const settings = GlobalSettingsSchema.parse({});
+      expect(settings.default_chat_switches).toBeUndefined();
+      const strip_tags = ['think', 'ink_draft'];
+      expect(saveGlobalSettings({ ...settings, default_chat_switches: { strip_tags } })).toBe(true);
+      engine.setDefaultChatSwitches(loadGlobalSettings().default_chat_switches);
+      const tagged = await engine.ensureChat('tagged', '仅记住标签');
+      expect(tagged.switches).toEqual({ ...original.switches, strip_tags });
+      const switches = { ...tagged.switches, physiology: true, skills: true, faction_turn: true, backstage_enabled: false, autonomy: 'calm' as const };
+      expect(saveGlobalSettings({ ...settings, default_chat_switches: switches })).toBe(true);
+      engine.setDefaultChatSwitches(loadGlobalSettings().default_chat_switches);
+      const fresh = await engine.ensureChat('fresh');
+      expect(fresh.switches).toEqual(switches);
+      expect(await engine.ensureChat('tagged')).toEqual(tagged);
+      expect(await engine.ensureChat(id)).toEqual(before);
+      expect((await syncChatPush(repo, transport, id)).status).toBe('noop');
+      expect(writeOrder).toHaveLength(writes);
+      engine.setDefaultChatSwitches();
+      expect((await engine.ensureChat('reset')).switches).toEqual(original.switches);
+      expect((await engine.ensureChat('fresh')).switches).toEqual(switches);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it('增量推送复用未变分片，零改动不写入，双端分叉拦截冲突', async () => {
     const { transport, files, writeOrder } = createMemTransport();
     const repoA = new MemoryWorldRepository();

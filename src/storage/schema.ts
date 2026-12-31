@@ -701,6 +701,7 @@ export const BootstrapTemplateSchema = z.object({
 export const UiThemeSchema = z.enum(['auto', 'jade', 'mist', 'paper', 'cream', 'night']);
 export const GlobalSettingsSchema = z.object({
   enabled: z.boolean().default(true), // 全局总开关：关闭后停用一切调用并清理注入
+  default_chat_switches: ChatSwitchesSchema.partial().optional(),
   ui_theme: UiThemeSchema.default('auto'), // 界面主题：自适应/青石夜雨/晴岚清蓝/素纸青墨/柔杏暖白/深空柔夜
   llm: LlmPresetSchema.default(() => LlmPresetSchema.parse({})),
   backstage_llm: LlmPresetSchema.optional(), // 可选独立 Stage 2 幕后主脑模型
@@ -1384,6 +1385,7 @@ const actorUpdate = {
 export const Stage1OutputSchema = z.object({
   story_time: llmStr(),
   time_span_hours: llmOptNum(0),
+  days_elapsed: llmOptNum(),
   weather: llmOptStr(),
   player_location: llmStr(),
   player_gender: EntityGenderSchema.optional().catch(undefined),
@@ -1924,12 +1926,10 @@ export type WorldDelta = z.infer<typeof WorldDeltaSchema>;
 export type BootstrapBatchOutput = z.infer<typeof BootstrapBatchOutputSchema>;
 
 // ── 工厂与轻量确定性指纹 ─────────────────────────────────────
-export function createDefaultChatMeta(chatId: string, title = chatId): ChatMeta {
+export function createDefaultChatMeta(chatId: string, title = chatId, defaultSwitches?: Partial<ChatSwitches>): ChatMeta {
   return ChatMetaSchema.parse({
-    chat_id: chatId,
-    title,
-    head_rev_id: null,
-    cleared_after_floor: null,
+    chat_id: chatId, title,
+    switches: ChatSwitchesSchema.parse(defaultSwitches ?? {}),
     updated_at: Date.now(),
   });
 }

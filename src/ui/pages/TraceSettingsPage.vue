@@ -4,6 +4,7 @@ import { DEFAULT_DECISIONS_MIN_SCORE, DEFAULT_LLM_RERANK_TIMEOUT_MS, EXTRA_RECAL
 import type {
   AutonomyMode,
   ChatMeta,
+  ChatSwitches,
   GlobalSettings,
   InjectionPosition,
   InjectionRole,
@@ -74,7 +75,8 @@ const emit = defineEmits<{
   (e: 'delete-preset', name: string): void;
   (e: 'fetch-models', cfg: LlmConfig): void;
   (e: 'fetch-backstage-models', cfg: LlmConfig): void;
-  (e: 'save-switches', switches: ChatMeta['switches']): void;
+  (e: 'save-switches', patch: Partial<ChatSwitches>): void;
+  (e: 'save-default-switches', switches: ChatSwitches): void;
   (e: 'checkout-rev', revId: string): void;
   (e: 'gc-orphans'): void;
   (e: 'export-chat'): void;
@@ -443,12 +445,9 @@ function fmtDuration(ms: number): string {
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)} 秒` : `${ms} 毫秒`;
 }
 
-function updateSwitch<K extends keyof ChatMeta['switches']>(
-  key: K,
-  value: ChatMeta['switches'][K],
-) {
+function updateSwitch<K extends keyof ChatSwitches>(key: K, value: ChatSwitches[K]) {
   if (!props.chat) return;
-  emit('save-switches', { ...props.chat.switches, [key]: value });
+  emit('save-switches', { [key]: value });
 }
 
 function updateStripTags(raw: string): void {
@@ -1165,6 +1164,9 @@ function stage2Class(t: RunTrace): string {
           <div class="ew-set-head">
             <h2>更新规则</h2>
             <p>决定什么时候在幕后推演一次。</p>
+            <button type="button" class="ew-btn ew-btn-sm" @click="emit('save-default-switches', chat.switches)">
+              存为新聊天默认
+            </button>
           </div>
           <div class="ew-set-body">
             <label class="ew-switch-row">
@@ -1235,11 +1237,9 @@ function stage2Class(t: RunTrace): string {
                 />
               </div>
               <div class="ew-field">
-                <label for="ew-strip-tags">过滤标签（逗号分隔）</label>
+                <label for="ew-strip-tags">过滤标签（逗号分隔，新聊天自动沿用）</label>
                 <input
-                  id="ew-strip-tags"
-                  class="ew-input"
-                  name="strip-tags"
+                  id="ew-strip-tags" class="ew-input" name="strip-tags"
                   autocomplete="off"
                   spellcheck="false"
                   :value="stripTagsText"
