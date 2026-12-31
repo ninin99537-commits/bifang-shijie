@@ -226,26 +226,16 @@ export function loadGlobalSettings(): GlobalSettings {
             if (typeof r.baseUrl === 'string') out.baseUrl = r.baseUrl;
             if (typeof r.apiKey === 'string') out.apiKey = r.apiKey;
             if (typeof r.model === 'string') out.model = r.model;
-            if (typeof r.temperature === 'number' && Number.isFinite(r.temperature)) {
-              out.temperature = Math.max(0, Math.min(2, r.temperature));
-            }
-            if (typeof r.maxTokens === 'number' && Number.isFinite(r.maxTokens)) {
-              out.maxTokens = Math.max(256, Math.min(65536, Math.round(r.maxTokens)));
-            }
-            if (typeof r.timeoutMs === 'number' && Number.isFinite(r.timeoutMs)) {
-              out.timeoutMs = Math.max(5000, Math.min(600000, Math.round(r.timeoutMs)));
-            }
+            if (typeof r.temperature === 'number' && Number.isFinite(r.temperature)) out.temperature = Math.max(0, Math.min(2, r.temperature));
+            if (typeof r.maxTokens === 'number' && Number.isFinite(r.maxTokens)) out.maxTokens = Math.max(256, Math.min(65536, Math.round(r.maxTokens)));
+            if (typeof r.timeoutMs === 'number' && Number.isFinite(r.timeoutMs)) out.timeoutMs = Math.max(5000, Math.min(600000, Math.round(r.timeoutMs)));
             return out;
           };
           for (const key of Object.keys(defaults)) {
             if (!Object.hasOwn(obj, key)) continue;
-            const probe = GlobalSettingsSchema.safeParse({ [key]: obj[key] });
-            if (probe.success) {
-              salvaged[key] = obj[key];
-            } else if (key === 'llm' || key === 'backstage_llm') {
-              const fixed = salvageLlmBlock(obj[key]);
-              if (fixed) salvaged[key] = fixed;
-            } else if (key === 'presets' && obj.presets && typeof obj.presets === 'object' && !Array.isArray(obj.presets)) {
+            if (GlobalSettingsSchema.safeParse({ [key]: obj[key] }).success) salvaged[key] = obj[key];
+            else if (key === 'llm' || key === 'backstage_llm') { const fixed = salvageLlmBlock(obj[key]); if (fixed) salvaged[key] = fixed; }
+            else if (key === 'presets' && obj.presets && typeof obj.presets === 'object' && !Array.isArray(obj.presets)) {
               const nextPresets: Record<string, unknown> = {};
               for (const [pk, pv] of Object.entries(obj.presets as Record<string, unknown>)) {
                 const fixed = salvageLlmBlock(pv);
@@ -257,27 +247,17 @@ export function loadGlobalSettings(): GlobalSettings {
           const parsed = GlobalSettingsSchema.safeParse(salvaged);
           if (parsed.success) return parsed.data;
         }
-      } catch {
-        // ignore JSON syntax error, fall back to in-memory defaults without overwriting
-      }
+      } catch { /* ignore JSON syntax error */ }
       return GlobalSettingsSchema.parse({});
     }
   }
   let llm: Partial<LlmConfig> = {};
   let memory: MemoryRuntimeConfig = {};
-  try {
-    const rawLlm = localStorage.getItem(LEGACY_CONFIG_KEY);
-    if (rawLlm) llm = JSON.parse(rawLlm) as Partial<LlmConfig>;
-  } catch { /* ignore corrupted legacy config */ }
-  try {
-    const rawMem = localStorage.getItem(LEGACY_MEMORY_CFG_KEY);
-    if (rawMem) memory = JSON.parse(rawMem) as MemoryRuntimeConfig;
-  } catch { /* ignore corrupted legacy memory config */ }
+  try { const raw = localStorage.getItem(LEGACY_CONFIG_KEY); if (raw) llm = JSON.parse(raw) as Partial<LlmConfig>; } catch { /* ignore */ }
+  try { const raw = localStorage.getItem(LEGACY_MEMORY_CFG_KEY); if (raw) memory = JSON.parse(raw) as MemoryRuntimeConfig; } catch { /* ignore */ }
   const migrated = GlobalSettingsSchema.parse({
     llm: {
-      baseUrl: String(llm.baseUrl ?? ''),
-      apiKey: String(llm.apiKey ?? ''),
-      model: String(llm.model ?? ''),
+      baseUrl: String(llm.baseUrl ?? ''), apiKey: String(llm.apiKey ?? ''), model: String(llm.model ?? ''),
       temperature: typeof llm.temperature === 'number' ? llm.temperature : 0.3,
       maxTokens: typeof llm.maxTokens === 'number' ? llm.maxTokens : 4096,
       ...(typeof llm.timeoutMs === 'number' ? { timeoutMs: llm.timeoutMs } : {}),
@@ -286,10 +266,7 @@ export function loadGlobalSettings(): GlobalSettings {
   });
   if (!saveGlobalSettings(migrated)) return migrated;
   // 迁移完成后立即清理旧版明文密钥键，避免历史密钥长期滞留 localStorage
-  try {
-    localStorage.removeItem(LEGACY_CONFIG_KEY);
-    localStorage.removeItem(LEGACY_MEMORY_CFG_KEY);
-  } catch { /* ignore */ }
+  try { localStorage.removeItem(LEGACY_CONFIG_KEY); localStorage.removeItem(LEGACY_MEMORY_CFG_KEY); } catch { /* ignore */ }
   return migrated;
 }
 
@@ -307,38 +284,67 @@ function encodeUtf8ToBase64(text: string): string {
   return btoa(binary);
 }
 
+function getStRequestHeaders(): Record<string, string> {
+  try {
+    const h = getSt()?.getContext?.()?.getRequestHeaders?.();
+    if (h && typeof h === 'object') return { ...h };
+  } catch { /* ignore */ }
+  return {};
+}
+
+/** 宿主网络请求封装：直连优先，遇浏览器跨域阻断或显式 /proxy/ 地址时附带酒馆 CSRF 头走酒馆代理 */
+export function createHostFetch(baseFetch: typeof fetch = fetch): typeof fetch {
+  const proxyOrigins = new Set<string>();
+  let proxyUnavailable = false;
+  const withStHeaders = (init?: RequestInit): RequestInit => {
+    const headers = new Headers(getStRequestHeaders());
+    if (init?.headers) new Headers(init.headers).forEach((v, k) => headers.set(k, v));
+    return { ...init, headers };
+  };
+  return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('/proxy/')) return baseFetch(url, withStHeaders(init));
+    let origin = '';
+    if (/^https?:\/\//i.test(url) && typeof location === 'object' && location?.origin) {
+      try { const u = new URL(url); if (u.origin !== location.origin) origin = u.origin; } catch { /* ignore */ }
+    }
+    const viaProxy = async () => {
+      const res = await baseFetch(`/proxy/${encodeURIComponent(url)}`, withStHeaders(init));
+      if (res.status === 404 && !(res.headers.get('content-type') ?? '').includes('json')) {
+        proxyUnavailable = true;
+        throw new Error('该接口未开放浏览器跨域访问（请在酒馆 config.yaml 开启 enableCorsProxy: true 后重启，或使用支持跨域的地址）');
+      }
+      return res;
+    };
+    if (origin && proxyOrigins.has(origin) && !proxyUnavailable) return viaProxy();
+    try {
+      return await baseFetch(input, init);
+    } catch (err) {
+      if (!origin || proxyUnavailable || init?.signal?.aborted || !(err instanceof TypeError) || !getSt()?.getContext?.()?.getRequestHeaders) throw err;
+      const res = await viaProxy();
+      proxyOrigins.add(origin);
+      return res;
+    }
+  }) as typeof fetch;
+}
+
 /** SillyTavern Files 跨端同步传输层（位于 Layer 3 host，走原生 /api/files/upload 与 /user/files 并附带 CSRF 头） */
 export function createStFilesTransport(fetchFn: typeof fetch = fetch): SyncTransport {
-  const toFlatName = (relPath: string): string => relPath.replace(/\//g, '__');
-  const getHeaders = (): Record<string, string> => {
-    try {
-      const h = getSt()?.getContext?.()?.getRequestHeaders?.();
-      if (h && typeof h === 'object') return { ...h };
-    } catch { /* ignore outside SillyTavern host */ }
-    return {};
-  };
+  const flat = (relPath: string): string => relPath.replace(/\//g, '__');
   return {
     async readJson<T>(relPath: string): Promise<T | null> {
-      const flatName = toFlatName(relPath);
-      const res = await fetchFn(`/user/files/${encodeURIComponent(flatName)}?t=${Date.now()}`, {
-        headers: getHeaders(),
-        cache: 'no-store',
-      });
+      const res = await fetchFn(`/user/files/${encodeURIComponent(flat(relPath))}?t=${Date.now()}`, { headers: getStRequestHeaders(), cache: 'no-store' });
       if (res.status === 404) return null;
       if (!res.ok) throw new Error(`Sync read failed: HTTP ${res.status}`);
       return (await res.json()) as T;
     },
     async writeJson(relPath: string, data: unknown): Promise<void> {
       const payload = JSON.stringify(data);
-      const b64 =
-        typeof btoa === 'function'
-          ? encodeUtf8ToBase64(payload)
-          : Buffer.from(payload, 'utf8').toString('base64');
-      const flatName = toFlatName(relPath);
+      const b64 = typeof btoa === 'function' ? encodeUtf8ToBase64(payload) : Buffer.from(payload, 'utf8').toString('base64');
       const res = await fetchFn('/api/files/upload', {
         method: 'POST',
-        headers: { ...getHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: flatName, data: b64 }),
+        headers: { ...getStRequestHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: flat(relPath), data: b64 }),
       });
       if (!res.ok) throw new Error(`Sync upload failed: HTTP ${res.status}`);
     },

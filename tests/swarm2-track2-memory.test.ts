@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createWorldReadAPI } from '@/director-bridge/api';
-import { applyWorldInjection, planWorldbookDiff, syncWorldbookEntries } from '@/host/st-host';
+import { applyWorldInjection, createHostFetch, planWorldbookDiff, syncWorldbookEntries } from '@/host/st-host';
 import {
-  clearRetrieverCaches, DecisionKeyPool, prewarmMemoryVectors, searchMemoriesHybrid,
+  clearRetrieverCaches, DecisionKeyPool, normalizeDecisionsUrl, prewarmMemoryVectors, searchMemoriesHybrid,
   type HybridSearchOptions,
 } from '@/memory/hybrid-retriever';
 import { searchMemoriesL1 } from '@/memory/retrieval';
@@ -378,5 +378,97 @@ describe('密钥租约', () => {
     }, { request: { ...request, dedup: false, limit: 19 } });
     expect([peak, count, res.hits.length]).toEqual([1, 3, 19]);
     expect(res.degrade_reasons).toEqual([]);
+  });
+});
+
+describe('SystemOne (Mobius-1) 协议与跨域代理', () => {
+  it('谷歌主精排遇安全拦截时不冷却正常密钥，自动按 SystemOne 协议秒切备用 Mobius-1', async () => {
+    const calls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    const pool = new DecisionKeyPool({ isolated: true });
+    const res = await search([memory('intimate_hit'), memory('irrelevant')], async (url, init) => {
+      const headers = Object.fromEntries(new Headers(init?.headers).entries());
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      calls.push({ url: String(url), headers, body });
+      if (String(url).includes('score.invalid')) {
+        return new Response(JSON.stringify({ error: { status: 'PROHIBITED_CONTENT', message: 'Blocked by SAFETY' } }), { status: 400 });
+      }
+      return Response.json({ answers: { q0: { type: 'score', score: 2.6, confidence: 0.9 }, q1: { type: 'score', score: 0.1, confidence: 0.95 } } });
+    }, {
+      keyPool: pool,
+      config: {
+        decisions: {
+          ...decisions,
+          keysRaw: 'google-k1\ngoogle-k2',
+          fallbackLlm: { baseUrl: 'https://app.vllm-sr.ai', apiKey: 'vsr-test-key', model: 'vllm-sr/mobius-1' },
+        },
+      },
+      minDecisionScore: 1,
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[0].headers['x-goog-api-key']).toBe('google-k1');
+    expect(calls[0].body).toHaveProperty('input');
+    // 谷歌遇安全拦截应立即切备用，不消耗第二把密钥也不冷却第一把密钥
+    expect(pool.acquire(['google-k1'], Date.now())).toBe('google-k1');
+    expect(calls[1].url).toBe('https://app.vllm-sr.ai/v1/systemone');
+    expect(calls[1].headers.authorization).toBe('Bearer vsr-test-key');
+    expect(calls[1].body).toHaveProperty('state');
+    expect(calls[1].body).not.toHaveProperty('input');
+    const q0 = (calls[1].body.questions as Record<string, Record<string, unknown>>).q0;
+    expect(q0.type).toBe('score');
+    expect(Array.isArray(q0.criteria)).toBe(true);
+    expect(q0).not.toHaveProperty('min');
+    expect(q0).not.toHaveProperty('max');
+    expect(res.hits.map((h) => h.memory.memory_id)).toEqual(['intimate_hit']);
+  });
+
+  it('SystemOne 也可直接填作主精排并自动归一化地址与 Bearer 鉴权', async () => {
+    expect(normalizeDecisionsUrl('https://app.vllm-sr.ai', 'vllm-sr/mobius-1')).toBe('https://app.vllm-sr.ai/v1/systemone');
+    expect(normalizeDecisionsUrl('https://app.vllm-sr.ai/v1/systemone')).toBe('https://app.vllm-sr.ai/v1/systemone');
+    let seenAuth = '', seenState = false;
+    const res = await search([memory('m_sys1')], async (url, init) => {
+      const headers = new Headers(init?.headers);
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      seenAuth = headers.get('authorization') ?? '';
+      seenState = typeof body.state === 'string' && !('input' in body);
+      expect(String(url)).toBe('https://app.vllm-sr.ai/v1/systemone');
+      return Response.json({ answers: { q0: { type: 'score', score: 2.4, confidence: 0.88 } } });
+    }, {
+      config: { decisions: { baseUrl: 'https://app.vllm-sr.ai', keysRaw: 'vsr-primary', model: 'vllm-sr/mobius-1' } },
+      minDecisionScore: 1,
+    });
+    expect(seenAuth).toBe('Bearer vsr-primary');
+    expect(seenState).toBe(true);
+    expect(res.hits.map((h) => h.memory.memory_id)).toEqual(['m_sys1']);
+  });
+
+  it('宿主网络封装在浏览器跨域拦截时自动附带 CSRF 头转走酒馆 /proxy/，未开代理时给出中文指引', async () => {
+    vi.stubGlobal('location', { origin: 'http://127.0.0.1:8000' });
+    vi.stubGlobal('SillyTavern', { getContext: () => ({ getRequestHeaders: () => ({ 'X-CSRF-Token': 'csrf-123' }) }) });
+    const seen: Array<{ url: string; csrf: string | null; auth: string | null }> = [];
+    const baseFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const h = new Headers(init?.headers);
+      seen.push({ url, csrf: h.get('x-csrf-token'), auth: h.get('authorization') });
+      if (url.startsWith('https://')) throw new TypeError('Failed to fetch');
+      return Response.json({ ok: true });
+    }) as unknown as typeof fetch;
+    const hostFetch = createHostFetch(baseFetch);
+    const r1 = await hostFetch('https://app.vllm-sr.ai/v1/systemone', { method: 'POST', headers: { Authorization: 'Bearer k1' } });
+    expect(r1.ok).toBe(true);
+    // 第二次同源直接走代理，不再触发无谓跨域预检报错
+    await hostFetch('https://app.vllm-sr.ai/v1/systemone', { method: 'POST', headers: { Authorization: 'Bearer k1' } });
+    expect(seen.map((s) => s.url)).toEqual([
+      'https://app.vllm-sr.ai/v1/systemone',
+      '/proxy/' + encodeURIComponent('https://app.vllm-sr.ai/v1/systemone'),
+      '/proxy/' + encodeURIComponent('https://app.vllm-sr.ai/v1/systemone'),
+    ]);
+    expect(seen[1].csrf).toBe('csrf-123');
+    expect(seen[1].auth).toBe('Bearer k1');
+
+    const disabledFetch = createHostFetch(async (input: RequestInfo | URL) => {
+      if (String(input).startsWith('https://')) throw new TypeError('Failed to fetch');
+      return new Response('Cannot POST /proxy/...', { status: 404, headers: { 'Content-Type': 'text/html' } });
+    });
+    await expect(disabledFetch('https://app.vllm-sr.ai/v1/systemone', { method: 'POST' })).rejects.toThrow('enableCorsProxy: true');
   });
 });

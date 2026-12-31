@@ -11,6 +11,7 @@ import { resolveRecallTimeouts } from './memory/llm-reranker';
 import { buildSnapshotRecallCandidates, CHRONICLE_INDEX_LIMIT, projectWorldbookEntries } from './projection/worldbook';
 import {
   applyWorldInjection,
+  createHostFetch,
   currentChatId,
   loadGlobalSettings,
   readCurrentChatContext,
@@ -41,8 +42,10 @@ function bootstrap(): void {
     memoryIds: string[];
     forceActivateIds?: Set<string>;
   } | null = null;
+  const hostFetch = createHostFetch();
   const engine = new WorldEngine({
     readMessageResources,
+    fetchFn: hostFetch,
     repo,
     llm: createOpenAiCaller(initialSettings.llm),
     backstageLlm:

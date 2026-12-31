@@ -26,7 +26,14 @@ import {
   parseDecisionKeys,
   sharedDecisionKeyPool,
 } from './decision-key-pool';
-import { llmRerankerReady, runLlmRerankBatch, type RerankAnswers } from './llm-reranker';
+import {
+  isSystemOneEndpoint,
+  llmRerankerReady,
+  normalizeSystemOneUrl,
+  runLlmRerankBatch,
+  sanitizeSystemOneQuestions,
+  type RerankAnswers,
+} from './llm-reranker';
 export { DecisionKeyPool, parseDecisionKeys, llmRerankerReady };
 export type { EmbeddingConfig, DecisionsConfig, MemoryRuntimeConfig };
 
@@ -245,9 +252,10 @@ export function clearRetrieverCaches(chatId?: string): void {
   greenlightScoreCache.clear();
 }
 
-export function normalizeDecisionsUrl(url: string): string {
+export function normalizeDecisionsUrl(url: string, model = ''): string {
   const trimmed = String(url ?? '').trim();
   if (!trimmed) return '';
+  if (isSystemOneEndpoint(trimmed, model)) return normalizeSystemOneUrl(trimmed);
   if (trimmed.endsWith('#')) return trimmed.slice(0, -1).trim();
   const clean = trimmed.replace(/\/+$/, '');
   if (/\/decisions$/i.test(clean)) return clean;
@@ -320,6 +328,7 @@ async function runWithConcurrency<T, R>(
 }
 
 const RETRYABLE_DECISION_HTTP = new Set([408, 500, 502, 503, 504, 520, 522, 524]);
+const SAFETY_BLOCK_RE = /PROHIBITED_CONTENT|HARM_CATEGORY|CONTENT_FILTER|SAFETY_BLOCK|\bSAFETY\b|blockReason/i;
 
 async function runDecisionBatch(
   cfg: DecisionsConfig,
@@ -332,12 +341,13 @@ async function runDecisionBatch(
   signal?: AbortSignal,
   onProgress?: (stage: string) => void,
 ): Promise<RerankAnswers> {
-  const googleReady = Boolean(endpoint && keys.length > 0 && cfg.model.trim());
+  const primaryReady = Boolean(endpoint && keys.length > 0 && cfg.model.trim());
   const fallbackCfg = llmRerankerReady(cfg.fallbackLlm) ? cfg.fallbackLlm! : null;
-  if (!googleReady) {
-    if (fallbackCfg) return runLlmRerankBatch(fallbackCfg, input, Object.keys(questions), fetchFn, signal);
+  if (!primaryReady) {
+    if (fallbackCfg) return runLlmRerankBatch(fallbackCfg, input, Object.keys(questions), fetchFn, signal, questions);
     throw new Error('Decisions Key 池或地址为空');
   }
+  const systemOne = isSystemOneEndpoint(endpoint, cfg.model);
   let lastErr = '';
   let transientRetried = false;
   const maxAttempts = Math.max(1, keys.length) + 1;
@@ -354,17 +364,16 @@ async function runDecisionBatch(
     keyPool.lease(key, timeoutMs + 2_000, leaseOwner);
     const { controller, cleanup } = linkAbortSignal(timeoutMs, 'Decisions 超时', signal);
     try {
+      const headers: Record<string, string> = systemOne
+        ? { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }
+        : { 'Content-Type': 'application/json', 'x-goog-api-key': key };
+      const body = systemOne
+        ? { model: cfg.model.trim(), state: input, questions: sanitizeSystemOneQuestions(questions) }
+        : { model: cfg.model.trim(), input, questions };
       const res = await fetchFn(endpoint, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': key,
-        },
-        body: JSON.stringify({
-          model: cfg.model.trim(),
-          input,
-          questions,
-        }),
+        headers,
+        body: JSON.stringify(body),
         signal: controller.signal,
       });
       if (res.status === 429) {
@@ -373,6 +382,11 @@ async function runDecisionBatch(
         continue;
       }
       if (res.status === 401 || res.status === 403) {
+        const errText = await res.text().catch(() => '');
+        if (res.status === 403 && SAFETY_BLOCK_RE.test(errText)) {
+          lastErr = `Decisions 安全拦截: ${sanitizeErrorSnippet(errText, key)}`;
+          break;
+        }
         keyPool.cool(key, 300_000, Date.now(), `http_${res.status}`);
         lastErr = `HTTP ${res.status} 鉴权失败`;
         continue;
@@ -394,6 +408,10 @@ async function runDecisionBatch(
       }) as { answers?: RerankAnswers } | null;
       const answers = data?.answers;
       if (!answers || !Object.keys(questions).some(id => Number.isFinite(answers[id]?.score))) {
+        if (data && SAFETY_BLOCK_RE.test(JSON.stringify(data))) {
+          lastErr = 'Decisions 内容被安全策略拦截';
+          break;
+        }
         keyPool.cool(key, 15_000, Date.now(), 'invalid_json_or_missing_answers');
         lastErr = 'Decisions 响应缺少有效 answers 字段';
         continue;
@@ -410,8 +428,8 @@ async function runDecisionBatch(
     }
   }
   if (fallbackCfg && !signal?.aborted) {
-    onProgress?.('切换备用快速模型精排');
-    return runLlmRerankBatch(fallbackCfg, input, Object.keys(questions), fetchFn, signal);
+    onProgress?.(isSystemOneEndpoint(fallbackCfg.baseUrl, fallbackCfg.model) ? '切换备用决策模型精排' : '切换备用快速模型精排');
+    return runLlmRerankBatch(fallbackCfg, input, Object.keys(questions), fetchFn, signal, questions);
   }
   throw new Error(lastErr || 'Decisions 精排失败');
 }
@@ -434,7 +452,7 @@ async function rerankWithDecisions(
   reserve?: MemorySearchRequest['reserve'],
 ) {
   const keys = parseDecisionKeys(cfg.keysRaw);
-  const endpoint = normalizeDecisionsUrl(cfg.baseUrl);
+  const endpoint = normalizeDecisionsUrl(cfg.baseUrl, cfg.model);
   if (!decisionsReady(cfg)) {
     throw new Error('Decisions Key 池或地址为空');
   }
@@ -663,7 +681,7 @@ export async function selectSemanticGreenlightEntries(opts: {
     return { hits: [] };
   }
   const keys = parseDecisionKeys(cfg.keysRaw);
-  const endpoint = normalizeDecisionsUrl(cfg.baseUrl);
+  const endpoint = normalizeDecisionsUrl(cfg.baseUrl, cfg.model);
   if (!decisionsReady(cfg)) {
     return { hits: [] };
   }

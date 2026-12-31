@@ -926,16 +926,16 @@ function stage2Class(t: RunTrace): string {
           </div>
           <div class="ew-fields">
             <div class="ew-field">
-              <label for="ew-fb-base">备用/替代快速精排地址（通用接口或本地模型，可选）</label>
-              <input id="ew-fb-base" v-model="memForm.fbBaseUrl" class="ew-input" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="如 https://api.deepseek.com 或 http://127.0.0.1:11434" />
+              <label for="ew-fb-base">备用/替代精排地址（SystemOne 决策模型 / 通用接口 / 本地模型，可选）</label>
+              <input id="ew-fb-base" v-model="memForm.fbBaseUrl" class="ew-input" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="如 https://app.vllm-sr.ai/v1/systemone 或 https://api.deepseek.com" />
             </div>
             <div class="ew-field">
               <label for="ew-fb-key">备用快速精排密钥（本地模型可留空）</label>
               <input id="ew-fb-key" v-model="memForm.fbApiKey" class="ew-input" type="password" autocomplete="off" spellcheck="false" placeholder="本地模型可留空" />
             </div>
             <div class="ew-field">
-              <label for="ew-fb-model">备用快速精排模型（安全拦截/故障自动接力；上方留空则直接主力）</label>
-              <input id="ew-fb-model" v-model="memForm.fbModel" class="ew-input" autocomplete="off" spellcheck="false" placeholder="如 deepseek-chat / qwen-turbo / qwen3:8b" />
+              <label for="ew-fb-model">备用精排模型（安全拦截/故障自动接力；上方留空则直接主力）</label>
+              <input id="ew-fb-model" v-model="memForm.fbModel" class="ew-input" autocomplete="off" spellcheck="false" placeholder="如 vllm-sr/mobius-1 / deepseek-chat / qwen3:8b" />
             </div>
             <div class="ew-field">
               <label for="ew-fb-timeout">备用/替代精排超时（秒，默认 45，最高 120）</label>
