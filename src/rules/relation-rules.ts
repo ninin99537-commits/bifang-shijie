@@ -15,7 +15,7 @@ import {
   type WorldSnapshot,
 } from '@/storage/schema';
 
-import { findEntity, isBackstageEntity } from './social-contact';
+import { findEntity, findLiveNpc, isBackstageEntity } from './social-contact';
 
 // ── 立场单轴（非恋爱 NPC 对主角的距离） ────────────────────
 const STANCE_STAGES = [
@@ -158,6 +158,8 @@ export interface RelationSettlementContext {
   romanceTargetGender?: RomanceTargetGender;
   /** Stage 2 幕后结算置 true，避免幕后单方面变动误刷新 NPC 与玩家的互动日 */
   isOffscreen?: boolean;
+  /** 只报告实际写入的关系事件，不计自然逾期和失联计时。 */
+  onChange?: () => void;
   /** Stage 2 允许变动的幕后 NPC 白名单（防幕后越权改动在场角色关系） */
   allowedOffscreenIds?: ReadonlySet<string>;
   /** 本轮按剧情时间折算的有效节奏步数（默认 1；短时间碎片推进时为 0，单次大跳封顶 1~2） */
@@ -315,22 +317,6 @@ export function processAutonomousInteractions(
   }
 
   return notes;
-}
-
-function findLiveNpc(entities: EntityRecord[], ref: string): EntityRecord | undefined {
-  const clean = ref.trim();
-  if (!clean) return undefined;
-  const low = clean.toLowerCase();
-  return entities.find(
-    (e) =>
-      e.kind === 'npc' &&
-      e.status !== 'unintroduced' &&
-      e.status !== 'deceased' &&
-      e.status !== 'archived' &&
-      (e.entity_id === clean ||
-        e.name.toLowerCase() === low ||
-        e.aliases.some((a) => a.toLowerCase() === low)),
-  );
 }
 
 export function applyStanceEvents(
@@ -1102,6 +1088,7 @@ export function applySocialRelationOps(
     const resolves = existingEdge?.modifiers?.find(m => m.unresolved && m.label === op.resolve_modifier_label?.trim());
     if (!op.relation_type?.trim() && !op.summary?.trim() && !op.impression?.trim() && !op.trust_delta && !op.add_modifier?.label.trim() &&
         !resolves && !(delegation && (delegation.action === 'grant' || existingEdge?.mandate))) continue;
+    const before = ctx.isOffscreen ? JSON.stringify(existingEdge) : undefined;
     const edge = existingEdge ?? getOrCreateRelation(relations, fromId, toId);
     if (delegation) {
       if (delegation.action === 'grant') edge.mandate = delegation.evidence;
@@ -1167,9 +1154,12 @@ export function applySocialRelationOps(
       notes.push(`化解心结:${op.from_name}→${op.to_name}(${resolves.label})`);
     }
 
+    // 幕后若所有写入都被拦截，不得单靠刷新互动日制造进展。
+    if (ctx.isOffscreen && before === JSON.stringify(edge)) continue;
     if (!(ctx.isOffscreen && toId === 'PLAYER')) {
       edge.last_interaction_day = ctx.storyDay ?? edge.last_interaction_day;
     }
+    if (ctx.isOffscreen) ctx.onChange?.();
   }
 
   return notes;
@@ -1280,14 +1270,14 @@ export function applyAutonomousStage2RelationOps(
     const npc = findLiveNpc(entities, op.entity_name);
     if (!npc) continue;
     const edge = backstageRomanceEdge(npc, relations, offscreenNpcIds);
-    if (!edge) continue;
+    if (!edge || edge.emotion_state === 'ruptured') continue;
 
+    const state = () => JSON.stringify([edge, npc.attachment_style, npc.core_boundary]);
+    const before = ctx.onChange && state();
     if (op.attachment_style && !npc.attachment_style) npc.attachment_style = op.attachment_style;
     if (op.core_boundary?.trim() && !npc.core_boundary) {
       npc.core_boundary = op.core_boundary.trim();
     }
-
-    if (edge.emotion_state === 'ruptured') continue;
 
     if (op.action === 'cold_war') {
       edge.emotion_state = 'cold_war';
@@ -1351,6 +1341,7 @@ export function applyAutonomousStage2RelationOps(
         notes.push(`幕后分手拦截→转为正面摊牌预警:${npc.name}(失联仅${neglect}轮，须当面摊牌)`);
       }
     }
+    if (ctx.onChange && before !== state()) ctx.onChange();
   }
 
   return notes;

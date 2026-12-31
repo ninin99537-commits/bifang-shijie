@@ -1,4 +1,5 @@
 import type { EntityRecord, ManualPhysiologyPatch, PhysiologyEventInput, PhysiologyMeta } from '@/storage/schema';
+import { findLiveNpc } from './social-contact';
 
 export const PROTECTION_FACTOR: Record<string, number> = {
   无: 1.0,
@@ -12,6 +13,9 @@ export const PROTECTION_FACTOR: Record<string, number> = {
 };
 
 export const PROTECTION_LABELS = Object.keys(PROTECTION_FACTOR);
+const CYCLE_RESUMES = 6 * 30;
+const LACTATION_END = 18 * 30;
+const lactationDays = (p: PhysiologyMeta) => p.lactation_days ?? Math.round((p.lactation_month ?? 0) * 30);
 
 function computePhase(cycleDay: number, cycleLen: number): string {
   const ovulation = Math.max(10, cycleLen - 14);
@@ -99,25 +103,6 @@ function cloneOrInitMeta(entity: EntityRecord, rng: () => number): PhysiologyMet
   };
 }
 
-function findActiveNpcForPhysiology(
-  entities: readonly EntityRecord[],
-  ref: string,
-): EntityRecord | undefined {
-  const clean = ref.trim();
-  if (!clean) return undefined;
-  const low = clean.toLowerCase();
-  return entities.find(
-    (e) =>
-      e.kind === 'npc' &&
-      e.status !== 'unintroduced' &&
-      e.status !== 'deceased' &&
-      e.status !== 'archived' &&
-      (e.entity_id === clean ||
-        e.name.toLowerCase() === low ||
-        e.aliases.some((a) => a.toLowerCase() === low)),
-  );
-}
-
 /** 女性生理监测结算：按剧情日推进周期/孕周/哺乳期，代码查表掷骰判定受孕（不原地污染旧 PhysiologyMeta 引用） */
 export function applyPhysiologyEvents(
   entities: EntityRecord[],
@@ -129,7 +114,7 @@ export function applyPhysiologyEvents(
   const grouped = new Map<string, PhysiologyEventInput[]>();
   for (const ev of events) {
     if (ev.kind === 'ignore') continue;
-    const entity = findActiveNpcForPhysiology(entities, ev.entity_name);
+    const entity = findLiveNpc(entities, ev.entity_name);
     if (!entity) continue;
     const list = grouped.get(entity.entity_id) ?? [];
     list.push(ev);
@@ -199,24 +184,22 @@ export function applyPhysiologyEvents(
             notes.push(`${entity.name}经期推迟显露早孕体征（知晓→疑似）`);
           }
         } else if (meta.lactation_month !== undefined) {
-          // 以精确天数为单一累进源，避免单日推进 delta/30 四舍五入为 0 导致永久卡死
-          const nextDays = Math.min(
-            1080,
-            (meta.lactation_days ?? Math.round(meta.lactation_month * 30)) + delta,
-          );
-          meta.lactation_days = nextDays;
-          meta.lactation_month = Math.min(36, Math.round((nextDays / 30) * 10) / 10);
-          if (meta.lactation_month >= 18) {
+          const previous = lactationDays(meta);
+          const nextDays = previous + delta;
+          // 哺乳期最后一天为第 540 天，断奶后的第一天从周期第 1 天重新计数。
+          if (nextDays > LACTATION_END) {
             meta.lactation_month = undefined;
             meta.lactation_days = undefined;
-            meta.cycle_day = 1;
-            meta.phase = computePhase(1, cycleLen);
+            const afterWeaning = nextDays - Math.max(previous, LACTATION_END);
+            if (!cycleDayCalibrated) meta.cycle_day = ((afterWeaning - 1) % cycleLen) + 1;
+            meta.phase = computePhase(meta.cycle_day ?? 1, cycleLen);
             notes.push(`${entity.name}自然断奶，生理周期恢复`);
           } else {
-            // 哺乳满 6 个月后恢复自然周期流转（避免永久卡死在原受孕排卵日 30% 峰值）
-            if (meta.lactation_month >= 6 && !cycleDayCalibrated) {
-              const curDay = meta.cycle_day ?? 1;
-              meta.cycle_day = ((curDay - 1 + delta) % cycleLen) + 1;
+            meta.lactation_days = nextDays;
+            meta.lactation_month = Math.floor(nextDays / 3) / 10;
+            const cyclingDays = nextDays - Math.max(previous, CYCLE_RESUMES);
+            if (cyclingDays > 0 && !cycleDayCalibrated) {
+              meta.cycle_day = (((meta.cycle_day ?? 1) - 1 + cyclingDays) % cycleLen) + 1;
             }
             meta.phase = `哺乳期${meta.lactation_month}月`;
           }
@@ -330,7 +313,7 @@ export function applyPhysiologyEvents(
         const phaseLabel = meta.phase || computePhase(meta.cycle_day ?? 14, cycleLen);
         const base = baseConceptionProbability(meta.cycle_day ?? 14, cycleLen);
         const lactationFactor =
-          meta.lactation_month !== undefined && meta.lactation_month < 6 ? 0.15 : 1.0;
+          meta.lactation_month !== undefined && lactationDays(meta) < CYCLE_RESUMES ? 0.15 : 1.0;
 
         const prevFactor = sameDay ? (meta.last_intercourse_factor ?? 1.0) : 0;
         const prevWeighted = sameDay ? (meta.last_intercourse_weighted ?? prevFactor) : 0;

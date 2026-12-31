@@ -80,6 +80,10 @@ export function rebaseSnapshotDays(snap: WorldSnapshot, shift: number, time: str
     if (r.created_day != null) r.created_day += shift;
   }
   for (const r of snap.relations) {
+    for (const key of ['stance_daily_key', 'affection_daily_key'] as const) {
+      const day = r[key];
+      if (day && /^-?\d+$/.test(day)) r[key] = String(Number(day) + shift);
+    }
     if (r.last_interaction_day != null) r.last_interaction_day += shift;
     if (r.last_stance_decay_day != null) r.last_stance_decay_day += shift;
     if (r.last_desire_decay_day != null) r.last_desire_decay_day += shift;

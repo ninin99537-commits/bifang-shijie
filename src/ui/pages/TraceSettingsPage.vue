@@ -38,6 +38,7 @@ const props = defineProps<{
   chat: ChatMeta | null;
   revisions: RevisionHeader[];
   traces: RunTrace[];
+  immersive: boolean;
   globalSettings: GlobalSettings;
   pluginEnabled: boolean;
   llmConfig: LlmConfig;
@@ -158,7 +159,7 @@ const remainingRevCount = computed(() =>
 );
 
 watch(
-  () => props.chat?.chat_id,
+  [() => props.chat?.chat_id, () => props.immersive],
   () => {
     for (const k of Object.keys(previewTabByRun)) delete previewTabByRun[k];
     revPageLimit.value = REV_PAGE_SIZE;
@@ -462,6 +463,7 @@ function previewContent(t: RunTrace): string {
   const tab = previewTabByRun[t.run_id];
   if (tab === 's1req') return t.stage1_preview?.request ?? '（无记录）';
   if (tab === 's1res') return t.stage1_preview?.response ?? '（无记录）';
+  if (props.immersive) return '';
   if (tab === 's2req') return t.stage2_preview?.turn0_request ?? '（无记录）';
   if (tab === 's2delta') return t.stage2_preview?.final_delta ?? '（无记录）';
   if (tab === 's2hot') {
@@ -1671,9 +1673,9 @@ function stage2Class(t: RunTrace): string {
                 >
                   书记员响应
                 </button>
-                <button v-if="t.stage2_preview" type="button" class="ew-btn ew-btn-sm" :aria-pressed="previewTabByRun[t.run_id] === 's2req'" @click="togglePreview(t.run_id, 's2req')">主脑底座</button>
-                <button v-if="t.stage2_preview?.hot_memories" type="button" class="ew-btn ew-btn-sm" :aria-pressed="previewTabByRun[t.run_id] === 's2hot'" @click="togglePreview(t.run_id, 's2hot')">预筛记忆 ({{ t.stage2_preview.hot_memories.length }})</button>
-                <button v-if="t.stage2_preview" type="button" class="ew-btn ew-btn-sm" :aria-pressed="previewTabByRun[t.run_id] === 's2delta'" @click="togglePreview(t.run_id, 's2delta')">主脑变更集</button>
+                <button v-if="!immersive && t.stage2_preview" type="button" class="ew-btn ew-btn-sm" :aria-pressed="previewTabByRun[t.run_id] === 's2req'" @click="togglePreview(t.run_id, 's2req')">主脑底座</button>
+                <button v-if="!immersive && t.stage2_preview?.hot_memories" type="button" class="ew-btn ew-btn-sm" :aria-pressed="previewTabByRun[t.run_id] === 's2hot'" @click="togglePreview(t.run_id, 's2hot')">预筛记忆 ({{ t.stage2_preview.hot_memories.length }})</button>
+                <button v-if="!immersive && t.stage2_preview" type="button" class="ew-btn ew-btn-sm" :aria-pressed="previewTabByRun[t.run_id] === 's2delta'" @click="togglePreview(t.run_id, 's2delta')">主脑变更集</button>
               </div>
               <pre v-if="previewTabByRun[t.run_id]">{{ previewContent(t) }}</pre>
             </div>

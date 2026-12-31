@@ -877,11 +877,11 @@ describe('Batch 3-6 核心回归测试', () => {
     expect(dRes.snapshot.threads.some((t) => t.title === '新税风波')).toBe(true);
     expect(dRes.notes.some((n) => n.includes('重复/重开拦截'))).toBe(true);
 
-    // 3) 世界书丢 extra 标记的孤儿条目自动认回并去重，同时绝不误删玩家手写条目
+    // 3) 世界书丢 extra 但保留独立标题标记的孤儿条目自动认回并去重，同时绝不误删玩家手写条目
     const diff = planWorldbookDiff(
       [
-        { uid: 1, name: '【彼方世界】世界与众人概览', content: '旧内容无extra' },
-        { uid: 2, name: '【彼方世界】世界与众人概览', content: '重复孤儿无extra' },
+        { uid: 1, name: '【彼方世界】世界与众人概览 [elsewhere_world_entry]', content: '旧内容无extra' },
+        { uid: 2, name: '【彼方世界】世界与众人概览 [elsewhere_world_entry]', content: '重复孤儿无extra' },
         { uid: 3, name: '【彼方世界】我的私人笔记', content: '玩家手写笔记' },
       ],
       [
@@ -898,7 +898,7 @@ describe('Batch 3-6 核心回归测试', () => {
     expect(diff.deleted).toBe(1);
     expect(diff.updated).toBe(1);
     expect(diff.created).toBe(0);
-    expect(diff.nextEntries.filter((e) => e.name === '【彼方世界】世界与众人概览')).toHaveLength(1);
+    expect(diff.nextEntries.filter((e) => String(e.name).startsWith('【彼方世界】世界与众人概览'))).toHaveLength(1);
     expect(diff.nextEntries.some((e) => e.name === '【彼方世界】我的私人笔记')).toBe(true);
 
     // 4) 跨插件共享冷却槽（零明文 Key）+ HTTP 200 坏 JSON 自动切下一个 Key

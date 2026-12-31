@@ -1,10 +1,16 @@
-import { MAX_RUN_TRACES_PER_CHAT, advanceRoundHead, normalizeChatMeta, normalizeMemoryRecord, normalizeRevision, pruneInvalidatedRevs, resetChatMeta, syncStamp, type GcResult, type RoundCommitPayload, type SyncPullCommitPayload, type WorldRepository } from './repository';
+import { MAX_RUN_TRACES_PER_CHAT, advanceRoundHead, cursorAfterPush, normalizeChatMeta, normalizeMemoryRecord, normalizeRevision, pruneInvalidatedRevs, resetChatMeta, syncStamp, type GcResult, type RoundCommitPayload, type SyncPullCommitPayload, type WorldRepository } from './repository';
 import { ChatBackupSchema, extractRevisionHeader } from './schema';
 import { normalizeClues } from './clues';
 import type { BootstrapTemplate, ChatBackup, ChatMeta, MemoryRecord, MemoryVector, Revision, RevisionHeader, RunTrace, SceneRecord } from './schema';
 
 export const DB_NAME = 'elsewhere_world_db';
-export const DB_VERSION = 2;
+export const DB_VERSION = 3;
+const CHAT_STORES = ['chats', 'revisions', 'revision_headers', 'memories', 'memory_vectors', 'scenes', 'run_traces'];
+
+function putRevision(tx: IDBTransaction, revision: Revision): void {
+  tx.objectStore('revisions').put(normalizeRevision(revision));
+  tx.objectStore('revision_headers').put(extractRevisionHeader(revision));
+}
 
 function reqToPromise<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -46,8 +52,6 @@ function deleteByIndexKeyCursor(
 
 export class IndexedDbWorldRepository implements WorldRepository {
   private dbPromise: Promise<IDBDatabase> | null = null;
-  /** 按 chatId 缓存轻量修订版目录头，避免每回合重复反序列化全历史大快照 */
-  private headerCache = new Map<string, Map<string, RevisionHeader>>();
 
   constructor(private readonly dbName = DB_NAME) {}
 
@@ -72,6 +76,18 @@ export class IndexedDbWorldRepository implements WorldRepository {
           const s = db.createObjectStore('revisions', { keyPath: 'rev_id' });
           s.createIndex('chat_id', 'chat_id');
           s.createIndex('chat_floor_swipe', ['chat_id', 'floor', 'swipe_id']);
+        }
+        // 与快照同事务维护轻量目录。所有窗口直接读取已提交的同一份目录。
+        if (!db.objectStoreNames.contains('revision_headers')) {
+          const headers = db.createObjectStore('revision_headers', { keyPath: 'rev_id' });
+          headers.createIndex('chat_id', 'chat_id');
+          const rows = req.transaction!.objectStore('revisions').openCursor();
+          rows.onsuccess = () => {
+            const row = rows.result;
+            if (!row) return;
+            headers.put(extractRevisionHeader(row.value));
+            row.continue();
+          };
         }
         if (!db.objectStoreNames.contains('memories')) {
           const s = db.createObjectStore('memories', { keyPath: 'memory_id' });
@@ -106,11 +122,9 @@ export class IndexedDbWorldRepository implements WorldRepository {
         db.onversionchange = () => {
           db.close();
           this.dbPromise = null;
-          this.headerCache.clear();
         };
         db.onclose = () => {
           this.dbPromise = null;
-          this.headerCache.clear();
         };
         resolve(db);
       };
@@ -131,7 +145,6 @@ export class IndexedDbWorldRepository implements WorldRepository {
   }
 
   async close(): Promise<void> {
-    this.headerCache.clear();
     if (!this.dbPromise) return;
     try {
       const db = await this.dbPromise;
@@ -139,17 +152,6 @@ export class IndexedDbWorldRepository implements WorldRepository {
     } finally {
       this.dbPromise = null;
     }
-  }
-
-  private cachePutHeader(rev: Revision): void {
-    const map = this.headerCache.get(rev.chat_id);
-    if (map) {
-      map.set(rev.rev_id, extractRevisionHeader(rev));
-    }
-  }
-
-  private invalidateHeaderCache(chatId: string): void {
-    this.headerCache.delete(chatId);
   }
 
   /** 统一写事务封装：任何 JS 异常或请求异常强制 tx.abort()，杜绝半截删除自动提交与未捕获拒绝 */
@@ -218,28 +220,10 @@ export class IndexedDbWorldRepository implements WorldRepository {
   }
 
   async listRevisionHeaders(chatId: string): Promise<RevisionHeader[]> {
-    const cached = this.headerCache.get(chatId);
-    if (cached) {
-      return [...cached.values()].sort(
-        (a, b) => a.floor - b.floor || a.created_at - b.created_at,
-      );
-    }
     const db = await this.open();
-    const tx = db.transaction('revisions', 'readonly');
-    const map = new Map<string, RevisionHeader>();
-    await new Promise<void>((resolve, reject) => {
-      const req = tx.objectStore('revisions').index('chat_id').openCursor(chatId);
-      req.onsuccess = () => {
-        const cursor = req.result;
-        if (!cursor) return resolve();
-        const rev = cursor.value as Revision;
-        map.set(rev.rev_id, extractRevisionHeader(rev));
-        cursor.continue();
-      };
-      req.onerror = () => reject(req.error ?? new Error('Revision header cursor failed'));
-    });
-    this.headerCache.set(chatId, map);
-    return [...map.values()].sort((a, b) => a.floor - b.floor || a.created_at - b.created_at);
+    const store = db.transaction('revision_headers').objectStore('revision_headers');
+    const headers: RevisionHeader[] = await reqToPromise(store.index('chat_id').getAll(chatId));
+    return headers.sort((a, b) => a.floor - b.floor || a.created_at - b.created_at);
   }
 
   async listRevisions(chatId: string): Promise<Revision[]> {
@@ -248,13 +232,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
     const all = (await reqToPromise(
       tx.objectStore('revisions').index('chat_id').getAll(chatId),
     )) as Revision[];
-    const sorted = all
-      .sort((a, b) => a.floor - b.floor || a.created_at - b.created_at)
-      .map(normalizeRevision);
-    const map = new Map<string, RevisionHeader>();
-    for (const r of sorted) map.set(r.rev_id, extractRevisionHeader(r));
-    this.headerCache.set(chatId, map);
-    return sorted;
+    return all.sort((a, b) => a.floor - b.floor || a.created_at - b.created_at).map(normalizeRevision);
   }
 
   async saveRevision(rev: Revision, advanceHead = true): Promise<void> {
@@ -267,7 +245,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
 
   private async writeRound(payload: RoundCommitPayload): Promise<void> {
     const { revision, advanceHead = true, memories = [], scene } = payload;
-    const stores = ['revisions', 'chats'];
+    const stores = ['revisions', 'revision_headers', 'chats'];
     if (memories.length > 0) stores.push('memories');
     if (scene) stores.push('scenes');
 
@@ -283,12 +261,11 @@ export class IndexedDbWorldRepository implements WorldRepository {
           memStore.put(normalizeMemoryRecord(rec));
         }
       }
-      tx.objectStore('revisions').put(normalizeRevision(revision));
+      putRevision(tx, revision);
       if (scene) {
         tx.objectStore('scenes').put(scene);
       }
     });
-    this.cachePutHeader(revision);
   }
 
   async getMemory(chatId: string, memoryId: string): Promise<MemoryRecord | null> {
@@ -472,8 +449,8 @@ export class IndexedDbWorldRepository implements WorldRepository {
   }
 
   async gcOrphans(chatId: string, requested: Set<string>): Promise<GcResult> {
-    const res = await this.withWriteTx(
-      ['chats', 'revisions', 'memories', 'memory_vectors', 'scenes', 'run_traces'],
+    return this.withWriteTx(
+      CHAT_STORES,
       async (tx) => {
         // 其他窗口可能已推进或切换分支，必须在删除事务内沿实际头指针回溯。
         const chat: ChatMeta | undefined = await reqToPromise(tx.objectStore('chats').get(chatId));
@@ -487,12 +464,9 @@ export class IndexedDbWorldRepository implements WorldRepository {
           id = rev.parent_rev_id;
         }
         for (const extra of requested) keepRevIds.add(extra);
-        const deletedRevisions = await deleteByIndexKeyCursor(
-          revisions,
-          'chat_id',
-          chatId,
-          (pk) => !keepRevIds.has(String(pk)),
-        );
+        const orphan = (pk: IDBValidKey) => !keepRevIds.has(String(pk));
+        const deletedRevisions = await deleteByIndexKeyCursor(revisions, 'chat_id', chatId, orphan);
+        await deleteByIndexKeyCursor(tx.objectStore('revision_headers'), 'chat_id', chatId, orphan);
 
         let deletedMemories = 0;
         const liveMemIds = new Set<string>();
@@ -556,12 +530,11 @@ export class IndexedDbWorldRepository implements WorldRepository {
         return { deletedRevisions, deletedMemories, deletedScenes };
       },
     );
-    this.invalidateHeaderCache(chatId);
-    return res;
   }
 
   private async deleteChatRows(tx: IDBTransaction, chatId: string): Promise<void> {
     await deleteByIndexKeyCursor(tx.objectStore('revisions'), 'chat_id', chatId);
+    await deleteByIndexKeyCursor(tx.objectStore('revision_headers'), 'chat_id', chatId);
     await deleteByIndexKeyCursor(tx.objectStore('memories'), 'chat_id', chatId);
     await this.deleteChatVectors(tx.objectStore('memory_vectors'), chatId);
     const range = IDBKeyRange.bound([chatId, -Infinity], [chatId, Infinity]);
@@ -571,7 +544,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
 
   async resetChatData(chatId: string, clearedAfterFloor: number | null): Promise<void> {
     await this.withWriteTx(
-      ['chats', 'revisions', 'memories', 'memory_vectors', 'scenes', 'run_traces'],
+      CHAT_STORES,
       async (tx) => {
         await this.deleteChatRows(tx, chatId);
         const chatStore = tx.objectStore('chats');
@@ -579,7 +552,6 @@ export class IndexedDbWorldRepository implements WorldRepository {
         if (existing) chatStore.put(resetChatMeta(normalizeChatMeta(existing), clearedAfterFloor));
       },
     );
-    this.invalidateHeaderCache(chatId);
   }
 
   /** 单只读事务导出全部 4 表，保证并发推演下备份快照内部一致 */
@@ -667,7 +639,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
     const valid = ChatBackupSchema.parse(bundle);
     const chatId = valid.chat.chat_id;
     await this.withWriteTx(
-      ['chats', 'revisions', 'memories', 'memory_vectors', 'scenes', 'run_traces'],
+      CHAT_STORES,
       async (tx) => {
         await this.assertNoCrossChatConflict(
           tx,
@@ -678,26 +650,24 @@ export class IndexedDbWorldRepository implements WorldRepository {
           '备份',
         );
 
-        const revStore = tx.objectStore('revisions');
         const memStore = tx.objectStore('memories');
         const sceneStore = tx.objectStore('scenes');
 
         await this.deleteChatRows(tx, chatId);
 
         tx.objectStore('chats').put(normalizeChatMeta(valid.chat));
-        for (const r of valid.revisions) revStore.put(normalizeRevision(r));
+        for (const r of valid.revisions) putRevision(tx, r);
         for (const m of valid.memories) memStore.put(normalizeMemoryRecord(m));
         for (const s of valid.scenes) sceneStore.put(s);
       },
     );
-    this.invalidateHeaderCache(chatId);
   }
 
   async saveSyncCursor(chatId: string, cursor: ChatMeta['sync_cursor'], pushedHead?: string | null): Promise<void> {
     await this.withWriteTx('chats', async (tx) => {
       const store = tx.objectStore('chats');
       const latest: ChatMeta | undefined = await reqToPromise(store.get(chatId));
-      if (latest && (latest.head_rev_id || pushedHead === null)) store.put({ ...latest, sync_cursor: cursor });
+      if (latest) store.put({ ...latest, sync_cursor: cursorAfterPush(latest, cursor, pushedHead) });
     });
   }
 
@@ -706,8 +676,8 @@ export class IndexedDbWorldRepository implements WorldRepository {
     const allRevs = payload.headRev
       ? [...payload.revisions, payload.headRev]
       : payload.revisions;
-    const committed = await this.withWriteTx(
-      ['chats', 'revisions', 'memories', 'memory_vectors', 'scenes', 'run_traces'],
+    return this.withWriteTx(
+      CHAT_STORES,
       async (tx) => {
         if (payload.expectedLocal !== undefined && syncStamp(await this.readBundle(tx, chatId)) !== payload.expectedLocal) {
           return false;
@@ -721,17 +691,11 @@ export class IndexedDbWorldRepository implements WorldRepository {
           '同步',
         );
 
-        const revStore = tx.objectStore('revisions');
         const memStore = tx.objectStore('memories');
         const sceneStore = tx.objectStore('scenes');
 
         if (payload.cleared) await this.deleteChatRows(tx, chatId);
-        for (const r of payload.revisions) {
-          revStore.put(normalizeRevision(r));
-        }
-        if (payload.headRev) {
-          revStore.put(normalizeRevision(payload.headRev));
-        }
+        for (const r of allRevs) putRevision(tx, r);
         const delSet = new Set(payload.deleteMemoryIds ?? []);
         if (delSet.size > 0) {
           for (const delId of delSet) {
@@ -750,8 +714,6 @@ export class IndexedDbWorldRepository implements WorldRepository {
         return true;
       },
     );
-    if (committed) this.invalidateHeaderCache(chatId);
-    return committed;
   }
 
   async getBootstrapTemplate(charKey: string): Promise<BootstrapTemplate | null> {

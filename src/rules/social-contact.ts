@@ -17,6 +17,12 @@ export function findEntity(
   return hits.length === 1 ? hits[0] : undefined;
 }
 
+/** 先解析人物身份，再核对资格，防止不合格的同名人物被别名顶替。 */
+export function findLiveNpc(entities: readonly EntityRecord[], ref: string): EntityRecord | undefined {
+  const npc = findEntity(entities.filter(e => e.kind === 'npc'), ref);
+  return npc?.status === 'unintroduced' || npc?.status === 'deceased' ? undefined : npc;
+}
+
 interface BackstageScope {
   allowedOffscreenIds?: ReadonlySet<string>;
   factionTurnEnabled?: boolean;

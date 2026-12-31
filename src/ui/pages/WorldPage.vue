@@ -133,7 +133,7 @@ const deadlineDay = computed(() => {
 watch(deadlineDay, day => { if (day === null) threadDraft.value.clock = ''; });
 
 watch(
-  [() => props.revision?.chat_id, () => props.immersive],
+  [() => props.revision?.rev_id, () => props.immersive],
   () => {
     baselineEditing.value = false;
     baselineOpen.value = false;
@@ -282,7 +282,7 @@ function matchesRegion(r: EntityRecord, q: string): boolean {
     r.name.toLowerCase().includes(q) ||
     r.aliases.some((a) => a.toLowerCase().includes(q)) ||
     (r.identity_anchor ?? '').toLowerCase().includes(q) ||
-    (r.controller ?? '').toLowerCase().includes(q) ||
+    visibleControllerOf(r).toLowerCase().includes(q) ||
     (r.situation ?? '').toLowerCase().includes(q)
   );
 }
@@ -354,7 +354,7 @@ function openEntityEdit(e: EntityRecord): void {
   editingEntityId.value = e.entity_id;
   entityDraft.value = {
     name: e.name, aliasesText: e.aliases.join('、'), identity_anchor: e.identity_anchor || '',
-    controller: e.controller || '', situation: e.situation || '', leader_name: e.leader_name || '',
+    controller: visibleControllerOf(e), situation: e.situation || '', leader_name: e.leader_name || '',
     faction_goal: e.faction_goal || '', doing: e.state.doing || '', doctrine: e.doctrine || '',
     leverage: e.leverage || '', parent_id: e.parent_id || '', visibility: e.visibility ?? 'public',
   };
@@ -368,7 +368,7 @@ function saveEntityEdit(e: EntityRecord): void {
     ...(!props.immersive ? { visibility: entityDraft.value.visibility } : {}),
   };
   if (e.kind === 'region') {
-    patch.controller = entityDraft.value.controller.trim() || undefined;
+    if (!controllerHidden(e)) patch.controller = entityDraft.value.controller.trim() || undefined;
     patch.situation = entityDraft.value.situation.trim() || undefined;
   } else if (e.kind === 'faction') {
     const source = factionSource.value;
@@ -446,10 +446,11 @@ const rumors = computed(() => {
   if (!props.immersive) return props.revision.snapshot.rumors ?? [];
   return collectReachablePublicRumors(props.revision, props.commSpeed).reachable.map((x) => x.rumor);
 });
+function controllerHidden(e: EntityRecord): boolean {
+  return props.immersive && Boolean((e.ruler_faction_id && hiddenEntityIds.value.has(e.ruler_faction_id)) || hiddenText(e.controller));
+}
 function visibleControllerOf(e: EntityRecord): string {
-  if (!e.controller) return '';
-  if (props.immersive && ((e.ruler_faction_id && hiddenEntityIds.value.has(e.ruler_faction_id)) || !isSafePublicText.value(e.controller))) return '';
-  return e.controller;
+  return controllerHidden(e) ? '' : e.controller ?? '';
 }
 const RUMOR_ORDER: RumorStatus[] = ['ripe', 'adopted', 'latent', 'dead'];
 const rumorGroups = computed(() =>
@@ -787,7 +788,7 @@ function threadClass(status: string): string {
                     </select>
                   </label>
                 </div>
-                <div class="ew-field"><label>主事方<input v-model="entityDraft.controller" class="ew-input" /></label></div>
+                <div v-if="!controllerHidden(activeRegion)" class="ew-field"><label>主事方<input v-model="entityDraft.controller" class="ew-input" /></label></div>
                 <div class="ew-field"><label>概况<input v-model="entityDraft.identity_anchor" class="ew-input" /></label></div>
                 <div class="ew-field"><label>局势<input v-model="entityDraft.situation" class="ew-input" /></label></div>
                 <div v-if="!immersive" class="ew-field">

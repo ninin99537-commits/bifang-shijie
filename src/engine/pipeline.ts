@@ -38,7 +38,7 @@ import {
 } from '@/storage/schema';
 import { WorldEventBus } from '@/storage/events';
 import { resolveStoryStep } from '@/rules/story-time';
-import { buildFloorRangePayload, floorBoundary, floorContentHash } from './floors';
+import { floorBoundary, floorContentHash, matchesFloorContent } from './floors';
 import {
   BACKSTAGE_MACRO_ONLY_TRIGGER_HOURS,
   BACKSTAGE_MIN_TRIGGER_HOURS,
@@ -112,6 +112,7 @@ export interface RunRoundRequest {
   /** 合批时保留末楼原文，用于单独校验楼层变量。 */
   latestFloorRawText?: string;
   isMultiFloorBatch?: boolean;
+  batchFromFloor?: number;
   userInput?: string;
   /** 当前玩家角色名，用于关系网与知情传播将其识别为 PLAYER */
   playerName?: string;
@@ -132,6 +133,14 @@ export interface RunRoundResult {
   trace: RunTrace;
   scene: SceneRecord | null;
   notes: string[];
+}
+
+interface BootstrapRequest {
+  chatId: string; title?: string; source: BootstrapSource; reuseTemplate?: boolean; maxBatchChars?: number;
+  expectedHeadRevId?: string | null;
+  resumeOutputs?: readonly BootstrapBatchOutput[];
+  onBatchComplete?: (batchIndex: number, output: BootstrapBatchOutput, totalBatches: number) => void;
+  signal?: AbortSignal; onProgress?: (stage: string) => void;
 }
 
 interface RecallWindow { skipRecentChronicles?: number; visibleFromFloor?: number }
@@ -634,26 +643,26 @@ export class WorldEngine {
   }
 
   /** 世界冷启动（纳入 chatRunQueues 串行队列，防手动冷启动与自动推演并发覆盖） */
-  async bootstrapWorld(req: {
-    chatId: string; title?: string; source: BootstrapSource; reuseTemplate?: boolean; maxBatchChars?: number;
-    resumeOutputs?: readonly BootstrapBatchOutput[];
-    onBatchComplete?: (batchIndex: number, output: BootstrapBatchOutput, totalBatches: number) => void;
-    signal?: AbortSignal; onProgress?: (stage: string) => void;
-  }): Promise<{ revision: Revision; result: BootstrapResult; reused?: boolean }> {
-    return this.enqueueChatRun(req.chatId, () => this.bootstrapWorldImpl(req));
+  async bootstrapWorld(req: BootstrapRequest) {
+    const epoch = this.getChatEpoch(req.chatId);
+    const expectedHeadRevId = req.expectedHeadRevId === undefined
+      ? (await this.repo.getChat(req.chatId))?.head_rev_id ?? null : req.expectedHeadRevId;
+    return this.enqueueChatRun(req.chatId, () => this.bootstrapWorldImpl({ ...req, expectedHeadRevId }, epoch));
   }
 
-  private async bootstrapWorldImpl(req: {
-    chatId: string; title?: string; source: BootstrapSource; reuseTemplate?: boolean; maxBatchChars?: number;
-    resumeOutputs?: readonly BootstrapBatchOutput[];
-    onBatchComplete?: (batchIndex: number, output: BootstrapBatchOutput, totalBatches: number) => void;
-    signal?: AbortSignal; onProgress?: (stage: string) => void;
-  }): Promise<{ revision: Revision; result: BootstrapResult; reused?: boolean }> {
+  private async bootstrapWorldImpl(req: BootstrapRequest, bootEpoch: number): Promise<{ revision: Revision; result: BootstrapResult; reused?: boolean }> {
+    const expectedHeadRevId = req.expectedHeadRevId ?? null;
+    const checkHead = (head: string | null = expectedHeadRevId) => {
+      if (req.signal?.aborted || this.getChatEpoch(req.chatId) !== bootEpoch || head !== expectedHeadRevId) {
+        throw new DOMException('建档已中断或聊天进度已变化', 'AbortError');
+      }
+    };
+    checkHead();
     const started = Date.now();
     const { signal: runSignal, cleanup: cleanupSignal } = this.createRunSignal(req.chatId, req.signal);
     try {
-    const bootEpoch = this.getChatEpoch(req.chatId);
     const chat = await this.ensureChat(req.chatId, req.title ?? req.source.charName);
+    checkHead(chat.head_rev_id);
     const cleanOpening = stripReplyTags(req.source.openingText, mergedStripTags(chat.switches.strip_tags));
     const effectiveSource: BootstrapSource = { ...req.source, openingText: cleanOpening || req.source.openingText };
     const charKey = (req.source.charKey || req.source.charName || '').trim();
@@ -666,9 +675,6 @@ export class WorldEngine {
           maxBatchChars: req.maxBatchChars, cacheKey: `ew:${hashText(req.chatId)}`, skillsEnabled: Boolean(chat.switches.skills),
           resumeOutputs: req.resumeOutputs, onBatchComplete: req.onBatchComplete, signal: runSignal, onProgress: req.onProgress,
         });
-    if (!reused && charKey) {
-      await this.repo.saveBootstrapTemplate(buildBootstrapTemplate(charKey, req.source.charName, sourceHash, result));
-    }
     const revId = makeId('rev');
     const rev: Revision = {
       rev_id: revId,
@@ -687,13 +693,11 @@ export class WorldEngine {
       snapshot: result.snapshot,
     };
 
-    if (req.signal?.aborted || this.getChatEpoch(req.chatId) !== bootEpoch) {
-      throw new DOMException('已中断', 'AbortError');
-    }
-    let committed = false;
     await this.enqueueChatMutation(req.chatId, async () => {
-      if (this.getChatEpoch(req.chatId) !== bootEpoch || req.signal?.aborted) return;
-      const latestChat = (await this.repo.getChat(req.chatId)) ?? chat;
+      const latestChat = await this.repo.getChat(req.chatId);
+      if (!latestChat) throw new DOMException('聊天已删除', 'AbortError');
+      checkHead(latestChat.head_rev_id);
+      await this.repo.commitRound({ revision: rev, expectedHeadRevId, advanceHead: true, memories: [] });
       latestChat.world_baseline = result.worldBaseline;
       if (!latestChat.comm_speed && result.commSpeed) latestChat.comm_speed = result.commSpeed;
       latestChat.bootstrapped_at = Date.now();
@@ -701,7 +705,9 @@ export class WorldEngine {
       latestChat.head_rev_id = revId;
       latestChat.updated_at = Date.now();
       await this.repo.saveChat(latestChat);
-      await this.repo.saveRevision(rev, true);
+      if (!reused && charKey) {
+        await this.repo.saveBootstrapTemplate(buildBootstrapTemplate(charKey, req.source.charName, sourceHash, result));
+      }
       await this.repo.saveRunTrace({
         run_id: makeId('run'),
         chat_id: req.chatId,
@@ -718,11 +724,7 @@ export class WorldEngine {
         notes: result.notes,
       });
       await this.onWorldCommitted?.(rev, req.chatId);
-      committed = true;
     });
-    if (!committed) {
-      throw new DOMException('已中断', 'AbortError');
-    }
 
     this.events.emit('world:bootstrapped', {
       chatId: req.chatId,
@@ -1061,7 +1063,7 @@ export class WorldEngine {
           maxBatchChars: req.bootstrapMaxBatchChars,
           signal: runSignal,
           onProgress: req.onProgress,
-        });
+        }, runEpoch);
         notes.push(...boot.result.notes);
         chat = (await this.repo.getChat(req.chatId)) ?? chat;
       }
@@ -1256,7 +1258,7 @@ export class WorldEngine {
         ) {
           return false;
         }
-        if (!t.owner_id) return true;
+        if (!t.owner_id) return t.kind !== 'personal_plot';
         const owner = entityByIdS1.get(t.owner_id);
         if (!owner || owner.status !== 'active') return false;
         if (owner.kind === 'faction' && !factionTurnActive) return false;
@@ -2024,7 +2026,7 @@ export class WorldEngine {
     chatId: string,
     floor: number,
     swipeId: number,
-    content?: string | Parameters<typeof buildFloorRangePayload>[0],
+    content?: string | Parameters<typeof matchesFloorContent>[1],
   ): Promise<{ revision: Revision | null; matched: boolean }> {
     this.bumpChatEpoch(chatId);
     return this.enqueueChatMutation(chatId, async () => {
@@ -2035,14 +2037,14 @@ export class WorldEngine {
         ? (headers.find((r) => r.rev_id === chat.head_rev_id) ?? null)
         : null;
       // 只有前情一致的同楼回复才可复用，正文相同也不能跨分支。
-      const { parent, from } = floorBoundary(headers, chat, floor);
-      const expected = typeof content === 'string' || !content ? content
-        : floorContentHash(buildFloorRangePayload(content, from, floor));
+      const boundary = floorBoundary(headers, chat, floor);
+      const { parent } = boundary;
       const targetHeader = headers
         .filter((r) => r.floor === floor && r.swipe_id === swipeId && r.stage1_ok &&
-          r.parent_rev_id === (parent?.rev_id ?? null) &&
-          (expected ? r.floor_content_hash === expected : !r.floor_content_hash.includes(':')))
-        .sort((a, b) => b.created_at - a.created_at)[0];
+          r.parent_rev_id === (parent?.rev_id ?? null))
+        .sort((a, b) => b.created_at - a.created_at)
+        .find(r => !content ? !r.floor_content_hash.includes(':') : typeof content === 'string'
+          ? r.floor_content_hash === content : matchesFloorContent(r, content, boundary));
       if (targetHeader) {
         const target = await this.repo.getRevision(targetHeader.rev_id);
         chat.head_rev_id = target?.rev_id ?? null;
@@ -2126,10 +2128,11 @@ export class WorldEngine {
   private async mutateHeadRevision(
     chatId: string,
     mutate: (head: Revision) => Revision | null | Promise<Revision | null>,
+    expectedRevId?: string,
   ): Promise<Revision | null> {
     return this.enqueueChatMutation(chatId, async () => {
       const chat = await this.repo.getChat(chatId);
-      if (!chat?.head_rev_id) return null;
+      if (!chat?.head_rev_id || (expectedRevId !== undefined && chat.head_rev_id !== expectedRevId)) return null;
       const head = await this.repo.getRevision(chat.head_rev_id);
       if (!head) return null;
       const nextRev = await mutate(head);
@@ -2213,20 +2216,19 @@ export class WorldEngine {
     expectedRevId?: string,
   ): Promise<Revision | null> {
     return this.mutateHeadRevision(chatId, (head) => {
-      if (expectedRevId && head.rev_id !== expectedRevId) return null;
       const checkFields = 'resource_fields' in patch && (patch.resource_fields?.length || head.snapshot.protagonist?.resource_fields);
       return applyManualProtagonistPatch(head, patch, checkFields ? this.messageResources(head) : []);
-    });
+    }, expectedRevId);
   }
 
-  async updateContinuationPoints(chatId: string, points: string[]): Promise<Revision | null> {
+  async updateContinuationPoints(chatId: string, points: string[], expectedRevId?: string): Promise<Revision | null> {
     return this.mutateHeadRevision(chatId, (head) => ({
       ...head,
       snapshot: {
         ...head.snapshot,
         ...replaceContinuations(head.snapshot, points),
       },
-    }));
+    }), expectedRevId);
   }
 
   async clearProactiveReach(chatId: string, entityId: string): Promise<Revision | null> {
@@ -2246,8 +2248,9 @@ export class WorldEngine {
     chatId: string,
     kind: 'item' | 'skill' | 'clue',
     record: ManualSnapshotUpsertRecord,
+    expectedRevId?: string,
   ): Promise<Revision | null> {
-    return this.mutateHeadRevision(chatId, (head) => applyManualSnapshotUpsert(head, kind, record));
+    return this.mutateHeadRevision(chatId, head => applyManualSnapshotUpsert(head, kind, record), expectedRevId);
   }
 
   /** 手动移除当前快照中的单条重要物品、主角技能或未解线索，并立即同步世界书 */
@@ -2255,6 +2258,7 @@ export class WorldEngine {
     chatId: string,
     kind: 'item' | 'skill' | 'clue',
     recordId: string,
+    expectedRevId?: string,
   ): Promise<Revision | null> {
     return this.mutateHeadRevision(chatId, (head) => {
       const snap = { ...head.snapshot };
@@ -2266,7 +2270,7 @@ export class WorldEngine {
         snap.clues = (snap.clues ?? []).filter((x) => x.clue_id !== recordId);
       }
       return { ...head, snapshot: snap };
-    });
+    }, expectedRevId);
   }
 
   async updateThread(

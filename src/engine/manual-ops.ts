@@ -176,11 +176,21 @@ export function applyManualEntityMerge(
 }
 
 export function applyManualEntityDelete(head: Revision, entityId: string): Revision | null {
-  if (!head.snapshot.entities.some((e) => e.entity_id === entityId)) return null;
-  const nextEntities = head.snapshot.entities
-    .filter((e) => e.entity_id !== entityId)
+  const removed = head.snapshot.entities.find(e => e.entity_id === entityId);
+  if (!removed) return null;
+  const remaining = head.snapshot.entities.filter(e => e !== removed);
+  const refs = new Set([removed.name, ...removed.aliases, entityId, ...(removed.merged_from_ids ?? [])]);
+  refs.delete('PLAYER');
+  refs.delete('主角');
+  for (const e of remaining) {
+    for (const name of [e.name, ...e.aliases]) refs.delete(name);
+  }
+  const keep = (ref: string) => !refs.has(ref);
+  const nextEntities = remaining
     .map((e) => ({
       ...e,
+      ...(e.leader_name && refs.has(e.leader_name) ? { leader_name: undefined } : {}),
+      ...(e.controller && refs.has(e.controller) ? { controller: undefined } : {}),
       parent_id: e.parent_id === entityId ? null : e.parent_id,
       ruler_faction_id: e.ruler_faction_id === entityId ? null : e.ruler_faction_id,
       adjacent_region_ids: e.adjacent_region_ids?.filter((id) => id !== entityId),
@@ -196,15 +206,30 @@ export function applyManualEntityDelete(head: Revision, entityId: string): Revis
     snapshot: {
       ...head.snapshot,
       entities: nextEntities,
+      items: head.snapshot.items.map(item => keep(item.owner) ? item : { ...item, owner: '未知' }),
+      clues: head.snapshot.clues.map(c => ({
+        ...c, related_names: c.related_names.filter(keep), knowers: c.knowers.filter(keep),
+        misinformed: c.misinformed.filter(keep),
+      })),
       relations: head.snapshot.relations.filter(
         (r) => r.from_id !== entityId && r.to_id !== entityId,
       ),
-      threads: head.snapshot.threads.map((t) => ({
-        ...t,
-        owner_id: t.owner_id === entityId ? null : t.owner_id,
-        location_region_id: t.location_region_id === entityId ? null : t.location_region_id,
-        counterparty_ids: t.counterparty_ids.filter((id) => id !== entityId),
-      })),
+      threads: head.snapshot.threads.map(t => {
+        const lostOwner = t.owner_id === entityId;
+        const next = {
+          ...t, owner_id: lostOwner ? null : t.owner_id,
+          location_region_id: t.location_region_id === entityId ? null : t.location_region_id,
+          counterparty_ids: t.counterparty_ids.filter(id => id !== entityId),
+        };
+        if (lostOwner && t.kind === 'personal_plot' && ['active', 'incubating', 'converging'].includes(t.status)) {
+          next.status = 'cancelled';
+          next.result = '因所属档案已删除中止';
+          next.ended_day = head.story_day;
+          next.ended_floor = head.floor;
+          next.last_progress_time = head.story_time;
+        }
+        return next;
+      }),
       disclosure_edges: head.snapshot.disclosure_edges.filter(
         (d) => d.subject_id !== entityId && d.object_id !== entityId,
       ),
@@ -269,6 +294,7 @@ export function applyManualSnapshotUpsert(
   if (kind === 'item') {
     const patch = record as Partial<KeyItemRecord> & { name: string };
     const current = snap.items.find((row) => row.item_id === patch.item_id);
+    if (patch.item_id && !current) return null;
     const rec = { ...current, ...patch };
     const name = rec.name.trim();
     if (!name) return null;
@@ -290,6 +316,7 @@ export function applyManualSnapshotUpsert(
   } else if (kind === 'skill') {
     const patch = record as Partial<ProtagonistSkill> & { name: string };
     const current = snap.skills.find((row) => row.skill_id === patch.skill_id);
+    if (patch.skill_id && !current) return null;
     const rec = { ...current, ...patch };
     const name = rec.name.trim();
     if (!name) return null;
@@ -309,6 +336,7 @@ export function applyManualSnapshotUpsert(
   } else {
     const patch = record as Partial<ClueRecord> & { title: string; question: string };
     const current = snap.clues.find((row) => row.clue_id === patch.clue_id);
+    if (patch.clue_id && !current) return null;
     const rec = { ...current, ...patch };
     const title = rec.title.trim();
     const question = rec.question.trim();

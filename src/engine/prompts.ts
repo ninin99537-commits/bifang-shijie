@@ -378,7 +378,7 @@ export function buildStage2Turn0Messages(input: {
   const activeThreads = input.snapshot.threads.filter((t) => {
     if (t.status !== 'active' && t.status !== 'incubating' && t.status !== 'converging') return false;
     if (t.kind === 'promise') return !!t.owner_id && (focusSet.has(t.owner_id) || peripheralSet.has(t.owner_id));
-    if (!t.owner_id) return true;
+    if (!t.owner_id) return t.kind !== 'personal_plot';
     const owner = entityById.get(t.owner_id);
     if (!owner || owner.status !== 'active') return false;
     if (owner.kind === 'faction' && !factionOn) return false;
@@ -503,7 +503,7 @@ export function buildStage2Turn0Messages(input: {
     '结合已知旧事和本地见闻，核对未了事项是否已结清，再判断谁有理由改变路线、习惯、准备或计划。当地可见不等于已目击，听说不等于证实。不得凭表象猜出内情、把幕后账本当作常识或把过往打算当作结果。只写真实变化，允许无反应。',
     '6. 幕后纪要定位：commit_world_delta.narrative_note 只写冷峻客观的【幕后变动台账】（3~5 条要点，格式：主体 → 动作/决策 → 客观结果或痕迹；面向玩家阅读，只写中文名，严禁写出 npc_xxx / T_xxx 等内部 ID），严禁写成散文、心理描写或小说式正文；',
     '7. 舞台近况与写手控场底牌：公开人物的近况（位置、正在做什么、打算、情绪等）会展示给主 AI 用于衔接舞台；换动作时只报仍有效的下一步，不报会清掉旧打算。私下筹划与暗线计划写入 secret_scheme（对玩家见闻视角隐藏，对已出场公开人物会以“写手控场底牌”标给主 AI 把控对手戏逻辑，严禁提前泄底）。保密暗线推进、完结或冲突在当地留下可见物证时填 external_sign，人物露出的违和感填 anomaly_trace，被撞见的风声进 rumor_ops，这些公开迹象只写可观察表象，不泄露底牌。',
-    GOAL_RULE + '私下计划明确收尾才用 clear_secret_scheme=true，不能由措辞推断完成。' + DEADLINE_RULE,
+    GOAL_RULE + '私下计划明确收尾才用 clear_secret_scheme=true，不能由措辞推断完成。幕后推进项的 due_label 保留时间原话，due_day 填公历 YYYY-MM-DD 或非公历的剧情日序号，日期不明时省略。clue_ops 只维护幕后保密线索，不得公开或更改主角已知内容。',
     '8. 严禁复活已故人物或已消亡组织。玩家约定 promise 只读，未到最后期限不得判失约，严禁替主角行动、答复、改期或履约。某项状态未实质变化时省略，严禁换词润色。传话双方限离场名单，须同处具体地点或原有联络渠道，不可凭本轮新建关系、挪动位置或自称公开绕过。proactive_reach 仅限离场角色经远程或异步渠道（短信/留言/纸条/书信/托人带口信等）主动联络主角，严禁填“当面吩咐/面对面/现场”。metric_ops 仅维护全图/地区/阵营级宏观刻度（更新已有刻度务必照抄原名，禁另起近义名重复建刻度），个人困境用 personal_plot 时钟。',
   ]
     .filter(Boolean)
@@ -840,7 +840,7 @@ export function buildStage2Tools(options?: {
                   description: '默认 world_plot/schedule 为 public（含社会暗面与公开矛盾），仅尚未出手的私密阴谋或个人私密盘算填 secret；暗线走漏或摊牌曝光时改 public',
                 },
                 catalyst: { type: 'string' },
-                due_day: { type: 'number' },
+                due_day: { anyOf: [{ type: 'integer' }, { type: 'string', pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' }] },
                 due_label: { type: 'string' },
                 missed_outcome: { type: 'string' },
                 risk_level: { type: 'string', enum: ['low', 'mid', 'high'] },
@@ -1031,8 +1031,8 @@ export function buildStage2Tools(options?: {
                 kind: { type: 'string', enum: ['clue', 'info_gap', 'foreshadow'] },
                 visibility: {
                   type: 'string',
-                  enum: ['public', 'secret'],
-                  description: '主角已察觉或公开异常引发的悬念填 public；仅幕后未暴露的隐秘信息差填 secret；曝光时改 public',
+                  enum: ['secret'],
+                  description: '仅限幕后保密线索。公开与揭晓由现场结算。',
                 },
                 question: { type: 'string' },
                 related_names: { type: 'array', items: { type: 'string' } },

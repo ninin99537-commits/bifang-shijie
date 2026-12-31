@@ -37,14 +37,9 @@ export interface BootstrapSource {
 
 export function computeBootstrapSourceHash(source: BootstrapSource, skillsEnabled = false): string {
   return hashText(JSON.stringify([
-    source.charName.trim(),
-    source.playerName?.trim() ?? '',
-    source.playerPersona?.trim() ?? '',
-    source.description.trim(),
-    source.scenario.trim(),
-    source.openingText.trim(),
-    skillsEnabled,
-    source.entries.map((e) => [e.name.trim(), e.content.trim()]),
+    source.charKey ?? '', source.charName, source.playerName ?? '', source.playerPersona ?? '',
+    source.description, source.scenario, source.openingText, skillsEnabled,
+    source.entries.map(e => [e.name, e.content, e.keys, e.constant]),
   ]));
 }
 
@@ -115,7 +110,8 @@ export interface BootstrapLoreAutoSelectResult {
 
 export const DEFAULT_BOOTSTRAP_BATCH_CHARS = 60_000;
 
-// 断点随结果数组一起传递，手动中断与批次失败共用同一份分批依据。
+// 手动中断由调用方逐条收集结果，失败则直接返回数组。两条路径都按来源和批号核对。
+const batchOrigin = Symbol('bootstrapBatchOrigin');
 export function bootstrapCheckpoint(maxBatchChars: number, previous?: readonly BootstrapBatchOutput[] & { maxBatchChars?: number }) {
   return Object.assign(previous?.maxBatchChars === maxBatchChars ? [...previous] : [], { maxBatchChars });
 }
@@ -451,12 +447,13 @@ function cleanField(val: string | undefined): string | undefined {
   return s ? s : undefined;
 }
 
-function mergeAliases(existing: string[], extra: string[] | undefined, canonical: string): string[] {
+function mergeAliases(existing: string[], extra: string[] | undefined, canonical: string, incoming = canonical): string[] {
   const set = new Set(
     existing
       .map((a) => a.trim())
       .filter((a) => a && a !== canonical),
   );
+  if (incoming !== canonical) set.add(incoming);
   for (const a of extra ?? []) {
     const clean = a.trim();
     if (clean && clean !== canonical) set.add(clean);
@@ -598,7 +595,7 @@ export function mergeBootstrapOutputs(
       const locationDetail = cleanField(r.location_detail);
       const hit = findEntityLoose(snap.entities, name, r.aliases, 'region');
       if (hit) {
-        hit.aliases = mergeAliases(hit.aliases, r.aliases, hit.name);
+        hit.aliases = mergeAliases(hit.aliases, r.aliases, hit.name, name);
         if ((!hit.identity_anchor || hit.identity_anchor === hit.name) && anchor) {
           hit.identity_anchor = anchor;
         }
@@ -670,7 +667,7 @@ export function mergeBootstrapOutputs(
       const moodState = cleanField(f.mood_state);
       const hit = findEntityLoose(snap.entities, name, f.aliases, 'faction');
       if (hit) {
-        hit.aliases = mergeAliases(hit.aliases, f.aliases, hit.name);
+        hit.aliases = mergeAliases(hit.aliases, f.aliases, hit.name, name);
         if ((!hit.identity_anchor || hit.identity_anchor === hit.name) && anchor) {
           hit.identity_anchor = anchor;
         }
@@ -757,7 +754,7 @@ export function mergeBootstrapOutputs(
       const safeAliases = (n.aliases ?? []).filter((a) => !isPlayerSelfName(a, options?.playerName));
       const hit = findEntityLoose(snap.entities, name, safeAliases, 'npc');
       if (hit) {
-        hit.aliases = mergeAliases(hit.aliases, safeAliases, hit.name);
+        hit.aliases = mergeAliases(hit.aliases, safeAliases, hit.name, name);
         if ((!hit.identity_anchor || hit.identity_anchor === hit.name) && anchor) {
           hit.identity_anchor = anchor;
         }
@@ -1130,7 +1127,10 @@ export async function runWorldBootstrap(
     };
   }
 
+  const sourceHash = computeBootstrapSourceHash(source, options?.skillsEnabled);
+  const origin = (index: number) => `${sourceHash}:${maxBatchChars}:${index}`;
   const outputs = bootstrapCheckpoint(maxBatchChars, options?.resumeOutputs);
+  if (outputs.some((row, i) => Reflect.get(row, batchOrigin) !== origin(i))) outputs.length = 0;
   const seenNames: string[] = [];
   const openingAppearedNames: string[] = [];
   const totalUsage: TokenUsage = { prompt: 0, completion: 0, cached: 0 };
@@ -1212,6 +1212,7 @@ export async function runWorldBootstrap(
       );
     }
 
+    Object.defineProperty(parsed, batchOrigin, { value: origin(i) });
     outputs.push(parsed);
     recordParsedNames(parsed);
     options?.onBatchComplete?.(i, parsed, effectiveBatches.length);

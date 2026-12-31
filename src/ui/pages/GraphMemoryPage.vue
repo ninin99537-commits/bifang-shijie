@@ -97,22 +97,20 @@ watch(
   },
 );
 
-const npcs = computed(() =>
-  (props.revision?.snapshot.entities ?? []).filter(
-    (e): e is EntityRecord => e.kind === 'npc' && e.status !== 'archived' && (!props.immersive || e.visibility !== 'secret'),
-  ),
-);
+const visibleEntities = computed(() => (props.revision?.snapshot.entities ?? [])
+  .filter(e => !props.immersive || e.visibility !== 'secret'));
+const npcs = computed(() => visibleEntities.value.filter(e => e.kind === 'npc' && e.status !== 'archived'));
 const graphEntities = computed(() =>
-  (props.revision?.snapshot.entities ?? []).filter(
-    (e): e is EntityRecord =>
-      ((e.kind === 'npc' && e.status !== 'archived') || (e.kind === 'faction' && e.status === 'active')) &&
-      (!props.immersive || e.visibility !== 'secret'),
+  visibleEntities.value.filter(
+    e => (e.kind === 'npc' && e.status !== 'archived') || (e.kind === 'faction' && e.status === 'active'),
   ),
 );
-const entityById = computed(() => new Map((props.revision?.snapshot.entities ?? []).map((e) => [e.entity_id, e])));
+const entityById = computed(() => new Map(visibleEntities.value.map(e => [e.entity_id, e])));
+const visibleEndpoint = (id: string) => id === 'PLAYER' || entityById.value.has(id);
 const graphEntityById = computed(() => new Map(graphEntities.value.map((e) => [e.entity_id, e])));
 const relations = computed(() =>
-  (props.revision?.snapshot.relations ?? []).filter((r) => !props.immersive || r.visibility !== 'secret'),
+  (props.revision?.snapshot.relations ?? []).filter(r => !props.immersive ||
+    (r.visibility !== 'secret' && visibleEndpoint(r.from_id) && visibleEndpoint(r.to_id))),
 );
 
 watch(graphEntities, (list) => {
@@ -449,7 +447,8 @@ const visiblePropagationPath = computed(() => {
 });
 const disclosures = computed(() => {
   const order = props.revision?.story_order ?? 0;
-  return (props.revision?.snapshot.disclosure_edges ?? []).filter((d) => !props.immersive || d.reveal_order <= order);
+  return (props.revision?.snapshot.disclosure_edges ?? []).filter(d => !props.immersive ||
+    (d.reveal_order <= order && visibleEndpoint(d.subject_id) && visibleEndpoint(d.object_id)));
 });
 
 const focusedOwned = computed(() => {

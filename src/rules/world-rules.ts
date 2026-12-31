@@ -1184,8 +1184,9 @@ function applyClueOps(
   allowPublic: boolean,
   notes: string[],
   playerName?: string,
-): void {
+): boolean {
   snap.clues = normalizeClues(snap.clues, playerName);
+  const before = JSON.stringify(snap.clues);
   for (const op of ops) {
     const index = op.clue_id ? snap.clues.findIndex(c => c.clue_id === op.clue_id) : -1;
     const current = snap.clues[index];
@@ -1208,6 +1209,7 @@ function applyClueOps(
     if (current && !same && !op.question) continue;
     upsertClue(snap.clues, { ...op, visibility, title: same ? current.title : op.title, clue_id: undefined }, playerName);
   }
+  return before !== JSON.stringify(snap.clues);
 }
 
 function findSkillLoose(skills: ProtagonistSkill[], name: string, aliases?: readonly string[]): number {
@@ -1462,12 +1464,25 @@ export function migrateMergedEntityRefs(
     return maxPtFloor * 10_000_000 + dayScore + (rel.history_points?.length ?? 0);
   };
   const dedupedRels: RelationEdge[] = [];
-  for (const rel of snap.relations) {
+  for (let rel of snap.relations) {
     const fromId = swap(rel.from_id);
     const toId = swap(rel.to_id);
     if (fromId === toId) continue;
-    const existing = dedupedRels.find((r) => r.from_id === fromId && r.to_id === toId);
+    const index = dedupedRels.findIndex((r) => r.from_id === fromId && r.to_id === toId);
+    let existing = dedupedRels[index];
     if (existing) {
+      // 同一对端点只能保留一条边。公开面沿用公开记录，秘密面只迁移内部历史和带保密标记的印记。
+      if ((existing.visibility === 'secret') !== (rel.visibility === 'secret')) {
+        if (existing.visibility === 'secret') {
+          const hidden = existing;
+          existing = dedupedRels[index] = { ...rel, from_id: fromId, to_id: toId };
+          rel = hidden;
+        }
+        rel = {
+          from_id: fromId, to_id: toId, summary: '', tags: [], history_points: rel.history_points,
+          modifiers: rel.modifiers.map(m => ({ ...m, visibility: 'secret' as const })),
+        };
+      }
       const relIsNewer = edgeFreshness(rel) > edgeFreshness(existing);
       if (rel.relation_type && (!existing.relation_type || relIsNewer)) {
         existing.relation_type = rel.relation_type;
@@ -1566,6 +1581,14 @@ export function migrateMergedEntityRefs(
   snap.relations = dedupedRels;
 }
 
+const canReveal = (e: EntityRecord) => e.visibility === 'secret' && !e.locked_fields.includes('visibility');
+
+function milestoneVisibility(snap: WorldSnapshot, id: string): 'public' | 'secret' {
+  const npc = snap.entities.find(e => e.entity_id === id);
+  const edge = snap.relations.find(r => r.from_id === id && r.to_id === 'PLAYER');
+  return npc?.visibility === 'secret' || edge?.visibility === 'secret' ? 'secret' : 'public';
+}
+
 /** 统一「保密 → 公开（曝光/泄露/主动走向前台）」升格入口（SSOT） */
 function promoteEntityToPublic(
   snap: WorldSnapshot,
@@ -1573,7 +1596,7 @@ function promoteEntityToPublic(
   opts: { floor: number; storyDay: number | null; source: 'stage1' | 'stage2'; revealNote?: string },
   notes: string[],
 ): boolean {
-  if (e.visibility !== 'secret' || e.locked_fields.includes('visibility')) return false;
+  if (!canReveal(e)) return false;
   const cleanNote =
     opts.revealNote
       ? opts.revealNote.trim()
@@ -1890,7 +1913,7 @@ export function applyStage1Output(
         dupTarget.status = 'active';
       }
       dupTarget.name_provisional = false;
-      if (src.visibility !== 'secret' && dupTarget.visibility === 'secret') {
+      if (src.visibility !== 'secret' && canReveal(dupTarget)) {
         dupTarget.visibility = 'public';
       }
       migrateMergedEntityRefs(snap, src, dupTarget, dstWasUnintroduced);
@@ -2655,7 +2678,7 @@ export function applyStage1Output(
       summary: `${draft.entityName}：${draft.summary}`,
       source_type: 'witnessed',
       source_detail: `第 ${ctx.floor} 楼关系重大节点`,
-      visibility: 'public',
+      visibility: milestoneVisibility(snap, draft.entityId),
       salience: 'milestone',
       pinned: Boolean(draft.pin),
       locked: Boolean(draft.pin),
@@ -2820,6 +2843,8 @@ export function applyWorldDelta(
 
   // 1. 实体状态更新（锁定、名单与组织授权）
   const updatedEntityIds = new Set<string>();
+  let committed = false;
+  const markCommitted = () => { committed = true; };
   const explicitFactionDoing = new Set<string>();
   const reachTouchedEntityIds = new Set<string>();
   const rhythmTargetIds = ctx.focusNpcIds ?? ctx.allowedOffscreenIds;
@@ -2851,7 +2876,6 @@ export function applyWorldDelta(
       continue;
     }
 
-    updatedEntityIds.add(e.entity_id);
     const changed: string[] = [];
     const setState = <K extends keyof EntityRecord['state']>(
       key: K,
@@ -2943,6 +2967,7 @@ export function applyWorldDelta(
     }
 
     if (changed.length > 0) {
+      updatedEntityIds.add(e.entity_id);
       e.state.changed_fields = [...new Set([...e.state.changed_fields, ...changed])];
     }
   }
@@ -3016,7 +3041,10 @@ export function applyWorldDelta(
       continue;
     }
     const text = v.text.trim();
-    if (text) e.state.last_voice_snippet = text;
+    if (text && text !== e.state.last_voice_snippet) {
+      e.state.last_voice_snippet = text;
+      committed = true;
+    }
   }
 
   // 3. 推进表四合一操作（严格保护冻结 promise + 终态不可复改 + 防诈尸/待登场 + 封杀幽灵实体引用 + 禁止幕后凭空捏造玩家承诺）
@@ -3083,6 +3111,7 @@ export function applyWorldDelta(
         ...(op.clock_steps ? { clock_steps: op.clock_steps, clock_progress: Math.max(0, Math.min(op.clock_steps, op.clock_delta ?? 0)) } : {}),
         last_progress_time: ctx.storyTime,
       });
+      committed = true;
       if (kind === 'world_plot') hadMajorWorldChange = true;
     } else if (op.thread_id) {
       const t = snap.threads.find((x) => x.thread_id === op.thread_id);
@@ -3119,6 +3148,7 @@ export function applyWorldDelta(
         }
       }
       if (op.op === 'update') {
+        const before = JSON.stringify(t);
         if (op.title !== undefined && op.title.trim()) t.title = op.title.trim();
         if (op.content !== undefined) t.content = op.content;
         if (op.catalyst !== undefined) t.catalyst = op.catalyst;
@@ -3168,8 +3198,11 @@ export function applyWorldDelta(
             notes.push(`时钟回退:${t.title}(${t.clock_progress}/${steps})`);
           }
         }
+        if (before === JSON.stringify(t)) continue;
+        committed = true;
         t.last_progress_time = ctx.storyTime;
       } else if (op.op === 'complete') {
+        committed = true;
         t.status = 'completed';
         t.result = op.result ?? t.result;
         if (op.external_sign !== undefined) t.external_sign = op.external_sign;
@@ -3212,6 +3245,7 @@ export function applyWorldDelta(
           });
         }
       } else if (op.op === 'cancel') {
+        committed = true;
         t.status = 'cancelled';
         t.result = op.result ?? t.result;
         if (op.external_sign !== undefined) t.external_sign = op.external_sign;
@@ -3255,6 +3289,8 @@ export function applyWorldDelta(
       hadMajorWorldChange = true;
       notes.push(`危机爆发泄压:${updated.name}(→${updated.value})`);
     }
+    const current = snap.metrics[idx];
+    if (!current || (Object.keys(updated) as (keyof WorldMetric)[]).some(k => updated[k] !== current[k])) committed = true;
     if (idx >= 0) snap.metrics[idx] = updated;
     else snap.metrics.push(updated);
   }
@@ -3284,13 +3320,16 @@ export function applyWorldDelta(
         spread_scope: op.spread_scope ?? 'regional',
         ...(op.external_sign ? { external_sign: op.external_sign } : {}),
       });
+      committed = true;
       if ((op.visibility ?? 'public') === 'public') hadMajorWorldChange = true;
     } else if (op.rumor_id) {
       const r = snap.rumors.find((x) => x.rumor_id === op.rumor_id);
       if (!r) continue;
+      const before = JSON.stringify(r);
       if (op.op === 'mutate' && op.mutated_text) r.mutated_text = op.mutated_text;
       if (op.op === 'adopt') r.status = 'adopted';
       if (op.external_sign !== undefined) r.external_sign = op.external_sign;
+      if (before !== JSON.stringify(r)) committed = true;
     }
   }
 
@@ -3336,6 +3375,7 @@ export function applyWorldDelta(
       if (!exists.locked && op.reveal_order !== undefined && op.reveal_order > 0) {
         const prevOrder = exists.reveal_order;
         exists.reveal_order = op.reveal_order;
+        if (prevOrder !== exists.reveal_order) committed = true;
         if (prevOrder > ctx.storyOrder && exists.reveal_order <= ctx.storyOrder) {
           revealedEdges.push(exists);
         }
@@ -3351,6 +3391,7 @@ export function applyWorldDelta(
       locked: false,
     };
     snap.disclosure_edges.push(edge);
+    committed = true;
     if (edge.reveal_order <= ctx.storyOrder) revealedEdges.push(edge);
   }
 
@@ -3485,6 +3526,7 @@ export function applyWorldDelta(
         storyDay: ctx.storyDay,
         playerName: ctx.playerName,
         isOffscreen: true,
+        onChange: markCommitted,
         allowedOffscreenIds: ctx.allowedOffscreenIds,
         authorizedFactions,
         factionTurnEnabled: ctx.factionTurnEnabled,
@@ -3521,6 +3563,7 @@ export function applyWorldDelta(
           playerName: ctx.playerName,
           stanceEnabled: ctx.stanceEnabled,
           isOffscreen: true,
+          onChange: markCommitted,
           rhythmSteps,
           milestoneDrafts: stage2Milestones,
         },
@@ -3542,7 +3585,7 @@ export function applyWorldDelta(
       summary: draft.summary,
       source_type: 'system',
       source_detail: `第 ${ctx.floor} 楼幕后自主关系决策`,
-      visibility: 'public',
+      visibility: milestoneVisibility(snap, draft.entityId),
       salience: 'milestone',
       pinned: Boolean(draft.pin),
       locked: Boolean(draft.pin),
@@ -3557,16 +3600,14 @@ export function applyWorldDelta(
   }
 
   if ((delta.clue_ops?.length ?? 0) > 0) {
-    applyClueOps(snap, delta.clue_ops, false, notes, ctx.playerName);
+    if (applyClueOps(snap, delta.clue_ops, false, notes, ctx.playerName)) committed = true;
   }
 
   settleGoalProgress(base, snap, outcomes, rhythmTargetIds ?? updatedEntityIds, rhythmSteps);
   // 同一次结算决定是否有台账，快照、纪要和完成通知共用这组焦点。
   const stripIds = (s: string) => s.replace(/[（(]\s*(?:npc|faction|reg|T|clu|itm|mem|scn)_[a-z0-9_]+\s*[）)]/gi, '').trim();
   const note = stripIds(delta.narrative_note.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n'));
-  const hasChanges = updatedEntityIds.size || delta.thread_ops.length || delta.metric_ops.length ||
-    delta.rumor_ops.length || delta.social_relation_ops.length || delta.autonomous_relation_ops.length ||
-    delta.clue_ops.length || revealedEdges.length || memories.length;
+  const hasChanges = committed || updatedEntityIds.size || stage2RevealedEntities.length || memories.length;
   const roundNote = hasChanges ? note : '';
   snap.last_round_highlights = roundNote ? delta.focal_highlights.map(stripIds).filter(Boolean).slice(0, 3) : [];
   if (delta.faction_turn_ran && ctx.factionTurnEnabled !== false) {

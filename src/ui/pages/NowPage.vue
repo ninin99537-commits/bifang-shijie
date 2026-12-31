@@ -93,7 +93,6 @@ watch(
 );
 
 const editingProto = ref(false);
-watch([() => props.revision?.rev_id, () => props.immersive], () => { editingProto.value = false; });
 const editingCont = ref(false);
 const contDraftText = ref('');
 
@@ -168,7 +167,7 @@ const visibleEntities = computed(() => {
 });
 
 watch(
-  () => props.revision?.chat_id,
+  [() => props.revision?.rev_id, () => props.immersive],
   () => {
     editingProto.value = false;
     editingCont.value = false;

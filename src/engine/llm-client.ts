@@ -430,38 +430,49 @@ interface OpenAiPayload {
   usage?: unknown;
 }
 
-function parseSseAccumulator(): { feedLine: (line: string) => void; toPayload: () => OpenAiPayload } {
+function parseSseAccumulator() {
   let content = '';
   let reasoning = '';
   let finishReason: string | null = null;
   let usage: unknown;
   let sawChoice = false;
+  let completed = false;
   let sseError: OpenAiPayload['error'];
   const toolMap = new Map<number, { id: string; name: string; arguments: string }>();
 
-  const feedLine = (rawLine: string) => {
+  const feedLine = (rawLine: string): boolean => {
     const line = rawLine.trim();
-    if (!line || !line.startsWith('data:')) return;
+    if (!line.startsWith('data:')) return false;
     const payload = line.slice(5).trim();
-    if (!payload || payload === '[DONE]') return;
+    if (payload === '[DONE]') {
+      completed = true;
+      return true;
+    }
     let chunk: Record<string, unknown>;
     try {
       chunk = JSON.parse(payload) as Record<string, unknown>;
     } catch {
-      return;
+      throw new Error('流式响应数据帧 JSON 损坏，已停止解析');
     }
+    if (!chunk || typeof chunk !== 'object' || Array.isArray(chunk)) throw new Error('流式响应数据帧格式无效');
     if (chunk.error) {
       sseError = chunk.error as OpenAiPayload['error'];
-      return;
+      return true;
     }
     if (chunk.usage) usage = chunk.usage;
-    const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
-    if (choices.length === 0) return;
+    const choices = chunk.choices;
+    if (!Array.isArray(choices)) {
+      if (choices === undefined && chunk.usage) return false;
+      throw new Error('流式响应数据帧缺少有效 choices');
+    }
+    if (choices.length === 0) return false;
     sawChoice = true;
     const c0 = choices[0] as Record<string, unknown>;
+    if (!c0 || typeof c0 !== 'object' || Array.isArray(c0)) throw new Error('流式响应数据帧 choice 无效');
     if (typeof c0.finish_reason === 'string' && c0.finish_reason) finishReason = c0.finish_reason;
     const delta = (c0.delta ?? c0.message) as Record<string, unknown> | undefined;
-    if (!delta || typeof delta !== 'object') return;
+    if (!delta && finishReason) return false;
+    if (!delta || typeof delta !== 'object' || Array.isArray(delta)) throw new Error('流式响应数据帧 delta 无效');
     const piece = extractMessageContent(delta.content);
     if (piece) content += piece;
     const rPiece =
@@ -491,10 +502,12 @@ function parseSseAccumulator(): { feedLine: (line: string) => void; toPayload: (
         toolMap.set(idx, slot);
       }
     }
+    return false;
   };
 
   const toPayload = (): OpenAiPayload => {
     if (sseError) return { error: sseError };
+    if (!completed && !finishReason) throw new Error('流式响应中途结束，未收到完成标记');
     if (!sawChoice && !content && !reasoning && toolMap.size === 0) return { choices: [] };
     const toolCalls = [...toolMap.entries()]
       .sort((a, b) => a[0] - b[0])
@@ -535,11 +548,12 @@ async function readOpenAiResponsePayload(res: Response): Promise<OpenAiPayload> 
         buf += decoder.decode(value, { stream: true });
         const lines = buf.split(/\r?\n/);
         buf = lines.pop() ?? '';
-        for (const line of lines) acc.feedLine(line);
+        if (lines.some(acc.feedLine)) return acc.toPayload();
       }
       buf += decoder.decode();
       if (buf) acc.feedLine(buf);
     } finally {
+      void reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
     return acc.toPayload();
@@ -548,7 +562,7 @@ async function readOpenAiResponsePayload(res: Response): Promise<OpenAiPayload> 
   const text = await res.text();
   if (ct.includes('text/event-stream') || text.trimStart().startsWith('data:')) {
     const acc = parseSseAccumulator();
-    for (const line of text.split(/\r?\n/)) acc.feedLine(line);
+    text.split(/\r?\n/).some(acc.feedLine);
     return acc.toPayload();
   }
   return JSON.parse(text) as OpenAiPayload;

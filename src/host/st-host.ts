@@ -109,26 +109,27 @@ export function applyVisibleMessageWindow(
   const originalLength = coreChat.length;
   const trimmed = limit > 0 && coreChat.length > limit;
   if (trimmed) coreChat.splice(0, coreChat.length - limit);
-  const firstNonEmpty = coreChat.findIndex((m) => String(m?.mes ?? '').trim().length > 0);
-  const hasWipedPrefix = coreChat.length > 0 && (firstNonEmpty > 0 || firstNonEmpty === -1);
-  if (!trimmed && !hasWipedPrefix && !options.hasSystemHidden) return { trimmed: false };
-  const isReply = (m: CoreChatMessageLike) => !m?.is_user && !m?.is_system && !!m?.mes?.trim();
-  const source = options.sourceChat;
-  if (!source) return { trimmed, skipRecentChronicles: coreChat.filter(isReply).length };
+  const assistant = (m: CoreChatMessageLike) => !m?.is_user && !m?.is_system;
+  const isReply = (m: CoreChatMessageLike) => assistant(m) && !!m?.mes?.trim();
   const first = coreChat.findIndex(isReply);
+  const hasWipedPrefix = (coreChat.length > 0 && !coreChat[0]?.mes?.trim()) || coreChat.findIndex(assistant) !== first;
+  const source = options.sourceChat;
+  if (!trimmed && !hasWipedPrefix && !options.hasSystemHidden && (!source || source.length === originalLength)) {
+    return { trimmed: false };
+  }
+  if (!source) return { trimmed, skipRecentChronicles: coreChat.filter(isReply).length };
   if (first < 0) return { trimmed, visibleFromFloor: Math.max(source.length, originalLength) };
   const offset = originalLength - coreChat.length + first;
   if (source.length === originalLength || source === coreChat) return { trimmed, visibleFromFloor: offset };
+  // 宿主先隐藏系统楼、再裁掉历史前缀。保留空白占位，正则改写正文不影响楼号。
   const floors = source.flatMap((m, i) => m.is_system ? [] : [i]);
   if (floors.length === originalLength) return { trimmed, visibleFromFloor: floors[offset] };
-  const replies = coreChat.filter(isReply);
-  let visibleFromFloor = source.length;
-  for (let i = source.length - 1, j = replies.length - 1; i >= 0 && j >= 0; i--) {
-    if (source[i].is_user || source[i].is_system || source[i].mes !== replies[j].mes) continue;
-    visibleFromFloor = i;
-    j--;
-  }
-  return { trimmed, visibleFromFloor };
+  const floor = source.indexOf(coreChat[first]);
+  if (floor >= 0) return { trimmed, visibleFromFloor: floor };
+  // 发送副本可能还省去了用户消息。按尾部保留的回复位置反查，不能用改写后的文本比对。
+  const replies = floors.filter(i => assistant(source[i]));
+  const remaining = coreChat.slice(first).filter(assistant).length;
+  return { trimmed, visibleFromFloor: replies[replies.length - remaining] ?? source.length };
 }
 
 export interface HostEvents {
@@ -283,7 +284,7 @@ export function loadGlobalSettings(): GlobalSettings {
     },
     memory,
   });
-  saveGlobalSettings(migrated);
+  if (!saveGlobalSettings(migrated)) return migrated;
   // 迁移完成后立即清理旧版明文密钥键，避免历史密钥长期滞留 localStorage
   try {
     localStorage.removeItem(LEGACY_CONFIG_KEY);
@@ -850,13 +851,8 @@ export function planWorldbookDiff(
   const nextEntries: Array<Record<string, unknown>> = [];
   let updated = 0, deleted = 0, unchanged = 0;
 
-  // 仅在写入概览且没有已标记概览时，合并宿主丢失标记后重复生成的同名旧概览。
-  const overview = specById.get('overview')?.spec.comment;
-  const recoverOverview = overview && !existing.some((e) => isTaggedWorldbookEntry(e) &&
-    (worldbookTitle(e) === overview || worldbookTitle(e) === overview + MANAGED_SUFFIX)) &&
-    existing.filter((e) => e.name === overview && !e.extra).length > 1;
   for (const item of existing) {
-    if (!isTaggedWorldbookEntry(item) && !(recoverOverview && item.name === overview && !item.extra)) {
+    if (!isTaggedWorldbookEntry(item)) {
       nextEntries.push(item);
       continue;
     }
@@ -911,14 +907,19 @@ function persistWrittenBooks(): void {
   }
 }
 
+let injectionChain: Promise<unknown> = Promise.resolve();
+let injectionGen = 0;
+function bookWriteGuard(chatId = currentChatId(), generation = injectionGen) {
+  return () => generation === injectionGen && chatId === currentChatId();
+}
+
 async function clearTaggedEntriesInBook(
-  th: TavernHelperGlobal,
-  bookName: string,
-  options?: { deleteEmptyChatBook?: boolean },
+  th: TavernHelperGlobal, bookName: string, isCurrent: () => boolean, deleteEmptyChatBook = false,
 ): Promise<void> {
   if (!th.getWorldbook || !th.replaceWorldbook) return;
   await withWorldbookLock(bookName, async () => {
     const existing = await th.getWorldbook!(bookName);
+    if (!isCurrent()) return;
     const plan = planWorldbookDiff(existing, []);
     const hadPluginEntries = plan.deleted > 0 || writtenWorldbooks.has(bookName);
 
@@ -930,7 +931,7 @@ async function clearTaggedEntriesInBook(
     const charAdditional = boundChar?.additional ?? [];
     const globalBooks = th.getGlobalWorldbookNames?.() ?? [];
     const canDeleteEmptyChatBook =
-      Boolean(options?.deleteEmptyChatBook) &&
+      deleteEmptyChatBook &&
       hadPluginEntries &&
       plan.nextEntries.length === 0 &&
       currentChatBook === bookName &&
@@ -950,8 +951,9 @@ async function clearTaggedEntriesInBook(
           reboundOk = false;
         }
       }
+      if (!isCurrent()) return;
       const deleted = reboundOk ? await th.deleteWorldbook!(bookName).catch(() => false) : false;
-      if (!deleted && plan.changed) {
+      if (!deleted && plan.changed && isCurrent()) {
         await th.replaceWorldbook!(bookName, plan.nextEntries, { render: 'debounced' });
       }
     } else if (plan.changed) {
@@ -967,6 +969,7 @@ export async function syncWorldbookEntries(
   entries: WorldbookEntrySpec[],
   target: WorldbookTarget = 'chat',
   placement?: Partial<InjectionPlacement>,
+  isCurrent = bookWriteGuard(),
 ): Promise<boolean> {
   if (target === 'off' || target === 'memory') return false;
   const th = getTh();
@@ -980,7 +983,8 @@ export async function syncWorldbookEntries(
       null;
     // 切换角色卡时，主动清理上一张卡主世界书中本扩展留下的条目
     if (lastCharPrimaryBook && lastCharPrimaryBook !== bookName) {
-      await clearTaggedEntriesInBook(th, lastCharPrimaryBook).catch(() => {});
+      await clearTaggedEntriesInBook(th, lastCharPrimaryBook, isCurrent).catch(() => {});
+      if (!isCurrent()) return false;
     }
     lastCharPrimaryBook = bookName;
     saveLastCharPrimaryBook(bookName);
@@ -991,11 +995,12 @@ export async function syncWorldbookEntries(
       bookName = await th.getOrCreateChatWorldbook('current');
     }
   }
-  if (!bookName) return false;
+  if (!bookName || !isCurrent()) return false;
 
   const resolvedPlacement = resolveInjectionPlacement(placement);
   return withWorldbookLock(bookName, async () => {
     const existing = await th.getWorldbook!(bookName!);
+    if (!isCurrent()) return false;
     const plan = planWorldbookDiff(existing, entries, resolvedPlacement);
     if (plan.changed) {
       await th.replaceWorldbook!(bookName!, plan.nextEntries, { render: 'debounced' });
@@ -1014,6 +1019,7 @@ export async function syncWorldbookEntries(
 
 async function clearTaggedEntriesInOtherBooks(
   keepBookName: string | null,
+  isCurrent: () => boolean,
   includeUntracked = false,
   deleteEmptyChatBook = false,
 ): Promise<void> {
@@ -1032,16 +1038,14 @@ async function clearTaggedEntriesInOtherBooks(
   }
   for (const name of candidates) {
     if (name === keepBookName) continue;
-    await clearTaggedEntriesInBook(th, name, { deleteEmptyChatBook }).catch(() => {});
+    await clearTaggedEntriesInBook(th, name, isCurrent, deleteEmptyChatBook).catch(() => {});
+    if (!isCurrent()) return;
     if (name === lastCharPrimaryBook) {
       lastCharPrimaryBook = null;
       saveLastCharPrimaryBook(null);
     }
   }
 }
-
-let injectionChain: Promise<unknown> = Promise.resolve();
-let injectionGen = 0;
 
 /**
  * 统一注入入口（全局串行防乱序覆盖 + 互斥防双重注入 + 零无谓磁盘刷写 + 切模式自动清残留）：
@@ -1063,33 +1067,22 @@ export async function applyWorldInjection(
     expectedChatId?: string;
   },
 ): Promise<boolean> {
-  const myGen = ++injectionGen;
-  const expectedChatId = options?.expectedChatId;
-  const isStaleChat = () =>
-    Boolean(expectedChatId && currentChatId() && currentChatId() !== expectedChatId);
+  const sameChat = bookWriteGuard(options?.expectedChatId, ++injectionGen);
+  const isCurrent = () => sameChat() && (target === 'off' || loadGlobalSettings().enabled);
+  const sweep = (keep: string | null) =>
+    clearTaggedEntriesInOtherBooks(keep, isCurrent, options?.sweepStaleBooks, options?.deleteEmptyChatBook);
   const run = async (): Promise<boolean> => {
-    if (myGen !== injectionGen || isStaleChat()) return false;
+    if (!isCurrent()) return false;
     if (target === 'off') {
       syncMemoryPrompt('');
-      await clearTaggedEntriesInOtherBooks(
-        null,
-        Boolean(options?.sweepStaleBooks),
-        Boolean(options?.deleteEmptyChatBook),
-      );
+      await sweep(null);
       return false;
     }
-    if (loadGlobalSettings().enabled === false) return false;
     const placement = resolveInjectionPlacement(options?.placement);
     const forceActivateIds = options?.forceActivateIds;
     if (target === 'memory') {
-      await clearTaggedEntriesInOtherBooks(
-        null,
-        Boolean(options?.sweepStaleBooks),
-        Boolean(options?.deleteEmptyChatBook),
-      );
-      if (myGen !== injectionGen || isStaleChat() || loadGlobalSettings().enabled === false) {
-        return false;
-      }
+      await sweep(null);
+      if (!isCurrent()) return false;
       return syncMemoryPrompt(renderMemoryPrompt(entries, recentText, forceActivateIds), placement);
     }
     // 语义强补亮的绿灯条目本轮经内存注入一次，同步从世界书写入中剔除防同轮双重注入；仅 memory 条目永不入世界书
@@ -1097,10 +1090,8 @@ export async function applyWorldInjection(
       (e) => e.role === 'memory' || Boolean(forceActivateIds?.has(e.id)),
     );
     const persistentEntries = entries.filter((e) => e.role !== 'memory');
-    const ok = await syncWorldbookEntries(persistentEntries, target, placement);
-    if (myGen !== injectionGen || isStaleChat() || loadGlobalSettings().enabled === false) {
-      return false;
-    }
+    const ok = await syncWorldbookEntries(persistentEntries, target, placement, isCurrent);
+    if (!isCurrent()) return false;
     if (ok) {
       // 仅对“未被世界书关键词命中”的语义补亮条目与 memory 条目走内存注入，避免同一份档案在世界书和内存重复出现两遍
       const dedupedTransient = transientMemories.filter(
@@ -1117,18 +1108,14 @@ export async function applyWorldInjection(
     } else {
       syncMemoryPrompt('');
     }
-    if (myGen !== injectionGen || isStaleChat()) return ok;
+    if (!isCurrent()) return false;
     const th = getTh();
     const activeBook =
       target === 'char_primary'
         ? (th?.getCharWorldbookNames?.('current')?.primary ?? th?.getCurrentCharPrimaryLorebook?.() ?? null)
         : (th?.getChatWorldbookName?.('current') ?? null);
-    await clearTaggedEntriesInOtherBooks(
-      activeBook,
-      Boolean(options?.sweepStaleBooks),
-      Boolean(options?.deleteEmptyChatBook),
-    );
-    return ok;
+    await sweep(activeBook);
+    return ok && isCurrent();
   };
   const next = injectionChain.then(run, run);
   injectionChain = next.catch(() => {});

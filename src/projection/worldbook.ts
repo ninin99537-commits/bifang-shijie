@@ -406,6 +406,8 @@ export interface WorldbookOptions {
   reunionDayGap?: number;
   /** 传讯速度（古代/近代/现代）：控制远方公开传闻的传播时滞 */
   commSpeed?: CommSpeed;
+  /** 当前分支的祖先版本，当前版本始终计入。 */
+  ancestorRevIds?: ReadonlySet<string>;
   /** 玩家铭刻或关系重大里程碑的公开常驻记忆（直通主 AI，不受关键词/L3 阈值漏掉） */
   pinnedMemories?: readonly MemoryRecord[];
   /** 宏观时间线目录（<=250 条全量注入，>250 条由混合召回精选 250 条按序注入） */
@@ -1042,13 +1044,13 @@ export function projectWorldbookEntries(
     });
   }
 
-  const formatPublicNames = (ids: readonly string[], roster = npcs) => {
-    const names = roster.filter((e) => e.status !== 'archived' && e.status !== 'unintroduced' &&
+  const formatPublicNames = (ids: readonly string[]) => {
+    const names = npcs.filter((e) => e.status !== 'archived' && e.status !== 'unintroduced' &&
       isSafePublicName(e.name) && (ids.includes(e.entity_id) || e.merged_from_ids?.some((mid) => ids.includes(mid)))).map((e) => e.name);
     if (ids.includes('PLAYER')) names.unshift('主角');
     return names.join('、');
   };
-  const formatParticipants = (m: MemoryRecord) => formatPublicNames(m.focal_entity_ids, activeNpcs);
+  const formatParticipants = (m: MemoryRecord) => formatPublicNames(m.focal_entity_ids);
   const formatMemoryBody = (m: MemoryRecord): string => {
     const sum = m.summary.trim(), full = m.full_text?.trim() ?? '';
     const body = !full ? sum : !sum || full.includes(sum) ? full : `${sum} — ${full}`;
@@ -1070,9 +1072,11 @@ export function projectWorldbookEntries(
   };
 
   // 3.9 铭刻记忆（玩家手动铭刻或关系重大里程碑，直通主 AI 常驻槽位；自带失效检查）
-  const pinnedRows = (opts?.pinnedMemories ?? []).filter(
-    (m) => m.pinned && m.kind !== 'reflection' && m.visibility !== 'secret' && m.reveal_order <= rev.story_order,
-  );
+  const onBranch = (id: string) => id === rev.rev_id || opts?.ancestorRevIds?.has(id);
+  const visibleMemory = (m: MemoryRecord) => m.kind !== 'reflection' && m.visibility !== 'secret' &&
+    m.reveal_order <= rev.story_order && (!opts?.ancestorRevIds || onBranch(m.created_rev_id)) &&
+    !m.invalidated_rev_ids.some(onBranch);
+  const pinnedRows = (opts?.pinnedMemories ?? []).filter(m => m.pinned && visibleMemory(m));
   const pinnedIdSet = new Set(pinnedRows.map((m) => m.memory_id));
   if (pinnedRows.length > 0) {
     const pinnedLines = pinnedRows.map((m) => {
@@ -1095,13 +1099,7 @@ export function projectWorldbookEntries(
 
   // 4. 宏观时间线目录索引（<=250 全量 / >250 混合精选，自带失效检查，跳过已在铭刻栏全量展开的纪要防重复）
   const chronicleRows = (opts?.chronicleIndex ?? [])
-    .filter(
-      (m) =>
-        isNarrativeRecord(m) &&
-        m.visibility !== 'secret' &&
-        !pinnedIdSet.has(m.memory_id) &&
-        m.reveal_order <= rev.story_order,
-    )
+    .filter(m => isNarrativeRecord(m) && visibleMemory(m) && !pinnedIdSet.has(m.memory_id))
     .slice(-CHRONICLE_INDEX_LIMIT);
   if (chronicleRows.length > 0) {
     const indexLines = chronicleRows.map((m) => {
@@ -1123,13 +1121,7 @@ export function projectWorldbookEntries(
   }
 
   // 5. 相关历史记忆完整详情回流（含重要原话台词，零剧透过滤隐藏反思、保密记忆、失效旧账与超前揭晓序，并跳过已常驻铭刻项防重复）
-  const recalled = (opts?.recalledMemories ?? []).filter(
-    (m) =>
-      m.kind !== 'reflection' &&
-      m.visibility !== 'secret' &&
-      m.reveal_order <= rev.story_order &&
-      !pinnedIdSet.has(m.memory_id),
-  );
+  const recalled = (opts?.recalledMemories ?? []).filter(m => visibleMemory(m) && !pinnedIdSet.has(m.memory_id));
   if (recalled.length > 0) {
     const isUncertain = (m: MemoryRecord) => isUncertainMemory(m) || m.source_type === 'told' || m.memory_id.startsWith('vthr:');
     const formatLine = (m: MemoryRecord) => {

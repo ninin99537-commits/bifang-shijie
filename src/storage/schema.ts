@@ -717,6 +717,21 @@ export const GlobalSettingsSchema = z.object({
   bootstrap_lore_selection: z.record(z.string(), z.array(z.string())).default({}), // 按卡记忆勾选键
 });
 
+/** 导入与同步必须能从清单头完整回溯至根，缺失、重号或循环均拒绝。 */
+export function completeBranchIds(revisions: readonly Revision[], head: string | null): Set<string> | null {
+  const parents = new Map(revisions.map(r => [r.rev_id, r.parent_rev_id]));
+  if (parents.size !== revisions.length) return null;
+  const ids = new Set<string>();
+  let id = head;
+  while (id !== null) {
+    const parent = parents.get(id);
+    if (!id || ids.has(id) || parent === undefined) return null;
+    ids.add(id);
+    id = parent;
+  }
+  return ids;
+}
+
 export const ChatBackupSchema = z
   .object({
     version: z.literal(1),
@@ -728,33 +743,15 @@ export const ChatBackupSchema = z
   })
   .superRefine((data, ctx) => {
     const cid = data.chat.chat_id;
-    for (let i = 0; i < data.revisions.length; i++) {
-      const r = data.revisions[i];
-      if (r.chat_id !== cid) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['revisions', i, 'chat_id'],
-          message: `revision chat_id (${r.chat_id}) does not match bundle chat_id (${cid})`,
+    for (const key of ['revisions', 'memories', 'scenes'] as const) {
+      data[key].forEach((row, i) => {
+        if (row.chat_id !== cid) ctx.addIssue({
+          code: 'custom', path: [key, i, 'chat_id'], message: `${key} chat_id 不属于当前聊天`,
         });
-      }
+      });
     }
-    for (let i = 0; i < data.memories.length; i++) {
-      if (data.memories[i].chat_id !== cid) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['memories', i, 'chat_id'],
-          message: `memory chat_id (${data.memories[i].chat_id}) does not match bundle chat_id (${cid})`,
-        });
-      }
-    }
-    for (let i = 0; i < data.scenes.length; i++) {
-      if (data.scenes[i].chat_id !== cid) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['scenes', i, 'chat_id'],
-          message: `scene chat_id (${data.scenes[i].chat_id}) does not match bundle chat_id (${cid})`,
-        });
-      }
+    if (!completeBranchIds(data.revisions, data.chat.head_rev_id)) {
+      ctx.addIssue({ code: 'custom', path: ['chat', 'head_rev_id'], message: '备份头版本或祖先链不完整' });
     }
   });
 
@@ -878,7 +875,9 @@ export function utcDateToEpochDay(year: number, month: number, day: number): num
   return Number.isFinite(ms) ? Math.floor(ms / 86_400_000) : Number.NaN;
 }
 
-export const CALENDAR_YMD_RE = /(\d{3,6})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})/;
+export const CALENDAR_YMD_RE = /(?<!\d)(\d{3,6})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})(?!\d)/;
+const STORY_DAY_RE = /(?:第\s*(\d+)\s*[天日]|\bday\s*(\d+)\b(?!:\d{2}))/i;
+const DAY_INPUT_RE = new RegExp('^(?:' + CALENDAR_YMD_RE.source + '日?|' + STORY_DAY_RE.source + ')$', 'i');
 const WEEKDAY_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
 const HAS_WEEKDAY_RE = /星期[一二三四五六日天]|周[一二三四五六日天]|礼拜[一二三四五六日天]|\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/i;
 /** 仅在明确为 1900~2100 现代公历且原文未标星期时补注星期几；古代/星历/异界/第几天原样不动。 */
@@ -894,7 +893,7 @@ export function formatStoryTimeWithWeekday(storyTime: string): string {
 
 /** 明示纪年优先。只有时分、没有日期时才用纪元日大小推断。 */
 export function isCalendarDayMode(time: string | undefined, day: number | null): boolean {
-  if (time && CALENDAR_YMD_RE.test(time)) return true;
+  if (time && CALENDAR_YMD_RE.test(time)) return parseStoryDay(time) !== null;
   if (time && (parseStoryDay(time) !== null || /[年月日历纪]/.test(time))) return false;
   return day !== null && Math.abs(day) > 1000;
 }
@@ -907,7 +906,7 @@ export function parseStoryDay(text: string, fallbackDay: number | null = null): 
     const epoch = isValidGregorianYmd(y, m, d) ? utcDateToEpochDay(y, m, d) : NaN;
     return Number.isFinite(epoch) ? epoch : fallbackDay;
   }
-  const day = text.match(/(?:第\s*(\d+)\s*[天日]|day\s*(\d+))/i);
+  const day = text.match(STORY_DAY_RE);
   const n = day ? Number(day[1] ?? day[2]) : NaN;
   return Number.isSafeInteger(n) ? n : fallbackDay;
 }
@@ -917,8 +916,7 @@ function llmDay() {
     if (typeof v === 'number') return Number.isFinite(v) ? Math.trunc(v) : null;
     if (typeof v !== 'string') return null;
     if (!/^-?\d+$/.test(v.trim())) {
-      return /^(?:\d{3,6}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|第\d+[天日]|day\s*\d+)$/i.test(v.trim())
-        ? parseStoryDay(v.trim()) : null;
+      return DAY_INPUT_RE.test(v.trim()) ? parseStoryDay(v.trim()) : null;
     }
     return Number.isSafeInteger(Number(v)) ? Number(v) : null;
   }, z.number().nullable());

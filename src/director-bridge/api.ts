@@ -76,9 +76,7 @@ function publicRumor({ rumor, relation }: ReturnType<typeof collectReachableRumo
 
 function sanitizeRevisionForPublic(rev: Revision, commSpeed?: CommSpeed): Revision {
   const { entities, reachable } = publicKnowledge(rev, commSpeed);
-  const secretIds = new Set(
-    rev.snapshot.entities.filter((e) => e.visibility === 'secret').map((e) => e.entity_id),
-  );
+  const visibleIds = new Set(['PLAYER', ...entities.map(e => e.entity_id)]);
   return {
     ...rev,
     snapshot: {
@@ -90,20 +88,20 @@ function sanitizeRevisionForPublic(rev: Revision, commSpeed?: CommSpeed): Revisi
         .filter(
           (r) =>
             r.visibility !== 'secret' &&
-            !secretIds.has(r.from_id) &&
-            !secretIds.has(r.to_id),
+            visibleIds.has(r.from_id) &&
+            visibleIds.has(r.to_id),
         )
         .map((r) => ({
           ...r,
           modifiers: (r.modifiers ?? []).filter((m) => m.visibility !== 'secret'),
         })),
       threads: rev.snapshot.threads.filter(
-        (t) => t.visibility !== 'secret' && (!t.owner_id || !secretIds.has(t.owner_id)),
+        (t) => t.visibility !== 'secret' && (!t.owner_id || visibleIds.has(t.owner_id)),
       ),
       metrics: rev.snapshot.metrics.filter((m) => m.visibility !== 'secret'),
       clues: rev.snapshot.clues.filter((c) => c.visibility !== 'secret'),
       disclosure_edges: rev.snapshot.disclosure_edges.filter(
-        (d) => d.reveal_order <= rev.story_order,
+        (d) => d.reveal_order <= rev.story_order && visibleIds.has(d.subject_id) && visibleIds.has(d.object_id),
       ),
     },
   };
@@ -194,12 +192,11 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
       const mems = isPublic
         ? rawMems.filter((m) => m.visibility !== 'secret' && m.kind !== 'reflection')
         : rawMems;
-      return searchMemoriesL1(mems, head.snapshot.disclosure_edges, {
+      const snapshot = isPublic ? sanitizeRevisionForPublic(head, chat.comm_speed).snapshot : head.snapshot;
+      return searchMemoriesL1(mems, snapshot.disclosure_edges, {
         query: req.query,
         entity_ids: req.entity_ids,
-        entities: isPublic
-          ? head.snapshot.entities.filter((e) => e.visibility !== 'secret')
-          : head.snapshot.entities,
+        entities: snapshot.entities,
         kinds: isPublic ? req.kinds?.filter((k) => k !== 'reflection') : req.kinds,
         limit: req.limit,
         max_order: head.story_order,

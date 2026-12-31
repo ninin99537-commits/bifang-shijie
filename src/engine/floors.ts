@@ -12,9 +12,34 @@ export function floorBoundary(headers: readonly RevisionHeader[], chat: ChatMeta
 
 export function floorContentHash(payload: {
   latestReply: string; latestFloorRawText?: string; userInput?: string; isMultiFloorBatch?: boolean;
+  batchFromFloor?: number;
 }) {
   const raw = hashText(payload.latestFloorRawText ?? payload.latestReply);
-  return payload.isMultiFloorBatch ? `${raw}:${hashText(JSON.stringify([payload.latestReply, payload.userInput ?? '']))}` : raw;
+  if (!payload.isMultiFloorBatch && payload.batchFromFloor === undefined) return raw;
+  const batch = hashText(JSON.stringify([payload.latestReply, payload.userInput ?? '']));
+  return payload.batchFromFloor === undefined ? `${raw}:${batch}` : `${raw}:${batch}:${payload.batchFromFloor}`;
+}
+
+/** 补录保留首条回复前的玩家输入。仅清空、跳楼导致起点晚于父存档时，才需随哈希记下边界。 */
+export function packBranchFloor(
+  messages: readonly Message[], boundary: ReturnType<typeof floorBoundary>, floor: number,
+  { firstAiFloor, savedHash }: { firstAiFloor?: number; savedHash?: string } = {},
+) {
+  const saved = Number(savedHash?.split(':')[2]);
+  let from = Number.isSafeInteger(saved) && saved < floor ? Math.max(boundary.from, saved) : boundary.from;
+  if (firstAiFloor !== undefined) {
+    const previous = [...messages].reverse().find(m => !m.isUser && m.floor < firstAiFloor && m.floor > from);
+    if (previous) from = previous.floor;
+  }
+  return {
+    ...buildFloorRangePayload(messages, from, floor),
+    ...(from > (boundary.parent?.floor ?? 0) ? { batchFromFloor: from } : {}),
+  };
+}
+
+export function matchesFloorContent(header: RevisionHeader, messages: readonly Message[], boundary: ReturnType<typeof floorBoundary>) {
+  const payload = packBranchFloor(messages, boundary, header.floor, { savedHash: header.floor_content_hash });
+  return floorContentHash(payload) === header.floor_content_hash;
 }
 
 /** 打包单楼或多楼连续剧情（修 update_every_n > 1 跳楼丢档 & 供老存档批量补录共用） */

@@ -104,10 +104,15 @@ export function resetChatMeta(chat: ChatMeta, floor: number | null): ChatMeta {
   const next = createDefaultChatMeta(chat.chat_id, chat.title);
   next.switches = chat.switches;
   next.cleared_after_floor = floor;
-  if (chat.sync_cursor.remote_manifest_etag !== undefined) {
-    next.sync_cursor = { ...chat.sync_cursor, reset_pending: true };
-  }
+  next.sync_cursor = { ...chat.sync_cursor, reset_pending: true };
   return next;
+}
+
+/** 首次上传尚未结束时也可能清空。记录已发布的版本，但只有空清单能确认这次清空。 */
+export function cursorAfterPush(chat: ChatMeta, cursor: ChatMeta['sync_cursor'], pushedHead?: string | null) {
+  if (chat.head_rev_id || pushedHead === null) return { ...cursor };
+  if (chat.sync_cursor.reset_pending && pushedHead) return { ...cursor, reset_pending: true as const };
+  return chat.sync_cursor;
 }
 
 /** 单独保存版本允许主动切换分支，整轮提交则必须仍在推演开始时的版本。 */
@@ -605,7 +610,7 @@ export class MemoryWorldRepository implements WorldRepository {
 
   async saveSyncCursor(chatId: string, cursor: ChatMeta['sync_cursor'], pushedHead?: string | null): Promise<void> {
     const chat = this.chats.get(chatId);
-    if (chat && (chat.head_rev_id || pushedHead === null)) chat.sync_cursor = { ...cursor };
+    if (chat) chat.sync_cursor = cursorAfterPush(chat, cursor, pushedHead);
   }
 
   async commitSyncPull(payload: SyncPullCommitPayload): Promise<boolean> {
