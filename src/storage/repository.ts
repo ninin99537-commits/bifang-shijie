@@ -299,7 +299,7 @@ export function resolveRollbackOnEdit<
     return { target: earlier, invalidated: true };
   }
   const hit = chain[hitIndex];
-  if (hit.floor_content_hash === newContentHash) {
+  if (hit.floor_content_hash === newContentHash || hit.floor_content_hash.split(':')[0] === newContentHash) {
     return { target: chain[0] ?? null, invalidated: false };
   }
   // 统一回退到 floor < editedFloor 的最近未受影响祖先（防止同楼层多节点时仅退一步仍残留脏数据）

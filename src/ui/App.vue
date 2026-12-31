@@ -280,7 +280,6 @@ let epoch = 0;
 let refreshSeq = 0;
 let pendingSwipe: symbol | null = null;
 let deleteSeq = 0;
-let editSeq = 0;
 let toggleEnabledInFlight = false;
 let pendingAutoRun = false;
 let abortCtrl: AbortController | null = null;
@@ -1864,33 +1863,6 @@ onMounted(() => {
         }
       });
       if (pendingSwipe === swipe) pendingSwipe = null;
-    },
-    onMessageEdited: async (floor, newText) => {
-      if (!pluginEnabled.value) return;
-      const ctx = readCurrentChatContext();
-      if (!ctx) return;
-      const targetChatId = ctx.chatId;
-      const wasBusy = busy.value;
-      if (wasBusy) invalidateInFlight();
-      const myEditSeq = ++editSeq;
-      await runUiAction('编辑楼层回退', async () => {
-        const res = await props.engine.invalidateEditedFloor(targetChatId, floor, hashText(newText));
-        if (myEditSeq !== editSeq || currentChatId() !== targetChatId || !pluginEnabled.value) return;
-        if (res.invalidated) {
-          invalidateInFlight();
-          setProgress(`检测到第 ${floor} 楼已修改，已自动回退至修改前快照，可点击「立即推演本楼」重算`);
-          await refresh();
-        } else if (wasBusy) {
-          const meta = await props.engine.repo.getChat(targetChatId);
-          const headRev = meta?.head_rev_id
-            ? await props.engine.repo.getRevision(meta.head_rev_id)
-            : null;
-          if (myEditSeq !== editSeq || currentChatId() !== targetChatId || !pluginEnabled.value) return;
-          if (floor >= (headRev?.floor ?? -1) && meta?.switches.auto_update) {
-            scheduleAutoRun();
-          }
-        }
-      });
     },
     onBeforeGenerate: async (info) => {
       if (!pluginEnabled.value) return;

@@ -121,7 +121,6 @@ export interface HostEvents {
   onMessageReceived?: (floor: number) => void;
   onMessageDeleted?: (maxFloor: number) => void;
   onMessageSwiped?: (floor: number, swipeId: number) => void;
-  onMessageEdited?: (floor: number, newText: string) => void;
   onBeforeGenerate?: (info?: { skipRecentChronicles?: number }) => Promise<void> | void;
   onChatChanged?: (chatId: string | null) => void;
 }
@@ -1174,13 +1173,6 @@ export function subscribeHostEvents(handlers: HostEvents): () => void {
         const idx = Number(floor ?? 0);
         const msg = c?.messages.find((m) => m.floor === idx);
         handlers.onMessageSwiped?.(idx, msg?.swipeId ?? 0);
-      });
-    }
-    if (handlers.onMessageEdited) {
-      bind(types.MESSAGE_EDITED, (floor) => {
-        const idx = Number(floor ?? 0);
-        const msg = readCurrentChatContext()?.messages.find((m) => m.floor === idx);
-        if (msg) handlers.onMessageEdited?.(idx, msg.text);
       });
     }
     const g = globalThis as unknown as Record<string, unknown>;

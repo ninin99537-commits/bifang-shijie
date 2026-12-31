@@ -3,7 +3,6 @@ import {
   collectAncestorRevIds,
   isMemoryInvalidatedInBranch,
   resolveRollbackOnDelete,
-  resolveRollbackOnEdit,
   type GcResult,
   type WorldRepository,
 } from '@/storage/repository';
@@ -2060,28 +2059,6 @@ export class WorldEngine {
       }
       const head = headHeader ? await this.repo.getRevision(headHeader.rev_id) : null;
       return { revision: head, matched: false };
-    });
-  }
-
-  async invalidateEditedFloor(
-    chatId: string,
-    floor: number,
-    newContentHash: string,
-  ): Promise<{ target: Revision | null; invalidated: boolean }> {
-    this.bumpChatEpoch(chatId);
-    return this.enqueueChatMutation(chatId, async () => {
-      const chat = await this.repo.getChat(chatId);
-      if (!chat || !chat.head_rev_id) return { target: null, invalidated: false };
-      const headers = await this.repo.listRevisionHeaders(chatId);
-      const res = resolveRollbackOnEdit(headers, chat.head_rev_id, floor, newContentHash);
-      const target = res.target ? await this.repo.getRevision(res.target.rev_id) : null;
-      if (res.invalidated) {
-        chat.head_rev_id = target?.rev_id ?? null;
-        chat.updated_at = Date.now();
-        await this.repo.saveChat(chat);
-        await this.onWorldCommitted?.(target, chatId);
-      }
-      return { target, invalidated: res.invalidated };
     });
   }
 
