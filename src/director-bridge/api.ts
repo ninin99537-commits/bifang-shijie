@@ -215,7 +215,8 @@ export function createDirectorReader({ repo, getMemoryConfig, fetchFn }: {
       const ancestors = completeBranchIds(headers, target);
       if (!raw || raw.chat_id !== chatId || !ancestors) throw new Error('版本不属于当前聊天或祖先链不完整');
 
-      const view = scope === 'public' ? publicKnowledge(raw, chat.comm_speed) : undefined;
+      const publicView = publicKnowledge(raw, chat.comm_speed);
+      const view = scope === 'public' ? publicView : undefined;
       const revision = view ? sanitizeRevisionForPublic(view) : raw;
       const { snapshot, story_order } = revision;
       const meta = { ...chat, head_rev_id: target };
@@ -225,7 +226,7 @@ export function createDirectorReader({ repo, getMemoryConfig, fetchFn }: {
         meta.entity_avatars = Object.fromEntries(Object.entries(meta.entity_avatars).filter(([id]) => visibleIds.has(id)));
       }
 
-      const visibleMemories = async (ids?: readonly string[], kinds?: MemoryKind[]) => {
+      const readVisible = async (ids?: readonly string[]) => {
         signal?.throwIfAborted();
         const rows = ids
           ? await Promise.all([...new Set(ids)].map(id => repo.getMemory(chatId, id)))
@@ -233,31 +234,41 @@ export function createDirectorReader({ repo, getMemoryConfig, fetchFn }: {
         signal?.throwIfAborted();
         const owned = rows.filter((m): m is MemoryRecord =>
           m?.chat_id === chatId && ancestors.has(m.created_rev_id));
-        const visible = filterVisibleMemories(owned, ancestors, story_order, kinds);
+        const visible = filterVisibleMemories(owned, ancestors, story_order);
         return view ? visible.flatMap(view.projectMemory) : visible;
+      };
+
+      // 同一读者的并发查询共享进行中的扫描，返回给调用者的记录不得改写缓存。
+      let scan: Promise<MemoryRecord[]> | undefined;
+      const visibleMemories = async () => {
+        signal?.throwIfAborted();
+        const rows = await (scan ??= readVisible());
+        signal?.throwIfAborted();
+        return rows;
       };
 
       return {
         getRevision: () => structuredClone(revision),
         getChatMeta: () => structuredClone(meta),
-        lookupMemoriesByIds: (ids: readonly string[]) => visibleMemories(ids),
+        async lookupMemoriesByIds(ids: readonly string[]) {
+          if (!scan) return readVisible(ids);
+          const byId = new Map((await visibleMemories()).map(m => [m.memory_id, m]));
+          return structuredClone([...new Set(ids)].flatMap(id => byId.get(id) ?? []));
+        },
         async getRecentChronicles(limit = 10) {
-          const rows = await visibleMemories(undefined, ['chronicle']);
-          return rows.sort((a, b) => b.reveal_order - a.reveal_order || b.created_at - a.created_at)
-            .slice(0, Math.max(0, limit));
+          const rows = (await visibleMemories()).filter(m => m.kind === 'chronicle');
+          rows.sort((a, b) => b.reveal_order - a.reveal_order || b.created_at - a.created_at);
+          return structuredClone(rows.slice(0, Math.max(0, limit)));
         },
         async recallMemories(req: Pick<MemorySearchRequest, 'query' | 'entity_ids' | 'kinds' | 'limit'>) {
           const allMemories = await visibleMemories();
           const request = { ...req, entities: snapshot.entities, max_order: story_order, ancestor_rev_ids: ancestors };
-          const config = getMemoryConfig?.();
-          if (!config || (view && !view.visible(req.query))) {
-            return searchMemoriesL1(allMemories, snapshot.disclosure_edges, request);
-          }
           const result = await searchMemoriesHybrid({
-            repo, chatId, allMemories, disclosureEdges: snapshot.disclosure_edges, request, config, fetchFn, signal,
+            repo, chatId, allMemories, disclosureEdges: snapshot.disclosure_edges, request,
+            config: getMemoryConfig?.(), publicView, fetchFn, signal,
           });
           signal?.throwIfAborted();
-          return result;
+          return structuredClone(result);
         },
       };
     },

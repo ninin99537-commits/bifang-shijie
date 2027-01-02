@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MemoryWorldRepository } from '@/storage/repository';
 import { WorldEngine, stripReplyTags } from '@/engine/pipeline';
+import { buildRecallQueriesFromMessages, createRecallLifecycle } from '@/engine/main-recall';
+import { applyManualEntityMerge } from '@/engine/manual-ops';
 import { buildFloorRangePayload, floorBoundary } from '@/engine/floors';
 import { applyWorldDelta } from '@/rules/world-rules';
 import { projectWorldbookEntries, renderMemoryPrompt } from '@/projection/worldbook';
@@ -13,9 +15,136 @@ import {
   type LlmRequest,
   type LlmResponse,
 } from '@/engine/llm-client';
-import { buildStage2Tools, buildStage2Turn0Messages } from '@/engine/prompts';
+import { buildStage1Messages, buildStage2Tools, buildStage2Turn0Messages } from '@/engine/prompts';
 import { applyVisibleMessageWindow, applyWorldInjection, syncWorldbookEntries } from '@/host/st-host';
 import { GlobalSettingsSchema, MemoryRecordSchema, RevisionSchema, WorldDeltaSchema, createDefaultChatMeta, createEmptySnapshot, hashText, parseStoryDay } from '@/storage/schema';
+
+describe('主 AI 召回与注入', () => {
+  async function setup() {
+    const repo = new MemoryWorldRepository();
+    const engine = new WorldEngine({ repo, llm: async () => { throw new Error('无需模型'); } });
+    const rev = RevisionSchema.parse({
+      chat_id: 'main-recall', rev_id: 'head', floor: 2, story_order: 251, created_at: 1, snapshot: {},
+    });
+    await repo.saveRevision(rev);
+    const lifecycle = createRecallLifecycle(engine);
+    const inject = vi.fn(async (_entries: ReturnType<typeof projectWorldbookEntries>) => true);
+    const refresh = (runRecall: boolean) => lifecycle.begin(rev.chat_id, () => true).refresh({
+      rev, query: buildRecallQueriesFromMessages([]), options: { runRecall },
+      settings: GlobalSettingsSchema.parse({}), projectionOptions: async () => ({}), inject,
+    });
+    return { repo, engine, rev, inject, refresh };
+  }
+
+  it('最近一条纪要铭刻时，轻量与完整刷新都保留其余 250 条目录', async () => {
+    const { repo, rev, refresh, inject } = await setup();
+    const rows = Array.from({ length: 251 }, (_, i) => MemoryRecordSchema.parse({
+      chat_id: rev.chat_id, memory_id: 'm' + i, created_rev_id: rev.rev_id, created_at: i + 1,
+      kind: 'chronicle', summary: '纪要第' + i + '条', content_hash: String(i), source_type: 'witnessed',
+      reveal_order: i + 1, pinned: i === 250,
+    }));
+    await repo.upsertMemories(rows);
+    await refresh(false);
+    await refresh(true);
+    expect(inject).toHaveBeenCalledTimes(2);
+    for (const [entries] of inject.mock.calls) {
+      const index = entries.find(e => e.id === 'chronicle_index')!.content.split('\n').slice(1);
+      expect(index).toHaveLength(250);
+      expect(index[0]).toContain(rows[0].summary);
+      expect(index[249]).toContain(rows[249].summary);
+      expect(entries.find(e => e.id === 'pinned_memories')?.content).toContain(rows[250].summary);
+    }
+  });
+
+  it('旧召回迟到时不停止新时钟，不写回结果，只有新召回发出一次结束', async () => {
+    const { engine, rev, refresh, inject } = await setup();
+    const result = await engine.prepareMainAiContext(rev.chat_id, '');
+    const pending: Array<() => void> = [];
+    vi.spyOn(engine, 'prepareMainAiContext').mockImplementation((_id, _query, options) =>
+      new Promise(resolve => pending.push(() => {
+        options?.onProgress?.('结果就绪');
+        resolve(result);
+      })));
+    const ticks: string[] = [];
+    engine.events.on('recall:progress', e => ticks.push(e.active ? e.stage! : '停止'));
+    const updated = vi.fn();
+    engine.events.on('recall:updated', updated);
+    const first = refresh(true), second = refresh(true);
+    pending[0]();
+    await first;
+    expect(ticks).toEqual(['准备查记忆', '准备查记忆']);
+    expect(inject).not.toHaveBeenCalled();
+    expect(updated).not.toHaveBeenCalled();
+    pending[1]();
+    await second;
+    expect(ticks).toEqual(['准备查记忆', '准备查记忆', '结果就绪', '停止']);
+    expect(inject).toHaveBeenCalledTimes(1);
+    expect(updated).toHaveBeenCalledTimes(1);
+  });
+
+  it('未传到本地的风声不能用来外查，原文也不进入目录、铭刻和本地兜底', async () => {
+    const repo = new MemoryWorldRepository(), chatId = 'hidden-rumor';
+    const hidden = '北港密道将在子时开放';
+    const rev = RevisionSchema.parse({
+      rev_id: 'r1', chat_id: chatId, floor: 1, story_order: 1, story_day: 1, created_at: 1,
+      snapshot: { rumors: [{
+        rumor_id: 'secret', core_fact: hidden, mutated_text: '听说' + hidden, earliest_reveal_day: 3,
+      }] },
+    });
+    const memories = [hidden, '南港卸货', '南港收船', '南港关门'].map((summary, i) => MemoryRecordSchema.parse({
+      chat_id: chatId, memory_id: 'm' + i, created_rev_id: rev.rev_id, created_at: i + 1,
+      kind: 'chronicle', summary, content_hash: hashText(summary), source_type: 'witnessed', pinned: i === 0,
+    }));
+    await repo.commitRound({ revision: rev, memories });
+    const fetchFn = vi.fn<typeof fetch>(async () => { throw new Error('不应外查'); });
+    const engine = new WorldEngine({ repo, llm: async () => { throw new Error('无需模型'); }, fetchFn,
+      memoryConfig: { embedding: { baseUrl: 'https://unit.invalid', apiKey: '', model: 'embedding' } },
+    });
+    const full = await engine.prepareMainAiContext(chatId, hidden, {
+      indexLimit: 2, recentIndexFixed: 1, detailLimit: 1, recentDetailFixed: 0, skipRecentChronicles: 0,
+    });
+    const local = await engine.prepareMainAiContextLocalFallback(chatId, rev, hidden, '超时');
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(full.chronicleIndex).toHaveLength(2);
+    for (const result of [full, local]) {
+      expect(result.pinnedMemories).toEqual([]);
+      expect(JSON.stringify(result)).not.toContain(hidden);
+    }
+  });
+
+  it('只启用立场时保留立场事件，移除恋爱指令、选项和输出字段', () => {
+    const chat = createDefaultChatMeta('stance');
+    Object.assign(chat.switches, { stance: true, romance_auto: false, physiology: false, skills: false, faction_turn: false });
+    const text = buildStage1Messages({
+      chat, baseSnapshot: createEmptySnapshot(), previousStoryTime: '', previousStoryDay: null,
+      userInput: '', latestReply: '故人再次登门。',
+    }).map(m => m.content).join('\n');
+    expect(text).toContain('stance_events');
+    for (const part of ['恋爱', 'romance_events', '暧昧', 'player_gender']) {
+      expect(text).not.toContain(part);
+    }
+  });
+});
+
+describe('手动合档', () => {
+  it('禁止自合并；保留目标的保密锁、来源别名和原始版本', () => {
+    const rev = RevisionSchema.parse({
+      rev_id: 'before', chat_id: 'merge', floor: 2, story_order: 1, created_at: 1,
+      snapshot: { entities: [
+        { entity_id: 'src', kind: 'npc', name: '旅人', aliases: ['客人', 'PLAYER'] },
+        { entity_id: 'dst', kind: 'npc', name: '林风', visibility: 'secret', locked_fields: ['visibility'] },
+      ] },
+    });
+    expect(applyManualEntityMerge(rev, 'src', 'src')).toBeNull();
+    const merged = applyManualEntityMerge(rev, 'src', 'dst')!;
+    expect(merged.snapshot.entities).toHaveLength(1);
+    expect(merged.snapshot.entities[0]).toMatchObject({
+      entity_id: 'dst', visibility: 'secret', aliases: ['旅人', '客人'], merged_from_ids: ['src'],
+    });
+    expect(rev.snapshot.entities).toHaveLength(2);
+    expect(rev.snapshot.entities[1].aliases).toEqual([]);
+  });
+});
 
 describe('推演期间的聊天变更', () => {
   const usage = { prompt: 1, completion: 1, cached: 0 };
@@ -892,6 +1021,21 @@ describe('双阶段缓存 Agent 管线与防全知投影', () => {
     expect(seenToolChoices[2]).toBe('auto');
     expect(res.revision.stage2_status).toBe('ok');
     expect(res.trace.stage2_turns[1].kind).toBe('final_forced');
+  });
+
+  it('模型请求错误按协议字段分类，只有明确拒绝工具才允许无工具重试', async () => {
+    const config = { baseUrl: 'https://unit.invalid/v1', apiKey: '', model: 'test' };
+    const req: LlmRequest = { messages: [{ role: 'user', content: '请求' }], tools: buildStage2Tools() };
+    const failure = (response: Response) => createOpenAiCaller(config, async () => response)(req);
+    const error = { code: 'unsupported_parameter', param: 'tools' };
+    await expect(failure(Response.json({ error }, { status: 400 }))).rejects.toMatchObject({ kind: 'tool_unsupported' });
+    await expect(failure(Response.json({ error }, { status: 403 }))).rejects.toMatchObject({ kind: 'auth' });
+    await expect(failure(new Response('tools unsupported', { status: 400 }))).rejects.toMatchObject({ kind: 'http' });
+    await expect(failure(Response.json({ choices: [{ finish_reason: 'length' }] }))).rejects.toMatchObject({ kind: 'truncated' });
+    await expect(failure(new Response('data: {'))).rejects.toMatchObject({ kind: 'stream_broken' });
+    await expect(createOpenAiCaller(config)({ ...req, signal: AbortSignal.abort() })).rejects.toMatchObject({
+      kind: 'abort', name: 'AbortError',
+    });
   });
 
   it('extractTokenUsage 兼容多厂商缓存字段，Claude 多轮注入 cache_control 断点', async () => {

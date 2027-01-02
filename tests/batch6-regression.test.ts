@@ -5,6 +5,7 @@ import {
   createEmptySnapshot,
   LlmPresetSchema,
   makeId,
+  RevisionSchema,
   type EntityRecord,
   type MemoryRecord,
   type Revision,
@@ -16,7 +17,7 @@ import { applyPhysiologyEvents } from '@/rules/physiology-rules';
 import { applyStage1Output, applyWorldDelta, clampStoryTime } from '@/rules/world-rules';
 import { applyManualEntityPatch } from '@/engine/manual-ops';
 import { projectWorldbookEntries } from '@/projection/worldbook';
-import { createWorldReadAPI } from '@/director-bridge/api';
+import { createDirectorReader, createWorldReadAPI } from '@/director-bridge/api';
 import { clearRetrieverCaches, DecisionKeyPool, searchMemoriesHybrid } from '@/memory/hybrid-retriever';
 import { planWorldbookDiff, subscribeHostEvents } from '@/host/st-host';
 
@@ -483,6 +484,73 @@ describe('Batch 3-6 核心回归测试', () => {
     // 物品绿灯过滤掉单字别名「匙」
     expect(itemDetail.keys).toContain('青铜密匙');
     expect(itemDetail.keys).not.toContain('匙');
+  });
+
+  it('导演读者共享同一次分支扫描，空配置与未配置都按指定人物查询，结果互不污染', async () => {
+    const repo = new MemoryWorldRepository();
+    const rev = RevisionSchema.parse({
+      chat_id: 'chat_1', rev_id: 'rev_1', story_order: 2, floor: 2, created_at: 1,
+      snapshot: { entities: [makeNpc('npc_1', '林青'), makeNpc('npc_2', '周然')] },
+    });
+    await repo.commitRound({ revision: rev, memories: [
+      makeMem('first', '渡口修桥的旧账'),
+      makeMem('second', '渡口租船的旧账', {
+        entity_ids: ['npc_2'], owner_ids: ['npc_2'], focal_entity_ids: ['npc_2'], reveal_order: 2,
+      }),
+    ] });
+    const scans = vi.spyOn(repo, 'listMemories');
+    let configured = false;
+    const reader = createDirectorReader({ repo, getMemoryConfig: () => configured ? {} : undefined });
+    const handle = await reader.open({ chatId: 'chat_1', scope: 'public' });
+    const query = { query: '渡口', entity_ids: ['npc_1'] };
+    const [recent, first] = await Promise.all([handle.getRecentChronicles(1), handle.recallMemories(query)]);
+    expect(recent.map(m => m.memory_id)).toEqual(['second']);
+    expect(first.hits.map(h => h.memory.memory_id)).toEqual(['first']);
+    recent[0].summary = '改写';
+    configured = true;
+    const again = await handle.recallMemories(query);
+    expect(again).toEqual(first);
+    again.hits[0].memory.owner_ids.length = 0;
+    expect(await handle.recallMemories(query)).toEqual(first);
+    expect((await handle.getRecentChronicles())[0].summary).toBe('渡口租船的旧账');
+    expect(scans).toHaveBeenCalledTimes(1);
+    const next = await reader.open({ chatId: 'chat_1', scope: 'public' });
+    await next.recallMemories(query);
+    expect(scans).toHaveBeenCalledTimes(2);
+  });
+
+  it('全知导演使用打开时的公开范围外发查询，切换分支后也不会把当时未传到的消息送给模型', async () => {
+    const repo = new MemoryWorldRepository();
+    const rev = RevisionSchema.parse({
+      chat_id: 'chat_1', rev_id: 'rev_1', story_order: 1, floor: 1, created_at: 1,
+      snapshot: { entities: [makeNpc('npc_1', '林青')], rumors: [{
+        rumor_id: 'far', status: 'ripe', spread_scope: 'local', origin_region_id: 'port', earliest_reveal_day: 1,
+        core_fact: '栈桥倒塌', mutated_text: '渡口封航',
+      }] },
+    });
+    await repo.commitRound({ revision: rev, memories: [
+      makeMem('known', '渡口有新船'), makeMem('unknown', '听说渡口封航'),
+    ] });
+    const bodies: string[] = [];
+    const reader = createDirectorReader({
+      repo, getMemoryConfig: () => ({ embedding: { baseUrl: 'https://vector.invalid', model: 'model', apiKey: '' } }),
+      fetchFn: async (_, init) => {
+        bodies.push(String(init?.body));
+        const { input } = JSON.parse(String(init?.body));
+        return Response.json({ data: input.map(() => ({ embedding: [1, 0] })) });
+      },
+    });
+    const handle = await reader.open({ chatId: 'chat_1', scope: 'god' });
+    await repo.saveRevision({ ...rev, rev_id: 'next', parent_rev_id: rev.rev_id, snapshot: createEmptySnapshot() });
+    const headReads = vi.spyOn(repo, 'getChat');
+    expect(await handle.getRecentChronicles()).toHaveLength(2);
+    const result = await handle.recallMemories({ query: '渡口' });
+    expect(result.hits.map(h => h.memory.memory_id)).toEqual(['known']);
+    await handle.recallMemories({ query: '栈桥倒塌' });
+    expect(bodies).toHaveLength(2);
+    expect(bodies.join()).toContain('渡口有新船');
+    expect(bodies.join()).not.toContain('渡口封航');
+    expect(headReads).not.toHaveBeenCalled();
   });
 
   it('director-bridge：scope="public" 完整隔离保密数据与未确认孕期，默认 god 模式保留全量', async () => {
@@ -1127,6 +1195,37 @@ describe('Batch 3-6 核心回归测试', () => {
     const overviewAtParent = projectWorldbookEntries({ ...rev, player_region_id: 'reg_school' }).find((e) => e.role === 'overview')?.content ?? '';
     expect(overviewAtParent).toContain('【已知地区】\n- [罗伯特·E·李高中]\n  · 行政中心：行政中心概况\n  · 图书馆：图书馆概况');
     expect(overviewAtParent).not.toContain('属:罗伯特·E·李高中');
+  });
+
+  it('删楼、切换回复与切聊均等待异步处理并由事件包装器接住错误', async () => {
+    const listeners = new Map<string, (...args: unknown[]) => unknown>();
+    const eventSource = {
+      on: (name: string, fn: (...args: unknown[]) => unknown) => listeners.set(name, fn),
+      off: (name: string) => listeners.delete(name),
+    };
+    vi.stubGlobal('SillyTavern', { getContext: () => ({
+      eventSource, chatId: 'chat_1', chat: [{}, { swipe_id: 4 }],
+      event_types: { MESSAGE_DELETED: 'deleted', MESSAGE_SWIPED: 'swiped', CHAT_CHANGED: 'changed' },
+    }) });
+    const failure = new Error('异步处理失败');
+    const handler = vi.fn(async () => { throw failure; });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const unbind = subscribeHostEvents({
+      onMessageDeleted: handler, onMessageSwiped: handler, onChatChanged: handler,
+    });
+    try {
+      for (const event of ['deleted', 'swiped', 'changed']) {
+        await expect(listeners.get(event)!(1)).resolves.toBeUndefined();
+        expect(warn).toHaveBeenLastCalledWith(expect.stringContaining(event), failure);
+      }
+      expect(handler.mock.calls).toEqual([[1], [1, 4], ['chat_1']]);
+      expect(warn).toHaveBeenCalledTimes(3);
+    } finally {
+      unbind();
+      warn.mockRestore();
+      vi.unstubAllGlobals();
+    }
+    expect(listeners.size).toBe(0);
   });
 
   it('宿主事件守门：进聊天/算字数的 dryRun 或静默 quiet 请求绝不误触发记忆召回', async () => {

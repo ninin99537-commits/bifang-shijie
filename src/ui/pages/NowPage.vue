@@ -3,9 +3,8 @@ import { computed, ref, watch } from 'vue';
 import { publicKnowledge, unreadReaches } from '@/storage/visibility';
 import { activeResourceNote, resourceFieldKey, resourceFieldName } from '@/storage/schema';
 import ProtagonistEditor from './ProtagonistEditor.vue';
+import BootstrapPicker, { type BootstrapPickerModel } from './BootstrapPicker.vue';
 import type {
-  BootstrapLoreCandidate,
-  BootstrapLoreCatalog,
   CommSpeed,
   KeyItemRecord,
   ProtagonistSkill,
@@ -29,14 +28,7 @@ const props = defineProps<{
   commSpeed?: CommSpeed;
   busy: boolean;
   skillsEnabled: boolean;
-  bootstrapCatalog: BootstrapLoreCatalog | null;
-  bootstrapSelectedKeys: string[];
-  bootstrapExcludedReasons: Record<string, string>;
-  bootstrapAiBusy: boolean;
-  bootstrapHasSavedSelection: boolean;
-  bootstrapTemplateInfo?: { charName: string; npcs: number; regions: number; createdAt: number; changed: boolean } | null;
-  bootstrapBatchChars: number;
-  bootstrapResumeInfo: { completed: number; total: number; error: string } | null;
+  bootstrap?: BootstrapPickerModel;
   unprocessedAiFloors: number[];
   directorEnabled?: boolean;
   directorBusy?: boolean;
@@ -47,15 +39,6 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'run-update'): void;
-  (e: 'open-bootstrap-picker'): void;
-  (e: 'close-bootstrap-picker'): void;
-  (e: 'update-bootstrap-selection', keys: string[]): void;
-  (e: 'update-bootstrap-batch-chars', chars: number): void;
-  (e: 'ai-filter-bootstrap', targetKeys: string[]): void;
-  (e: 'confirm-bootstrap'): void;
-  (e: 'reuse-bootstrap-template'): void;
-  (e: 'resume-bootstrap'): void;
-  (e: 'discard-bootstrap-resume'): void;
   (e: 'batch-catchup', payload: { startFloor: number; batchSize: number }): void;
   (e: 'abort'): void;
   (e: 'fill-input', text: string): void;
@@ -82,10 +65,6 @@ const meSubTab = ref<'profile' | 'items' | 'skills'>('profile');
 const lettersOpen = ref(false);
 const activeItemId = ref<string | null>(null);
 const activeSkillId = ref<string | null>(null);
-
-const loreSearch = ref('');
-const showDisabledLore = ref(false);
-const showGlobalLore = ref(false);
 
 const catchupOpen = ref(false);
 const catchupStartFloor = ref<number>(1);
@@ -127,17 +106,30 @@ const skillDraft = ref<{
   effect: string;
 }>({ name: '', kind: '', level: '', brief: '', effect: '' });
 
+const knowledge = computed(() => props.immersive && props.revision
+  ? publicKnowledge(props.revision, props.commSpeed) : null);
+const view = computed(() => knowledge.value?.revision ?? props.revision);
+const adoptedText = computed(() => !knowledge.value || knowledge.value.visible(props.directorAdoptedText)
+  ? props.directorAdoptedText : undefined);
+const inspiration = computed(() => {
+  const idea = props.directorTopInspiration;
+  if (!idea || props.directorAdoptedText) return null;
+  const access = knowledge.value;
+  return !access || [idea.title, idea.suggestion, idea.public_reason].every(text => !text || access.visible(text)) ? idea : null;
+});
+const visibleEntities = computed(() => view.value?.snapshot.entities ?? []);
+
 // 旧快照可能沿用上轮焦点，只有本次推演的纪要能证明归属。幕后原文没有逐条知情依据。
 const currentScene = computed(() => {
-  const rev = props.revision;
+  const rev = view.value;
   return rev?.stage2_status === 'ok' ? props.scenes.find((s) => s.rev_id === rev.rev_id) : undefined;
 });
 const highlights = computed(() => props.immersive ? [] : currentScene.value?.focal_highlights ?? []);
-const continuationPoints = computed(() => props.revision?.snapshot.continuation_points ?? []);
-const protagonist = computed(() => props.revision?.snapshot.protagonist ?? null);
-const protagonistItems = computed(() => props.revision?.snapshot.items ?? []);
+const continuationPoints = computed(() => view.value?.snapshot.continuation_points ?? []);
+const protagonist = computed(() => view.value?.snapshot.protagonist ?? null);
+const protagonistItems = computed(() => view.value?.snapshot.items ?? []);
 const protagonistSkills = computed(() =>
-  props.skillsEnabled ? (props.revision?.snapshot.skills ?? []) : [],
+  props.skillsEnabled ? (view.value?.snapshot.skills ?? []) : [],
 );
 
 watch(
@@ -169,12 +161,6 @@ const activeSkill = computed(
   () => protagonistSkills.value.find((x) => x.skill_id === activeSkillId.value) ?? protagonistSkills.value[0] ?? null,
 );
 
-const visibleEntities = computed(() => {
-  const rev = props.revision;
-  if (!rev) return [];
-  return props.immersive ? publicKnowledge(rev, props.commSpeed).entities : rev.snapshot.entities;
-});
-
 watch(
   [() => props.revision?.rev_id, () => props.immersive],
   () => {
@@ -192,9 +178,9 @@ const changedNpcs = computed(() =>
   visibleEntities.value.filter((e) => e.kind === 'npc' && e.state.changed_fields.length > 0),
 );
 
-const heroTitle = computed(() => props.revision?.story_time || '此刻');
+const heroTitle = computed(() => view.value?.story_time || '此刻');
 const heroSub = computed(() => {
-  const rev = props.revision;
+  const rev = view.value;
   if (!rev) return '尚未运行幕后推演 · 可先读世界书或直接推演';
   const regionName = visibleEntities.value.find((e) => e.entity_id === rev.player_region_id)?.name;
   const weather = rev.snapshot.weather?.trim();
@@ -210,8 +196,25 @@ function toneClass(idx: number): string {
   return `is-t${(idx % 4) + 1}`;
 }
 
+// 编辑器读到的是可见副本。省去没改过的文字，避免用空白覆盖被隐藏的原文。
+function changedFields<T extends object>(draft: T, shown?: Partial<T>): Partial<T> {
+  if (!shown) return draft;
+  const patch: Partial<T> = {};
+  for (const key of Object.keys(draft) as (keyof T)[]) {
+    if ((draft[key] ?? '') !== (shown[key] ?? '')) patch[key] = draft[key];
+  }
+  return patch;
+}
+
 function saveProtoEdit(patch: Partial<ProtagonistState>): void {
-  emit('update-protagonist', patch);
+  const changes = changedFields(patch, protagonist.value ?? undefined);
+  if (knowledge.value && changes.story_resources) {
+    const hidden = props.revision?.snapshot.protagonist?.story_resources?.filter(
+      row => !protagonist.value?.story_resources?.includes(row),
+    );
+    if (hidden?.length) changes.story_resources.push(...hidden);
+  }
+  emit('update-protagonist', changes);
   editingProto.value = false;
 }
 
@@ -225,7 +228,9 @@ function saveContEdit(): void {
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean);
-  emit('update-continuations', lines);
+  const access = knowledge.value;
+  const hidden = access ? props.revision?.snapshot.continuation_points.filter(text => !access.visible(text)) : [];
+  emit('update-continuations', [...lines, ...(hidden ?? [])]);
   editingCont.value = false;
 }
 
@@ -248,7 +253,9 @@ function saveItemEdit(): void {
   if (!itemDraft.value.name.trim()) return;
   const rawQty = Number(itemDraft.value.quantity);
   const quantity = Number.isFinite(rawQty) && rawQty >= 0 ? Math.round(rawQty) : 1;
-  emit('upsert-item', { ...itemDraft.value, quantity });
+  const { item_id, name, ...fields } = itemDraft.value;
+  const current = protagonistItems.value.find(item => item.item_id === item_id);
+  emit('upsert-item', { item_id, name, ...changedFields({ ...fields, quantity }, current) });
   editingItemId.value = null;
 }
 
@@ -267,7 +274,9 @@ function openSkillEdit(sk?: ProtagonistSkill): void {
 
 function saveSkillEdit(): void {
   if (!skillDraft.value.name.trim()) return;
-  emit('upsert-skill', { ...skillDraft.value });
+  const { skill_id, name, ...fields } = skillDraft.value;
+  const current = protagonistSkills.value.find(skill => skill.skill_id === skill_id);
+  emit('upsert-skill', { skill_id, name, ...changedFields(fields, current) });
   editingSkillId.value = null;
 }
 
@@ -286,118 +295,6 @@ function submitCatchup(): void {
   catchupOpen.value = false;
 }
 
-const selectedLoreSet = computed(() => new Set(props.bootstrapSelectedKeys));
-const disabledLoreCount = computed(
-  () => (props.bootstrapCatalog?.entries ?? []).filter((e) => !e.enabled).length,
-);
-const globalLoreCount = computed(
-  () => (props.bootstrapCatalog?.entries ?? []).filter((e) => e.source_kind === 'global').length,
-);
-
-const visibleLoreEntries = computed(() => {
-  const entries = props.bootstrapCatalog?.entries ?? [];
-  const q = loreSearch.value.trim().toLowerCase();
-  return entries.filter((e) => {
-    if (!showDisabledLore.value && !e.enabled && !selectedLoreSet.value.has(e.entry_key)) return false;
-    if (!showGlobalLore.value && e.source_kind === 'global' && !selectedLoreSet.value.has(e.entry_key)) return false;
-    if (!q) return true;
-    return (
-      e.name.toLowerCase().includes(q) ||
-      e.book_name.toLowerCase().includes(q) ||
-      e.preview.toLowerCase().includes(q) ||
-      e.keys.some((k) => k.toLowerCase().includes(q))
-    );
-  });
-});
-
-const groupedVisibleLore = computed(() => {
-  const groups = new Map<
-    string,
-    {
-      bookName: string;
-      sourceKind: BootstrapLoreCandidate['source_kind'];
-      items: BootstrapLoreCandidate[];
-      selectedCount: number;
-      allSelected: boolean;
-    }
-  >();
-  for (const item of visibleLoreEntries.value) {
-    let g = groups.get(item.book_name);
-    if (!g) {
-      g = { bookName: item.book_name, sourceKind: item.source_kind, items: [], selectedCount: 0, allSelected: true };
-      groups.set(item.book_name, g);
-    }
-    g.items.push(item);
-    if (selectedLoreSet.value.has(item.entry_key)) g.selectedCount++;
-    else g.allSelected = false;
-  }
-  return [...groups.values()];
-});
-
-const selectedLoreStats = computed(() => {
-  const entries = props.bootstrapCatalog?.entries ?? [];
-  const picked = entries.filter((e) => selectedLoreSet.value.has(e.entry_key));
-  const totalChars = picked.reduce((acc, e) => acc + e.char_count, 0);
-  const budget = Math.max(10_000, props.bootstrapBatchChars || 60_000);
-  let batches = 0;
-  let cur = 0;
-  for (const e of picked) {
-    const len = e.name.length + e.char_count + 24;
-    if (cur > 0 && cur + len > budget) {
-      batches++;
-      cur = 0;
-    }
-    cur += len;
-  }
-  if (cur > 0) batches++;
-  return { selectedCount: picked.length, totalCount: entries.length, totalChars, estBatches: Math.max(1, batches) };
-});
-
-function sourceKindLabel(kind: BootstrapLoreCandidate['source_kind']): string {
-  if (kind === 'char_primary') return '角色主书';
-  if (kind === 'char_additional') return '角色附加书';
-  if (kind === 'chat') return '聊天书';
-  return '全局书';
-}
-
-function toggleLoreEntry(key: string): void {
-  const next = new Set(props.bootstrapSelectedKeys);
-  if (next.has(key)) next.delete(key);
-  else next.add(key);
-  emit('update-bootstrap-selection', [...next]);
-}
-
-function toggleBookAll(items: BootstrapLoreCandidate[]): void {
-  const allSelected = items.every((e) => selectedLoreSet.value.has(e.entry_key));
-  const next = new Set(props.bootstrapSelectedKeys);
-  for (const e of items) {
-    if (allSelected) next.delete(e.entry_key);
-    else next.add(e.entry_key);
-  }
-  emit('update-bootstrap-selection', [...next]);
-}
-
-function selectAllVisibleLore(): void {
-  const next = new Set(props.bootstrapSelectedKeys);
-  for (const e of visibleLoreEntries.value) next.add(e.entry_key);
-  emit('update-bootstrap-selection', [...next]);
-}
-
-function resetDefaultLore(): void {
-  const defaults = (props.bootstrapCatalog?.entries ?? [])
-    .filter((e) => e.default_selected)
-    .map((e) => e.entry_key);
-  emit('update-bootstrap-selection', defaults);
-}
-
-function clearAllLore(): void {
-  emit('update-bootstrap-selection', []);
-}
-
-function triggerAiFilter(): void {
-  emit('ai-filter-bootstrap', visibleLoreEntries.value.map((e) => e.entry_key));
-}
-
 function changedText(fields: string[]): string {
   return fields.map(stateFieldLabel).join('、');
 }
@@ -413,11 +310,11 @@ function changedText(fields: string[]): string {
       </div>
       <div class="ew-now-btns">
         <button
-          v-if="!revision && !bootstrapCatalog"
+          v-if="bootstrap && !revision && !bootstrap.catalog"
           type="button"
           class="ew-btn"
-          :disabled="busy || bootstrapAiBusy"
-          @click="emit('open-bootstrap-picker')"
+          :disabled="busy || bootstrap?.aiBusy"
+          @click="bootstrap.open()"
         >
           读世界书
         </button>
@@ -426,15 +323,15 @@ function changedText(fields: string[]): string {
           type="button"
           class="ew-btn"
           :aria-expanded="catchupOpen"
-          :disabled="busy || bootstrapAiBusy"
+          :disabled="busy || bootstrap?.aiBusy"
           @click="catchupOpen = !catchupOpen"
         >
           补录（{{ unprocessedAiFloors.length }}楼）
         </button>
-        <button v-if="busy || bootstrapAiBusy" type="button" class="ew-btn ew-btn-danger" @click="emit('abort')">
+        <button v-if="busy || bootstrap?.aiBusy" type="button" class="ew-btn ew-btn-danger" @click="emit('abort')">
           中断
         </button>
-        <button type="button" class="ew-btn ew-btn-primary" :disabled="busy || bootstrapAiBusy" @click="emit('run-update')">
+        <button type="button" class="ew-btn ew-btn-primary" :disabled="busy || bootstrap?.aiBusy" @click="emit('run-update')">
           {{ busy ? '推演中…' : '推演' }}
         </button>
       </div>
@@ -447,20 +344,20 @@ function changedText(fields: string[]): string {
           <i class="ew-status-dot" aria-hidden="true"></i>
           {{ directorBusy ? '排戏中…' : directorOnStageLabel || '待排戏' }}
         </span>
-        <span v-if="directorAdoptedText" class="ew-pill is-ok">已采纳</span>
+        <span v-if="adoptedText" class="ew-pill is-ok">已采纳</span>
       </summary>
-      <p v-if="directorAdoptedText" class="ew-prose">{{ directorAdoptedText }}</p>
-      <template v-else-if="directorTopInspiration">
-        <p class="ew-prose"><b>{{ directorTopInspiration.title }}</b> · {{ directorTopInspiration.suggestion }}</p>
-        <p class="ew-muted">因果依据：{{ directorTopInspiration.public_reason }}</p>
+      <p v-if="adoptedText" class="ew-prose">{{ adoptedText }}</p>
+      <template v-else-if="inspiration">
+        <p class="ew-prose"><b>{{ inspiration.title }}</b> · {{ inspiration.suggestion }}</p>
+        <p class="ew-muted">因果依据：{{ inspiration.public_reason }}</p>
       </template>
       <p v-else class="ew-prose">还没有建议，去和导演聊聊吧。</p>
       <div class="ew-row" style="margin-top: 8px">
-        <template v-if="!directorAdoptedText && directorTopInspiration">
+        <template v-if="!adoptedText && inspiration">
           <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="directorBusy"
-            @click="emit('adopt-director-inspiration', directorTopInspiration.id)">采纳</button>
+            @click="emit('adopt-director-inspiration', inspiration.id)">采纳</button>
           <button type="button" class="ew-btn ew-btn-sm" :disabled="directorBusy"
-            @click="emit('swap-director-inspiration', directorTopInspiration.id)">换一条</button>
+            @click="emit('swap-director-inspiration', inspiration.id)">换一条</button>
           <button type="button" class="ew-btn ew-btn-sm" :disabled="directorBusy"
             @click="emit('snooze-director-inspiration')">暂缓</button>
         </template>
@@ -510,20 +407,6 @@ function changedText(fields: string[]): string {
       </section>
     </div>
 
-    <!-- 冷启动断点恢复 -->
-    <section v-if="bootstrapResumeInfo" class="ew-card ew-notice-card">
-      <h2 class="ew-h">冷启动中断 · 已保留 {{ bootstrapResumeInfo.completed }} / {{ bootstrapResumeInfo.total }} 批</h2>
-      <p class="ew-note">{{ bootstrapResumeInfo.error }}</p>
-      <div class="ew-row ew-form-block" style="margin-bottom:0">
-        <button type="button" class="ew-btn ew-btn-primary" :disabled="busy || bootstrapAiBusy" @click="emit('resume-bootstrap')">
-          继续剩余批次
-        </button>
-        <button type="button" class="ew-btn ew-btn-ghost" :disabled="busy || bootstrapAiBusy" @click="emit('discard-bootstrap-resume')">
-          放弃断点
-        </button>
-      </div>
-    </section>
-
     <!-- 批量补录历史楼层 -->
     <section v-if="catchupOpen && unprocessedAiFloors.length > 0" class="ew-card" aria-label="批量补录历史楼层">
       <div class="ew-slide-head">
@@ -553,127 +436,8 @@ function changedText(fields: string[]): string {
       <button type="button" class="ew-btn ew-btn-primary" :disabled="busy" @click="submitCatchup">开始补录</button>
     </section>
 
-    <!-- 首次运行引导 -->
-    <section v-if="!revision && !bootstrapCatalog" class="ew-card ew-firstrun">
-      <h2 class="ew-h">这个世界还没有被推演过</h2>
-      <p class="ew-note">
-        首次初始化前可先预览全部世界书条目，支持 AI 剔除文风/格式脚本杂音，由你确认后再无截断建档（绝不修改酒馆原世界书）。
-      </p>
-      <ol class="ew-steps">
-        <li>在「设置」页填好主接口地址与模型名。</li>
-        <li>点下方「读取世界书初始化世界」挑选设定建档，或点右上角「推演」直接开始。</li>
-      </ol>
-      <div class="ew-row">
-        <button v-if="bootstrapTemplateInfo" type="button" class="ew-btn ew-btn-primary" :disabled="busy || bootstrapAiBusy" @click="emit('reuse-bootstrap-template')">
-          直接复用同卡初档（{{ bootstrapTemplateInfo.npcs }}人·{{ bootstrapTemplateInfo.regions }}地）
-        </button>
-        <button type="button" class="ew-btn" :class="{ 'ew-btn-primary': !bootstrapTemplateInfo }" :disabled="busy || bootstrapAiBusy" @click="emit('open-bootstrap-picker')">
-          {{ busy ? '初始化中…' : (bootstrapTemplateInfo ? '重新冷启动 / 选条目' : '读取世界书初始化世界') }}
-        </button>
-        <button type="button" class="ew-btn" @click="emit('go-settings')">去配置接口</button>
-      </div>
-    </section>
-
-    <!-- 世界书冷启动预检清单 -->
-    <section v-if="bootstrapCatalog" class="ew-card ew-lore-picker" aria-label="世界冷启动条目预检清单">
-      <div class="ew-slide-head">
-        <h2 class="ew-slide-title">
-          冷启动设定预检
-          <span v-if="bootstrapHasSavedSelection" class="ew-pill is-accent">已记本卡</span>
-        </h2>
-        <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy || bootstrapAiBusy" @click="emit('close-bootstrap-picker')">
-          收起
-        </button>
-      </div>
-      <div v-if="bootstrapTemplateInfo" class="ew-soft-box" style="margin-bottom:8px;">
-        <p class="ew-note" style="margin:0 0 6px;">
-          已找到「{{ bootstrapTemplateInfo.charName }}」上次冷启动初档（{{ bootstrapTemplateInfo.npcs }} 个人物 · {{ bootstrapTemplateInfo.regions }} 个地区）。
-          {{ bootstrapTemplateInfo.changed ? '检测到当前世界书或开场白略有变动（如只改了错别字可直接复用，大幅改动可点下方重新冷启动）。' : '与当前勾选设定一致，可直接零消耗秒开。' }}
-        </p>
-        <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy || bootstrapAiBusy" @click="emit('reuse-bootstrap-template')">
-          直接复用同卡初档（零消耗秒开）
-        </button>
-      </div>
-      <p class="ew-note">
-        角色卡「{{ bootstrapCatalog.char_name || bootstrapCatalog.char_key }}」：设定 {{ bootstrapCatalog.description.length }} 字 ·
-        已选 <b>{{ selectedLoreStats.selectedCount }}</b>/{{ selectedLoreStats.totalCount }} 条（共 {{ selectedLoreStats.totalChars }} 字，约 {{ selectedLoreStats.estBatches }} 批）
-      </p>
-      <div class="ew-row">
-        <label for="ew-boot-budget" class="ew-muted">单批字数上限</label>
-        <select
-          id="ew-boot-budget"
-          class="ew-select ew-narrow"
-          :value="bootstrapBatchChars"
-          :disabled="busy || bootstrapAiBusy"
-          @change="emit('update-bootstrap-batch-chars', Number(($event.target as HTMLSelectElement).value))"
-        >
-          <option :value="30000">3 万字 / 批</option>
-          <option :value="60000">6 万字 / 批（默认）</option>
-          <option :value="100000">10 万字 / 批</option>
-          <option :value="150000">15 万字 / 批</option>
-          <option :value="250000">25 万字 / 批</option>
-        </select>
-      </div>
-      <div class="ew-lore-toolbar">
-        <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="busy || bootstrapAiBusy || visibleLoreEntries.length === 0" @click="triggerAiFilter">
-          {{ bootstrapAiBusy ? 'AI 筛选中…' : 'AI 剔除杂音' }}
-        </button>
-        <button type="button" class="ew-btn ew-btn-sm" :disabled="busy || bootstrapAiBusy" @click="selectAllVisibleLore">全选可见</button>
-        <button type="button" class="ew-btn ew-btn-sm" :disabled="busy || bootstrapAiBusy" @click="resetDefaultLore">恢复默认</button>
-        <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy || bootstrapAiBusy" @click="clearAllLore">全不选</button>
-        <input v-model="loreSearch" type="search" class="ew-input ew-lore-search" placeholder="搜索条目名 / 书名…" aria-label="搜索世界书条目" />
-      </div>
-      <div class="ew-row">
-        <label v-if="disabledLoreCount > 0" class="ew-check-inline">
-          <input v-model="showDisabledLore" type="checkbox" />
-          <span>显示已停用（{{ disabledLoreCount }}）</span>
-        </label>
-        <label v-if="globalLoreCount > 0" class="ew-check-inline">
-          <input v-model="showGlobalLore" type="checkbox" />
-          <span>显示全局书（{{ globalLoreCount }}）</span>
-        </label>
-      </div>
-      <p v-if="groupedVisibleLore.length === 0" class="ew-empty">当前条件下无可显示条目，仍可直接基于角色卡建档。</p>
-      <div v-else class="ew-lore-list">
-        <div v-for="group in groupedVisibleLore" :key="group.bookName" class="ew-lore-group">
-          <div class="ew-lore-group-head">
-            <span class="ew-lore-book">{{ group.bookName }}</span>
-            <span class="ew-pill">{{ sourceKindLabel(group.sourceKind) }}</span>
-            <span class="ew-muted">{{ group.selectedCount }}/{{ group.items.length }}</span>
-            <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" :disabled="busy || bootstrapAiBusy" @click="toggleBookAll(group.items)">
-              {{ group.allSelected ? '取消本组' : '全选本组' }}
-            </button>
-          </div>
-          <label
-            v-for="item in group.items"
-            :key="item.entry_key"
-            class="ew-lore-item"
-            :class="{ 'is-unchecked': !selectedLoreSet.has(item.entry_key) }"
-          >
-            <input type="checkbox" :checked="selectedLoreSet.has(item.entry_key)" :disabled="busy || bootstrapAiBusy" @change="toggleLoreEntry(item.entry_key)" />
-            <div class="ew-lore-item-body">
-              <div class="ew-lore-item-top">
-                <strong>{{ item.name }}</strong>
-                <span v-if="item.constant" class="ew-pill">常驻</span>
-                <span v-if="item.has_script" class="ew-pill is-warn">含脚本</span>
-                <span v-if="!item.enabled" class="ew-pill">已停用</span>
-                <span v-if="bootstrapExcludedReasons[item.entry_key] && !selectedLoreSet.has(item.entry_key)" class="ew-pill is-warn">
-                  AI 排除：{{ bootstrapExcludedReasons[item.entry_key] }}
-                </span>
-                <span class="ew-lore-len">{{ item.char_count }} 字</span>
-              </div>
-              <p v-if="item.preview" class="ew-lore-preview">{{ item.preview }}</p>
-            </div>
-          </label>
-        </div>
-      </div>
-      <div class="ew-row">
-        <button type="button" class="ew-btn ew-btn-primary" :disabled="busy || bootstrapAiBusy" @click="emit('confirm-bootstrap')">
-          {{ busy ? '建档中…' : '确认勾选并建立世界' }}
-        </button>
-        <button type="button" class="ew-btn ew-btn-ghost" :disabled="busy || bootstrapAiBusy" @click="emit('close-bootstrap-picker')">取消</button>
-      </div>
-    </section>
+    <BootstrapPicker v-if="bootstrap" :bootstrap="bootstrap" :busy="busy" :has-revision="!!revision"
+      @go-settings="emit('go-settings')" />
 
     <!-- 本轮焦点句 -->
     <section v-if="highlights.length > 0" class="ew-focus">

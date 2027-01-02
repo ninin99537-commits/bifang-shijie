@@ -4,7 +4,7 @@ import { compile, createRenderer, createSSRApp, h, isVNode, nextTick, ssrContext
 import { compileScript, parse } from 'vue/compiler-sfc';
 import { renderToString } from 'vue/server-renderer';
 import {
-  DirectorLedgerStateSchema, DirectorRuntimeStateSchema, DirectorSettingsSchema, EntityRecordSchema, LlmConfigSchema,
+  DirectorLedgerStateSchema, DirectorRuntimeStateSchema, DirectorSettingsSchema, EntityRecordSchema, LlmConfigSchema, RevisionSchema,
 } from '@/storage/schema';
 import DirectorPage from '@/ui/pages/DirectorPage.vue';
 import DirectorLedgerView from '@/ui/pages/DirectorLedgerView.vue';
@@ -66,8 +66,6 @@ const director = {
 };
 const now = {
   revision: null, scenes: [], immersive: true, busy: false, skillsEnabled: false,
-  bootstrapCatalog: null, bootstrapSelectedKeys: [], bootstrapExcludedReasons: {}, bootstrapAiBusy: false,
-  bootstrapHasSavedSelection: false, bootstrapBatchChars: 60000, bootstrapResumeInfo: null,
   unprocessedAiFloors: [], directorTopInspiration: inspiration, directorOnStageLabel: '等待开场',
 };
 const secrets = [
@@ -474,6 +472,20 @@ describe('商议、纸条和本幕建议', () => {
       [{ text: '先别开船', remaining_rounds: 4, snooze_rounds: 2 }],
       [{ text: '', remaining_rounds: 0, snooze_rounds: 2 }],
     ]);
+  });
+
+  it('此刻页的导演建议和已采纳内容也遵守当前版本的保密名单', async () => {
+    const revision = RevisionSchema.parse({
+      chat_id: 'port', rev_id: 'branch', created_at: 1, floor: 1, snapshot: { entities: [friend, covert] },
+    });
+    for (const content of [
+      { directorTopInspiration: { ...inspiration, public_reason: '暗桩就在岸边。' } },
+      { directorAdoptedText: '让暗桩先走。' },
+    ]) {
+      const props = { ...now, directorEnabled: true, revision, ...content };
+      expect(await render(NowPage, props)).not.toContain('暗桩');
+      expect(await render(NowPage, { ...props, immersive: false })).toContain('暗桩');
+    }
   });
 
   it('没有开启时完全隐藏本幕建议，开启后优先显示已采纳构想', async () => {

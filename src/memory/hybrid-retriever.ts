@@ -6,168 +6,31 @@ import {
   type EmbeddingConfig,
   type MemoryRecord,
   type MemoryRuntimeConfig,
-  type MemoryVector,
 } from '@/storage/schema';
 import type { WorldRepository } from '@/storage/repository';
-import { publicAccess, publicKnowledge } from '@/storage/visibility';
+import { publicAccess, type publicKnowledge } from '@/storage/visibility';
+import { clearVectorCaches, searchMemoryVectors } from './vector-search';
 import {
-  expandEntitiesWithDisclosures,
-  filterVisibleMemories,
-  resolveQueryEntityIds,
-  searchMemoriesL1,
+  rankLocalMemories,
+  searchCandidates,
+  selectSearchHits,
+  storedPublicAccess,
   takeRanked,
   type MemorySearchHit,
   type MemorySearchRequest,
   type MemorySearchResult,
 } from './retrieval';
-
 import {
   DecisionKeyPool,
   parseDecisionKeys,
   sharedDecisionKeyPool,
 } from './decision-key-pool';
-import {
-  isSystemOneEndpoint,
-  llmRerankerReady,
-  normalizeSystemOneUrl,
-  runLlmRerankBatch,
-  sanitizeSystemOneQuestions,
-  type RerankAnswers,
-} from './llm-reranker';
-export { DecisionKeyPool, parseDecisionKeys, llmRerankerReady };
+import { decisionsReady, normalizeDecisionsUrl, runDecisionBatch } from './llm-reranker';
+
+export { DecisionKeyPool, parseDecisionKeys, decisionsReady, normalizeDecisionsUrl };
+export { llmRerankerReady } from './llm-reranker';
+export { encodeF32Base64, decodeF32Base64, cosineSimilarity, prewarmMemoryVectors } from './vector-search';
 export type { EmbeddingConfig, DecisionsConfig, MemoryRuntimeConfig };
-
-// ── 向量 Base64 编解码与余弦相似度 ────────────────────────────
-export function encodeF32Base64(vec: number[] | Float32Array): string {
-  const f32 = vec instanceof Float32Array ? vec : new Float32Array(vec);
-  const bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
-  if (typeof btoa !== 'function') {
-    return Buffer.from(bytes).toString('base64');
-  }
-  const chunkSize = 0x8000;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
-export function decodeF32Base64(b64: string): Float32Array {
-  let bytes: Uint8Array;
-  if (typeof atob === 'function') {
-    const bin = atob(b64);
-    bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  } else {
-    const buf = Buffer.from(b64, 'base64');
-    // 复制独立对齐的 ArrayBuffer，防止 Buffer.pool 非 4 字节对齐导致 Float32Array RangeError
-    bytes = new Uint8Array(buf.byteLength);
-    bytes.set(buf);
-  }
-  const alignedLen = Math.floor(bytes.byteLength / 4) * 4;
-  const alignedBuf =
-    bytes.byteOffset % 4 === 0
-      ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + alignedLen)
-      : bytes.slice(0, alignedLen).buffer;
-  return new Float32Array(alignedBuf);
-}
-
-const DECODED_VEC_CACHE_MAX = 2000;
-const decodedVecCache = new Map<string, { encoded: string; vec: Float32Array }>();
-
-function getDecodedVector(rec: MemoryVector): Float32Array {
-  const key = `${rec.chat_id}::${rec.memory_id}::${rec.model}`;
-  const cached = decodedVecCache.get(key);
-  if (cached && cached.vec.length === rec.dimension && cached.encoded === rec.vec_f32b64) {
-    decodedVecCache.delete(key);
-    decodedVecCache.set(key, cached);
-    return cached.vec;
-  }
-  const vec = decodeF32Base64(rec.vec_f32b64);
-  decodedVecCache.set(key, { encoded: rec.vec_f32b64, vec });
-  if (decodedVecCache.size > DECODED_VEC_CACHE_MAX) {
-    const oldest = decodedVecCache.keys().next().value;
-    if (oldest !== undefined) decodedVecCache.delete(oldest);
-  }
-  return vec;
-}
-
-export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
-  const len = a.length;
-  if (!len || len !== b.length) return 0;
-  let dot = 0;
-  let na = 0;
-  let nb = 0;
-  for (let i = 0; i < len; i++) {
-    dot += a[i] * b[i];
-    na += a[i] * a[i];
-    nb += b[i] * b[i];
-  }
-  const denom = Math.sqrt(na) * Math.sqrt(nb);
-  return denom === 0 ? 0 : dot / denom;
-}
-
-// ── L2 Embedding（增量指纹 + RRF 融合） ───────────────────────
-function normalizeEmbeddingUrl(baseUrl: string): string {
-  const clean = baseUrl.trim().replace(/\/+$/, '');
-  if (!clean) return '';
-  if (/\/embeddings$/i.test(clean)) return clean;
-  if (/\/v\d+$/i.test(clean)) return `${clean}/embeddings`;
-  return `${clean}/v1/embeddings`;
-}
-
-function linkAbortSignal(
-  timeoutMs: number,
-  timeoutMessage: string,
-  external?: AbortSignal,
-): { controller: AbortController; cleanup: () => void } {
-  const controller = new AbortController();
-  if (external?.aborted) {
-    controller.abort(external.reason ?? new DOMException('已中断', 'AbortError'));
-    return { controller, cleanup: () => {} };
-  }
-  const timer = setTimeout(() => controller.abort(new Error(timeoutMessage)), timeoutMs);
-  const onAbort = () => controller.abort(external?.reason);
-  if (external) external.addEventListener('abort', onAbort, { once: true });
-  return {
-    controller,
-    cleanup: () => {
-      clearTimeout(timer);
-      external?.removeEventListener('abort', onAbort);
-    },
-  };
-}
-
-async function fetchEmbeddings(
-  cfg: EmbeddingConfig,
-  inputs: string[],
-  fetchFn: typeof fetch,
-  signal?: AbortSignal,
-): Promise<number[][]> {
-  if (signal?.aborted) throw signal.reason ?? new DOMException('已中断', 'AbortError');
-  const url = normalizeEmbeddingUrl(cfg.baseUrl);
-  const { controller, cleanup } = linkAbortSignal(cfg.timeoutMs ?? 20_000, 'Embedding 超时', signal);
-  try {
-    const res = await fetchFn(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(cfg.apiKey.trim() ? { Authorization: `Bearer ${cfg.apiKey.trim()}` } : {}),
-      },
-      body: JSON.stringify({ model: cfg.model.trim(), input: inputs }),
-      signal: controller.signal,
-    });
-    if (!res.ok) throw new Error(`Embedding HTTP ${res.status}`);
-    const data = (await res.json()) as {
-      data?: Array<{ embedding: number[]; index?: number }>;
-    };
-    const rows = (data.data ?? []).slice().sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
-    if (rows.length !== inputs.length) throw new Error('Embedding 返回条数不匹配');
-    return rows.map((r) => r.embedding);
-  } finally {
-    cleanup();
-  }
-}
 
 export function rrfFuse(
   l1Hits: MemorySearchHit[],
@@ -234,39 +97,8 @@ export function clearDecisionScoreCache(): void {
 
 /** 删聊/清空本聊时释放对应聊天的向量与评分缓存，防止跨聊内存残留 */
 export function clearRetrieverCaches(chatId?: string): void {
-  if (!chatId) {
-    decodedVecCache.clear();
-    virtualVectorCache.clear();
-    decisionScoreCache.clear();
-    greenlightScoreCache.clear();
-    return;
-  }
-  const prefix = `${chatId}::`;
-  for (const k of [...decodedVecCache.keys()]) {
-    if (k.startsWith(prefix)) decodedVecCache.delete(k);
-  }
-  for (const k of [...virtualVectorCache.keys()]) {
-    if (k.startsWith(prefix)) virtualVectorCache.delete(k);
-  }
-  decisionScoreCache.clear();
-  greenlightScoreCache.clear();
-}
-
-export function normalizeDecisionsUrl(url: string, model = ''): string {
-  const trimmed = String(url ?? '').trim();
-  if (!trimmed) return '';
-  if (isSystemOneEndpoint(trimmed, model)) return normalizeSystemOneUrl(trimmed);
-  if (trimmed.endsWith('#')) return trimmed.slice(0, -1).trim();
-  const clean = trimmed.replace(/\/+$/, '');
-  if (/\/decisions$/i.test(clean)) return clean;
-  if (/\/v1(?:beta)?$/i.test(clean)) return `${clean}/decisions`;
-  return `${clean}/v1beta/decisions`;
-}
-
-function sanitizeErrorSnippet(text: string, secret: string): string {
-  let out = String(text ?? '').trim().replace(/\s+/g, ' ');
-  if (secret && out.includes(secret)) out = out.split(secret).join('***');
-  return out.length > 160 ? `${out.slice(0, 160)}…` : out;
+  clearVectorCaches(chatId);
+  clearDecisionScoreCache();
 }
 
 function formatFullMemoryForFine(m: MemoryRecord): string {
@@ -327,113 +159,6 @@ async function runWithConcurrency<T, R>(
   return { results, failed };
 }
 
-const RETRYABLE_DECISION_HTTP = new Set([408, 500, 502, 503, 504, 520, 522, 524]);
-const SAFETY_BLOCK_RE = /PROHIBITED_CONTENT|HARM_CATEGORY|CONTENT_FILTER|SAFETY_BLOCK|\bSAFETY\b|blockReason/i;
-
-async function runDecisionBatch(
-  cfg: DecisionsConfig,
-  endpoint: string,
-  keys: string[],
-  input: string,
-  questions: Record<string, unknown>,
-  fetchFn: typeof fetch,
-  keyPool: DecisionKeyPool,
-  signal?: AbortSignal,
-  onProgress?: (stage: string) => void,
-): Promise<RerankAnswers> {
-  const primaryReady = Boolean(endpoint && keys.length > 0 && cfg.model.trim());
-  const fallbackCfg = llmRerankerReady(cfg.fallbackLlm) ? cfg.fallbackLlm! : null;
-  if (!primaryReady) {
-    if (fallbackCfg) return runLlmRerankBatch(fallbackCfg, input, Object.keys(questions), fetchFn, signal, questions);
-    throw new Error('Decisions Key 池或地址为空');
-  }
-  const systemOne = isSystemOneEndpoint(endpoint, cfg.model);
-  let lastErr = '';
-  let transientRetried = false;
-  const maxAttempts = Math.max(1, keys.length) + 1;
-  const bucket = `${endpoint}:${cfg.model.trim()}`;
-  const timeoutMs = cfg.timeoutMs ?? 15_000;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    if (signal?.aborted) throw signal.reason ?? new DOMException('已中断', 'AbortError');
-    const key = keyPool.acquire(keys, Date.now(), bucket);
-    if (!key) {
-      lastErr = '全部 Decisions Key 冷却中或正在使用';
-      break;
-    }
-    const leaseOwner = `ew_${attempt}_${Math.random().toString(36).slice(2, 7)}`;
-    keyPool.lease(key, timeoutMs + 2_000, leaseOwner);
-    const { controller, cleanup } = linkAbortSignal(timeoutMs, 'Decisions 超时', signal);
-    try {
-      const headers: Record<string, string> = systemOne
-        ? { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }
-        : { 'Content-Type': 'application/json', 'x-goog-api-key': key };
-      const body = systemOne
-        ? { model: cfg.model.trim(), state: input, questions: sanitizeSystemOneQuestions(questions) }
-        : { model: cfg.model.trim(), input, questions };
-      const res = await fetchFn(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-      if (res.status === 429) {
-        keyPool.cool(key, 60_000, Date.now(), 'http_429');
-        lastErr = 'HTTP 429 限流';
-        continue;
-      }
-      if (res.status === 401 || res.status === 403) {
-        const errText = await res.text().catch(() => '');
-        if (res.status === 403 && SAFETY_BLOCK_RE.test(errText)) {
-          lastErr = `Decisions 安全拦截: ${sanitizeErrorSnippet(errText, key)}`;
-          break;
-        }
-        keyPool.cool(key, 300_000, Date.now(), `http_${res.status}`);
-        lastErr = `HTTP ${res.status} 鉴权失败`;
-        continue;
-      }
-      if (!res.ok) {
-        const errText = await res.text();
-        const snippet = sanitizeErrorSnippet(errText, key);
-        lastErr = snippet ? `Decisions HTTP ${res.status}: ${snippet}` : `Decisions HTTP ${res.status}`;
-        if (RETRYABLE_DECISION_HTTP.has(res.status) && !transientRetried) {
-          transientRetried = true;
-          await new Promise((r) => setTimeout(r, 350));
-          continue;
-        }
-        break;
-      }
-      const data = await res.json().catch((err) => {
-        if (err instanceof SyntaxError) return null;
-        throw err;
-      }) as { answers?: RerankAnswers } | null;
-      const answers = data?.answers;
-      if (!answers || !Object.keys(questions).some(id => Number.isFinite(answers[id]?.score))) {
-        if (data && SAFETY_BLOCK_RE.test(JSON.stringify(data))) {
-          lastErr = 'Decisions 内容被安全策略拦截';
-          break;
-        }
-        keyPool.cool(key, 15_000, Date.now(), 'invalid_json_or_missing_answers');
-        lastErr = 'Decisions 响应缺少有效 answers 字段';
-        continue;
-      }
-      return answers;
-    } catch (err) {
-      if (signal?.aborted) throw signal.reason ?? err;
-      lastErr = controller.signal.aborted ? 'Decisions 超时' : sanitizeErrorSnippet(String(err), key);
-      if (controller.signal.aborted || transientRetried) break;
-      transientRetried = true;
-    } finally {
-      keyPool.release(key, leaseOwner);
-      cleanup();
-    }
-  }
-  if (fallbackCfg && !signal?.aborted) {
-    onProgress?.(isSystemOneEndpoint(fallbackCfg.baseUrl, fallbackCfg.model) ? '切换备用决策模型精排' : '切换备用快速模型精排');
-    return runLlmRerankBatch(fallbackCfg, input, Object.keys(questions), fetchFn, signal, questions);
-  }
-  throw new Error(lastErr || 'Decisions 精排失败');
-}
-
 /**
  * 两阶段零截断并发 Decisions 评分器：
  * - 候选 <= 40 条时跳过粗筛，直接并发用完整原文独立细评；
@@ -467,7 +192,7 @@ async function rerankWithDecisions(
   const scoreBatch = (input: string, questions: Record<string, unknown>, batchSignal: AbortSignal) =>
     runDecisionBatch(cfg, endpoint, keys, input, questions, fetchFn, keyPool, batchSignal, onProgress);
 
-  // 排序后再算内容指纹，避免候选顺序微调造成缓存穿透
+  // 与向量一样，只复用实际评分文本未变的结果。地点和标签不一定计入原记忆的指纹。
   const fingerprint = hashText(
     JSON.stringify({
       e: endpoint,
@@ -477,7 +202,9 @@ async function rerankWithDecisions(
       q: query.trim(),
       reserve,
       c: candidates
-        .map((h) => `${h.memory.memory_id}:${h.memory.content_hash}`)
+        .map(({ memory }) => JSON.stringify([
+          memory.memory_id, formatCompactMemoryForCoarse(memory), formatFullMemoryForFine(memory),
+        ]))
         .sort(),
     }),
   );
@@ -517,12 +244,9 @@ async function rerankWithDecisions(
           const answers = await scoreBatch(input, questions, batchSignal);
           const pairs: Array<[string, number]> = [];
           batch.forEach((h, i) => {
-            const score = answers[`c${i}`]?.score;
-            if (typeof score === 'number' && Number.isFinite(score)) pairs.push([h.memory.memory_id, score]);
+            const answer = answers['c' + i];
+            if (answer) pairs.push([h.memory.memory_id, answer.score]);
           });
-          if (pairs.length === 0) {
-            throw new Error('Decisions 粗筛返回结构无有效评分字段，已触发降级');
-          }
           return pairs;
         },
         signal,
@@ -587,20 +311,9 @@ async function rerankWithDecisions(
           const answers = await scoreBatch(input, questions, batchSignal);
           const entries: Array<[string, { score: number; confidence: number }]> = [];
           batch.forEach((h, i) => {
-            const ans = answers[`q${i}`];
-            if (ans && typeof ans.score === 'number' && Number.isFinite(ans.score)) {
-              entries.push([
-                h.memory.memory_id,
-                {
-                  score: ans.score,
-                  confidence: typeof ans.confidence === 'number' ? ans.confidence : 0,
-                },
-              ]);
-            }
+            const answer = answers['q' + i];
+            if (answer) entries.push([h.memory.memory_id, answer]);
           });
-          if (entries.length === 0) {
-            throw new Error('Decisions 返回结构无有效评分字段，已触发降级');
-          }
           return entries;
         },
         signal,
@@ -768,24 +481,11 @@ export async function selectSemanticGreenlightEntries(opts: {
             batchSignal,
             opts.onProgress,
           );
-          let validCount = 0;
           const pairs: Array<[string, { score: number; confidence: number }]> = [];
           batch.forEach((c, i) => {
-            const ans = answers[`g${i}`];
-            if (ans && typeof ans.score === 'number' && Number.isFinite(ans.score)) {
-              validCount++;
-              pairs.push([
-                c.id,
-                {
-                  score: ans.score,
-                  confidence: typeof ans.confidence === 'number' ? ans.confidence : 0,
-                },
-              ]);
-            }
+            const answer = answers['g' + i];
+            if (answer) pairs.push([c.id, answer]);
           });
-          if (batch.length > 0 && validCount === 0) {
-            throw new Error('绿灯语义补亮返回无有效评分字段');
-          }
           return pairs;
         },
         opts.signal,
@@ -824,58 +524,6 @@ export async function selectSemanticGreenlightEntries(opts: {
   }
 }
 
-const VIRTUAL_MEM_RE = /^(?:vrum|vthr):/;
-const L2_MIN_SIMILARITY = 0.25;
-async function storedAccess(repo: WorldRepository, chatId: string) {
-  const chat = await repo.getChat(chatId);
-  const head = chat?.head_rev_id && await repo.getRevision(chat.head_rev_id);
-  return head ? publicKnowledge(head, chat.comm_speed) : publicAccess();
-}
-const currentVector = (v: MemoryVector | undefined, m: MemoryRecord, dimension?: number): v is MemoryVector =>
-  !!v && v.content_hash === m.content_hash && (dimension === undefined || v.dimension === dimension);
-
-function buildMemoryEmbedText(m: MemoryRecord): string {
-  const parts = [
-    m.location?.trim(),
-    m.summary.trim(),
-    m.full_text?.trim(),
-    m.key_dialogue?.trim(),
-    m.concepts.length ? m.concepts.join(' ') : '',
-    m.open_hooks?.length ? m.open_hooks.join(' ') : '',
-  ].filter(Boolean);
-  return parts.join(' ').trim() || 'memory';
-}
-const VIRTUAL_VEC_CACHE_MAX = 300;
-const virtualVectorCache = new Map<string, MemoryVector>();
-
-function isVirtualMemoryId(memoryId: string): boolean {
-  return VIRTUAL_MEM_RE.test(memoryId);
-}
-
-function getVirtualVector(
-  chatId: string,
-  model: string,
-  memoryId: string,
-  contentHash: string,
-): MemoryVector | undefined {
-  const key = `${chatId}::${model}::${memoryId}`;
-  const hit = virtualVectorCache.get(key);
-  if (!hit || hit.content_hash !== contentHash) return undefined;
-  virtualVectorCache.delete(key);
-  virtualVectorCache.set(key, hit);
-  return hit;
-}
-
-function setVirtualVector(chatId: string, model: string, memoryId: string, vec: MemoryVector): void {
-  const key = `${chatId}::${model}::${memoryId}`;
-  if (virtualVectorCache.has(key)) virtualVectorCache.delete(key);
-  virtualVectorCache.set(key, vec);
-  if (virtualVectorCache.size > VIRTUAL_VEC_CACHE_MAX) {
-    const oldest = virtualVectorCache.keys().next().value;
-    if (oldest !== undefined) virtualVectorCache.delete(oldest);
-  }
-}
-
 // ── 统一三路满配 + 逐级优雅降级入口 ──────────────────────────
 export interface HybridSearchOptions {
   chatId: string;
@@ -887,6 +535,10 @@ export interface HybridSearchOptions {
   /** 可选：专供 L3 Decisions 使用的完整分段上下文（不传时沿用 request.query） */
   l3Query?: string;
   pendingIds?: ReadonlySet<string>;
+  /** 已固定的版本同时决定查询与记忆字段能否外发。 */
+  publicView?: Pick<ReturnType<typeof publicKnowledge>, 'visible' | 'projectMemory'>;
+  /** 调用方已知的额外保密原文，与版本可见范围取交集。 */
+  hiddenTexts?: readonly string[];
   /** 可选 L2 Embedding 单次请求超时覆盖（不覆盖用户显式配置的 embedding.timeoutMs） */
   l2TimeoutMs?: number;
   /** 可选 L3 Decisions 单次请求超时覆盖（不覆盖用户显式配置的 decisions.timeoutMs） */
@@ -904,65 +556,6 @@ export interface HybridSearchOptions {
   signal?: AbortSignal;
 }
 
-/**
- * 推演落盘后后台异步预热 Embedding 向量：
- * 只计算尚未入库或 content_hash 变化的真实记忆，避免玩家点发送时才临时批量建索引导致超时。
- */
-export async function prewarmMemoryVectors(opts: {
-  chatId: string;
-  repo: WorldRepository;
-  memories: readonly MemoryRecord[];
-  dimension?: number;
-  config?: MemoryRuntimeConfig;
-  fetchFn?: typeof fetch;
-  signal?: AbortSignal;
-}): Promise<number> {
-  const embCfg = opts.config?.embedding;
-  if (!embCfg?.baseUrl?.trim() || !embCfg.model.trim()) return 0;
-  const { projectMemory } = await storedAccess(opts.repo, opts.chatId);
-  const realMems = opts.memories.filter(m => !isVirtualMemoryId(m.memory_id)).flatMap(projectMemory);
-  if (realMems.length === 0) return 0;
-  const fetchFn = opts.fetchFn ?? fetch;
-  const modelKey = embCfg.model.trim();
-  const existing = await opts.repo.getVectorsByModel(opts.chatId, modelKey);
-  const vecByMemId = new Map(existing.map((v) => [v.memory_id, v]));
-  const dirty = realMems.filter(m => !currentVector(vecByMemId.get(m.memory_id), m, opts.dimension));
-  if (dirty.length === 0) return 0;
-
-  const EMBED_BATCH_SIZE = 32;
-  let embedded = 0;
-  for (let offset = 0; offset < dirty.length; offset += EMBED_BATCH_SIZE) {
-    if (opts.signal?.aborted) break;
-    const chunk = dirty.slice(offset, offset + EMBED_BATCH_SIZE);
-    const encoded = await fetchEmbeddings(
-      embCfg,
-      chunk.map((m) => buildMemoryEmbedText(m)),
-      fetchFn,
-      opts.signal,
-    );
-    const toPersist: MemoryVector[] = chunk.map((m, idx) => ({
-      memory_id: m.memory_id,
-      model: modelKey,
-      chat_id: opts.chatId,
-      dimension: encoded[idx].length,
-      content_hash: m.content_hash,
-      vec_f32b64: encodeF32Base64(encoded[idx]),
-      updated_at: Date.now(),
-    }));
-    if (toPersist.length > 0) {
-      await opts.repo.upsertVectors(toPersist);
-      embedded += toPersist.length;
-    }
-  }
-  return embedded;
-}
-
-export function decisionsReady(cfg?: DecisionsConfig): boolean {
-  if (!cfg || cfg.enabled === false) return false;
-  const googleOk = Boolean(cfg.baseUrl.trim() && cfg.model.trim() && parseDecisionKeys(cfg.keysRaw).length);
-  return googleOk || llmRerankerReady(cfg.fallbackLlm);
-}
-
 export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<MemorySearchResult> {
   const fetchFn = opts.fetchFn ?? fetch;
   const keyPool = opts.keyPool ?? defaultKeyPool;
@@ -973,46 +566,27 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
   const effectiveL3Query = (opts.l3Query ?? opts.request.query).trim();
   const useDecisions = !opts.skipL3 && !!effectiveL3Query && decisionsReady(decCfg);
   const needsPublic = opts.pendingIds || useDecisions || opts.config?.embedding?.baseUrl.trim();
-  const access = !needsPublic ? undefined : opts.request.entities
-    ? publicAccess(opts.request.entities) : await storedAccess(opts.repo, opts.chatId);
-  const decReady = useDecisions && access?.visible(effectiveL3Query);
+  opts.onProgress?.('本地检索');
+  const scoped = searchCandidates(opts.allMemories, opts.disclosureEdges, opts.request);
+  if (!needsPublic) return rankLocalMemories(scoped, opts.disclosureEdges, opts.request);
+
+  const view = opts.publicView ?? await storedPublicAccess(opts.repo, opts.chatId);
+  // 新一轮实体表可能比落盘版本更新，不能让任何一侧的保密信息外发。
+  const extra = opts.hiddenTexts?.length || (!opts.publicView && opts.request.entities)
+    ? publicAccess(opts.request.entities, [...(opts.hiddenTexts ?? [])]) : undefined;
+  const visible = (text: string) => view.visible(text) && (!extra || extra.visible(text));
+  const decReady = useDecisions && visible(effectiveL3Query);
   const preFetchLimit = Math.min(300, Math.max(limit * 2, decReady ? 80 : 24));
 
-  // 若调用方显式限定了 entity_ids（与 L1 同源口径），先过滤一次并直接复用，不再重复过滤第二遍
-  opts.onProgress?.('本地检索');
-  const effectiveStrictScope =
-    opts.request.strict_entity_scope ?? Boolean(opts.request.entity_ids?.length);
-  const allVisible = filterVisibleMemories(
-    opts.allMemories,
-    opts.request.ancestor_rev_ids,
-    opts.request.max_order,
-    opts.request.kinds,
-  );
-  const scopedEntityIds =
-    effectiveStrictScope && opts.request.entity_ids?.length
-      ? expandEntitiesWithDisclosures(
-          resolveQueryEntityIds(opts.request.entity_ids, '', opts.request.entities),
-          opts.disclosureEdges,
-          opts.request.max_order,
-          opts.request.entities,
-        )
-      : null;
-  const visibleMems = scopedEntityIds?.size
-    ? allVisible.filter((m) =>
-        [...m.owner_ids, ...m.entity_ids].some((id) => scopedEntityIds.has(id)),
-      )
-    : allVisible;
-  const remoteMems = access ? visibleMems.flatMap(access.projectMemory) : [];
-  // 主 AI 的约定池只能使用公开副本。幕后查询仍在本地保留私密记忆。
-  const l1 = searchMemoriesL1(opts.pendingIds ? remoteMems : visibleMems, opts.disclosureEdges, {
-    ...opts.request,
-    strict_entity_scope: false,
-    limit: preFetchLimit,
-  });
+  const projected = scoped.flatMap(view.projectMemory);
+  const remoteMems = extra ? projected.flatMap(extra.projectMemory) : projected;
+  // 幕后跳过精排时允许本地读取私密原件。公开召回即使降级也只能回到公开副本。
+  const local = opts.skipL3 && !opts.pendingIds
+    ? remoteMems.concat(scoped.filter(m => m.visibility === 'secret' || m.kind === 'reflection'))
+    : remoteMems;
+  const l1 = rankLocalMemories(local, opts.disclosureEdges, { ...opts.request, limit: preFetchLimit });
 
   // L2 Embedding（单次在线最多补算 32 条防卡死发送，超量旧记忆自动后台异步补算）
-  const EMBED_BATCH_SIZE = 32;
-  const maxInlineEmbed = opts.maxInlineEmbed ?? 32;
   const rawEmbCfg = opts.config?.embedding;
   const embCfg =
     rawEmbCfg && opts.l2TimeoutMs && rawEmbCfg.timeoutMs === undefined
@@ -1023,83 +597,15 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
   if (
     embCfg?.baseUrl?.trim() &&
     embCfg.model.trim() &&
-    access?.visible(opts.request.query) &&
+    visible(opts.request.query) &&
     remoteMems.length > 0
   ) {
     try {
       opts.onProgress?.('向量匹配');
-      const [qVecRaw] = await fetchEmbeddings(embCfg, [opts.request.query], fetchFn, opts.signal);
-      const qVec = new Float32Array(qVecRaw);
-      const existing = await opts.repo.getVectorsByModel(opts.chatId, embCfg.model.trim());
-      const vecByMemId = new Map(existing.map((v) => [v.memory_id, v]));
-      const modelKey = embCfg.model.trim();
-      for (const m of remoteMems) {
-        if (!isVirtualMemoryId(m.memory_id)) continue;
-        const cached = getVirtualVector(opts.chatId, modelKey, m.memory_id, m.content_hash);
-        if (cached) vecByMemId.set(m.memory_id, cached);
-      }
-      const dirtyAll = remoteMems.filter(m => !currentVector(vecByMemId.get(m.memory_id), m, qVec.length));
-      // 在线仅即时补算最近优先的 maxInlineEmbed 条，剩余积压交后台异步预热，绝不堵死发送按钮
-      const dirtyInline =
-        dirtyAll.length > maxInlineEmbed
-          ? [...dirtyAll]
-              .sort((a, b) => b.reveal_order - a.reveal_order || b.created_at - a.created_at)
-              .slice(0, maxInlineEmbed)
-          : dirtyAll;
-      for (let offset = 0; offset < dirtyInline.length; offset += EMBED_BATCH_SIZE) {
-        const chunk = dirtyInline.slice(offset, offset + EMBED_BATCH_SIZE);
-        const texts = chunk.map((m) => buildMemoryEmbedText(m));
-        const encoded = await fetchEmbeddings(embCfg, texts, fetchFn, opts.signal);
-        const toPersist: MemoryVector[] = [];
-        for (let idx = 0; idx < chunk.length; idx++) {
-          const m = chunk[idx];
-          const vecRec: MemoryVector = {
-            memory_id: m.memory_id,
-            model: modelKey,
-            chat_id: opts.chatId,
-            dimension: encoded[idx].length,
-            content_hash: m.content_hash,
-            vec_f32b64: encodeF32Base64(encoded[idx]),
-            updated_at: Date.now(),
-          };
-          vecByMemId.set(m.memory_id, vecRec);
-          if (isVirtualMemoryId(m.memory_id)) {
-            setVirtualVector(opts.chatId, modelKey, m.memory_id, vecRec);
-          } else {
-            toPersist.push(vecRec);
-          }
-        }
-        if (toPersist.length > 0) {
-          await opts.repo.upsertVectors(toPersist);
-        }
-      }
-      if (dirtyAll.length > dirtyInline.length) {
-        const inlineIds = new Set(dirtyInline.map((m) => m.memory_id));
-        const backlog = dirtyAll.filter(
-          (m) => !inlineIds.has(m.memory_id) && !isVirtualMemoryId(m.memory_id),
-        );
-        if (backlog.length > 0) {
-          void prewarmMemoryVectors({
-            chatId: opts.chatId,
-            repo: opts.repo,
-            memories: backlog,
-            dimension: qVec.length,
-            config: opts.config,
-            fetchFn,
-          }).catch(() => undefined);
-        }
-      }
-
-      l2Hits = takeRanked(remoteMems
-        .map((m) => {
-          const rec = vecByMemId.get(m.memory_id);
-          if (!currentVector(rec, m, qVec.length)) return null;
-          const sim = cosineSimilarity(qVec, getDecodedVector(rec));
-          if (sim < L2_MIN_SIMILARITY) return null;
-          return { memory: m, score: sim, reasons: [`vec:${sim.toFixed(2)}`] } as MemorySearchHit;
-        })
-        .filter((x): x is MemorySearchHit => Boolean(x))
-        .sort((a, b) => b.score - a.score), preFetchLimit, opts.request.reserve);
+      l2Hits = await searchMemoryVectors({
+        chatId: opts.chatId, repo: opts.repo, config: embCfg, query: opts.request.query, memories: remoteMems,
+        limit: preFetchLimit, reserve: opts.request.reserve, maxInlineEmbed: opts.maxInlineEmbed, fetchFn, signal: opts.signal,
+      });
       l2Ok = true;
     } catch (err) {
       degradeReasons.push(`L2降级: ${err instanceof Error ? err.message : String(err)}`);
@@ -1114,13 +620,9 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
   const pending = opts.pendingIds?.size ? remoteMems.filter(m => opts.pendingIds!.has(m.memory_id)) : [];
   let l3Input: MemorySearchHit[] = [];
   if (decReady && remoteMems.length > 0) {
-    const remoteById = new Map(remoteMems.map(m => [m.memory_id, m]));
     const ranked = new Map<string, MemorySearchHit>();
     for (const memory of pending) ranked.set(memory.memory_id, { memory, score: 0, reasons: ['未结事项'] });
-    for (const hit of baseCandidates) {
-      const memory = remoteById.get(hit.memory.memory_id);
-      if (memory) ranked.set(memory.memory_id, { ...hit, memory });
-    }
+    for (const hit of baseCandidates) ranked.set(hit.memory.memory_id, hit);
     const supplement = remoteMems.filter(m => !ranked.has(m.memory_id));
     if (remoteMems.length > FULL_COARSE_LIMIT) {
       const priority = (m: MemoryRecord) =>
@@ -1187,7 +689,7 @@ export async function searchMemoriesHybrid(opts: HybridSearchOptions): Promise<M
     : l3 === 'off' ? 'fallback_local' : 'degraded_no_l2';
 
   return {
-    hits: takeRanked(finalCandidates, limit, opts.request.reserve),
+    hits: selectSearchHits(finalCandidates, limit, opts.request, opts.pendingIds),
     mode,
     degrade_reasons: degradeReasons,
     radar: `${l1.radar}｜通道=${mode}${l3 === 'partial' ? '（精排部分成功）' : ''}`,

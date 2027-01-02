@@ -9,7 +9,6 @@ import {
   formatStoryTimeWithWeekday,
   resourceFieldName,
   formatThreadContent,
-  hashText,
   isNarrativeRecord,
   isUncertainMemory,
   isEntityRecentlyRevealed,
@@ -24,8 +23,13 @@ import {
   type RelationEdge,
   type Revision,
   type WorldSnapshot,
-  type ThreadRecord,
 } from '@/storage/schema';
+import { formatWorldThread, ongoing, partitionPublicSnapshot, recentlyCompleted } from './snapshot-recall';
+
+export {
+  buildSnapshotRecallCandidates, collectReachablePublicRumors, LOCAL_AMBIENT_RUMOR_LIMIT,
+  partitionPublicWorldThreads, partitionSnapshotRecall, UPCOMING_PUBLIC_THREAD_LIMIT, type SnapshotRecall,
+} from './snapshot-recall';
 
 export interface WorldbookEntrySpec {
   id: string;
@@ -42,8 +46,6 @@ export interface WorldbookEntrySpec {
 
 export const WORLDBOOK_PREFIX = '【彼方世界】';
 export const CHRONICLE_INDEX_LIMIT = 250;
-export const LOCAL_AMBIENT_RUMOR_LIMIT = 3;
-export const UPCOMING_PUBLIC_THREAD_LIMIT = 3;
 
 const GENDER_ZH: Record<EntityGender, string> = {
   female: '女',
@@ -138,15 +140,6 @@ function formatRelationAnchorLine(
   return parts.join('｜');
 }
 
-function recentlyCompleted(t: ThreadRecord, day: number | null, floor?: number): boolean {
-  if (t.status !== 'completed') return false;
-  return day != null && t.ended_day != null
-    ? day >= t.ended_day && day - t.ended_day <= 3
-    : floor != null && t.ended_floor != null && floor >= t.ended_floor && floor - t.ended_floor <= 6;
-}
-
-const ongoing = (t: ThreadRecord) => t.status === 'active' || t.status === 'incubating' || t.status === 'converging';
-
 /** 当地只留下能观察到的表象，不带出暗线内情。 */
 function localSigns(snap: WorldSnapshot, regionIds: ReadonlySet<string>, day: number | null,
   floor?: number, visible = buildSecretNameFilter(snap.entities)): string[] {
@@ -193,178 +186,6 @@ export function projectBackstageEnvironment(
   return [...audiences].map(([text, names]) => `- ${names.join('、')}｜${text}`).join('\n');
 }
 
-/** 公开传闻按实际所在地判断，地区路径只在展示时倒序。 */
-export function collectReachablePublicRumors(rev: Revision, commSpeed?: CommSpeed) {
-  const view = publicKnowledge(rev, commSpeed);
-  return partitionRumors(view.revision, view.reachable);
-}
-
-function partitionRumors(rev: Revision, reachable: ReturnType<typeof reachableRumorsAt>) {
-  const snap = rev.snapshot;
-  const entityById = new Map(snap.entities.map((e) => [e.entity_id, e]));
-  const playerRegionChain = resolveRegionChain(rev.player_region_id, entityById).reverse();
-
-  // 蓝灯仅保底本地最新 3 条当街头环境底噪（无本地传闻且总数 <=3 时兜底显示），其余全部交给混合召回
-  const localOnly = reachable.filter((x) => x.relation === 'local');
-  const ambientBlueLight =
-    localOnly.length > 0
-      ? localOnly.slice(-LOCAL_AMBIENT_RUMOR_LIMIT)
-      : reachable.length <= LOCAL_AMBIENT_RUMOR_LIMIT
-        ? reachable
-        : [];
-  const ambientIds = new Set(ambientBlueLight.map((x) => x.rumor.rumor_id));
-  const recallable = reachable.filter((x) => !ambientIds.has(x.rumor.rumor_id));
-
-  return { playerRegionChain, reachable, ambientBlueLight, recallable };
-}
-
-function formatWorldThread(t: ThreadRecord): string {
-  return t.status === 'completed' ? `【刚爆发】${t.title}：${t.result || t.content}`
-    : `${t.title}${t.due_label ? `（${t.due_label}）` : ''}：${t.content}`;
-}
-
-/** 刚爆发的公开事件优先入蓝灯，其余按紧迫程度分配，超出名额的进入召回池。 */
-export function partitionPublicWorldThreads(
-  rev: Revision,
-  playerRegionIdSet: ReadonlySet<string>,
-): { ambientBlueLight: ThreadRecord[]; recallable: ThreadRecord[] } {
-  return partitionThreads(publicKnowledge(rev).revision, playerRegionIdSet);
-}
-
-function partitionThreads(rev: Revision, playerRegionIdSet: ReadonlySet<string>) {
-  const scored = rev.snapshot.threads
-    .filter(t => (t.kind === 'schedule' || t.kind === 'world_plot') &&
-      (ongoing(t) || (t.kind === 'world_plot' && recentlyCompleted(t, rev.story_day, rev.floor))))
-    .map((t) => {
-      let score = 0;
-      if (t.status === 'converging') score += 50;
-      if (t.location_region_id && playerRegionIdSet.has(t.location_region_id)) score += 20;
-      if (t.due_day !== null && rev.story_day !== null) {
-        const diff = t.due_day - rev.story_day;
-        if (diff >= 0 && diff <= 5) score += 30 - diff * 4;
-      }
-      if (t.kind === 'schedule') score += 10;
-      return { t, score };
-    })
-    .sort((a, b) => Number(b.t.status === 'completed') - Number(a.t.status === 'completed') || b.score - a.score);
-
-  const ambientBlueLight = scored.slice(0, UPCOMING_PUBLIC_THREAD_LIMIT).map((x) => x.t);
-  const recallable = scored.slice(UPCOMING_PUBLIC_THREAD_LIMIT).map((x) => x.t);
-  return { ambientBlueLight, recallable };
-}
-
-/** 将未入蓝灯的可达公开传闻与公开世界线投影为混合召回候选 */
-export function buildSnapshotRecallCandidates(rev: Revision, commSpeed?: CommSpeed): MemoryRecord[] {
-  return partitionSnapshotRecall(rev, commSpeed).candidates;
-}
-
-export function partitionSnapshotRecall(source: Revision, commSpeed?: CommSpeed) {
-  const { revision: rev, reachable } = publicKnowledge(source, commSpeed);
-  const { playerRegionChain, recallable: recallRumors } = partitionRumors(rev, reachable);
-  const playerRegionIdSet = new Set(playerRegionChain.map((r) => r.entity_id));
-  const { recallable: recallThreads, ambientBlueLight } = partitionThreads(rev, playerRegionIdSet);
-  const entityById = new Map(rev.snapshot.entities.map((e) => [e.entity_id, e]));
-  const isPublicEntity = (id: string): boolean => {
-    const e = entityById.get(id);
-    return Boolean(e && e.status !== 'archived');
-  };
-  const out: MemoryRecord[] = [];
-
-  for (const { rumor, delayDays } of recallRumors) {
-    const regionEnt =
-      rumor.origin_region_id && isPublicEntity(rumor.origin_region_id)
-        ? entityById.get(rumor.origin_region_id)
-        : undefined;
-    const entityIds = [
-      ...new Set(
-        [
-          ...(rumor.origin_region_id && isPublicEntity(rumor.origin_region_id)
-            ? [rumor.origin_region_id]
-            : []),
-          ...rumor.channels.filter((c) => isPublicEntity(c)),
-        ].filter(Boolean),
-      ),
-    ];
-    const delayLabel = delayDays > 0 ? `外地传闻（约${delayDays}天前）` : '公开传闻';
-    out.push({
-      memory_id: `vrum:${rumor.rumor_id}`,
-      chat_id: rev.chat_id,
-      kind: 'rumor',
-      owner_ids: [],
-      entity_ids: entityIds,
-      focal_entity_ids: entityIds.slice(0, 2),
-      concepts: ['传闻', ...(regionEnt ? [regionEnt.name] : [])],
-      open_hooks: [],
-      location: regionEnt?.name,
-      summary: rumor.mutated_text,
-      propagation_path: [],
-      source_type: 'rumor',
-      source_detail: delayLabel,
-      visibility: 'public',
-      salience: 'normal',
-      pinned: false,
-      locked: false,
-      reveal_order: rev.story_order,
-      created_rev_id: rev.rev_id,
-      invalidated_rev_ids: [],
-      content_hash: hashText(`rumor:${rumor.rumor_id}:${rumor.mutated_text}`),
-      story_time: rev.story_time,
-      story_day: rumor.created_day ?? rev.story_day,
-      created_at: rev.created_at,
-    });
-  }
-
-  const pending = rev.snapshot.threads.filter(t => t.kind === 'promise' && t.status === 'active');
-  for (const t of [...pending, ...recallThreads]) {
-    const promise = t.kind === 'promise';
-    const owner = t.owner_id ? entityById.get(t.owner_id)?.name : undefined;
-    const summary = promise
-      ? `未了约定·${owner || '主角'}「${t.title}」${formatThreadContent(t)}${formatPromiseTime(t)}`
-      : formatWorldThread(t);
-    const regName =
-      t.location_region_id && isPublicEntity(t.location_region_id)
-        ? entityById.get(t.location_region_id)?.name
-        : undefined;
-    const entityIds = [
-      ...new Set([
-        ...(t.owner_id && isPublicEntity(t.owner_id) ? [t.owner_id] : []),
-        ...(t.location_region_id && isPublicEntity(t.location_region_id)
-          ? [t.location_region_id]
-          : []),
-        ...t.counterparty_ids.filter((id) => isPublicEntity(id)),
-      ]),
-    ];
-    out.push({
-      memory_id: `vthr:${t.thread_id}`,
-      chat_id: rev.chat_id,
-      kind: 'episodic',
-      owner_ids: t.owner_id && isPublicEntity(t.owner_id) ? [t.owner_id] : [],
-      entity_ids: entityIds,
-      focal_entity_ids: entityIds.slice(0, 2),
-      concepts: [promise ? '未了约定' : t.kind === 'schedule' ? '公开日程' : '世界动态', t.title],
-      open_hooks: t.catalyst ? [t.catalyst] : [],
-      location: regName,
-      summary,
-      propagation_path: [],
-      source_type: 'system',
-      source_detail: promise ? '进行中的约定，不代表已经履行' : t.kind === 'schedule' ? '公开日程' : '公开世界事态',
-      visibility: 'public',
-      salience: t.status === 'converging' ? 'high' : 'normal',
-      pinned: false,
-      locked: false,
-      reveal_order: rev.story_order,
-      created_rev_id: rev.rev_id,
-      invalidated_rev_ids: [],
-      content_hash: hashText(JSON.stringify([t.thread_id, summary, t.catalyst, regName])),
-      story_time: t.last_progress_time || rev.story_time,
-      story_day: rev.story_day,
-      created_at: rev.created_at,
-    });
-  }
-
-  return { candidates: out, ambientBlueLight };
-}
-
 function visibleAliasesForEntity(
   entity: EntityRecord,
   rev: Revision,
@@ -407,10 +228,12 @@ export function projectWorldbookEntries(
   source: Revision,
   opts?: WorldbookOptions,
 ): WorldbookEntrySpec[] {
-  const { revision: rev, entities, reachable, visible, projectMemory } = publicKnowledge(source, opts?.commSpeed);
+  const view = publicKnowledge(source, opts?.commSpeed);
+  const { revision: rev, entities, visible, projectMemory } = view;
+  const { entityById, playerRegionChain, playerRegionIdSet, ambientRumors, ambientBlueLight: publicThreads, pending } =
+    partitionPublicSnapshot(view);
   const snap = rev.snapshot;
   const entries: WorldbookEntrySpec[] = [];
-  const entityById = new Map(entities.map(e => [e.entity_id, e]));
   const schemes = opts?.hideWriterSchemes ? undefined :
     new Map(source.snapshot.entities.map(e => [e.entity_id, e.state.secret_scheme]));
   const safeScheme = buildSecretNameFilter(source.snapshot.entities);
@@ -441,9 +264,6 @@ export function projectWorldbookEntries(
   const deceasedNpcs = npcs.filter((e) => e.status === 'deceased');
   const playerRegion = rev.player_region_id ? entityById.get(rev.player_region_id) : undefined;
 
-  const { playerRegionChain, ambientBlueLight: ambientRumors } = partitionRumors(rev, reachable);
-  const playerRegionIdSet = new Set(playerRegionChain.map((r) => r.entity_id));
-  const { ambientBlueLight: publicThreads } = partitionThreads(rev, playerRegionIdSet);
   const publicMetrics = snap.metrics;
   const activeContinuation = (snap.continuation_points ?? []).map((s) => s.trim()).filter(Boolean);
   const proto = snap.protagonist;
@@ -782,9 +602,7 @@ export function projectWorldbookEntries(
           .filter((m) => m.unresolved)
           .map((m) => `对${nameOf(r.to_id)}：${m.label}`),
       );
-    const publicPromises = snap.threads.filter(
-      t => t.kind === 'promise' && t.owner_id === npc.entity_id && t.status === 'active',
-    );
+    const publicPromises = pending.filter(t => t.owner_id === npc.entity_id);
     const rawSecretScheme = schemes?.get(npc.entity_id)?.trim() || '';
     const directorScheme = safeScheme(rawSecretScheme) ? rawSecretScheme : '';
     // 蓝灯【活跃众人近况】已包含 位置/在做/打算，绿灯只补充深度静态档案、深层状态与写手控场底牌，不再重复输出

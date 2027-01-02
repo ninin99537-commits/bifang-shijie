@@ -8,12 +8,20 @@ import {
   type MemoryMode,
   type MemoryRecord,
 } from '@/storage/schema';
-import { isMemoryInvalidatedInBranch } from '@/storage/repository';
+import { isMemoryInvalidatedInBranch, type WorldRepository } from '@/storage/repository';
+import { publicAccess, publicKnowledge } from '@/storage/visibility';
+
+/** 只在没有固定版本的公开视图时读取当前头。实体表本身不能判断传闻是否已传到当地。 */
+export async function storedPublicAccess(repo: WorldRepository, chatId: string) {
+  const chat = await repo.getChat(chatId);
+  const head = chat?.head_rev_id && await repo.getRevision(chat.head_rev_id);
+  return head ? publicKnowledge(head, chat.comm_speed) : publicAccess();
+}
 
 export interface MemorySearchRequest {
   query: string;
   entity_ids?: string[];
-  /** 是否将结果严格限定在 entity_ids（含合并谱系与已揭晓等价类）内；默认 false 允许 2-hop 图扩散捞出共享概念的关联旧账 */
+  /** 默认按明确编号限定范围，纯人名或别名用作关联线索。true 强制限定，false 允许图扩散。 */
   strict_entity_scope?: boolean;
   /** 可选当前快照实体表：用于自动把人名/别名解析为 entity_id，并从 query 文本里识别提及实体 */
   entities?: readonly EntityRecord[];
@@ -39,20 +47,27 @@ export function takeRanked(
   hits: MemorySearchHit[],
   limit: number,
   reserve?: MemorySearchRequest['reserve'],
-  tokens?: (hit: MemorySearchHit) => Set<string>,
+  tokens?: (hit: MemorySearchHit) => Set<string> | undefined,
 ): MemorySearchHit[] {
   if (!reserve && !tokens) return hits.slice(0, limit);
   const quotas = reserve ? [reserve.others, reserve.chronicles] : [0];
-  const seen = quotas.map(() => [] as Set<string>[]);
+  const seen = new Map<string, Set<string>[]>();
   const selected: MemorySearchHit[] = [];
   const reserved = new Set<MemorySearchHit>();
   for (const hit of hits) {
     const group = reserve && isNarrativeRecord(hit.memory) ? 1 : 0;
     if (selected.length >= limit && quotas[group] <= 0) continue;
-    if (tokens) {
-      const set = tokens(hit);
-      if (seen[group].some(s => jaccard(s, set) > 0.65)) continue;
-      seen[group].push(set);
+    const set = tokens?.(hit);
+    if (set?.size) {
+      // 相同叙述也可能是不同人的独立证词或不同的转述路径。
+      const m = hit.memory;
+      const witnesses = m.owner_ids.length ? m.owner_ids : m.entity_ids;
+      const key = JSON.stringify([m.kind, m.source_type, [...witnesses].sort(), m.origin_memory_id,
+        m.propagation_path, !!m.is_fallible]);
+      const previous = seen.get(key) ?? [];
+      if (previous.some(s => jaccard(s, set) > 0.65)) continue;
+      previous.push(set);
+      seen.set(key, previous);
     }
     selected.push(hit);
     if (quotas[group] > 0 && reserved.size < limit) {
@@ -363,35 +378,62 @@ function runHeteroGraphPpr(
   return scores;
 }
 
-/**
- * L1 本地四路混合检索（对齐 shujuku）：
- * 实体主次权重 (0.35) + BM25F 分域 (0.30) + 概念余弦 (0.20) + 异构图 2-hop PPR (0.15)
- * + 延迟揭晓打通 + 双时态失效门禁 + 稀有度 + 时间桶均衡 + MMR + 盲区雷达
- */
+/** 合并各路结果后重新去重。未结约定和立约原话各有自己的名额。 */
+export function selectSearchHits(
+  hits: MemorySearchHit[],
+  limit: number,
+  req: MemorySearchRequest,
+  pendingIds?: ReadonlySet<string>,
+  indexed?: Map<MemoryRecord, Set<string>>,
+): MemorySearchHit[] {
+  if (req.dedup === false) return takeRanked(hits, limit, req.reserve);
+  return takeRanked(hits, limit, req.reserve, ({ memory: m }) => {
+    if (pendingIds?.has(m.memory_id)) return undefined;
+    // 本地按词项去重，融合后按完整事实字段比较，避免仅编号或原话不同的独立命中被合并。
+    return indexed?.get(m) ?? new Set([m.summary, m.full_text, m.key_dialogue, m.location]
+      .flatMap(value => value?.trim() ? [value.trim()] : []));
+  });
+}
+
+/** 本地排名、向量匹配和精排共享同一个候选集，显式范围不由查询正文扩大。 */
+export function searchCandidates(
+  allMemories: readonly MemoryRecord[],
+  disclosureEdges: DisclosureEdge[],
+  req: MemorySearchRequest,
+): MemoryRecord[] {
+  const visible = filterVisibleMemories(allMemories, req.ancestor_rev_ids, req.max_order, req.kinds);
+  if (!req.entity_ids?.length || req.strict_entity_scope === false) return visible;
+  const ids = resolveQueryEntityIds(req.entity_ids, '', req.entities);
+  if (!ids.length) return visible;
+  if (req.strict_entity_scope === undefined) {
+    const resolved = new Set(ids.map(id => id.toLowerCase()));
+    const hasId = req.entity_ids.some(ref => typeof ref === 'string' && resolved.has(ref.trim().toLowerCase()));
+    if (!hasId) return visible;
+  }
+  const scope = expandEntitiesWithDisclosures(ids, disclosureEdges, req.max_order, req.entities);
+  return visible.filter(m => m.owner_ids.some(id => scope.has(id)) || m.entity_ids.some(id => scope.has(id)));
+}
+
 export function searchMemoriesL1(
   allMemories: MemoryRecord[],
   disclosureEdges: DisclosureEdge[],
   req: MemorySearchRequest,
 ): MemorySearchResult {
+  return rankLocalMemories(searchCandidates(allMemories, disclosureEdges, req), disclosureEdges, req);
+}
+
+/**
+ * L1 本地四路混合检索（对齐 shujuku）：
+ * 实体主次权重 (0.35) + BM25F 分域 (0.30) + 概念余弦 (0.20) + 异构图 2-hop PPR (0.15)
+ * + 延迟揭晓打通 + 双时态失效门禁 + 稀有度 + 时间桶均衡 + MMR + 盲区雷达
+ */
+export function rankLocalMemories(
+  visible: MemoryRecord[],
+  disclosureEdges: DisclosureEdge[],
+  req: MemorySearchRequest,
+): MemorySearchResult {
   const limit = Math.max(1, Math.min(req.limit ?? 8, 300));
   const sortBy = req.sort_by ?? 'hybrid';
-
-  // 1. 硬门禁过滤：分支祖先链 + 失效门禁 + reveal_order 防剧透 + 类型过滤 + 可选严格实体隔离过滤
-  const baseVisible = filterVisibleMemories(allMemories, req.ancestor_rev_ids, req.max_order, req.kinds);
-  const explicitEntityScope =
-    req.strict_entity_scope && req.entity_ids?.length
-      ? expandEntitiesWithDisclosures(
-          resolveQueryEntityIds(req.entity_ids, '', req.entities),
-          disclosureEdges,
-          req.max_order,
-          req.entities,
-        )
-      : null;
-  const visible = explicitEntityScope?.size
-    ? baseVisible.filter((m) =>
-        [...m.owner_ids, ...m.entity_ids].some((id) => explicitEntityScope.has(id)),
-      )
-    : baseVisible;
 
   if (visible.length === 0) {
     return {
@@ -597,7 +639,7 @@ export function searchMemoriesL1(
     }
   }
   const tokens = req.dedup === false ? undefined : new Map(visible.map((m, idx) => [m, docAllSets[idx]]));
-  const picked = takeRanked(ranked, limit, req.reserve, tokens && (hit => tokens.get(hit.memory)!));
+  const picked = selectSearchHits(ranked, limit, req, undefined, tokens);
 
   // 7. 盲区雷达（绝不对非 ISO 中文时间硬做 .slice(0, 10) 拦腰截断）
   const bucketDist = new Map<string, number>();

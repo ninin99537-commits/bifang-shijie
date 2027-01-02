@@ -52,6 +52,36 @@ export interface LlmResponse {
 
 export type LlmCaller = (req: LlmRequest) => Promise<LlmResponse>;
 
+type ErrorKind = 'tool_unsupported' | 'stream_broken' | 'truncated' | 'rate_limit' | 'auth' |
+  'http' | 'abort' | 'network' | 'timeout' | 'invalid_response' | 'config';
+
+export class LlmError extends Error {
+  constructor(readonly kind: ErrorKind, message: string, readonly status?: number) {
+    super(message);
+  }
+}
+
+const aborted = () => Object.assign(new DOMException('已中断', 'AbortError'), { kind: 'abort' as const });
+
+// 只认服务端的错误码和参数名。普通 400、错误正文或传输中断都不能证明工具不可用。
+function providerError(status: number, raw: string, apiKey?: string, tools = false) {
+  let detail: OpenAiPayload['error'];
+  try {
+    const payload = JSON.parse(raw);
+    detail = payload?.error ?? payload;
+  } catch { /* 非结构化 HTTP 响应只按状态码处理 */ }
+  const { code, type, param, message } = detail && typeof detail === 'object' ? detail : {};
+  const reason = code ?? type;
+  let kind: ErrorKind = 'http';
+  if (status === 429 || reason === 'rate_limit_exceeded') kind = 'rate_limit';
+  else if (status === 401 || status === 403 || reason === 'invalid_api_key') kind = 'auth';
+  else if (tools && (status === 400 || status === 422 || status === 200) &&
+    (reason === 'unsupported_tools' || reason === 'tools_unsupported' || reason === 'tool_unsupported' ||
+      (reason === 'unsupported_parameter' && (param === 'tools' || param === 'tool_choice')))) kind = 'tool_unsupported';
+  const prefix = status === 200 ? '接口返回错误' : 'HTTP ' + status;
+  return new LlmError(kind, prefix + ': ' + sanitizeErrorText(typeof message === 'string' ? message : raw, apiKey), status);
+}
+
 export function normalizeEndpoint(baseUrl: string): string {
   const clean = baseUrl.trim().replace(/\/+$/, '');
   if (!clean) return '';
@@ -71,7 +101,7 @@ export function normalizeModelsEndpoint(baseUrl: string): string {
   return `${clean}/v1/models`;
 }
 
-function sanitizeErrorText(text: string, apiKey?: string, maxLen = 220): string {
+function sanitizeErrorText(text: string, apiKey?: string, maxLen = 240): string {
   let out = String(text ?? '').trim().replace(/\s+/g, ' ');
   const key = apiKey?.trim();
   if (key && key.length >= 6) {
@@ -82,7 +112,7 @@ function sanitizeErrorText(text: string, apiKey?: string, maxLen = 220): string 
     }
   }
   out = out.replace(/(Bearer\s+|sk-|AIza)[A-Za-z0-9._-]{8,}/gi, '$1***');
-  return out.length > maxLen ? `${out.slice(0, maxLen)}…` : out;
+  return out.length > maxLen ? '错误详情过长，已省略' : out;
 }
 
 function extractMessageContent(content: unknown): string {
@@ -107,7 +137,7 @@ export async function fetchModelList(
   fetchFn: typeof fetch = fetch,
 ): Promise<string[]> {
   const url = normalizeModelsEndpoint(config.baseUrl);
-  if (!url) throw new Error('接口地址为空');
+  if (!url) throw new LlmError('config', '接口地址为空');
   const ctrl = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -124,7 +154,7 @@ export async function fetchModelList(
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      throw new Error(`HTTP ${res.status}: ${sanitizeErrorText(text, config.apiKey, 180)}`);
+      throw providerError(res.status, text, config.apiKey);
     }
     const data = (await res.json()) as { data?: Array<{ id?: unknown }> };
     const list = Array.isArray(data?.data) ? data.data : [];
@@ -133,11 +163,9 @@ export async function fetchModelList(
       .filter(Boolean);
     return [...new Set(ids)].sort((a, b) => a.localeCompare(b));
   } catch (err) {
-    if (timedOut) throw new Error('拉取模型超时');
-    if (err instanceof Error) {
-      throw new Error(sanitizeErrorText(err.message, config.apiKey, 240));
-    }
-    throw err;
+    if (timedOut) throw new LlmError('timeout', '拉取模型超时');
+    if (err instanceof LlmError) throw err;
+    throw new LlmError('network', sanitizeErrorText(String(err), config.apiKey));
   } finally {
     clearTimeout(timer);
   }
@@ -343,7 +371,7 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
     return last.obj;
   }
 
-  throw new Error('模型输出无法解析为 JSON 对象');
+  throw new LlmError('invalid_response', '模型输出无法解析为 JSON 对象');
 }
 
 const RETRYABLE_HTTP = new Set([408, 429, 500, 502, 503, 504, 520, 522, 524]);
@@ -358,7 +386,7 @@ function parseRetryAfterMs(headerVal: string | null): number | null {
 }
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(new DOMException('已中断', 'AbortError'));
+  if (signal?.aborted) return Promise.reject(aborted());
   return new Promise((resolve, reject) => {
     const t = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
@@ -366,7 +394,7 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     const onAbort = () => {
       clearTimeout(t);
-      reject(new DOMException('已中断', 'AbortError'));
+      reject(aborted());
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
@@ -385,53 +413,6 @@ function originKeyOf(url: string): string {
   } catch {
     return url;
   }
-}
-
-/** 直接读取本轮下发的工具契约，阻止宽松解析把错误的变更列表清空。 */
-export function toolArgumentError(tool: LlmToolDef | undefined, input: unknown): string | undefined {
-  if (!tool) return '该工具在本轮不可用';
-  function check(schema: Record<string, unknown>, value: unknown, path: string): string | undefined {
-    if (Array.isArray(schema.anyOf)) {
-      if (schema.anyOf.some(branch => !check(branch, value, path))) return;
-      return path + ' 格式无效';
-    }
-    if (schema.type === 'array') {
-      const item = schema.items as Record<string, unknown>;
-      if (!Array.isArray(value) || (item.type === 'string' && value.some(v => typeof v !== 'string'))) {
-        return path + (item.type === 'string' ? ' 必须是字符串数组' : ' 必须是数组');
-      }
-      if (value.length < Number(schema.minItems)) return path + ' 条目不足';
-      for (const [i, v] of value.entries()) {
-        const err = check(item, v, `${path}[${i}]`);
-        if (err) return err;
-      }
-    } else if (schema.type === 'object') {
-      if (!value || typeof value !== 'object' || Array.isArray(value)) return path + ' 必须是对象';
-      const props = schema.properties as Record<string, Record<string, unknown>>;
-      const data = value as Record<string, unknown>;
-      for (const [key, v] of Object.entries(data)) {
-        if (!Object.hasOwn(props, key)) return key + ' 不在本轮工具契约中';
-        const err = check(props[key], v, path ? path + '.' + key : key);
-        if (err) return err;
-      }
-      for (const key of (schema.required ?? []) as string[]) {
-        if (!Object.hasOwn(data, key) || (typeof data[key] === 'string' && !data[key].trim())) {
-          return (path ? path + '.' : '') + key + ' 必填';
-        }
-      }
-    } else if (schema.type === 'integer' ? !Number.isInteger(value) : typeof value !== schema.type) {
-      return path + ' 类型错误';
-    } else if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
-      return path + ' 须选 ' + schema.enum.join('|');
-    } else if (typeof value === 'string' && (value.trim().length < Number(schema.minLength) ||
-        (typeof schema.pattern === 'string' && !new RegExp(schema.pattern).test(value)))) {
-      return path + ' 格式无效';
-    } else if (typeof value === 'number' && (value < Number(schema.minimum) || value > Number(schema.maximum))) {
-      return path + ' 超出允许范围';
-    }
-    return undefined;
-  }
-  return check(tool.function.parameters, input, '');
 }
 
 function normalizeToolCalls(rawList: unknown): LlmToolCall[] {
@@ -464,7 +445,7 @@ function normalizeToolCalls(rawList: unknown): LlmToolCall[] {
 }
 
 interface OpenAiPayload {
-  error?: { message?: unknown; type?: unknown } | string;
+  error?: { message?: unknown; type?: unknown; code?: unknown; param?: unknown } | string;
   choices?: Array<{
     finish_reason?: string | null;
     message?: {
@@ -619,10 +600,10 @@ async function readOpenAiResponsePayload(res: Response): Promise<OpenAiPayload> 
 }
 
 export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fetch): LlmCaller {
-  const caller: LlmCaller = async (req: LlmRequest): Promise<LlmResponse> => {
+  return async req => {
     const url = normalizeEndpoint(config.baseUrl);
     if (!url || !config.model.trim()) {
-      throw new Error('接口地址或模型名为空');
+      throw new LlmError('config', '接口地址或模型名为空');
     }
     const originKey = originKeyOf(url);
     const originModelKey = `${originKey}::${config.model.trim().toLowerCase()}`;
@@ -633,7 +614,7 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
     let lastError: unknown;
 
     for (let step = 0; step < 5; step++) {
-      if (req.signal?.aborted) throw new DOMException('已中断', 'AbortError');
+      if (req.signal?.aborted) throw aborted();
       const attemptStartedAt = Date.now();
       const ctrl = new AbortController();
       const timeoutMs = config.timeoutMs ?? 300_000;
@@ -680,11 +661,13 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         receivedResponse = true;
         if (!res.ok) {
           const text = await res.text().catch(() => '');
+          const err = providerError(res.status, text, config.apiKey, !!req.tools?.length);
+          if (err.kind === 'tool_unsupported') throw err;
           if (
             res.status === 400 &&
             sendStreamOptions &&
             !streamOptionsFallbackUsed &&
-            /stream_options|include_usage/i.test(text) &&
+            (text.includes('stream_options') || text.includes('include_usage')) &&
             !req.signal?.aborted
           ) {
             streamOptionsFallbackUsed = true;
@@ -692,12 +675,11 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
             continue;
           }
           if (res.status === 400 && usedBreakpoints && !plainFallbackUsed && !req.signal?.aborted &&
-              /cache_control|\bephemeral\b|content.{0,60}(?:\bstring\b|\barray\b|\bblocks?\b|字符串|数组)|\b(?:string|array)\b.{0,40}content/i.test(text)) {
+              (text.includes('cache_control') || text.includes('ephemeral'))) {
             plainFallbackUsed = true;
             plainMessageOriginModels.add(originModelKey);
             continue;
           }
-          const err = new Error(`HTTP ${res.status}: ${sanitizeErrorText(text, config.apiKey, 240)}`);
           if (httpRetries < 2 && RETRYABLE_HTTP.has(res.status) && !req.signal?.aborted) {
             httpRetries++;
             lastError = err;
@@ -709,26 +691,21 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
         }
         const data = await readOpenAiResponsePayload(res);
         if (data?.error) {
-          const rawMsg =
-            typeof data.error === 'string'
-              ? data.error
-              : typeof data.error.message === 'string'
-                ? data.error.message
-                : JSON.stringify(data.error);
-          throw new Error(`接口返回错误: ${sanitizeErrorText(rawMsg, config.apiKey, 240)}`);
+          const raw = typeof data.error === 'string' ? data.error : JSON.stringify(data.error);
+          throw providerError(200, raw, config.apiKey, !!req.tools?.length);
         }
         if (!Array.isArray(data?.choices) || data.choices.length === 0) {
-          throw new Error('接口返回缺少有效 choices');
+          throw new LlmError('invalid_response', '接口返回缺少有效 choices');
         }
         const choice = data.choices[0];
         const msg = choice?.message;
         const toolCalls = normalizeToolCalls(msg?.tool_calls);
         const contentStr = extractMessageContent(msg?.content);
         if (choice?.finish_reason === 'content_filter' && !contentStr.trim() && toolCalls.length === 0) {
-          throw new Error('模型输出被安全策略拦截（content_filter），请稍后重试或调整模型');
+          throw new LlmError('invalid_response', '模型输出被安全策略拦截（content_filter），请稍后重试或调整模型');
         }
         if (!req.allowTruncated && choice?.finish_reason === 'length') {
-          throw new Error(
+          throw new LlmError('truncated',
             `模型输出达到 max_tokens(${body.max_tokens}) 上限被截断，请在「轨迹与设置」调大最大输出 Token 后重试`,
           );
         }
@@ -741,19 +718,22 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
           raw: data,
         };
       } catch (err) {
-        if (timedOut && !req.signal?.aborted) {
-          throw new Error(
+        if (req.signal?.aborted) throw aborted();
+        if (timedOut) {
+          throw new LlmError('timeout',
             `请求超时（>${Math.round(timeoutMs / 1000)}s），若使用思考模型请在「轨迹与设置」调大超时秒数`,
           );
         }
-        if (req.signal?.aborted) {
-          throw new DOMException('已中断', 'AbortError');
+        if (err instanceof LlmError) throw err;
+        if (err instanceof Error && err.name === 'AbortError') throw aborted();
+        if (receivedResponse) {
+          throw new LlmError('stream_broken', err instanceof TypeError
+            ? '响应传输中断，已停止自动重发以免重复扣费' : sanitizeErrorText(String(err), config.apiKey));
         }
         if (err instanceof TypeError) {
-          if (receivedResponse) throw new Error('响应传输中断，已停止自动重发以免重复扣费');
           const elapsedMs = Date.now() - attemptStartedAt;
           if (elapsedMs >= 15_000) {
-            throw new Error(
+            throw new LlmError('network',
               `连接在第 ${Math.round(elapsedMs / 1000)}s 被中转站或网络中断，已停止自动重发以免重复扣费`,
             );
           }
@@ -770,18 +750,13 @@ export function createOpenAiCaller(config: LlmConfig, fetchFn: typeof fetch = fe
             continue;
           }
         }
-        if (err instanceof Error) {
-          throw new Error(sanitizeErrorText(err.message, config.apiKey, 240));
-        }
-        throw err;
+        throw new LlmError('network', sanitizeErrorText(String(err), config.apiKey));
       } finally {
         clearTimeout(timer);
         req.signal?.removeEventListener('abort', onOuterAbort);
       }
     }
-    throw lastError instanceof Error
-      ? new Error(sanitizeErrorText(lastError.message, config.apiKey, 240))
-      : new Error('LLM 请求失败');
+    if (lastError instanceof LlmError) throw lastError;
+    throw new LlmError('network', sanitizeErrorText(String(lastError ?? 'LLM 请求失败'), config.apiKey));
   };
-  return caller;
 }

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, normalize, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import ts from 'typescript';
+import { parse as parseVue } from 'vue/compiler-sfc';
 
 const SRC_ROOT = resolve(__dirname, '../src');
 
@@ -26,13 +27,8 @@ function getLayer(relPath: string): string {
 }
 
 function extractVueScript(content: string): string {
-  const blocks: string[] = [];
-  const re = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(content)) !== null) {
-    blocks.push(m[1]);
-  }
-  return blocks.join('\n');
+  const { script, scriptSetup } = parseVue(content, { sourceMap: false }).descriptor;
+  return [script?.content, scriptSetup?.content].join('\n');
 }
 
 interface ParsedImport {
@@ -42,17 +38,12 @@ interface ParsedImport {
 }
 
 function resolveInternalPath(filePath: string, spec: string): string | null {
-  let rel: string | null = null;
-  if (spec.startsWith('@/')) {
-    rel = spec.slice(2);
-  } else if (spec.startsWith('./') || spec.startsWith('../')) {
-    const targetAbs = normalize(resolve(dirname(filePath), spec));
-    rel = relative(SRC_ROOT, targetAbs).replace(/\\/g, '/');
-  }
-  if (!rel) return null;
-  // 忽略纯样式文件（如 ./ui/styles.css）
-  if (rel.endsWith('.css')) return null;
-  return rel;
+  const path = spec.split(/[?#]/, 1)[0];
+  if (path.endsWith('.css')) return null;
+  const target = path.startsWith('@/') ? resolve(SRC_ROOT, path.slice(2))
+    : path.startsWith('./') || path.startsWith('../') ? resolve(dirname(filePath), path)
+    : path.startsWith('/src/') ? resolve(SRC_ROOT, path.slice(5)) : null;
+  return target && relative(SRC_ROOT, target).replace(/\\/g, '/');
 }
 
 function resolveCanonicalModuleFile(targetRel: string): string {
@@ -63,7 +54,8 @@ function resolveCanonicalModuleFile(targetRel: string): string {
     `${targetRel}/index.ts`,
   ];
   for (const c of candidates) {
-    if (existsSync(join(SRC_ROOT, c))) return c;
+    const path = join(SRC_ROOT, c);
+    if (existsSync(path) && statSync(path).isFile()) return c;
   }
   return targetRel;
 }
@@ -137,12 +129,19 @@ function parseSourceFile(filePath: string, rawContent: string): {
       }
     }
 
+    // 类型位置的 import('x').T 和 typeof import('x') 不会产生运行时调用节点。
+    if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) &&
+        ts.isStringLiteralLike(node.argument.literal)) {
+      const targetRel = resolveInternalPath(filePath, node.argument.literal.text);
+      if (targetRel) imports.push({ targetRel, isTypeOnly: true, dynamic: false });
+    }
+
     // 动态 import('x')
     if (
       ts.isCallExpression(node) &&
       node.expression.kind === ts.SyntaxKind.ImportKeyword &&
       node.arguments.length > 0 &&
-      ts.isStringLiteral(node.arguments[0])
+      ts.isStringLiteralLike(node.arguments[0])
     ) {
       const targetRel = resolveInternalPath(filePath, node.arguments[0].text);
       if (targetRel) {
@@ -222,8 +221,6 @@ const ALLOWED_TARGET_LAYERS: Record<string, ReadonlySet<string>> = {
   host: new Set(['storage', 'projection', 'host']),
   'director-bridge': new Set(['storage', 'memory', 'director-bridge']),
   director: new Set(['storage', 'rules', 'director-bridge', 'director']),
-  'ui-page': new Set(['storage', 'projection', 'ui', 'ui-page']),
-  ui: new Set(['storage', 'projection', 'engine', 'director', 'host', 'ui', 'ui-page']),
   root: new Set([
     'storage',
     'rules',
@@ -239,10 +236,65 @@ const ALLOWED_TARGET_LAYERS: Record<string, ReadonlySet<string>> = {
   ]),
 };
 
+// UI 按入口授权。展示页只能接触数据契约、只读展示函数、标签和其他子页。
+type UiImports = { values: string[]; types?: string[]; pages?: boolean };
+const UI_IMPORTS: Record<string, UiImports> = {
+  'ui-page': {
+    values: ['storage/schema.ts', 'storage/director-schema.ts', 'storage/visibility.ts', 'storage/clues.ts', 'ui/labels.ts'],
+    types: ['projection/worldbook.ts'], pages: true,
+  },
+  'ui/labels.ts': { values: ['storage/schema.ts'] },
+  'ui/use-bootstrap.ts': {
+    values: ['engine/bootstrap.ts', 'host/st-host.ts'],
+    types: ['engine/pipeline.ts', 'storage/schema.ts'],
+  },
+  'ui/director-bridge-ui.ts': {
+    values: ['engine/llm-client.ts', 'host/st-host.ts', 'storage/schema.ts'],
+    types: ['director/engine.ts'],
+  },
+  'ui/App.vue': {
+    values: [
+      'director/prompts.ts', 'engine/floors.ts', 'engine/llm-client.ts', 'host/st-host.ts', 'projection/worldbook.ts',
+      'storage/repository.ts', 'storage/schema.ts', 'storage/sync.ts', 'storage/visibility.ts',
+      'ui/director-bridge-ui.ts', 'ui/labels.ts', 'ui/use-bootstrap.ts',
+    ],
+    types: ['director/engine.ts', 'engine/pipeline.ts', 'storage/director-schema.ts', 'storage/events.ts'],
+    pages: true,
+  },
+};
+
+function allowsUiImport(policy: UiImports, target: string, typeOnly: boolean): boolean {
+  return policy.values.includes(target) || (typeOnly && !!policy.types?.includes(target)) ||
+    (!!policy.pages && getLayer(target) === 'ui-page');
+}
+
 /** 严禁触碰任何宿主/DOM 全局对象的纯逻辑层（Layer 0 / 1 / 2） */
 const PURE_LAYERS = new Set(['storage', 'rules', 'memory', 'projection', 'engine', 'director']);
 
 describe('架构分层依赖守卫（AGENTS.md 第 7 节 · AST 级强约束）', () => {
+  it('类型表达式也受页面边界约束，别名路径折叠后不能绕过白名单', () => {
+    const file = join(SRC_ROOT, 'ui/pages/Probe.vue');
+    const { imports } = parseSourceFile(file, `
+    <!-- <script>import '@/storage/sync'</script> -->
+    <script setup lang="ts">
+      type Repo = import('@/storage/repository').WorldRepository;
+      type Bridge = typeof import('../director-bridge-ui');
+      type Entry = import('@/projection/worldbook').WorldbookEntrySpec;
+      const load = () => import('@/ui/pages/../use-bootstrap');
+    </script>`);
+    expect(imports.map(i => [i.targetRel, i.isTypeOnly, i.dynamic])).toEqual([
+      ['storage/repository', true, false], ['ui/director-bridge-ui', true, false],
+      ['projection/worldbook', true, false], ['ui/use-bootstrap', false, true],
+    ]);
+    const page = UI_IMPORTS['ui-page'];
+    expect(imports.map(i => allowsUiImport(page, resolveCanonicalModuleFile(i.targetRel), i.isTypeOnly)))
+      .toEqual([false, false, true, false]);
+    for (const name of ['repository', 'auto-sync', 'record-integrity', 'indexeddb', 'sync']) {
+      expect(allowsUiImport(page, 'storage/' + name + '.ts', true)).toBe(false);
+    }
+    expect(allowsUiImport(page, 'projection/worldbook.ts', false)).toBe(false);
+  });
+
   it('所有 src 文件必须严格遵循 5 层单向依赖、零循环依赖、且 Layer 0/1/2 零宿主依赖', () => {
     const files = walkFiles(SRC_ROOT);
     const violations: string[] = [];
@@ -252,7 +304,8 @@ describe('架构分层依赖守卫（AGENTS.md 第 7 节 · AST 级强约束）'
       const rel = relative(SRC_ROOT, file).replace(/\\/g, '/');
       const srcLayer = getLayer(rel);
       const allowed = ALLOWED_TARGET_LAYERS[srcLayer];
-      if (!allowed) {
+      const ui = UI_IMPORTS[srcLayer === 'ui-page' ? srcLayer : rel];
+      if (!allowed && !ui) {
         violations.push(`未登记的架构目录/层级: ${rel} [${srcLayer}]`);
         continue;
       }
@@ -268,8 +321,10 @@ describe('架构分层依赖守卫（AGENTS.md 第 7 节 · AST 级强约束）'
 
       const deps: string[] = [];
       for (const imp of imports) {
-        const targetLayer = getLayer(imp.targetRel);
-        if (!allowed.has(targetLayer)) {
+        const target = resolveCanonicalModuleFile(imp.targetRel);
+        const targetLayer = getLayer(target);
+        const permitted = ui ? allowsUiImport(ui, target, imp.isTypeOnly) : allowed.has(targetLayer);
+        if (!permitted) {
           violations.push(
             `${rel} [${srcLayer}] -> ${imp.targetRel} [${targetLayer}]${imp.dynamic ? ' (dynamic)' : ''}`,
           );
@@ -278,17 +333,8 @@ describe('架构分层依赖守卫（AGENTS.md 第 7 节 · AST 级强约束）'
         if (srcLayer === 'projection' && targetLayer === 'memory' && !imp.isTypeOnly) {
           violations.push(`${rel} [projection] 仅允许 import type 自 memory/: ${imp.targetRel}`);
         }
-        // ui/pages/* 严禁直连持久化实现与同步协议
-        if (
-          srcLayer === 'ui-page' &&
-          (imp.targetRel.includes('storage/indexeddb') || imp.targetRel.includes('storage/sync'))
-        ) {
-          violations.push(`${rel} [ui-page] 禁止直接导入 ${imp.targetRel}`);
-        }
         // 仅对运行时依赖检查模块循环依赖
-        if (!imp.isTypeOnly) {
-          deps.push(resolveCanonicalModuleFile(imp.targetRel));
-        }
+        if (!imp.isTypeOnly) deps.push(target);
       }
       graph.set(rel, deps);
     }

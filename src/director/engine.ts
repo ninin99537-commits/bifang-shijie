@@ -61,6 +61,7 @@ interface Run {
   chatId: string;
   revId: string | null;
   header?: RevisionHeader;
+  headers?: RevisionHeader[];
   inherited: boolean;
   generation: number;
   floor: number;
@@ -76,16 +77,6 @@ type Result = Pick<DirectorCommandResult, 'ok' | 'message'>;
 const failure = (message: string): Result => ({ ok: false, message });
 const stale = failure('');
 const newRuntime = () => DirectorRuntimeStateSchema.parse({});
-function toolRejected(error: unknown) {
-  if (!error || typeof error !== 'object') return false;
-  const { status, code } = error as { status?: number; code?: string };
-  if (status !== undefined) return status === 400;
-  if (code) return code === 'unsupported_tools' || code === 'tools_unsupported' || code === 'unsupported_parameter';
-  // 宿主调用器用 HTTP 状态行报错。无状态码的提供商拒绝请求时，只对首个带工具的请求探测一次。
-  if (!(error instanceof Error)) return false;
-  const [protocol, value] = error.message.split(':', 1)[0].split(' ', 2);
-  return protocol !== 'HTTP' || Number(value) === 400;
-}
 const lookup = z.strictObject({
   memory_ids: z.array(z.string().min(1)).min(1).optional(), query: z.string().trim().min(1).optional(),
 }).refine(p => !!p.memory_ids !== !!p.query);
@@ -131,7 +122,8 @@ export class DirectorEngine {
           discardDiscussionProposal(session.runtime);
           clearAdoptedGuide(session.runtime);
         }
-        this.notify(chatId, revId);
+        // 世界引擎负责投影新版本，此处只通知工作台。
+        this.notify(chatId);
       }),
       deps.events.on('world:mutated', ({ chatId }) => {
         if (this.sessions.has(chatId)) void this.enabled(chatId);
@@ -285,13 +277,19 @@ export class DirectorEngine {
     options: { event?: { revId: string; floor: number }; orchestration?: boolean; allowEmpty?: boolean;
       expectedRevId?: string | null } = {}): Promise<Result> {
     const { event, orchestration, expectedRevId } = options;
-    this.invalidateChat(chatId);
     const session = this.session(chatId);
-    const controller = session.controller = new AbortController();
+    const controller = new AbortController();
+    const { signal } = controller;
     const generation = session.generation;
-    const signal = controller.signal;
+    const claim = () => {
+      this.invalidateChat(chatId);
+      session.controller = controller;
+    };
+    if (!event) claim();
     let run: Run | undefined;
     try {
+      const settings = this.deps.getSettings(chatId);
+      if (event && (!settings.onboarded || !settings.auto_orchestrate)) return stale;
       if (!await this.enabled(chatId)) return failure('导演已关闭');
       const revId = (await this.deps.repo.getChat(chatId))?.head_rev_id;
       if (revId === undefined || (!revId && !options.allowEmpty) || (event && revId !== event.revId) || signal.aborted) return stale;
@@ -299,14 +297,27 @@ export class DirectorEngine {
       const record = revId ? await this.deps.repo.resolveDirectorLedger(chatId, revId) : null;
       if (signal.aborted) return stale;
       const ledger = record?.state ?? createEmptyDirectorLedgerState();
+      if (orchestration) {
+        if (ledger.ended || ledger.pending_death) return failure('等待玩家决定');
+        const breaker = session.runtime.circuit_breaker;
+        if (breaker.auto_paused && Date.now() - (breaker.last_failed_at ?? 0) < CIRCUIT_BREAKER_COOLDOWN_MS)
+          return failure('连续失败，暂停十分钟');
+      }
+      const headers = event ? await this.deps.repo.listRevisionHeaders(chatId) : undefined;
+      if (event) {
+        const header = headers?.find(h => h.rev_id === revId);
+        if (!header || header.floor !== event.floor || header.story_order < settings.takeover_rounds ||
+          header.story_order % settings.interval_rounds !== 0 || session.generation !== generation) return stale;
+        claim();
+      }
       const inherited = record?.rev_id !== revId;
       if (inherited) {
         if (orchestration) ledger.scene_count++;
         else ledger.directive = null;
       }
       run = {
-        chatId, revId, generation, signal, session, ledger, inherited, runtime: structuredClone(this.runtimeAt(session, revId)),
-        floor: event?.floor ?? -1, started: Date.now(), usedLookup: false, settings: this.deps.getSettings(chatId),
+        chatId, revId, generation: session.generation, signal, session, headers, ledger, inherited, runtime: structuredClone(this.runtimeAt(session, revId)),
+        floor: event?.floor ?? -1, started: Date.now(), usedLookup: false, settings,
       };
       const originalGuide = run.runtime.adopted_oneshot_guide;
       this.notify(chatId);
@@ -346,7 +357,7 @@ export class DirectorEngine {
       }
       return failure(message);
     } finally {
-      if (generation === session.generation) {
+      if (session.controller === controller) {
         session.controller = undefined;
         this.notify(chatId);
       }
@@ -365,7 +376,7 @@ export class DirectorEngine {
     const header = run.header = extractRevisionHeader(revision);
     const currentFloorText = await this.readFloor(run, header);
     if (currentFloorText === null) return null;
-    const headers = await this.deps.repo.listRevisionHeaders(run.chatId);
+    const headers = run.headers ?? await this.deps.repo.listRevisionHeaders(run.chatId);
     const ids = completeBranchIds(headers, header.rev_id);
     if (!ids) return null;
     const ancestors = new Map(headers.filter(h => ids.has(h.rev_id)).map(h => [h.rev_id, h]));
@@ -384,7 +395,7 @@ export class DirectorEngine {
     try {
       first = await call({ ...request, tools: [tool], tool_choice: 'auto' });
     } catch (error) {
-      if (!toolRejected(error)) throw error;
+      if (!error || typeof error !== 'object' || !('kind' in error) || error.kind !== 'tool_unsupported') throw error;
       if (!await this.current(run, true)) return null;
       const plain = await call({ ...request, messages: buildDirectorMessages({ ...input, allowLookupTool: false }) });
       if (!await this.current(run)) return null;
@@ -417,18 +428,9 @@ export class DirectorEngine {
     return this.perform(chatId, async run => {
       const { ledger, settings, runtime, revId, signal } = run;
       if (!revId) return stale;
-      if (ledger.ended || ledger.pending_death) return failure('等待玩家决定');
-      if (event && (!settings.onboarded || !settings.auto_orchestrate)) return failure('自动编排已关闭');
-      const breaker = runtime.circuit_breaker;
-      if (breaker.auto_paused && Date.now() - (breaker.last_failed_at ?? 0) < CIRCUIT_BREAKER_COOLDOWN_MS) {
-        return failure('连续失败，暂停十分钟');
-      }
       const branch = await this.deps.reader.open({ chatId, revId, scope: 'god', signal });
       const revision = branch.getRevision();
-      if (event && revision.floor !== event.floor) return stale;
       run.floor = revision.floor;
-      if (event && (revision.story_order < settings.takeover_rounds ||
-        revision.story_order % settings.interval_rounds !== 0)) return failure('未到编排轮次');
       const source = await this.sources(run, revision);
       if (!source) return stale;
       const [recentChronicles, mandatoryMemories, recalled] = await Promise.all([

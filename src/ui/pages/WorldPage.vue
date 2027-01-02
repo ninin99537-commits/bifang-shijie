@@ -19,9 +19,8 @@ import {
   type ThreadRecord,
   type WorldMetric,
 } from '@/storage/schema';
-import { buildSecretNameFilter, publicKnowledge } from '@/storage/visibility';
+import { publicKnowledge } from '@/storage/visibility';
 import { clueTitleKey } from '@/storage/clues';
-import { collectReachablePublicRumors } from '@/projection/worldbook';
 import {
   CLUE_KIND_LABEL,
   METRIC_KIND_LABEL,
@@ -76,6 +75,14 @@ const showAllResidents = ref(false);
 
 const baselineOpen = ref(false);
 const baselineEditing = ref(false);
+const knowledge = computed(() => props.immersive && props.revision
+  ? publicKnowledge(props.revision, props.commSpeed) : null);
+const view = computed(() => knowledge.value?.revision ?? props.revision);
+const allEntities = computed(() => view.value?.snapshot.entities ?? []);
+const hiddenText = (text?: string) => !!text && !!knowledge.value && !knowledge.value.visible(text);
+const baselineHidden = computed(() => hiddenText(props.worldBaseline));
+const visibleBaseline = computed(() => baselineHidden.value ? '' : props.worldBaseline ?? '');
+
 const baselineDraft = ref({ world_baseline: '', comm_speed: 'modern' as CommSpeed });
 
 const COMM_SPEED_LABEL: Record<CommSpeed, string> = {
@@ -88,13 +95,13 @@ function openBaselineEdit(): void {
   baselineOpen.value = true;
   baselineEditing.value = true;
   baselineDraft.value = {
-    world_baseline: props.worldBaseline ?? '',
+    world_baseline: visibleBaseline.value,
     comm_speed: props.commSpeed ?? 'modern',
   };
 }
 function saveBaselineEdit(): void {
   emit('save-world-baseline', {
-    world_baseline: baselineDraft.value.world_baseline.trim(),
+    ...(!baselineHidden.value && { world_baseline: baselineDraft.value.world_baseline.trim() }),
     comm_speed: baselineDraft.value.comm_speed,
   });
   baselineEditing.value = false;
@@ -127,7 +134,7 @@ const editingThreadId = ref<string | null>(null);
 const threadDraft = ref({
   title: '', content: '', status: 'active' as ThreadRecord['status'], due_label: '', result: '', day: '' as string | number, clock: '',
 });
-const calendar = computed(() => isCalendarDayMode(props.revision?.story_time, props.revision?.story_day ?? null));
+const calendar = computed(() => isCalendarDayMode(view.value?.story_time, view.value?.story_day ?? null));
 const deadlineDay = computed(() => {
   const { day } = threadDraft.value;
   if (day === '') return null;
@@ -158,32 +165,18 @@ watch(activeTab, () => {
   factionMobileDetail.value = false;
 });
 
-const allEntities = computed(() => props.revision?.snapshot.entities ?? []);
-const isSafePublicText = computed(() => buildSecretNameFilter(allEntities.value));
-const hiddenText = (text?: string) => props.immersive && !!text && !isSafePublicText.value(text);
 function mergeVisibleNames(edited: string[], original: string[] = []) {
   return [...new Set([...edited.filter(s => !hiddenText(s)), ...original.filter(hiddenText)])];
 }
-const nameById = computed(() => new Map(allEntities.value.map((e) => [e.entity_id, e.name])));
-const hiddenEntityIds = computed(() => {
-  const set = new Set<string>();
-  for (const e of allEntities.value) {
-    if (e.status === 'archived') set.add(e.entity_id);
-    if (props.immersive && (e.kind === 'faction' || e.kind === 'region') && e.visibility === 'secret') {
-      set.add(e.entity_id);
-    }
-  }
-  return set;
-});
+const nameById = computed(() => new Map(allEntities.value.filter(e => e.status !== 'archived').map(e => [e.entity_id, e.name])));
 function visibleNameOf(id: string | null | undefined): string {
-  if (!id || hiddenEntityIds.value.has(id)) return '';
-  return nameById.value.get(id) ?? '';
+  return id ? nameById.value.get(id) ?? '' : '';
 }
 
 const reputationByEntityId = computed(() => {
   const map = new Map<string, string>();
-  for (const r of props.revision?.snapshot.relations ?? []) {
-    if (r.to_id !== 'PLAYER' || (props.immersive && r.visibility === 'secret') || map.has(r.from_id)) continue;
+  for (const r of view.value?.snapshot.relations ?? []) {
+    if (r.to_id !== 'PLAYER' || map.has(r.from_id)) continue;
     const text = [r.relation_type?.trim(), r.summary?.trim()].filter(Boolean).join('·');
     if (text && !hiddenText(text)) map.set(r.from_id, text);
   }
@@ -195,15 +188,15 @@ function reputationOf(entityId: string): string {
 
 const regions = computed(() =>
   allEntities.value.filter(
-    (e) => e.kind === 'region' && e.status !== 'archived' && (!props.immersive || e.visibility !== 'secret'),
+    (e) => e.kind === 'region' && e.status !== 'archived',
   ),
 );
 const factionHistory = computed(() => {
   const latest = new Map<string, { record: MemoryRecord; signer: string; evidence: string }>();
   const hiddenActivity = new Set<string>();
-  const rev = props.revision;
+  const rev = view.value;
   if (!rev || !props.decisions?.length) return { latest, hiddenActivity };
-  const view = props.immersive ? publicKnowledge(rev, props.commSpeed) : null;
+  const access = knowledge.value;
   const canonical = buildEntityCanonicalMap(allEntities.value);
   const byId = new Map(allEntities.value.map(e => [e.entity_id, e]));
   const resolve = (id: string) => canonical.get(id) ?? id;
@@ -212,8 +205,10 @@ const factionHistory = computed(() => {
     const id = resolve(m.owner_ids[0]);
     const faction = byId.get(id);
     if (faction?.kind !== 'faction') continue;
-    const evidence = m.summary.replace(/^.+?（.+?拍板）：/u, '');
-    const record = view ? view.projectMemory(m)[0] : m;
+    const separator = '拍板）：';
+    const boundary = m.summary.indexOf(separator);
+    const evidence = boundary < 0 ? m.summary : m.summary.slice(boundary + separator.length);
+    const record = access ? access.projectMemory(m)[0] : m;
     if (!record || record.entity_ids.length !== m.entity_ids.length) {
       // 结算会把决策依据同步到动向。签署人转为保密后，两处须同时隐藏。
       if (evidence === faction.state.doing) hiddenActivity.add(id);
@@ -222,7 +217,7 @@ const factionHistory = computed(() => {
     const prev = latest.get(id)?.record;
     if (prev && (prev.reveal_order > m.reveal_order ||
         (prev.reveal_order === m.reveal_order && prev.created_at > m.created_at))) continue;
-    const actorId = m.entity_ids.map(resolve).find(key => key !== id);
+    const actorId = record.entity_ids.map(resolve).find(key => key !== id);
     const signer = actorId ? byId.get(actorId)?.name ?? '原签署人已归档' : '组织集体';
     latest.set(id, { record, signer, evidence });
   }
@@ -233,21 +228,14 @@ function hiddenActivity(f?: EntityRecord) {
 }
 const factions = computed(() =>
   allEntities.value.filter(
-    (e) => e.kind === 'faction' && e.status !== 'archived' && (!props.immersive || e.visibility !== 'secret'),
+    (e) => e.kind === 'faction' && e.status !== 'archived',
   ).map(f => {
-    if (!props.immersive) return f;
-    const shown = { ...f, state: { ...f.state }, aliases: f.aliases.filter(isSafePublicText.value) };
-    for (const field of ['leader_name', 'identity_anchor', 'faction_goal', 'territory', 'background', 'appearance', 'external_relations'] as const) {
-      if (hiddenText(f[field])) shown[field] = '';
-    }
-    if (hiddenActivity(f)) shown.state.doing = '';
-    if (hiddenText(f.state.mood_state)) shown.state.mood_state = '';
-    return shown;
+    return hiddenActivity(f) ? { ...f, state: { ...f.state, doing: '' } } : f;
   }).sort((a, b) => Number(a.status === 'deceased') - Number(b.status === 'deceased')),
 );
 const visibleNpcs = computed(() =>
   allEntities.value.filter(
-    (e) => e.kind === 'npc' && e.status !== 'archived' && (!props.immersive || e.visibility !== 'secret'),
+    (e) => e.kind === 'npc' && e.status !== 'archived',
   ),
 );
 
@@ -311,7 +299,7 @@ const activeRegionGroup = computed(() => {
   return regionGroups.value.find((g) => g.root.entity_id === curId || g.subs.some((s) => s.entity_id === curId)) ?? regionGroups.value[0] ?? null;
 });
 const activeFaction = computed(() => factions.value.find((f) => f.entity_id === activeFactionId.value) ?? factions.value[0] ?? null);
-const factionSource = computed(() => allEntities.value.find(e => e.entity_id === activeFaction.value?.entity_id));
+const factionSource = computed(() => props.revision?.snapshot.entities.find(e => e.entity_id === activeFaction.value?.entity_id));
 const latestDecision = computed(() => activeFaction.value && factionHistory.value.latest.get(activeFaction.value.entity_id));
 
 function matchesRegion(r: EntityRecord, q: string): boolean {
@@ -319,7 +307,7 @@ function matchesRegion(r: EntityRecord, q: string): boolean {
     r.name.toLowerCase().includes(q) ||
     r.aliases.some((a) => a.toLowerCase().includes(q)) ||
     (r.identity_anchor ?? '').toLowerCase().includes(q) ||
-    visibleControllerOf(r).toLowerCase().includes(q) ||
+    (r.controller ?? '').toLowerCase().includes(q) ||
     (r.situation ?? '').toLowerCase().includes(q)
   );
 }
@@ -391,7 +379,7 @@ function openEntityEdit(e: EntityRecord): void {
   editingEntityId.value = e.entity_id;
   entityDraft.value = {
     name: e.name, aliasesText: e.aliases.join('、'), identity_anchor: e.identity_anchor || '',
-    controller: visibleControllerOf(e), situation: e.situation || '', leader_name: e.leader_name || '',
+    controller: e.controller ?? '', situation: e.situation || '', leader_name: e.leader_name || '',
     faction_goal: e.faction_goal || '', doing: e.state.doing || '', doctrine: e.doctrine || '',
     leverage: e.leverage || '', parent_id: e.parent_id || '', visibility: e.visibility ?? 'public',
   };
@@ -399,18 +387,17 @@ function openEntityEdit(e: EntityRecord): void {
 function saveEntityEdit(e: EntityRecord): void {
   const name = entityDraft.value.name.trim() || e.name;
   const aliases = entityDraft.value.aliasesText.split(/[,，、;；]/).map((s) => s.trim()).filter((s) => s && s !== name);
+  const source = props.revision?.snapshot.entities.find(row => row.entity_id === e.entity_id);
   const patch: Partial<Omit<EntityRecord, 'entity_id' | 'kind' | 'state'> & { state?: Partial<EntityRecord['state']> }> = {
-    name, aliases, identity_anchor: entityDraft.value.identity_anchor.trim(),
-    parent_id: entityDraft.value.parent_id || null,
+    name, aliases: mergeVisibleNames(aliases, source?.aliases),
     ...(!props.immersive ? { visibility: entityDraft.value.visibility } : {}),
   };
+  if (!hiddenText(source?.identity_anchor)) patch.identity_anchor = entityDraft.value.identity_anchor.trim();
+  if (entityDraft.value.parent_id !== (e.parent_id ?? '')) patch.parent_id = entityDraft.value.parent_id || null;
   if (e.kind === 'region') {
     if (!controllerHidden(e)) patch.controller = entityDraft.value.controller.trim() || undefined;
-    patch.situation = entityDraft.value.situation.trim() || undefined;
+    if (!hiddenText(source?.situation)) patch.situation = entityDraft.value.situation.trim() || undefined;
   } else if (e.kind === 'faction') {
-    const source = factionSource.value;
-    patch.aliases = mergeVisibleNames(aliases, source?.aliases);
-    if (hiddenText(source?.identity_anchor)) delete patch.identity_anchor;
     if (!hiddenText(source?.leader_name)) patch.leader_name = entityDraft.value.leader_name.trim() || undefined;
     if (!hiddenText(source?.faction_goal)) patch.faction_goal = entityDraft.value.faction_goal.trim() || undefined;
     if (!hiddenActivity(source)) patch.state = { doing: entityDraft.value.doing.trim() };
@@ -445,9 +432,7 @@ const editingRegionParentCandidates = computed(() => {
 });
 
 /* 局势刻度 */
-const metrics = computed(() =>
-  (props.revision?.snapshot.metrics ?? []).filter((m) => !props.immersive || m.visibility === 'public'),
-);
+const metrics = computed(() => view.value?.snapshot.metrics ?? []);
 const metricGroups = computed(() => {
   const order: Array<WorldMetric['kind']> = ['pressure', 'growth'];
   return order
@@ -472,22 +457,16 @@ function saveMetricEdit(m: WorldMetric): void {
     name: metricDraft.value.name.trim() || m.name,
     value: Math.max(0, Math.min(100, Math.round(parsedVal))),
     trend: metricDraft.value.trend,
-    rationale: metricDraft.value.rationale.trim(),
+    ...(metricDraft.value.rationale !== m.rationale && { rationale: metricDraft.value.rationale.trim() }),
   });
   editingMetricId.value = null;
 }
 
 /* 传闻与线索 */
-const rumors = computed(() => {
-  if (!props.revision) return [];
-  if (!props.immersive) return props.revision.snapshot.rumors ?? [];
-  return collectReachablePublicRumors(props.revision, props.commSpeed).reachable.map((x) => x.rumor);
-});
+const rumors = computed(() => view.value?.snapshot.rumors ?? []);
 function controllerHidden(e: EntityRecord): boolean {
-  return props.immersive && Boolean((e.ruler_faction_id && hiddenEntityIds.value.has(e.ruler_faction_id)) || hiddenText(e.controller));
-}
-function visibleControllerOf(e: EntityRecord): string {
-  return controllerHidden(e) ? '' : e.controller ?? '';
+  const source = props.revision?.snapshot.entities.find(row => row.entity_id === e.entity_id);
+  return props.immersive && !!source && (source.controller !== e.controller || source.ruler_faction_id !== e.ruler_faction_id);
 }
 const RUMOR_ORDER: RumorStatus[] = ['ripe', 'adopted', 'latent', 'dead'];
 const rumorGroups = computed(() =>
@@ -497,25 +476,16 @@ const rumorGroups = computed(() =>
 );
 const clueGroups = computed(() => {
   const groups = new Map<string, ClueRecord[]>();
-  const safe = isSafePublicText.value;
-  for (const c of props.revision?.snapshot.clues ?? []) {
-    if (props.immersive && c.visibility === 'secret') continue;
+  for (const c of view.value?.snapshot.clues ?? []) {
     const key = clueTitleKey(c.title);
     const group = groups.get(key) ?? [];
     if (c.visibility === 'secret') group.push(c);
-    else group.unshift(props.immersive ? { ...c, knowers: c.knowers.filter(safe), misinformed: c.misinformed.filter(safe) } : c);
+    else group.unshift(c);
     groups.set(key, group);
   }
   return [...groups.values()];
 });
-const worldThreads = computed(() =>
-  (props.revision?.snapshot.threads ?? []).filter((t) => {
-    if (t.kind === 'personal_plot') return false;
-    if (!props.immersive) return true;
-    if (t.visibility !== 'public') return false;
-    return t.kind !== 'promise' || isSafePublicText.value([t.title, t.content, t.due_label, t.result].join(' '));
-  }),
-);
+const worldThreads = computed(() => (view.value?.snapshot.threads ?? []).filter(t => t.kind !== 'personal_plot'));
 
 function openRumorEdit(rm: RumorRecord): void {
   editingRumorId.value = rm.rumor_id;
@@ -538,14 +508,15 @@ function openClueEdit(c?: ClueRecord): void {
 function saveClueEdit(): void {
   if (!clueDraft.value.title.trim() || !clueDraft.value.question.trim()) return;
   const source = props.revision?.snapshot.clues.find(c => c.clue_id === clueDraft.value.clue_id);
+  const shown = view.value?.snapshot.clues.find(c => c.clue_id === clueDraft.value.clue_id);
   const splitList = (s: string) => s.split(/[,，、;；]/).map((x) => x.trim()).filter(Boolean);
   emit('upsert-clue', {
     clue_id: clueDraft.value.clue_id, title: clueDraft.value.title.trim(), kind: clueDraft.value.kind,
-    question: clueDraft.value.question.trim(),
+    question: source && shown?.question === clueDraft.value.question ? source.question : clueDraft.value.question.trim(),
     knowers: mergeVisibleNames(splitList(clueDraft.value.knowersText), source?.knowers),
     misinformed: mergeVisibleNames(splitList(clueDraft.value.misinformedText), source?.misinformed),
-    confirmed_facts: clueDraft.value.confirmedText.split(/[;；\n]/).map((x) => x.trim()).filter(Boolean),
-    next_step: clueDraft.value.next_step.trim() || undefined,
+    confirmed_facts: mergeVisibleNames(clueDraft.value.confirmedText.split(/[;；\n]/).map(x => x.trim()).filter(Boolean), source?.confirmed_facts),
+    ...(clueDraft.value.next_step !== (shown?.next_step ?? '') && { next_step: clueDraft.value.next_step.trim() || undefined }),
   });
   editingClueId.value = null;
 }
@@ -697,7 +668,7 @@ function threadClass(status: string): string {
                 <option value="modern">{{ COMM_SPEED_LABEL.modern }}</option>
               </select>
             </div>
-            <div class="ew-field">
+            <div v-if="!baselineHidden" class="ew-field">
               <label for="ew-world-baseline">常驻世界观底稿</label>
               <textarea id="ew-world-baseline" v-model="baselineDraft.world_baseline" class="ew-textarea" rows="4" />
             </div>
@@ -706,7 +677,8 @@ function threadClass(status: string): string {
               <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="baselineEditing = false">取消</button>
             </div>
           </div>
-          <p v-else class="ew-prose">{{ worldBaseline?.trim() || '暂无世界观基线（点击「编辑」可手动补充）。' }}</p>
+          <p v-else-if="baselineHidden" class="ew-note">底稿里有尚未揭晓的内容，切到上帝视角可以查看。</p>
+          <p v-else class="ew-prose">{{ visibleBaseline.trim() || '暂无世界观基线（点击「编辑」可手动补充）。' }}</p>
         </template>
       </div>
     </section>
@@ -761,7 +733,7 @@ function threadClass(status: string): string {
                     <span v-if="g.subs.length" class="ew-pill">{{ g.subs.length }}子区</span>
                     <span v-else-if="residentsOf(g.root.entity_id).length" class="ew-pill is-ok">{{ residentsOf(g.root.entity_id).length }}人</span>
                   </div>
-                  <span class="ew-dir-sub">{{ visibleControllerOf(g.root) || g.root.identity_anchor || '顶层主区' }}</span>
+                  <span class="ew-dir-sub">{{ g.root.controller || g.root.identity_anchor || '顶层主区' }}</span>
                 </div>
               </button>
               <button
@@ -778,7 +750,7 @@ function threadClass(status: string): string {
                     <span class="ew-dir-name">{{ sub.name }}</span>
                     <span v-if="residentsOf(sub.entity_id).length" class="ew-pill is-ok">{{ residentsOf(sub.entity_id).length }}人</span>
                   </div>
-                  <span class="ew-dir-sub">{{ visibleControllerOf(sub) || sub.identity_anchor || `属 ${g.root.name}` }}</span>
+                  <span class="ew-dir-sub">{{ sub.controller || sub.identity_anchor || `属 ${g.root.name}` }}</span>
                 </div>
               </button>
             </div>
@@ -809,7 +781,7 @@ function threadClass(status: string): string {
             </div>
 
             <div class="ew-row" style="margin-bottom:8px;">
-              <span v-if="visibleControllerOf(activeRegion)" class="ew-pill">主事：{{ visibleControllerOf(activeRegion) }}</span>
+              <span v-if="activeRegion.controller" class="ew-pill">主事：{{ activeRegion.controller }}</span>
               <span v-if="activeRegion.visibility === 'secret'" class="ew-pill is-warn">隐秘</span>
               <span v-else-if="isEntityRecentlyRevealed(activeRegion, revision.floor, revision.story_day)" class="ew-pill is-accent">近期曝光</span>
             </div>

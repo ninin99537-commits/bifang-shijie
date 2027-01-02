@@ -17,7 +17,8 @@ import {
   type ThreadRecord,
   type WorldMetric,
 } from '@/storage/schema';
-import { migrateMergedEntityRefs, renameEntityNameRefs, selectResourceFields, updateActivity, updateStoryResources } from '@/rules/world-rules';
+import { mergeEntityIdentity, renameEntityNameRefs } from '@/rules/entity-identity';
+import { selectResourceFields, updateActivity, updateStoryResources } from '@/rules/world-rules';
 import { applyManualRelationStage } from '@/rules/relation-rules';
 import { applyManualPhysiologyPatch } from '@/rules/physiology-rules';
 import { normalizeClues } from '@/storage/clues';
@@ -145,29 +146,7 @@ export function applyManualEntityMerge(
   const snap = structuredClone(head.snapshot);
   const src = snap.entities.find((e) => e.entity_id === sourceId);
   const dst = snap.entities.find((e) => e.entity_id === targetId);
-  if (!src || !dst || src.kind !== dst.kind) return null;
-
-  if (src.name !== dst.name && !dst.aliases.includes(src.name)) {
-    dst.aliases.push(src.name);
-  }
-  for (const a of src.aliases) {
-    const clean = a.trim();
-    if (clean && clean !== dst.name && !dst.aliases.includes(clean)) {
-      dst.aliases.push(clean);
-    }
-  }
-  const dstWasUnintroduced = dst.status === 'unintroduced';
-  if (
-    (dst.status === 'unintroduced' || dst.status === 'sleeping_auto') &&
-    src.status === 'active'
-  ) {
-    dst.status = 'active';
-  }
-  dst.name_provisional = false;
-  if (src.visibility !== 'secret' && dst.visibility === 'secret') {
-    dst.visibility = 'public';
-  }
-  migrateMergedEntityRefs(snap, src, dst, dstWasUnintroduced);
+  if (!src || !dst || !mergeEntityIdentity(snap, src, dst)) return null;
   snap.entities = snap.entities.filter((e) => e.entity_id !== sourceId);
   return {
     ...head,

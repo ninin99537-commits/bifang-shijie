@@ -1,14 +1,26 @@
-import { isEntityRomanceActive, type ChatMeta, type WorldSnapshot } from '@/storage/schema';
+import {
+  ChatSwitchesSchema,
+  isEntityRomanceActive,
+  type ChatMeta,
+  type ChatSwitches,
+  type EntityRecord,
+  type WorldSnapshot,
+} from '@/storage/schema';
 import { PROTECTION_LABELS } from './physiology-rules';
+import { isLiveNpc } from './social-contact';
 
 export interface ModulePlugin {
   id: string;
-  isEnabled: (chat: ChatMeta, snapshot: WorldSnapshot, storyDay: number | null) => boolean;
+  isEnabled: (chat: Pick<ChatMeta, 'switches'>, snapshot: WorldSnapshot, storyDay: number | null) => boolean;
   stage1Prompt?: () => string;
   stage2Prompt?: (snapshot: WorldSnapshot) => string;
 }
 
 const FACTION_TURN_INTERVAL_DAYS = 3;
+
+export function isActiveFaction(e: EntityRecord): boolean {
+  return e.kind === 'faction' && e.status === 'active' && e.sim_tier !== 'background';
+}
 
 export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
   {
@@ -23,15 +35,7 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
   {
     id: 'romance',
     isEnabled: (chat, snapshot) =>
-      chat.switches.romance_auto !== false ||
-      snapshot.entities.some(
-        (e) =>
-          e.kind === 'npc' &&
-          e.status !== 'unintroduced' &&
-          e.status !== 'deceased' &&
-          e.status !== 'archived' &&
-          isEntityRomanceActive(e),
-      ),
+      chat.switches.romance_auto || snapshot.entities.some(e => isLiveNpc(e) && isEntityRomanceActive(e)),
     stage1Prompt: () =>
       [
         '【恋爱与自主情感事件（仅已开启恋爱线或本轮明确触发情感转折的 NPC）】',
@@ -61,10 +65,7 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
     id: 'faction-turn',
     isEnabled: (chat, snapshot, storyDay) => {
       if (!chat.switches.faction_turn) return false;
-      const hasFactions = snapshot.entities.some(
-        (e) => e.kind === 'faction' && e.status === 'active' && e.sim_tier !== 'background',
-      );
-      if (!hasFactions) return false;
+      if (!snapshot.entities.some(isActiveFaction)) return false;
       const highPressure = snapshot.metrics.some((m) => m.kind === 'pressure' && m.value >= 75);
       if (snapshot.last_faction_turn_day === null) return true;
       if (storyDay === null || storyDay === snapshot.last_faction_turn_day) return false;
@@ -77,7 +78,7 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
     },
     stage2Prompt: (snapshot) => {
       const lines = snapshot.entities
-        .filter((e) => e.kind === 'faction' && e.status === 'active' && e.sim_tier !== 'background')
+        .filter(isActiveFaction)
         .map(
           (f) =>
             `- ${f.name}（id=${f.entity_id}）｜底线：${f.doctrine || '未设定'}｜筹码：${f.leverage || '未设定'}`,
@@ -93,13 +94,38 @@ export const BUILTIN_PLUGINS: readonly ModulePlugin[] = [
 
 export function isPluginEnabled(
   id: string,
-  chat: ChatMeta,
+  chat: Pick<ChatMeta, 'switches'>,
   snapshot: WorldSnapshot,
   storyDay: number | null,
 ): boolean {
   const plugin = BUILTIN_PLUGINS.find((p) => p.id === id);
   return plugin ? plugin.isEnabled(chat, snapshot, storyDay) : false;
 }
+
+/** 与提示共用插件的生效条件。正文授权不消耗组织回合，已有恋爱线不依赖自动晋升。 */
+export function resolveModulePolicy(
+  switches: Partial<ChatSwitches>,
+  snapshot: WorldSnapshot,
+  { storyDay = null, factionTurnActive }: {
+    storyDay?: number | null;
+    /** 幕后提交沿用调度时已判定的本轮资格，不再按结算日重算冷却。 */
+    factionTurnActive?: boolean;
+  } = {},
+) {
+  const chat = { switches: ChatSwitchesSchema.parse(switches) };
+  const enabled = (id: string) => isPluginEnabled(id, chat, snapshot, storyDay);
+  return {
+    physiologyEnabled: enabled('physiology'),
+    skillsEnabled: enabled('skills'),
+    factionDelegationEnabled: chat.switches.faction_turn,
+    factionTurnEnabled: chat.switches.faction_turn && (factionTurnActive ?? enabled('faction-turn')),
+    stanceEnabled: enabled('stance'),
+    romanceAuto: chat.switches.romance_auto,
+    romanceEnabled: enabled('romance'),
+  };
+}
+
+export type ModulePolicy = ReturnType<typeof resolveModulePolicy>;
 
 export function collectStage1PluginPrompts(
   chat: ChatMeta,

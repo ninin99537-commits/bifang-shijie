@@ -383,6 +383,47 @@ describe('内置导演总装', () => {
     expect(await f.repo.listDirectorLedgers(chatId)).toEqual([]);
   });
 
+  it('导演关闭时删楼只投影一次，工作台仍收到分支变动', async () => {
+    const f = await start(false);
+    await f.round('船已靠岸。');
+    const notify = vi.fn();
+    const stop = f.director.subscribe(notify);
+    const inject = vi.spyOn(f.context, 'setExtensionPrompt');
+    const sync = vi.spyOn(f.engine, 'syncWorldbookForChat');
+    f.chat.length = 1;
+    await f.engine.rollbackFloorDelete(chatId, 0);
+    expect(notify).toHaveBeenCalledWith(chatId);
+    expect(sync).not.toHaveBeenCalled();
+    expect(inject).toHaveBeenCalledTimes(1);
+    expect((await f.director.getSnapshot(chatId)).revId).toBe('start');
+    stop();
+  });
+
+  it.each(['stream_broken', 'truncated', 'http'])('导演收到 %s 后不发起第二次无工具请求', async kind => {
+    const f = await start();
+    const response = kind === 'stream_broken'
+      ? new Response('data: {"choices":[{"delta":{"content":"未完成"}}]}\n\n', { headers: { 'Content-Type': 'text/event-stream' } })
+      : kind === 'truncated' ? Response.json({ choices: [{ finish_reason: 'length', message: { content: '{}' } }] })
+        : Response.json({ error: { code: 'unsupported_parameter', param: 'temperature' } }, { status: 400 });
+    f.network.mockResolvedValueOnce(response);
+    expect((await f.director.runManualOrchestrate(chatId)).ok).toBe(false);
+    expect(f.network).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(f.network.mock.calls[0][1]?.body)).tools).toHaveLength(1);
+    expect(await f.repo.getDirectorLedger(chatId, 'start')).toBeNull();
+  });
+
+  it('只有接口明确拒绝工具才以普通消息重试', async () => {
+    const f = await start();
+    f.network.mockResolvedValueOnce(Response.json({
+      error: { code: 'unsupported_parameter', param: 'tools' },
+    }, { status: 400 }));
+    expect((await f.director.runManualOrchestrate(chatId)).ok).toBe(true);
+    expect(f.network).toHaveBeenCalledTimes(2);
+    const [first, second] = f.network.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(first.tools).toHaveLength(1);
+    expect(second.tools).toBeUndefined();
+  });
+
   it('关闭时轻量刷新与完整召回均不访问导演提示，也不写账本或创建条目', async () => {
     const f = await start(false);
     const prompt = vi.spyOn(f.director, 'getActiveMainPrompt');

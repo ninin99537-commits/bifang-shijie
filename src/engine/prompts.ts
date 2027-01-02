@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import {
-  type DialogueLineSchema, FactionDecisionSchema, GoalOutcomeSchema,
+  type DialogueLineSchema,
   formatPromiseTime, formatStoryTimeWithWeekday, formatThreadContent,
   isCalendarDayMode, isEntityRomanceActive, isNarrativeRecord, isUncertainMemory,
   PROMISE_ACTIONS,
@@ -11,9 +11,9 @@ import {
   type WorldSnapshot,
 } from '@/storage/schema';
 import {
-  collectStage1PluginPrompts,
+  BUILTIN_PLUGINS,
   collectStage2PluginPrompts,
-  isPluginEnabled,
+  resolveModulePolicy,
 } from '@/rules/plugins';
 import type {
   AutonomousRelationSignal,
@@ -24,7 +24,9 @@ import type {
 } from '@/rules/world-rules';
 import { factionRepresentatives, isBackstageEntity, isOpenFact } from '@/rules/social-contact';
 import { formatResources, projectBackstageEnvironment } from '@/projection/worldbook';
-import type { LlmMessage, LlmToolDef } from './llm-client';
+import type { LlmMessage } from './llm-client';
+import { goalFields, rumorChannels } from './stage2-tools';
+export { buildStage2Tools } from './stage2-tools';
 
 const AUTONOMY_RULE: Record<ChatMeta['switches']['autonomy'], string> = {
   calm: '自主度：静水。保持温和守序的日常推进，不制造剧烈个人转折。',
@@ -75,9 +77,7 @@ const GOAL_RULE = '对照本人原有目标。确有得失才在该人物更新�
 
 const DEADLINE_RULE = 'due_label 保留原话。结合立约当日、备选与宽限给最后期限 due_day。公历填 YYYY-MM-DD，非公历按剧情日序号推算（本轮剧情日=上轮剧情日+days_elapsed，如本轮第6天，三天后填9）。确切钟点另给 due_minute（0至1439，16:00为960）。含糊、周期或条件未定时省略相应数字。';
 
-const goalFields = z.toJSONSchema(GoalOutcomeSchema);
 const dialogueLine = { speaker_name: '说话人姓名或稳定称谓，玩家填PLAYER', text: '连续逐字原话，不含外层引号。被动作或旁白隔开时分条署名，即使同一人也不要合并' } satisfies z.infer<typeof DialogueLineSchema>;
-const rumorChannels = 'channels 只填参与传播的已建档人物、组织或地区的准确名称或编号，不填人群泛称、媒介或闲聊方式。';
 const npcProfile = {
   identity_anchor: '公开身份、日常职责及与当前处境的联系', personality: '面对什么情境，习惯怎样选择',
   speech_habit: '从实际台词归纳称呼、语气和句式', current_goal: '持续争取的具体结果及阻碍，区别于下一步动作',
@@ -112,8 +112,8 @@ export function buildStage1Messages(input: {
 }): LlmMessage[] {
   const entityNameById = new Map(input.baseSnapshot.entities.map((e) => [e.entity_id, e.name]));
   const playerRelByNpcId = playerRelations(input.baseSnapshot);
-  const stanceOn = isPluginEnabled('stance', input.chat, input.baseSnapshot, input.previousStoryDay);
-  const romanceOn = isPluginEnabled('romance', input.chat, input.baseSnapshot, input.previousStoryDay);
+  const policy = resolveModulePolicy(input.chat.switches, input.baseSnapshot, { storyDay: input.previousStoryDay });
+  const { stanceEnabled: stanceOn, romanceEnabled: romanceOn } = policy;
   const scene = input.userInput + '\n' + input.latestReply;
   const prior = input.priorMemories ?? [];
   const involved = new Set(input.baseSnapshot.entities
@@ -208,11 +208,18 @@ export function buildStage1Messages(input: {
         (c.misinformed.length ? `｜未知/误解:${c.misinformed.join('、')}` : ''),
     )
     .join('\n');
-  const skillsText = input.chat.switches.skills ? input.baseSnapshot.skills.map(s =>
+  const skillsText = policy.skillsEnabled ? input.baseSnapshot.skills.map(s =>
     `- ${s.name}${s.kind || s.level ? `（${[s.kind, s.level].filter(Boolean).join('·')}）` : ''}${s.brief ? `：${s.brief}` : ''}`,
   ).join('\n') : '';
 
-  const pluginPrompts = collectStage1PluginPrompts(input.chat, input.baseSnapshot, input.previousStoryDay);
+  // 立场插件的适用对象由本轮启用的关系模块决定，标题与字段使用同一开关。
+  const pluginPrompts = BUILTIN_PLUGINS.flatMap(({ id, isEnabled, stage1Prompt }) => {
+    if (!stage1Prompt || !isEnabled(input.chat, input.baseSnapshot, input.previousStoryDay)) return [];
+    const section = stage1Prompt();
+    if (id !== 'stance' || romanceOn) return [section];
+    const [, ...body] = section.split('】');
+    return ['【立场事件（仅在场 NPC）】' + body.join('】')];
+  }).join('\n\n');
 
   const system = [
     '你是「彼方世界」的 Stage 1 现场书记员。',
@@ -243,9 +250,9 @@ export function buildStage1Messages(input: {
     '首次当面或远程告知用 told，双方须在 presence_map 标明在场或远程，speaker_name 填说话者，owner_names 仅填一名听者，medium 填渠道；summary 只写实际转述内容。其他来源省略说话者和渠道。听者的私人反应另记。旧事直接转述用 knowledge_propagations.memory_id，纠正本人旧认知用 supersedes_id，只照抄下列编号，缺编号不得用文字替代或重复登记。',
     '   - 只有确有可流传的风声或可见痕迹才写 world_ripples。origin_region_id 填实际发源地区名或编号，省略表示主角所在地。仅影响所在地的局部事态用 local。已传开的说法写 public 的 mutated_text，需经人传开才填 channels。没有具体传播者就不要虚构渠道或提前公开。只有痕迹则填 secret，external_sign 只写当地可见表象。私聊不写成风声。' + rumorChannels,
     '8. 角色间的非对称关系（NPC↔NPC、NPC↔组织、或对主角的印象/偏见与具名心结/恩情印记）写进 social_relation_ops。每条只写 from_name 对 to_name 的态度、信任、心结，以及（看法成型或明显扭转时）一句话主观印象/偏见 impression（勿抄单轮事件经过）。双方各有依据时交换姓名分写两条，分别说明各自的判断与行动，不复制，不替玩家猜态度。例行服务和同场不建立关系。仅当主角的公开重大事迹在某组织或地区形成公认风评时，才写入 from_name=组织或地区名、to_name=主角 的风评边（普通日常禁填）；',
-    input.chat.switches.faction_turn ? '正文明确授予或撤销代表权，才在组织→个人的 social_relation_ops 附 delegation:{action:"grant|revoke",evidence:"原文权限和范围"}。加入、隶属、私交不算授权。' : '',
+    policy.factionDelegationEnabled ? '正文明确授予或撤销代表权，才在组织→个人的 social_relation_ops 附 delegation:{action:"grant|revoke",evidence:"原文权限和范围"}。加入、隶属、私交不算授权。' : '',
     GOAL_RULE + '现场只核对 current_goal，不得读取或填写私下计划。只有明确位于主角当前地点才填 at_player_location=true，否则填 region_name 和 location_detail。',
-    `9. ${stanceOn || romanceOn ? '立场与恋爱只报方向/类型/强度/依据，严禁输出数字；' : ''}current_goal / inner_burden / resources 缺失时可依据本轮明确言行首次归纳；已有值仅在确有长期变化时更新，禁止用琐事、衣物、猜测或“无”覆盖。anomaly_trace 只写可观察异常。未实质变动的字段直接省略，严禁换词润色。`,
+    '9. current_goal / inner_burden / resources 缺失时可依据本轮明确言行首次归纳；已有值仅在确有长期变化时更新，禁止用琐事、衣物、猜测或“无”覆盖。anomaly_trace 只写可观察异常。未实质变动的字段直接省略，严禁换词润色。',
     pluginPrompts,
   ]
     .filter(Boolean).join('\n\n');
@@ -263,12 +270,12 @@ export function buildStage1Messages(input: {
       '  "weather": "仅正文明确提及天气/天时变化时填10字内短语如阴雨微凉/暴雨，未提务必省略",',
       '  "player_location": "大地区 / 具体细处（用 / 分隔，勿用 ·）",',
     '  "continuation_ops": [{"op":"add|keep|wait|completed|invalidated","point_id":"C1","text":"","condition":"","evidence":""}],',
-    input.chat.switches.romance_auto && input.chat.switches.romance_target_gender === 'opposite' && !proto?.gender
+    policy.romanceAuto && input.chat.switches.romance_target_gender === 'opposite' && !proto?.gender
       ? '  "player_gender": "female|male|other（仅人设或正文明确时填，无依据省略）",' : '',
       `  "protagonist_update": {"identity":"仅新头衔/身份变化时填","outfit":"仅衣着变化时填","status":"仅伤病/疲劳/异常状态变化时填。已恢复或【主角当前动态】的状态误留旧地点、已结束的开场动作时填 clear_status=true","status_until_label":"预计恢复时间/天数(选填)","status_until_day":"自动恢复日，按 due_day 规则推算","resource_changes":[{"name":"新建用简短名，改删照抄原名或编号R1","value":"当前余量或状态(失去/交还填null)"}]${pendingNote ? ',"note_resources":[{"name":"旧备注中的资源名","value":"原余量含单位"}]' : ''}},`,
       '  "item_ops": [{"op":"upsert|remove","name":"关键物品名","aliases":["常用简称(选填)"],"owner":"主角或角色名","location":"存放处","brief":"≤20字一句话简介","detail":"仅需记住详细来历或效果时填(将作绿灯)","status":"如已装备/破损/遗失(选填)","quantity":1}],',
       '  "clue_ops": [{"op":"upsert|resolve","clue_id":"更新或结案已有线索时填","title":"线索简短称呼","kind":"clue|info_gap|foreshadow(严格三选一禁自造词：线索填clue，信息差/隐情填info_gap，伏笔填foreshadow)","visibility":"public|secret","question":"≤60字核心问题","related_names":[],"knowers":["知情者具体名"],"misinformed":["未知或误解者具体名"],"confirmed_facts":["已核实事实"],"replace_facts":false,"next_step":"触发条件或下一步(选填)","resolution":"仅op=resolve时填一句话结案结果"}],',
-      ...(input.chat.switches.skills ? ['  "skill_ops": [{"op":"upsert|remove","name":"技能名","aliases":["简称(选填)"],"kind":"主动|被动|异能等","level":"阶段/等级","brief":"≤20字简介","effect":"详细效果说明(选填,将作绿灯)"}],'] : []),
+      ...(policy.skillsEnabled ? ['  "skill_ops": [{"op":"upsert|remove","name":"技能名","aliases":["简称(选填)"],"kind":"主动|被动|异能等","level":"阶段/等级","brief":"≤20字简介","effect":"详细效果说明(选填,将作绿灯)"}],'] : []),
       `  "presence_map": [{"name":"","mode":"on_scene|mentioned|remote","interaction_kind":"${romanceOn ? '日常|公事|暧昧|冲突(仅on_scene/remote填，严格四选一禁自造词或英文：纯公事/点单/汇报填公事，明确追求/私约/暧昧试探/危机相救填暧昧，正面冲突填冲突，其余一切日常相处/闲聊/家人朋友邻里互动一律填日常)' : '日常|公事|冲突(仅on_scene/remote填，严格三选一禁自造词或英文：纯公事填公事，正面冲突填冲突，其余一切日常相处/闲聊/家人朋友邻里互动一律填日常)'}"}],`,
       `  "new_entities": [{"name":"","aliases":["常用简称/名字部分/外号/称号(外文全名拆出常用名，禁填泛词或多人共用姓，选填)"],"kind":"npc|faction|region","gender":"female|male|other(仅npc填)","age":"年龄或大致年纪如18岁/三十出头(仅npc，正文提及才填)","birth_date":"YYYY-MM-DD或MM-DD(仅正文明确提生日才填；代码会自动按年龄推导)","appearance":"固定外貌/地区风貌/组织标识风格(正文提及才填)","background":"公开身世来历或地区组织渊源1~2句(正文提及才填)","attachment_style":"secure|anxious|avoidant|disorganized(仅重要npc选填)","core_boundary":"1句绝对底线(选填)","parent_name":"子地区/子组织所属上级名(选填)","region_name":"常驻地区名(选填)",${profileContract},"location_detail":"","situation":"地区局势潜规则(仅region选填)","controller":"地区主事方(仅region选填)","adjacent_names":["邻近地区名(仅region选填)"],"leader_name":"组织负责人(仅faction选填)","faction_goal":"组织诉求(仅faction选填)","doctrine":"组织底线(仅faction选填)","leverage":"组织筹码(仅faction选填)","territory":"组织范围(仅faction选填)","external_relations":"外部关系(region/faction选填)","visibility":"public|secret(region/faction选填)","name_provisional":false}],`,
       '  "entity_renames": [{"from_name":"旧暂代名","to_name":"正式真名"}],',
@@ -278,7 +285,7 @@ export function buildStage1Messages(input: {
       `  "resolved_promise_ids": [{"thread_id":"T1","status":"${PROMISE_ACTIONS.join('|')}","result":"正文依据","due_day":null,"due_minute":null,"due_label":"仅改期填新约时间"}],`,
       ...(stanceOn ? ['  "stance_events": [],'] : []),
       ...(romanceOn ? ['  "romance_events": [],'] : []),
-      ...(input.chat.switches.physiology ? ['  "physiology_events": [],'] : []),
+      ...(policy.physiologyEnabled ? ['  "physiology_events": [],'] : []),
       '  "social_relation_ops": [{"from_name":"","to_name":"","relation_type":"","summary":"","impression":"对对方的一句话主观印象或偏见(仅成型或扭转时填)","trust_delta":0,"add_modifier":{"label":"具名心结或恩情","polarity":"positive|negative|complex","intensity":"微|小|中|大","ttl_days":30},"resolve_modifier_label":""}],',
       '  "knowledge_propagations": [{"memory_id":"已有记忆编号","from_name":"转述者","to_name":"听者","medium":"当面/短信/传闻","is_public":false,"distorted_summary":"若传歪则填走样版本，如实转述省略"}],',
       '  "memory_events": [{"major_change":"仅重大变故填true","owner_names":[],"speaker_name":"","medium":"","entity_names":[],"focal_names":[],"concepts":[],"open_hooks":[],"summary":"","source_type":"witnessed|told|inferred|rumor","source_detail":"","salience":"milestone|high|normal|low","supersedes_id":""}],',
@@ -364,7 +371,8 @@ export function buildStage2Turn0Messages(input: {
   const activeNpcs = input.snapshot.entities.filter(e => e.kind === 'npc' && e.status === 'active');
   const focusNpcs = activeNpcs.filter(e => focusSet.has(e.entity_id));
   const peripheralNpcs = activeNpcs.filter(e => peripheralSet.has(e.entity_id));
-  const factionOn = isPluginEnabled('faction-turn', input.chat, input.snapshot, input.storyDay);
+  const { factionTurnEnabled: factionOn, stanceEnabled, romanceEnabled } =
+    resolveModulePolicy(input.chat.switches, input.snapshot, { storyDay: input.storyDay });
   const factionSet = input.peripheralFactionIds ? new Set(input.peripheralFactionIds) : null;
   const activeFactions = factionOn ? input.snapshot.entities.filter(e =>
     e.kind === 'faction' && e.status === 'active' && e.sim_tier !== 'background' &&
@@ -403,7 +411,7 @@ export function buildStage2Turn0Messages(input: {
   const focusNpcText = focusNpcs
     .map((e) => {
       const rel = playerRelByNpcId.get(e.entity_id);
-      const relTag = formatNpcPlayerTag(e, rel, false, input.chat.switches.stance);
+      const relTag = formatNpcPlayerTag(e, rel, false, stanceEnabled);
       return (
         `- ${e.name}(id=${e.entity_id}${e.visibility === 'secret' ? ',保密' : ''})｜${e.identity_anchor}` +
         (e.personality ? `｜处事:${e.personality}` : '') +
@@ -491,6 +499,7 @@ export function buildStage2Turn0Messages(input: {
   const spanLabel = bigSkip
     ? `约 ${Math.round(hours / 24)} 天（${hours} 小时）`
     : hours === null ? '未明（按极短间隔克制推演）' : `${hours} 小时`;
+  // commit_world_delta 的变更分组由 stage2-tools 定义，提交约束与工具一同下发。
   const system = [
     '你是「彼方世界」的 Stage 2 幕后世界主脑。',
     '物理隔离铁律：你看不见本轮主角的现场正文与玩家输入；你只负责推演镜头之外已建档人物与势力的合理演化。',
@@ -505,6 +514,7 @@ export function buildStage2Turn0Messages(input: {
     '消息仅限知情者使用，提及≠知情。确实转述才写 knowledge_propagations，逐跳注明来源记忆、双方与渠道，私下告知不等于公开，传歪保留误传版本。只有形成风声或留下痕迹才写 rumor_ops 并注明发源地和范围，不要用 memory_appends 重复登记。新产生的个人后续事项在本人记忆里用 open_hooks 记录。',
     '结合已知旧事和本地见闻，核对未了事项是否已结清，再判断谁有理由改变路线、习惯、准备或计划。当地可见不等于已目击，听说不等于证实。不得凭表象猜出内情、把幕后账本当作常识或把过往打算当作结果。只写真实变化，允许无反应。',
     '6. 幕后纪要定位：commit_world_delta.narrative_note 只写冷峻客观的【幕后变动台账】（按实际变动逐条写，无变动只填“无变化”，格式：主体 → 动作/决策 → 客观结果或痕迹；面向玩家阅读，只写中文名，严禁写出 npc_xxx / T_xxx 等内部 ID），严禁写成散文、心理描写或小说式正文；',
+    'focal_highlights 和 voice_snippets 只记本轮实际发生的重点与心声。个人反思写 reflections，身份或隶属真相的揭晓时机写 disclosure_ops。',
     '7. 舞台近况与写手控场底牌：公开人物的近况（位置、正在做什么、打算、情绪等）会展示给主 AI 用于衔接舞台；换动作时只报仍有效的下一步，不报会清掉旧打算。私下筹划与暗线计划写入 secret_scheme（对玩家见闻视角隐藏，对已出场公开人物会以“写手控场底牌”标给主 AI 把控对手戏逻辑，严禁提前泄底）。保密暗线推进、完结或冲突在当地留下可见物证时填 external_sign，人物露出的违和感填 anomaly_trace，被撞见的风声进 rumor_ops，这些公开迹象只写可观察表象，不泄露底牌。',
     GOAL_RULE + '私下计划明确收尾才用 clear_secret_scheme=true，不能由措辞推断完成。幕后推进项的 due_label 保留时间原话，due_day 填公历 YYYY-MM-DD 或非公历的剧情日序号，日期不明时省略。clue_ops 只维护幕后保密线索，不得公开或更改主角已知内容。',
     '8. 严禁复活已故人物或已消亡组织。玩家约定 promise 只读，未到最后期限不得判失约，严禁替主角行动、答复、改期或履约。某项状态未实质变化时省略，严禁换词润色。传话双方限离场名单，须同处具体地点或原有联络渠道，不可凭本轮新建关系、挪动位置或自称公开绕过。proactive_reach 仅限离场角色经远程或异步渠道（短信/留言/纸条/书信/托人带口信等）主动联络主角，严禁填“当面吩咐/面对面/现场”。metric_ops 仅维护全图/地区/阵营级宏观刻度（更新已有刻度务必照抄原名，禁另起近义名重复建刻度），个人困境用 personal_plot 时钟。',
@@ -610,7 +620,7 @@ export function buildStage2Turn0Messages(input: {
       input.consequenceEchoes.map((m) => formatBackstageMemory(m, input.snapshot.entities)).join('\n')
     : '';
   const relationSignalBlock =
-    (input.autonomousRelationSignals?.length ?? 0) > 0
+    romanceEnabled && (input.autonomousRelationSignals?.length ?? 0) > 0
       ? `【关系自主动态雷达（忽视度 / 情绪缓冲 / 摊牌临界）】\n` +
         input.autonomousRelationSignals!
           .map(
@@ -673,369 +683,4 @@ export function buildStage2Turn0Messages(input: {
       ...(staticTurn0 ? { cache_prefix_len: staticTurn0.length } : {}),
     },
   ];
-}
-
-// ── Stage 2 正交工具集（4 把核心查询/裁决 + 1 把提交） ──────────
-export function buildStage2Tools(options?: {
-  factionTurnEnabled?: boolean;
-  romanceEnabled?: boolean;
-}): LlmToolDef[] {
-  const tools: LlmToolDef[] = [
-    {
-      type: 'function',
-      function: {
-        name: 'query_memory',
-        description: '从当前分支可见记忆库中检索旧账（带延迟揭晓防剧透门禁与盲区雷达）。',
-        parameters: {
-          type: 'object',
-          properties: {
-            query: { type: 'string', description: '检索关键词或问题' },
-            entity_ids: { type: 'array', items: { type: 'string', minLength: 1 }, description: '限定实体 ID' },
-            kinds: { type: 'array', items: { type: 'string', enum: ['episodic', 'rumor', 'reflection', 'pinned'] } },
-            sort_by: { type: 'string', enum: ['hybrid', 'rarity', 'diversity'] },
-            limit: { type: 'integer', minimum: 1, maximum: 15 },
-          },
-          required: ['query'],
-        },
-      },
-    },
-    {
-      type: 'function',
-      function: {
-        name: 'inspect_entity',
-        description: '按需精读指定实体的冷档案：完整关系边、历史推进项、组织底线与筹码。',
-        parameters: {
-          type: 'object',
-          properties: {
-            entity_ids: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
-          },
-          required: ['entity_ids'],
-        },
-      },
-    },
-    {
-      type: 'function',
-      function: {
-        name: 'roll_resistance',
-        description: '对单个主体的中/高风险暗线或行动进行代码随机阻力掷骰，决定成败与摩擦代价。',
-        parameters: {
-          type: 'object',
-          properties: {
-            actor_id: { type: 'string' },
-            action: { type: 'string' },
-            risk_level: { type: 'string', enum: ['low', 'mid', 'high'] },
-          },
-          required: ['actor_id', 'action', 'risk_level'],
-        },
-      },
-    },
-    {
-      type: 'function',
-      function: {
-        name: 'resolve_conflict',
-        description:
-          'Concordia 式多方冲突裁决：当两名已建档人物/组织之间发生直接对抗、争夺地盘/筹码或撞破秘密时，按双方实力筹码与代码随机掷骰裁定胜负与现实代价。',
-        parameters: {
-          type: 'object',
-          properties: {
-            initiator_id: { type: 'string', description: '主动出击方的已建档实体 ID 或名称' },
-            target_id: { type: 'string', description: '对抗/防守方的已建档实体 ID 或名称' },
-            stakes: { type: 'string', description: '本次冲突争夺的具体赌注或事件' },
-            initiator_edge: { type: 'string', enum: ['advantage', 'even', 'disadvantage'], description: '发起方当前局势相对优劣势' },
-            risk_level: { type: 'string', enum: ['low', 'mid', 'high'] },
-          },
-          required: ['initiator_id', 'target_id', 'stakes'],
-        },
-      },
-    },
-  ];
-
-  tools.push({
-    type: 'function',
-    function: {
-      name: 'commit_world_delta',
-      description: '提交本轮幕后推演的全部实质变更、手记焦点、一句心声与可选反思信念结晶。',
-      parameters: {
-        type: 'object',
-        properties: {
-          narrative_note: {
-            type: 'string',
-            description: '客观《幕后变动台账》（逐项简记生效事实，无变动填“无变化”：主体 → 动作/决策 → 客观结果或痕迹；只写中文名，严禁夹带 npc_xxx/T_xxx 等内部 ID；禁止写成散文或小说正文）',
-          },
-          focal_highlights: {
-            type: 'array', items: { type: 'string' }, description: '本轮台账至多 3 条焦点，限上帝视角。无进展留空。',
-          },
-          voice_snippets: {
-            type: 'array',
-            items: { type: 'object', properties: { entity_name: { type: 'string' }, text: { type: 'string' } }, required: ['entity_name', 'text'] },
-          },
-          entity_updates: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                entity_id: { type: 'string' },
-                name: { type: 'string' },
-                doing: { type: 'string' },
-                mood_state: { type: 'string' },
-                next_intent: { type: 'string' },
-                current_goal: { type: 'string', description: '这段时间在推进的实质目标' },
-                inner_burden: { type: 'string', description: '卡在心里的刺/纠结（公开可感知）' },
-                goal_outcome: goalFields, clear_secret_scheme: { type: 'boolean' },
-                secret_scheme: { type: 'string', description: '私下盘算与暗线计划（对玩家见闻视角隐藏；已出场公开人物会作为写手控场底牌供主AI把控对手戏）' },
-                anomaly_trace: { type: 'string', description: '暗线在外留下的可观察异常痕迹（不泄底牌）' },
-                resources: { type: 'string', description: '此刻能调动且外人可见的人力/财力/渠道/把柄' },
-                location_detail: { type: 'string' },
-                location_region_id: { type: 'string' },
-                afterglow_note: { type: 'string' },
-                add_scar: { type: 'string', description: '仅信念拐点、破局或重大冲突反噬可留一条长期影响' },
-                ...(options?.factionTurnEnabled
-                  ? {
-                      doctrine: { type: 'string' },
-                      leverage: { type: 'string' },
-                      faction_goal: { type: 'string', description: '组织核心诉求/目标' },
-                      territory: { type: 'string', description: '组织覆盖范围' },
-                      leader_name: { type: 'string', description: '组织负责人' },
-                    }
-                  : {}),
-                external_relations: { type: 'string', description: '地区或组织的对外关系' },
-                situation: { type: 'string', description: '地区当前局势/社会氛围' },
-                ...(options?.factionTurnEnabled ? { controller: { type: 'string', description: '地区主事方' } } : {}),
-                visibility: { type: 'string', enum: ['public', 'secret'],
-                  description: '当原保密人物/组织/地区因走漏风声、身份败露或主动走向前台时填 public（并填 reveal_note）；严禁把已公开实体改为 secret' },
-                reveal_note: { type: 'string', description: '仅当 visibility 由 secret 转为 public 时填≤20字曝光经过（如主动亮明旗号/据点泄露）' },
-                proactive_reach: {
-                  type: 'object',
-                  description: '仅离场角色经远程/异步渠道主动联络主角时填（短信/留言/纸条/书信/托人带口信等）；严禁填当面吩咐或面对面交谈',
-                  properties: {
-                    medium: { type: 'string', description: '远程或异步渠道（如短信/留言/纸条/书信/托人带话；禁填当面/面对面/现场）' },
-                    message: { type: 'string' },
-                  },
-                  required: ['medium', 'message'],
-                },
-              },
-              required: ['name'],
-            },
-          },
-          thread_ops: {
-            type: 'array',
-            description: '新增须填 title 和 content，其他操作须填 thread_id。',
-            items: {
-              type: 'object',
-              properties: {
-                op: { type: 'string', enum: ['add', 'update', 'complete', 'cancel'] },
-                thread_id: { type: 'string' },
-                kind: { type: 'string', enum: ['personal_plot', 'world_plot', 'schedule'] },
-                owner_id: { type: 'string' },
-                location_region_id: { type: 'string', description: '线索关联地区名或 ID（无归属者的公共/区域世界线建议填）' },
-                title: { type: 'string' },
-                content: { type: 'string' },
-                visibility: { type: 'string', enum: ['public', 'secret'],
-                  description: '默认 world_plot/schedule 为 public（含社会暗面与公开矛盾），仅尚未出手的私密阴谋或个人私密盘算填 secret；暗线走漏或摊牌曝光时改 public', },
-                catalyst: { type: 'string' },
-                due_day: { anyOf: [{ type: 'integer' }, { type: 'string', pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' }] },
-                due_label: { type: 'string' },
-                missed_outcome: { type: 'string' },
-                risk_level: { type: 'string', enum: ['low', 'mid', 'high'] },
-                clock_steps: { type: 'integer', minimum: 2, maximum: 12, description: '进度时钟总格数（如 4/6/8）' },
-                clock_delta: { type: 'integer', minimum: -4, maximum: 4, description: '本轮时钟推进/回退格数' },
-                external_sign: { type: 'string', description: '保密暗线在当地留下的纯表象反常征兆（绝不泄底牌）' },
-                result: { type: 'string' },
-              },
-              required: ['op'],
-            },
-          },
-          metric_ops: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                metric_id: { type: 'string' },
-                personal_owner: { type: 'string', description: '仅个人压力项填当事人，将被拒绝，改用个人时钟' },
-                name: { type: 'string' },
-                kind: { type: 'string', enum: ['pressure', 'growth'] },
-                delta: { type: 'number' },
-                value: { type: 'number' },
-                trend: { type: 'string', enum: ['rising', 'stable', 'falling'] },
-                region_id: { type: 'string' },
-                ...(options?.factionTurnEnabled ? { faction_id: { type: 'string' } } : {}),
-                visibility: { type: 'string', enum: ['public', 'secret'],
-                  description: '默认 public（含治安/黑市/帮派/阶层张力等社会氛围）；仅真隐秘体系暴露风险等幕后刻度填 secret', },
-                rationale: { type: 'string' },
-              },
-              required: ['name'],
-            },
-          },
-          rumor_ops: {
-            type: 'array',
-            description: '新增须填 core_fact，其他操作须填 rumor_id。',
-            items: {
-              type: 'object',
-              properties: {
-                op: { type: 'string', enum: ['add', 'mutate', 'adopt'] },
-                rumor_id: { type: 'string' },
-                core_fact: { type: 'string' },
-                mutated_text: { type: 'string' },
-                channels: { type: 'array', items: { type: 'string' }, description: rumorChannels },
-                earliest_reveal_day: { type: 'number' },
-                ttl_days: { type: 'number' },
-                visibility: { type: 'string', enum: ['public', 'secret'],
-                  description: '默认 public（公开风声/当地流言）；仅极小圈子私传、外人无从听闻的隐秘传闻填 secret', },
-                origin_region_id: { type: 'string', description: '传闻发源地区名或 ID' },
-                spread_scope: { type: 'string', enum: [...RUMOR_SCOPES],
-                  description: 'local=仅发源地可见，regional=同区/邻区，global=全域传播', },
-                external_sign: { type: 'string', description: '仅在发源地可见的表象，不写内情' },
-              },
-              required: ['op'],
-            },
-          },
-          disclosure_ops: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                subject_id: { type: 'string' },
-                relation: { type: 'string', enum: ['实为', '曝光为', '隶属真相'] },
-                object_id: { type: 'string' },
-                reveal_order: {
-                  type: 'integer',
-                  description: '揭晓剧情序：尚未公开曝光的秘密马甲/隶属填 999999；仅在已公开揭晓时填当前剧情序',
-                },
-              },
-              required: ['subject_id', 'relation', 'object_id'],
-            },
-          },
-          memory_appends: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                owner_ids: { type: 'array', items: { type: 'string' }, description: '实际知情者，个人听闻必填' },
-                entity_ids: { type: 'array', items: { type: 'string' } },
-                focal_entity_ids: { type: 'array', items: { type: 'string' } },
-                concepts: { type: 'array', items: { type: 'string' } },
-                open_hooks: { type: 'array', items: { type: 'string' } },
-                major_change: { type: 'boolean', description: '仅重大变故填 true' },
-                summary: { type: 'string' },
-                full_text: { type: 'string' },
-                source_type: { type: 'string', enum: ['witnessed', 'inferred', 'rumor'] },
-                source_detail: { type: 'string' },
-                visibility: { type: 'string', enum: ['public', 'secret'],
-                  description: '默认 secret。个人听闻限本人，公开风声只用 rumor_ops，其他公开事件可填 public。', },
-                is_fallible: { type: 'boolean' },
-                salience: { type: 'string', enum: ['milestone', 'high', 'normal', 'low'] },
-                supersedes_id: { type: 'string', description: '仅纠正明确知情人的旧记忆，未收到更正者不变，照抄其编号，禁止填写文字' },
-              },
-              required: ['summary', 'source_type', 'source_detail'],
-            },
-          },
-          reflections: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: { entity_id: { type: 'string' }, trigger: { type: 'string' }, insight: { type: 'string' } },
-              required: ['entity_id', 'insight'],
-            },
-          },
-          social_relation_ops: {
-            type: 'array',
-            description: '非对称全实体关系变动与具名心结/恩情印记（仅限已建档真实实体）',
-            items: {
-              type: 'object',
-              properties: {
-                from_name: { type: 'string' },
-                to_name: { type: 'string' },
-                relation_type: { type: 'string' },
-                summary: { type: 'string' },
-                impression: { type: 'string', description: 'from眼里对to的一句话主观印象或偏见（仅成型或明显扭转时填，勿抄事件经过）' },
-                trust_delta: { type: 'number' },
-                add_modifier: {
-                  type: 'object',
-                  properties: {
-                    label: { type: 'string' },
-                    polarity: { type: 'string', enum: ['positive', 'negative', 'complex'] },
-                    intensity: { type: 'string', enum: ['微', '小', '中', '大'] },
-                    ttl_days: { type: 'integer' },
-                  },
-                  required: ['label'],
-                },
-                resolve_modifier_label: { type: 'string' },
-              },
-              required: ['from_name', 'to_name'],
-            },
-          },
-          ...(options?.romanceEnabled === false ? {} : {
-          autonomous_relation_ops: {
-            type: 'array',
-            description:
-              '仅限已开启恋爱线的幕后角色对主角的自主情绪态与底线反应（冷战/独处缓冲/裂痕摊牌预警/长期失联≥10轮主动留信离开/情绪平复）',
-            items: {
-              type: 'object',
-              properties: {
-                entity_name: { type: 'string' },
-                action: {
-                  type: 'string',
-                  enum: ['cold_war', 'solitude', 'crisis_warning', 'rupture_leave', 'ease_mood'],
-                },
-                reason: { type: 'string' },
-                attachment_style: {
-                  type: 'string',
-                  enum: ['secure', 'anxious', 'avoidant', 'disorganized'],
-                },
-                core_boundary: { type: 'string' },
-              },
-              required: ['entity_name', 'action', 'reason'],
-            },
-          },
-          }),
-          knowledge_propagations: {
-            type: 'array',
-            description: '已发生的转述，按先后顺序逐跳记录。禁传反思或他人私事，知情者可选择保密。',
-            items: {
-              type: 'object',
-              properties: {
-                memory_id: { type: 'string', description: '照抄源记忆编号，同轮接力沿用该编号，只能转述收到的版本；无编号禁止猜测' },
-                from_name: { type: 'string' }, to_name: { type: 'string' },
-                medium: { type: 'string', description: '实际渠道，如当面、短信或书信' },
-                is_public: { type: 'boolean', description: '私下传话填 false，秘密不得转公开' },
-                distorted_summary: { type: 'string', description: '仅传歪时写听者收到的版本' },
-              },
-              required: ['memory_id', 'from_name', 'to_name', 'medium'],
-            },
-          },
-          clue_ops: {
-            type: 'array',
-            description: '幕后新增/更新/结案未解线索与信息差（只能操作 secret，不得改写主角已知问题或授予主角知情权；角色得知真相时同步更新 knowers/misinformed）',
-            items: {
-              type: 'object',
-              properties: {
-                op: { type: 'string', enum: ['upsert', 'resolve'] },
-                clue_id: { type: 'string' },
-                title: { type: 'string' },
-                kind: { type: 'string', enum: ['clue', 'info_gap', 'foreshadow'] },
-                visibility: { type: 'string', enum: ['secret'],
-                  description: '仅限幕后保密线索。公开与揭晓由现场结算。', },
-                question: { type: 'string' },
-                related_names: { type: 'array', items: { type: 'string' } },
-                knowers: { type: 'array', items: { type: 'string' } },
-                misinformed: { type: 'array', items: { type: 'string' } },
-                confirmed_facts: { type: 'array', items: { type: 'string' } },
-                replace_facts: { type: 'boolean', description: '合并精简已有事实列表为3~5条要点时填true' },
-                next_step: { type: 'string' },
-                resolution: { type: 'string' },
-              },
-              required: ['op', 'title'],
-            },
-          },
-          ...(options?.factionTurnEnabled ? {
-            faction_turn_ran: { type: 'boolean' },
-            faction_decisions: { type: 'array', items: z.toJSONSchema(FactionDecisionSchema) },
-          } : {}),
-        },
-        required: ['narrative_note'],
-      },
-    },
-  });
-
-  return tools;
 }

@@ -1,14 +1,110 @@
-import {
-  collectReachablePublicRumors,
-  effectiveMemoryKind,
-  hashText,
-  resolveRegionChain,
-  type CommSpeed,
-  type EntityRecord,
-  type MemoryRecord,
-  type Revision,
-  type WorldSnapshot,
-} from './schema';
+import { hashText } from './record-integrity';
+import type { CommSpeed, EntityRecord, MemoryKind, MemoryRecord, Revision, RumorRecord, WorldSnapshot } from './schema';
+
+/** 整楼纪要供叙事回顾。人物知识只来自单项记录或玩家明确授权的手动补录。 */
+export function isNarrativeRecord(m: MemoryRecord): boolean {
+  return m.kind === 'chronicle' && m.source_type !== 'told' && !m.propagation_path.length;
+}
+export function effectiveMemoryKind(m: MemoryRecord): MemoryKind {
+  return m.kind === 'chronicle' && !isNarrativeRecord(m) ? 'episodic' : m.kind;
+}
+
+/** 沿 parent_id 收集地区继承链（自身 → 父大区 → 祖先大区，防环） */
+export function resolveRegionChain(
+  regionId: string | null | undefined,
+  entityById: ReadonlyMap<string, EntityRecord>,
+): EntityRecord[] {
+  const chain: EntityRecord[] = [];
+  const seen = new Set<string>();
+  let cur = regionId ? entityById.get(regionId) : undefined;
+  while (cur && cur.kind === 'region' && !seen.has(cur.entity_id)) {
+    seen.add(cur.entity_id);
+    chain.push(cur);
+    cur = cur.parent_id ? entityById.get(cur.parent_id) : undefined;
+  }
+  return chain;
+}
+
+export const COMM_DELAY_DAYS: Record<CommSpeed, { adjacent: number; far: number }> = {
+  ancient: { adjacent: 4, far: 7 },
+  early_modern: { adjacent: 1, far: 2 },
+  modern: { adjacent: 0, far: 0 },
+};
+
+/** 主角、幕后人物与只读查询共用传播规则。地区链从听者所在地向上排列。 */
+export function evaluateRumorPropagation(
+  rumor: RumorRecord,
+  playerRegionChain: readonly EntityRecord[],
+  entityById: ReadonlyMap<string, EntityRecord>,
+  storyDay: number | null,
+  commSpeed: CommSpeed | undefined,
+): { reachable: boolean; delayDays: number; relation: 'local' | 'adjacent' | 'far' } {
+  const playerIds = new Set(playerRegionChain.map((r) => r.entity_id));
+  const originId = rumor.origin_region_id ?? rumor.channels.find((c) => entityById.get(c)?.kind === 'region') ?? null;
+  const originChain = resolveRegionChain(originId, entityById);
+  // 明确发源地后，其他渠道不能扩大本地范围。未指定编号时可用渠道中的地区全名或别名定位。
+  const local = originId ? playerIds.has(originId) : rumor.channels.some((channel) => {
+    const name = channel.trim();
+    return name && playerRegionChain.some((reg) => name === reg.name || reg.aliases.includes(name));
+  });
+  if (rumor.spread_scope === 'local' && !local) {
+    return { reachable: false, delayDays: 0, relation: 'far' };
+  }
+
+  let relation: 'local' | 'adjacent' | 'far' = 'far';
+  if (local || originChain.some((r) => r.entity_id === playerRegionChain[0]?.entity_id)) {
+    relation = 'local';
+  } else if (playerRegionChain.some((reg) => originChain.some((origin) =>
+    reg.entity_id === origin.entity_id ||
+    reg.adjacent_region_ids?.includes(origin.entity_id) ||
+    origin.adjacent_region_ids?.includes(reg.entity_id),
+  ))) {
+    // 兄弟地区共享祖先，只按邻区传播。
+    relation = 'adjacent';
+  }
+
+  // 地域范围先于速度判定。缺少地区依据的区域传闻不能当作每个地方的本地消息。
+  if (rumor.spread_scope === 'regional' && relation === 'far') {
+    return { reachable: false, delayDays: 0, relation };
+  }
+  if (!commSpeed || commSpeed === 'modern' || relation === 'local') {
+    return { reachable: true, delayDays: 0, relation };
+  }
+
+  // 古代/近代传播时滞
+  const table = COMM_DELAY_DAYS[commSpeed];
+  const delayDays = relation === 'adjacent' ? table.adjacent : table.far;
+  if (
+    storyDay !== null &&
+    rumor.created_day !== null &&
+    rumor.created_day !== undefined &&
+    rumor.created_day + delayDays > storyDay
+  ) {
+    return { reachable: false, delayDays, relation };
+  }
+  return { reachable: true, delayDays, relation };
+}
+
+/** 收集当前传到听者所在地的成熟公开传闻。 */
+export function collectReachablePublicRumors(
+  rumors: readonly RumorRecord[],
+  playerRegionId: string | null,
+  entities: readonly EntityRecord[],
+  storyDay: number | null,
+  commSpeed: CommSpeed | undefined,
+): Array<{ rumor: RumorRecord; relation: 'local' | 'adjacent' | 'far'; delayDays: number }> {
+  const entityById = new Map(entities.map((e) => [e.entity_id, e]));
+  const playerRegionChain = resolveRegionChain(playerRegionId, entityById);
+  const out: Array<{ rumor: RumorRecord; relation: 'local' | 'adjacent' | 'far'; delayDays: number }> = [];
+  for (const r of rumors) {
+    if (r.status !== 'ripe' || r.visibility !== 'public') continue;
+    const ev = evaluateRumorPropagation(r, playerRegionChain, entityById, storyDay, commSpeed);
+    if (ev.reachable) {
+      out.push({ rumor: r, relation: ev.relation, delayDays: ev.delayDays });
+    }
+  }
+  return out;
+}
 
 const normalized = (s: string) => s.normalize('NFKC').trim().toLowerCase();
 

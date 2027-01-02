@@ -1,5 +1,12 @@
 import { isNarrativeRecord, isUncertainMemory, type EntityRecord, type MemoryRecord, type RelationEdge, type WorldDelta, type WorldSnapshot } from '@/storage/schema';
 
+export function isPlayerRef(ref: string, playerName?: string): boolean {
+  const clean = ref.trim();
+  if (!clean) return false;
+  if (clean === 'PLAYER' || clean === '主角' || clean === '玩家' || clean === '你') return true;
+  return Boolean(playerName?.trim() && clean.toLowerCase() === playerName.trim().toLowerCase());
+}
+
 export function findEntity(
   entities: EntityRecord[],
   idOrName?: string | null,
@@ -17,10 +24,14 @@ export function findEntity(
   return hits.length === 1 ? hits[0] : undefined;
 }
 
+export function isLiveNpc(e: EntityRecord): boolean {
+  return e.kind === 'npc' && e.status !== 'unintroduced' && e.status !== 'deceased' && e.status !== 'archived';
+}
+
 /** 先解析人物身份，再核对资格，防止不合格的同名人物被别名顶替。 */
 export function findLiveNpc(entities: readonly EntityRecord[], ref: string): EntityRecord | undefined {
   const npc = findEntity(entities.filter(e => e.kind === 'npc'), ref);
-  return npc?.status === 'unintroduced' || npc?.status === 'deceased' ? undefined : npc;
+  return npc && isLiveNpc(npc) ? npc : undefined;
 }
 
 interface BackstageScope {

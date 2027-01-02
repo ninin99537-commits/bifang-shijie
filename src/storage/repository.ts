@@ -1,4 +1,5 @@
 import { normalizeClues } from './clues';
+import { compareRevisionHeaders, ownershipChecks } from './record-integrity';
 import {
   ChatBackupSchema,
   ChatSwitchesSchema,
@@ -400,9 +401,7 @@ export class MemoryWorldRepository implements WorldRepository {
       candidates.push(r);
     }
     if (!candidates.length) return null;
-    candidates.sort(
-      (a, b) => Number(b.stage1_ok) - Number(a.stage1_ok) || b.created_at - a.created_at,
-    );
+    candidates.sort(compareRevisionHeaders);
     return normalizeRevision(structuredClone(candidates[0]));
   }
 
@@ -669,28 +668,14 @@ export class MemoryWorldRepository implements WorldRepository {
     return structuredClone(this.bundle(chatId));
   }
 
+  private assertOwnership(batch: ChatBackup | SyncPullCommitPayload): void {
+    for (const { store, id, check } of ownershipChecks(batch)) check(this[store].get(id));
+  }
+
   async importChatBundle(bundle: ChatBackup): Promise<void> {
     const valid = ChatBackupSchema.parse(bundle);
     const chatId = valid.chat.chat_id;
-    // 校验跨聊天主键冲突，避免导入篡改或克隆备份时劫持其他聊天的数据
-    for (const r of valid.revisions) {
-      const ex = this.revisions.get(r.rev_id);
-      if (ex && ex.chat_id !== chatId) {
-        throw new Error(`备份校验失败：版本 ${r.rev_id} 属于其他聊天`);
-      }
-    }
-    for (const m of valid.memories) {
-      const ex = this.memories.get(m.memory_id);
-      if (ex && ex.chat_id !== chatId) {
-        throw new Error(`备份校验失败：记忆 ${m.memory_id} 属于其他聊天`);
-      }
-    }
-    for (const s of valid.scenes) {
-      const ex = this.scenes.get(s.scene_id);
-      if (ex && ex.chat_id !== chatId) {
-        throw new Error(`备份校验失败：场景 ${s.scene_id} 属于其他聊天`);
-      }
-    }
+    this.assertOwnership(valid);
     this.deleteChatRows(chatId);
     this.chats.set(chatId, normalizeChatMeta(structuredClone(valid.chat)));
     for (const r of valid.revisions) {
@@ -711,28 +696,7 @@ export class MemoryWorldRepository implements WorldRepository {
   async commitSyncPull(payload: SyncPullCommitPayload): Promise<boolean> {
     const chatId = payload.chat.chat_id;
     if (payload.expectedLocal !== undefined && syncStamp(this.bundle(chatId)) !== payload.expectedLocal) return false;
-    // 跨聊天主键冲突校验，防止篡改同步包覆写本地其他聊天
-    const allRevs = payload.headRev
-      ? [...payload.revisions, payload.headRev]
-      : payload.revisions;
-    for (const r of allRevs) {
-      const ex = this.revisions.get(r.rev_id);
-      if (ex && ex.chat_id !== chatId) {
-        throw new Error(`同步校验失败：版本 ${r.rev_id} 属于其他聊天`);
-      }
-    }
-    for (const m of payload.memories) {
-      const ex = this.memories.get(m.memory_id);
-      if (ex && ex.chat_id !== chatId) {
-        throw new Error(`同步校验失败：记忆 ${m.memory_id} 属于其他聊天`);
-      }
-    }
-    for (const s of payload.scenes) {
-      const ex = this.scenes.get(s.scene_id);
-      if (ex && ex.chat_id !== chatId) {
-        throw new Error(`同步校验失败：场景 ${s.scene_id} 属于其他聊天`);
-      }
-    }
+    this.assertOwnership(payload);
     if (payload.cleared) this.deleteChatRows(chatId);
     for (const id of payload.deleteDirectorRevIds ?? []) {
       if (this.ledgers.get(id)?.chat_id === chatId) this.ledgers.delete(id);

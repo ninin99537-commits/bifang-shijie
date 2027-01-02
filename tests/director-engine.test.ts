@@ -1071,28 +1071,56 @@ describe('编排提交与交付', () => {
     expect(f.writes).toHaveBeenCalledTimes(2);
   });
 
-  it.each([new Error('HTTP 400: rejected'), { code: 'unsupported_tools' }, { status: 400 }])(
-    '首次工具请求被拒后只重试一次，不带工具和工具说明，保留显式温度', async error => {
-      const f = await fixture(true, 0);
-      f.caller.mockRejectedValueOnce(error).mockResolvedValueOnce(json({ directive: directive() }));
-      expect((await f.run()).ok).toBe(true);
-      expect(f.caller).toHaveBeenCalledTimes(2);
-      const [first, plain] = f.caller.mock.calls.map(call => call[0]);
-      expect(first.tools).toHaveLength(1);
-      expect(first.temperature).toBe(0);
-      expect(plain.temperature).toBe(0);
-      expect(plain.tools).toBeUndefined();
-      expect(plain.tool_choice).toBeUndefined();
-      expect(plain.messages[0].content).not.toContain('lookup_evidence');
-      expect((await f.snapshot()).runtime.circuit_breaker.failures).toBe(0);
-      f.caller.mockRejectedValue(error);
-      expect((await f.run()).ok).toBe(false);
-      expect(f.caller).toHaveBeenCalledTimes(4);
-      expect((await f.snapshot()).runtime.circuit_breaker.failures).toBe(1);
-      f.caller.mockRejectedValue(new Error('HTTP 503: unavailable'));
-      await f.run();
-      expect(f.caller).toHaveBeenCalledTimes(5);
+  it.each([{ auto_orchestrate: false }, { onboarded: false }, { interval_rounds: 2 }, { takeover_rounds: 2 }])(
+    '同一版本的自动编排不满足条件 %j 时，不中断手动编排', async config => {
+      const f = await fixture();
+      Object.assign(f.config, config);
+      const gate = promiseGate();
+      f.caller.mockReturnValueOnce(gate.promise);
+      const manual = f.run();
+      await vi.waitFor(() => expect(f.caller).toHaveBeenCalledTimes(1));
+      f.round();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(f.caller.mock.calls[0][0].signal?.aborted).toBe(false);
+      expect((await f.snapshot()).busy).toBe(true);
+      gate.resolve(json({ directive: directive('manual') }));
+      expect((await manual).ok).toBe(true);
+      expect(f.caller).toHaveBeenCalledTimes(1);
+      expect(f.writes).toHaveBeenCalledTimes(1);
+      expect((await f.snapshot()).ledger?.directive?.directive_id).toBe('manual');
     });
+
+  it.each([new Error('HTTP 400: rejected'), { code: 'unsupported_tools' }, { status: 400 }, new Error('断流')])(
+    '无结构化工具拒绝分类时不重发 %j', async error => {
+      const f = await fixture();
+      f.caller.mockRejectedValueOnce(error);
+      expect((await f.run()).ok).toBe(false);
+      expect(f.caller).toHaveBeenCalledTimes(1);
+      expect(f.writes).not.toHaveBeenCalled();
+    });
+
+  it('明确拒绝工具时只重试一次，不带工具和工具说明，保留显式温度', async () => {
+    const error = { kind: 'tool_unsupported' };
+    const f = await fixture(true, 0);
+    f.caller.mockRejectedValueOnce(error).mockResolvedValueOnce(json({ directive: directive() }));
+    expect((await f.run()).ok).toBe(true);
+    expect(f.caller).toHaveBeenCalledTimes(2);
+    const [first, plain] = f.caller.mock.calls.map(call => call[0]);
+    expect(first.tools).toHaveLength(1);
+    expect(first.temperature).toBe(0);
+    expect(plain.temperature).toBe(0);
+    expect(plain.tools).toBeUndefined();
+    expect(plain.tool_choice).toBeUndefined();
+    expect(plain.messages[0].content).not.toContain('lookup_evidence');
+    expect((await f.snapshot()).runtime.circuit_breaker.failures).toBe(0);
+    f.caller.mockRejectedValue(error);
+    expect((await f.run()).ok).toBe(false);
+    expect(f.caller).toHaveBeenCalledTimes(4);
+    expect((await f.snapshot()).runtime.circuit_breaker.failures).toBe(1);
+    f.caller.mockRejectedValue(new Error('HTTP 503: unavailable'));
+    await f.run();
+    expect(f.caller).toHaveBeenCalledTimes(5);
+  });
 
   it('未送达不消耗，中途换建议让新建议留到下一版本，旧回执不可复用', async () => {
     const f = await fixture();

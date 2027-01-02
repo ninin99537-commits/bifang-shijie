@@ -15,7 +15,7 @@ import type {
   RunTrace,
   WorldbookTarget,
 } from '@/storage/schema';
-import type { MainAiRecallSnapshot } from '@/storage/events';
+import TraceInspector, { type RecallPreview } from './TraceInspector.vue';
 import type { WorldbookEntrySpec } from '@/projection/worldbook';
 import {
   AUTONOMY_LABEL,
@@ -23,15 +23,10 @@ import {
   INJECTION_POSITION_OPTIONS,
   INJECTION_ROLE_LABEL,
   INJECTION_ROLE_OPTIONS,
-  memoryKindLabel,
-  MEMORY_SOURCE_LABEL,
-  recallCounts,
-  MEMORY_MODE_LABEL,
   ROMANCE_TARGET_GENDER_LABEL,
   ROMANCE_TARGET_GENDER_OPTIONS,
   STAGE2_STATUS_LABEL,
   WORLDBOOK_TARGET_LABEL,
-  toolLabel,
 } from '../labels';
 
 const props = defineProps<{
@@ -45,7 +40,7 @@ const props = defineProps<{
   backstageLlmConfig?: LlmConfig;
   memoryConfig: MemoryRuntimeConfig;
   worldbookPreview: WorldbookEntrySpec[];
-  lastRecall: MainAiRecallSnapshot | null;
+  lastRecall: RecallPreview | null;
   recallRefreshing: boolean;
   lastSkip: { time: number; floor?: number; reason: string } | null;
   modelCandidates: string[];
@@ -100,15 +95,41 @@ const AREAS = [
 type AreaId = (typeof AREAS)[number]['id'];
 const activeArea = ref<AreaId>('api');
 
-const form = reactive<LlmConfig>({
-  ...props.llmConfig,
-  temperature: props.llmConfig.temperature ?? 0.3,
-  maxTokens: props.llmConfig.maxTokens ?? 4096,
-  timeoutMs: props.llmConfig.timeoutMs ?? 300_000,
-});
-const timeoutSeconds = ref(Math.round((form.timeoutMs ?? 300_000) / 1000));
-const showLlmKey = ref(false);
-const showBackstageKey = ref(false);
+function modelEditor(id: 'llm' | 'bs', initial: LlmConfig, defaultTemp: number) {
+  const editor = reactive({
+    id, showKey: false, seconds: 300, form: { ...initial },
+    candidates: computed(() => id === 'llm' ? props.modelCandidates : props.backstageModelCandidates),
+    fetching: computed(() => id === 'llm' ? props.fetchingModels : props.fetchingBackstageModels),
+  });
+  function load(config: LlmConfig) {
+    Object.assign(editor.form, config, {
+      temperature: config.temperature ?? defaultTemp, maxTokens: config.maxTokens ?? 4096,
+    });
+    editor.seconds = Math.round((config.timeoutMs ?? 300_000) / 1000);
+  }
+  function payload(): LlmConfig {
+    const { baseUrl, apiKey, model, temperature, maxTokens } = editor.form;
+    return {
+      baseUrl: baseUrl.trim(), apiKey, model: model.trim(),
+      temperature: Math.max(0, Math.min(2, Number(temperature ?? defaultTemp))),
+      maxTokens: Math.max(256, Math.min(65536, Math.round(Number(maxTokens ?? 4096)))),
+      timeoutMs: Math.max(5, Math.min(600, Math.round(Number(editor.seconds) || 300))) * 1000,
+    };
+  }
+  load(initial);
+  return Object.assign(editor, { load, payload });
+}
+const main = modelEditor('llm', props.llmConfig, 0.3);
+const backstage = modelEditor('bs', props.backstageLlmConfig ?? {
+  baseUrl: props.llmConfig.baseUrl, apiKey: props.llmConfig.apiKey, model: '',
+}, 0.45);
+const editors = [main, backstage];
+
+function requestModels(editor: typeof main) {
+  if (editor.id === 'llm') emit('fetch-models', editor.payload());
+  else emit('fetch-backstage-models', editor.payload());
+}
+
 const showEmbKey = ref(false);
 const presetName = ref('');
 const selectedPreset = ref('');
@@ -117,16 +138,6 @@ const selectedBackstagePreset = ref('');
 const backstageEnabled = ref(
   Boolean(props.backstageLlmConfig?.baseUrl?.trim() && props.backstageLlmConfig?.model?.trim()),
 );
-const backstageForm = reactive<LlmConfig>({
-  baseUrl: props.backstageLlmConfig?.baseUrl ?? props.llmConfig.baseUrl ?? '',
-  apiKey: props.backstageLlmConfig?.apiKey ?? props.llmConfig.apiKey ?? '',
-  model: props.backstageLlmConfig?.model ?? '',
-  temperature: props.backstageLlmConfig?.temperature ?? 0.45,
-  maxTokens: props.backstageLlmConfig?.maxTokens ?? 4096,
-  timeoutMs: props.backstageLlmConfig?.timeoutMs ?? 300_000,
-});
-const backstageTimeoutSec = ref(Math.round((backstageForm.timeoutMs ?? 300_000) / 1000));
-
 const memForm = reactive({
   embBaseUrl: props.memoryConfig.embedding?.baseUrl ?? '',
   embApiKey: props.memoryConfig.embedding?.apiKey ?? '',
@@ -150,7 +161,6 @@ const confirmForce = ref(false);
 const importInput = ref<HTMLInputElement | null>(null);
 const importSettingsInput = ref<HTMLInputElement | null>(null);
 const exportWithKeys = ref(false);
-const previewTabByRun = reactive<Record<string, 's1req' | 's1res' | 's2req' | 's2delta' | 's2hot' | ''>>({});
 const REV_PAGE_SIZE = 30;
 const revPageLimit = ref(REV_PAGE_SIZE);
 const pagedRevisions = computed(() => props.revisions.slice(0, revPageLimit.value));
@@ -161,35 +171,12 @@ const remainingRevCount = computed(() =>
 watch(
   [() => props.chat?.chat_id, () => props.immersive],
   () => {
-    for (const k of Object.keys(previewTabByRun)) delete previewTabByRun[k];
     revPageLimit.value = REV_PAGE_SIZE;
     confirmClear.value = false;
     confirmGc.value = false;
     confirmForce.value = false;
   },
 );
-
-const cumulativeStats = computed(() => {
-  let runs = props.traces.length;
-  let prompt = 0;
-  let cached = 0;
-  let completion = 0;
-  let totalMs = 0;
-  for (const t of props.traces) {
-    prompt += t.stage1_usage?.prompt ?? 0;
-    cached += t.stage1_usage?.cached ?? 0;
-    completion += t.stage1_usage?.completion ?? 0;
-    for (const turn of t.stage2_turns) {
-      prompt += turn.usage.prompt;
-      cached += turn.usage.cached;
-      completion += turn.usage.completion;
-    }
-    totalMs += t.duration_ms ?? 0;
-  }
-  const hitRate = prompt > 0 ? Math.round((cached / prompt) * 100) : 0;
-  const avgMs = runs > 0 ? Math.round(totalMs / runs) : 0;
-  return { runs, prompt, cached, completion, hitRate, avgMs };
-});
 
 function onSettingsFileChange(ev: Event): void {
   const input = ev.target as HTMLInputElement;
@@ -208,11 +195,6 @@ function updateInjectionPlacement(patch: Partial<{ position: InjectionPosition; 
 
 const presetNames = computed(() => Object.keys(props.globalSettings.presets ?? {}));
 const stripTagsText = computed(() => (props.chat?.switches.strip_tags ?? []).join(', '));
-const wbTotalChars = computed(() =>
-  props.worldbookPreview.reduce((sum, e) => sum + e.content.length, 0),
-);
-const recallFixedSet = computed(() => new Set(props.lastRecall?.fixedIds ?? []));
-
 /** 每个自主度都要有一句说明：Schema 加了新档位而这里没写，编译直接报错 */
 const AUTONOMY_HINT: Record<AutonomyMode, string> = {
   calm: '只推进日常，不制造个人转折',
@@ -244,37 +226,11 @@ watch(activeArea, () => {
   confirmForce.value = false;
 });
 
-watch(
-  () => props.llmConfig,
-  (v) => {
-    Object.assign(form, {
-      ...v,
-      temperature: v.temperature ?? 0.3,
-      maxTokens: v.maxTokens ?? 4096,
-      timeoutMs: v.timeoutMs ?? 300_000,
-    });
-    timeoutSeconds.value = Math.round((v.timeoutMs ?? 300_000) / 1000);
-  },
-  { deep: true },
-);
-
-watch(
-  () => props.backstageLlmConfig,
-  (v) => {
-    const active = Boolean(v?.baseUrl?.trim() && v?.model?.trim());
-    backstageEnabled.value = active;
-    if (v) {
-      Object.assign(backstageForm, {
-        ...v,
-        temperature: v.temperature ?? 0.45,
-        maxTokens: v.maxTokens ?? 4096,
-        timeoutMs: v.timeoutMs ?? 300_000,
-      });
-      backstageTimeoutSec.value = Math.round((v.timeoutMs ?? 300_000) / 1000);
-    }
-  },
-  { deep: true },
-);
+watch(() => props.llmConfig, main.load, { deep: true });
+watch(() => props.backstageLlmConfig, config => {
+  backstageEnabled.value = Boolean(config?.baseUrl?.trim() && config.model?.trim());
+  if (config) backstage.load(config);
+}, { deep: true });
 
 watch(
   () => props.memoryConfig,
@@ -298,42 +254,18 @@ watch(
   { deep: true },
 );
 
-function currentLlmPayload(): LlmConfig {
-  const sec = Math.max(5, Math.min(600, Math.round(Number(timeoutSeconds.value) || 300)));
-  return {
-    baseUrl: form.baseUrl.trim(),
-    apiKey: form.apiKey,
-    model: form.model.trim(),
-    temperature: Math.max(0, Math.min(2, Number(form.temperature ?? 0.3))),
-    maxTokens: Math.max(256, Math.min(65536, Math.round(Number(form.maxTokens ?? 4096)))),
-    timeoutMs: sec * 1000,
-  };
-}
-
-function currentBackstagePayload(): LlmConfig {
-  const sec = Math.max(5, Math.min(600, Math.round(Number(backstageTimeoutSec.value) || 300)));
-  return {
-    baseUrl: backstageForm.baseUrl.trim(),
-    apiKey: backstageForm.apiKey,
-    model: backstageForm.model.trim(),
-    temperature: Math.max(0, Math.min(2, Number(backstageForm.temperature ?? 0.45))),
-    maxTokens: Math.max(256, Math.min(65536, Math.round(Number(backstageForm.maxTokens ?? 4096)))),
-    timeoutMs: sec * 1000,
-  };
-}
-
 function toggleBackstageEnabled(on: boolean): void {
   backstageEnabled.value = on;
   if (!on) {
     emit('save-backstage-llm', null);
-  } else if (!backstageForm.baseUrl.trim() && form.baseUrl.trim()) {
-    backstageForm.baseUrl = form.baseUrl.trim();
-    backstageForm.apiKey = form.apiKey;
+  } else if (!backstage.form.baseUrl.trim() && main.form.baseUrl.trim()) {
+    backstage.form.baseUrl = main.form.baseUrl.trim();
+    backstage.form.apiKey = main.form.apiKey;
   }
 }
 
 function saveBackstage(): void {
-  const payload = currentBackstagePayload();
+  const payload = backstage.payload();
   if (!payload.baseUrl || !payload.model) {
     backstageEnabled.value = false;
     emit('save-backstage-llm', null);
@@ -345,13 +277,7 @@ function saveBackstage(): void {
 function applyPresetToBackstage(name: string): void {
   const preset = props.globalSettings.presets[name];
   if (!preset) return;
-  Object.assign(backstageForm, {
-    ...preset,
-    temperature: preset.temperature ?? 0.45,
-    maxTokens: preset.maxTokens ?? 4096,
-    timeoutMs: preset.timeoutMs ?? 300_000,
-  });
-  backstageTimeoutSec.value = Math.round((preset.timeoutMs ?? 300_000) / 1000);
+  backstage.load(preset);
   // 填入预设后同步保存，与主接口“加载预设”行为一致，避免用户误以为已生效
   saveBackstage();
 }
@@ -415,7 +341,7 @@ function saveMem(): void {
 function onSavePreset(): void {
   const name = presetName.value.trim();
   if (!name) return;
-  emit('save-preset', name, currentLlmPayload());
+  emit('save-preset', name, main.payload());
   selectedPreset.value = name;
   presetName.value = '';
 }
@@ -425,25 +351,6 @@ function onFileChange(ev: Event): void {
   const file = input.files?.[0];
   if (file) emit('import-chat', file);
   input.value = '';
-}
-
-function cacheRate(t: RunTrace): string {
-  const s1Prompt = t.stage1_usage?.prompt ?? 0;
-  const s1Cached = t.stage1_usage?.cached ?? 0;
-  const s2Prompt = t.stage2_turns.reduce((s, x) => s + x.usage.prompt, 0);
-  const s2Cached = t.stage2_turns.reduce((s, x) => s + x.usage.cached, 0);
-  const prompt = s1Prompt + s2Prompt;
-  const cached = s1Cached + s2Cached;
-  if (!prompt) return '—';
-  return `${Math.round((cached / prompt) * 100)}%`;
-}
-
-function fmtTime(ts: number): string {
-  return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false });
-}
-
-function fmtDuration(ms: number): string {
-  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} 秒` : `${ms} 毫秒`;
 }
 
 function updateSwitch<K extends keyof ChatSwitches>(key: K, value: ChatSwitches[K]) {
@@ -459,34 +366,11 @@ function updateStripTags(raw: string): void {
   updateSwitch('strip_tags', tags);
 }
 
-function previewContent(t: RunTrace): string {
-  const tab = previewTabByRun[t.run_id];
-  if (tab === 's1req') return t.stage1_preview?.request ?? '（无记录）';
-  if (tab === 's1res') return t.stage1_preview?.response ?? '（无记录）';
-  if (props.immersive) return '';
-  if (tab === 's2req') return t.stage2_preview?.turn0_request ?? '（无记录）';
-  if (tab === 's2delta') return t.stage2_preview?.final_delta ?? '（无记录）';
-  if (tab === 's2hot') {
-    const items = t.stage2_preview?.hot_memories;
-    return items?.length ? items.join('\n') : '（本轮开场未命中相关幕后记忆）';
-  }
-  return '';
-}
-
-function togglePreview(runId: string, tab: 's1req' | 's1res' | 's2req' | 's2delta' | 's2hot'): void {
-  previewTabByRun[runId] = previewTabByRun[runId] === tab ? '' : tab;
-}
-
 function confirmClearChat(): void {
   confirmClear.value = false;
   emit('clear-chat');
 }
 
-function stage2Class(t: RunTrace): string {
-  if (t.error) return 'is-bad';
-  if (t.degrade_reasons.length) return 'is-warn';
-  return 'is-ok';
-}
 </script>
 
 <template>
@@ -511,13 +395,13 @@ function stage2Class(t: RunTrace): string {
 
     <!-- 接口 -->
     <template v-if="activeArea === 'api'">
-      <section class="ew-set">
+      <section v-for="editor in editors" :key="editor.id" class="ew-set">
         <div class="ew-set-head">
-          <h2>主接口（填记忆 / 纪要 / 冷启动）</h2>
-          <p>Stage 1 现场书记员与世界冷启动用模型。若未启用下方独立幕后模型，Stage 2 也会共用此接口。</p>
+          <h2>{{ editor.id === 'llm' ? '主接口（记录剧情与建档）' : '幕后推演模型' }}</h2>
+          <p>{{ editor.id === 'llm' ? '主模型负责整理记忆、记录剧情和建立初档。' : '可以为幕后推演另选模型。关闭后会沿用主接口。' }}</p>
         </div>
         <div class="ew-set-body">
-          <div class="ew-row">
+          <div v-if="editor.id === 'llm'" class="ew-row">
             <input
               v-model="presetName"
               class="ew-input ew-narrow"
@@ -551,160 +435,17 @@ function stage2Class(t: RunTrace): string {
               </button>
             </template>
           </div>
-
-          <div class="ew-fields">
-            <div class="ew-field">
-              <label for="ew-llm-base">接口地址</label>
+          <template v-else>
+            <label class="ew-check-inline">
               <input
-                id="ew-llm-base"
-                v-model="form.baseUrl"
-                class="ew-input"
-                name="llm-base-url"
-                type="url"
-                inputmode="url"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="https://api.deepseek.com/v1"
+                type="checkbox"
+                :checked="backstageEnabled"
+                @change="toggleBackstageEnabled(($event.target as HTMLInputElement).checked)"
               />
-            </div>
-            <div class="ew-field">
-              <label for="ew-llm-key">密钥</label>
-              <div class="ew-secret">
-                <input
-                  id="ew-llm-key"
-                  v-model="form.apiKey"
-                  :type="showLlmKey ? 'text' : 'password'"
-                  class="ew-input"
-                  name="llm-api-key"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="sk-…"
-                />
-                <button
-                  type="button"
-                  class="ew-infield"
-                  :class="{ 'is-revealed': showLlmKey }"
-                  :aria-label="showLlmKey ? '隐藏密钥' : '显示密钥'"
-                  @click="showLlmKey = !showLlmKey"
-                >
-                  <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true">
-                    <path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z" />
-                    <circle cx="8" cy="8" r="2" />
-                    <path class="ew-eye-slash" d="M2.5 13.5 13.5 2.5" />
-                  </svg>
-                </button>
-              </div>
-            </div>
-            <div class="ew-field">
-              <label for="ew-llm-model">模型名</label>
-              <div class="ew-inline">
-                <input
-                  id="ew-llm-model"
-                  v-model="form.model"
-                  class="ew-input"
-                  name="llm-model"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="deepseek-chat"
-                />
-                <button
-                  type="button"
-                  class="ew-btn"
-                  :disabled="fetchingModels"
-                  @click="emit('fetch-models', currentLlmPayload())"
-                >
-                  {{ fetchingModels ? '拉取中…' : '拉取列表' }}
-                </button>
-              </div>
-            </div>
-          </div>
+              <span>为幕后推演单独指定模型</span>
+            </label>
 
-          <div v-if="modelCandidates.length" class="ew-field">
-            <label for="ew-llm-candidates">候选模型</label>
-            <select
-              id="ew-llm-candidates"
-              class="ew-select ew-mid"
-              :value="form.model"
-              @change="
-                ($event.target as HTMLSelectElement).value &&
-                  (form.model = ($event.target as HTMLSelectElement).value)
-              "
-            >
-              <option value="">选择候选模型…</option>
-              <option v-for="m in modelCandidates" :key="m" :value="m">{{ m }}</option>
-            </select>
-          </div>
-
-          <div class="ew-fields">
-            <div class="ew-field">
-              <label for="ew-llm-temp">温度（0 到 2）</label>
-              <input
-                id="ew-llm-temp"
-                v-model.number="form.temperature"
-                type="number"
-                name="llm-temperature"
-                inputmode="decimal"
-                step="0.05"
-                min="0"
-                max="2"
-                class="ew-input"
-              />
-            </div>
-            <div class="ew-field">
-              <label for="ew-llm-max">最大输出 token</label>
-              <input
-                id="ew-llm-max"
-                v-model.number="form.maxTokens"
-                type="number"
-                name="llm-max-tokens"
-                inputmode="numeric"
-                step="256"
-                min="256"
-                max="65536"
-                class="ew-input"
-              />
-            </div>
-            <div class="ew-field">
-              <label for="ew-llm-timeout">超时（秒）</label>
-              <input
-                id="ew-llm-timeout"
-                v-model.number="timeoutSeconds"
-                type="number"
-                name="llm-timeout"
-                inputmode="numeric"
-                min="5"
-                max="600"
-                class="ew-input"
-              />
-            </div>
-          </div>
-
-          <div class="ew-row">
-            <button type="button" class="ew-btn ew-btn-primary" @click="emit('save-llm', currentLlmPayload())">
-              保存主接口
-            </button>
-            <button type="button" class="ew-btn" @click="emit('test-llm', currentLlmPayload())">测试连接</button>
-          </div>
-        </div>
-      </section>
-
-      <section class="ew-set">
-        <div class="ew-set-head">
-          <h2>幕后推演模型（Stage 2）</h2>
-          <p>可选单独指定更强推理/叙事模型做幕后推演；关闭时自动沿用主接口。</p>
-        </div>
-        <div class="ew-set-body">
-          <label class="ew-check-inline">
-            <input
-              type="checkbox"
-              :checked="backstageEnabled"
-              @change="toggleBackstageEnabled(($event.target as HTMLInputElement).checked)"
-            />
-            <span>为幕后推演单独指定模型</span>
-          </label>
-
-          <template v-if="backstageEnabled">
-            <div v-if="presetNames.length" class="ew-row">
+            <div v-if="backstageEnabled && presetNames.length" class="ew-row">
               <select
                 v-model="selectedBackstagePreset"
                 class="ew-select ew-narrow"
@@ -722,40 +463,23 @@ function stage2Class(t: RunTrace): string {
                 填入
               </button>
             </div>
-
+          </template>
+          <template v-if="editor.id === 'llm' || backstageEnabled">
             <div class="ew-fields">
               <div class="ew-field">
-                <label for="ew-bs-base">接口地址</label>
-                <input
-                  id="ew-bs-base"
-                  v-model="backstageForm.baseUrl"
-                  class="ew-input"
-                  type="url"
-                  inputmode="url"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="可同主接口，或填另一家代理"
-                />
+                <label :for="'ew-' + editor.id + '-base'">接口地址</label>
+                <input :id="'ew-' + editor.id + '-base'" v-model="editor.form.baseUrl" class="ew-input"
+                  :name="editor.id + '-base-url'" type="url" inputmode="url" autocomplete="off" spellcheck="false"
+                  :placeholder="editor.id === 'llm' ? 'https://api.deepseek.com/v1' : '可同主接口，或填另一家代理'" />
               </div>
               <div class="ew-field">
-                <label for="ew-bs-key">密钥</label>
+                <label :for="'ew-' + editor.id + '-key'">密钥</label>
                 <div class="ew-secret">
-                  <input
-                    id="ew-bs-key"
-                    v-model="backstageForm.apiKey"
-                    :type="showBackstageKey ? 'text' : 'password'"
-                    class="ew-input"
-                    autocomplete="off"
-                    spellcheck="false"
-                    placeholder="sk-…"
-                  />
-                  <button
-                    type="button"
-                    class="ew-infield"
-                    :class="{ 'is-revealed': showBackstageKey }"
-                    :aria-label="showBackstageKey ? '隐藏幕后密钥' : '显示幕后密钥'"
-                    @click="showBackstageKey = !showBackstageKey"
-                  >
+                  <input :id="'ew-' + editor.id + '-key'" v-model="editor.form.apiKey" :type="editor.showKey ? 'text' : 'password'"
+                    class="ew-input" :name="editor.id + '-api-key'" autocomplete="off" spellcheck="false" placeholder="请输入密钥" />
+                  <button type="button" class="ew-infield" :class="{ 'is-revealed': editor.showKey }"
+                    :aria-label="(editor.showKey ? '隐藏' : '显示') + (editor.id === 'llm' ? '密钥' : '幕后密钥')"
+                    @click="editor.showKey = !editor.showKey">
                     <svg class="ew-icon" viewBox="0 0 16 16" aria-hidden="true">
                       <path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z" />
                       <circle cx="8" cy="8" r="2" />
@@ -765,97 +489,47 @@ function stage2Class(t: RunTrace): string {
                 </div>
               </div>
               <div class="ew-field">
-                <label for="ew-bs-model">模型名</label>
+                <label :for="'ew-' + editor.id + '-model'">模型名</label>
                 <div class="ew-inline">
-                  <input
-                    id="ew-bs-model"
-                    v-model="backstageForm.model"
-                    class="ew-input"
-                    autocomplete="off"
-                    spellcheck="false"
-                    placeholder="如 claude-sonnet / deepseek-reasoner"
-                  />
-                  <button
-                    type="button"
-                    class="ew-btn"
-                    :disabled="fetchingBackstageModels"
-                    @click="emit('fetch-backstage-models', currentBackstagePayload())"
-                  >
-                    {{ fetchingBackstageModels ? '拉取中…' : '拉取列表' }}
+                  <input :id="'ew-' + editor.id + '-model'" v-model="editor.form.model" class="ew-input"
+                    :name="editor.id + '-model'" autocomplete="off" spellcheck="false" placeholder="请输入模型名" />
+                  <button type="button" class="ew-btn" :disabled="editor.fetching" @click="requestModels(editor)">
+                    {{ editor.fetching ? '正在获取…' : '获取模型列表' }}
                   </button>
                 </div>
               </div>
             </div>
-
-            <div v-if="backstageModelCandidates.length" class="ew-field">
-              <label for="ew-bs-candidates">候选模型</label>
-              <select
-                id="ew-bs-candidates"
-                class="ew-select ew-mid"
-                :value="backstageForm.model"
-                @change="
-                  ($event.target as HTMLSelectElement).value &&
-                    (backstageForm.model = ($event.target as HTMLSelectElement).value)
-                "
-              >
+            <div v-if="editor.candidates.length" class="ew-field">
+              <label :for="'ew-' + editor.id + '-candidates'">候选模型</label>
+              <select :id="'ew-' + editor.id + '-candidates'" class="ew-select ew-mid" :value="editor.form.model"
+                @change="editor.form.model = ($event.target as HTMLSelectElement).value || editor.form.model">
                 <option value="">选择候选模型…</option>
-                <option v-for="m in backstageModelCandidates" :key="m" :value="m">{{ m }}</option>
+                <option v-for="m in editor.candidates" :key="m" :value="m">{{ m }}</option>
               </select>
             </div>
-
             <div class="ew-fields">
               <div class="ew-field">
-                <label for="ew-bs-temp">温度（0 到 2）</label>
-                <input
-                  id="ew-bs-temp"
-                  v-model.number="backstageForm.temperature"
-                  type="number"
-                  step="0.05"
-                  min="0"
-                  max="2"
-                  class="ew-input"
-                />
+                <label :for="'ew-' + editor.id + '-temp'">温度（0 到 2）</label>
+                <input :id="'ew-' + editor.id + '-temp'" v-model.number="editor.form.temperature" type="number"
+                  :name="editor.id + '-temperature'" inputmode="decimal" step="0.05" min="0" max="2" class="ew-input" />
               </div>
               <div class="ew-field">
-                <label for="ew-bs-max">最大输出 token</label>
-                <input
-                  id="ew-bs-max"
-                  v-model.number="backstageForm.maxTokens"
-                  type="number"
-                  step="256"
-                  min="256"
-                  max="65536"
-                  class="ew-input"
-                />
+                <label :for="'ew-' + editor.id + '-max'">最大输出量（词元）</label>
+                <input :id="'ew-' + editor.id + '-max'" v-model.number="editor.form.maxTokens" type="number"
+                  :name="editor.id + '-max-tokens'" inputmode="numeric" step="256" min="256" max="65536" class="ew-input" />
               </div>
               <div class="ew-field">
-                <label for="ew-bs-timeout">超时（秒）</label>
-                <input
-                  id="ew-bs-timeout"
-                  v-model.number="backstageTimeoutSec"
-                  type="number"
-                  min="5"
-                  max="600"
-                  class="ew-input"
-                />
+                <label :for="'ew-' + editor.id + '-timeout'">超时（秒）</label>
+                <input :id="'ew-' + editor.id + '-timeout'" v-model.number="editor.seconds" type="number"
+                  :name="editor.id + '-timeout'" inputmode="numeric" min="5" max="600" class="ew-input" />
               </div>
             </div>
-
             <div class="ew-row">
-              <button
-                type="button"
-                class="ew-btn ew-btn-primary"
-                @click="saveBackstage"
-              >
-                保存幕后模型
+              <button v-if="editor.id === 'llm'" type="button" class="ew-btn ew-btn-primary" @click="emit('save-llm', editor.payload())">
+                保存主接口
               </button>
-              <button
-                type="button"
-                class="ew-btn"
-                @click="emit('test-llm', currentBackstagePayload())"
-              >
-                测试连接
-              </button>
+              <button v-else type="button" class="ew-btn ew-btn-primary" @click="saveBackstage">保存幕后模型</button>
+              <button type="button" class="ew-btn" @click="emit('test-llm', editor.payload())">测试连接</button>
             </div>
           </template>
         </div>
@@ -1479,209 +1153,9 @@ function stage2Class(t: RunTrace): string {
       </template>
     </template>
 
-    <!-- 轨迹 -->
-    <template v-else>
-      <section class="ew-set">
-        <div class="ew-set-head">
-          <h2>运行记录</h2>
-          <p>每轮推演的耗时、缓存命中与降级原因。</p>
-        </div>
-        <div class="ew-set-body">
-          <div class="ew-row">
-            <button
-              type="button"
-              class="ew-btn"
-              :disabled="!pluginEnabled || !chat || recallRefreshing"
-              @click="emit('refresh-recall')"
-            >
-              {{ recallRefreshing ? '召回中…' : '刷新本轮召回' }}
-            </button>
-            <button type="button" class="ew-btn" @click="emit('copy-report')">复制排障报告</button>
-            <button type="button" class="ew-btn ew-btn-ghost" @click="emit('clear-traces')">清空日志</button>
-          </div>
-
-          <div v-if="cumulativeStats.runs > 0" class="ew-stats-bar">
-            <div>
-              <span class="ew-muted">近期推演</span>
-              <b>{{ cumulativeStats.runs }} 次</b>
-            </div>
-            <div>
-              <span class="ew-muted">累计输入</span>
-              <b>{{ cumulativeStats.prompt.toLocaleString() }}</b>
-            </div>
-            <div>
-              <span class="ew-muted">缓存命中</span>
-              <b>{{ cumulativeStats.hitRate }}%</b>
-            </div>
-            <div>
-              <span class="ew-muted">累计输出</span>
-              <b>{{ cumulativeStats.completion.toLocaleString() }}</b>
-            </div>
-            <div>
-              <span class="ew-muted">平均耗时</span>
-              <b>{{ fmtDuration(cumulativeStats.avgMs) }}</b>
-            </div>
-          </div>
-
-          <p v-if="!pluginEnabled" class="ew-notice">
-            彼方世界当前已全局关闭：已停止一切模型调用与世界书/内存注入。
-          </p>
-
-          <p v-if="lastSkip" class="ew-notice">
-            最近自动跳过（{{ fmtTime(lastSkip.time) }}<template v-if="lastSkip.floor !== undefined">
-              · 第 {{ lastSkip.floor }} 楼</template
-            >）：{{ lastSkip.reason }}
-          </p>
-
-          <details
-            class="ew-preview"
-            :open="
-              Boolean(
-                lastRecall &&
-                  (lastRecall.recalledMemories.length > 0 ||
-                    (lastRecall.semanticGreenlightHits?.length ?? 0) > 0),
-              )
-            "
-          >
-            <summary>
-              本轮主 AI 记忆召回（{{ lastRecall ? recallCounts(lastRecall.recalledMemories) : '尚未触发' }}）
-              <template v-if="lastRecall">
-                · {{ MEMORY_MODE_LABEL[lastRecall.mode] }} · {{ fmtTime(lastRecall.at) }}
-              </template>
-            </summary>
-            <div class="ew-preview-body">
-              <p v-if="!lastRecall" class="ew-empty">
-                这里只显示当前页面最近一次主 AI 召回，重新加载后会清空。发送消息前会自动查找，也可以点「刷新本轮召回」试跑。下方逐楼记录显示的是幕后检索。
-              </p>
-              <template v-else>
-                <p class="ew-note">
-                  纪要和其他记忆分别计数，按剧情顺序列出。另有 {{ lastRecall.chronicleIndexCount }} 条目录，铭刻单独常驻。
-                </p>
-                <p v-if="lastRecall.degradeReasons.length" class="ew-turn-log is-warn">
-                  召回降级：{{ lastRecall.degradeReasons.join('；') }}
-                </p>
-                <div
-                  v-if="lastRecall.semanticGreenlightHits?.length"
-                  class="ew-recall-item"
-                >
-                  <div class="ew-rev-meta">
-                    <span class="ew-pill is-accent">绿灯语义补亮</span>
-                    <span class="ew-muted">
-                      本轮无关键词补亮 {{ lastRecall.semanticGreenlightHits.length }} 条
-                    </span>
-                  </div>
-                  <p class="ew-note" style="color:var(--ew-text); margin-top:4px;">
-                    {{
-                      lastRecall.semanticGreenlightHits
-                        .map((h) => `${h.comment}（${h.score}分）`)
-                        .join('；')
-                    }}
-                  </p>
-                </div>
-                <p v-if="lastRecall.recalledMemories.length === 0" class="ew-empty">
-                  本轮未命中额外历史记忆条目（可能刚开局、当前对话为纯寒暄，或暂无可回溯旧账）。
-                </p>
-                <div v-for="m in lastRecall.recalledMemories" :key="m.memory_id" class="ew-recall-item">
-                  <div class="ew-rev-meta">
-                    <span class="ew-pill" :class="recallFixedSet.has(m.memory_id) ? 'is-ok' : 'is-accent'">
-                      {{ recallFixedSet.has(m.memory_id) ? '近期保底' : '混合召回' }}
-                    </span>
-                    <span class="ew-pill">{{ memoryKindLabel(m) }}</span>
-                    <span v-if="m.kind === 'episodic' && m.source_type !== 'system'" class="ew-pill">{{ MEMORY_SOURCE_LABEL[m.source_type] }}</span>
-                    <span v-if="m.story_time" class="ew-muted">{{ m.story_time }}</span>
-                    <span v-if="m.location" class="ew-muted">{{ m.location }}</span>
-                    <span v-if="m.source_detail" class="ew-muted">（{{ m.source_detail }}）</span>
-                  </div>
-                  <p class="ew-note" style="color:var(--ew-text); margin-top:4px;">
-                    {{ m.full_text?.trim() ? `${m.summary} — ${m.full_text.trim()}` : m.summary }}
-                  </p>
-                  <p v-if="m.key_dialogue?.trim()" class="ew-voice">{{ m.key_dialogue.trim() }}</p>
-                </div>
-              </template>
-            </div>
-          </details>
-
-          <details class="ew-preview">
-            <summary>当前注入预览（{{ worldbookPreview.length }} 条 · {{ wbTotalChars }} 字）</summary>
-            <div class="ew-preview-body">
-              <p v-if="worldbookPreview.length === 0" class="ew-empty">当前无世界书条目。</p>
-              <div v-for="entry in worldbookPreview" :key="entry.id">
-                <b>{{ entry.comment }}</b>
-                <span class="ew-muted">
-                  {{ entry.constant ? '常驻' : `按关键词触发：${entry.keys.join(' / ')}` }}
-                </span>
-                <pre>{{ entry.content }}</pre>
-              </div>
-            </div>
-          </details>
-
-          <p v-if="traces.length === 0" class="ew-empty">暂无运行记录。</p>
-          <details v-for="t in traces" :key="t.run_id" class="ew-trace">
-            <summary>
-              <b>第 {{ t.floor }} 楼</b>
-              <span v-if="t.swipe_id" class="ew-muted">重 roll {{ t.swipe_id }}</span>
-              <span class="ew-muted">{{ fmtDuration(t.duration_ms) }}</span>
-              <span class="ew-muted">幕后 {{ t.stage2_turns.length }} 轮</span>
-              <span v-if="t.stage2_turns.length || t.error" class="ew-pill" :class="stage2Class(t)">
-                {{ t.error ? '运行异常' : MEMORY_MODE_LABEL[t.memory_mode] }}
-              </span>
-              <span class="ew-spacer"></span>
-              <span class="ew-muted">缓存命中 {{ cacheRate(t) }}</span>
-            </summary>
-            <div class="ew-trace-body">
-              <p v-if="t.model || t.stage2_model" class="ew-note">
-                模型：书记员 {{ t.model || '—'
-                }}<template v-if="t.stage2_model && t.stage2_model !== t.model">
-                  ｜幕后主脑 {{ t.stage2_model }}</template>
-              </p>
-              <div class="ew-turn-log">
-                <b>{{ t.floor === 0 && t.stage2_turns.length === 0 ? '冷启动建档' : '现场书记员' }}</b>
-                输入 {{ t.stage1_usage.prompt }} · 输出 {{ t.stage1_usage.completion }} · 命中缓存
-                {{ t.stage1_usage.cached }}/{{ t.stage1_usage.prompt }}
-                <template v-if="t.stage1_usage.prompt > 0">
-                  （{{ Math.round((t.stage1_usage.cached / t.stage1_usage.prompt) * 100) }}%）
-                </template>
-              </div>
-              <div v-for="turn in t.stage2_turns" :key="turn.turn" class="ew-turn-log">
-                <b>主脑第 {{ turn.turn }} 轮</b>
-                {{ fmtDuration(turn.llm_ms) }} · 命中缓存 {{ turn.usage.cached }}/{{ turn.usage.prompt }}
-                <span v-if="turn.calls.length">
-                  调用了 {{ turn.calls.map((c) => `${toolLabel(c.name)}（${c.summary}）`).join('、') }}
-                </span>
-              </div>
-              <div v-if="t.notes && t.notes.length" class="ew-turn-log">规则备注：{{ t.notes.join('；') }}</div>
-              <div v-if="t.degrade_reasons.length" class="ew-turn-log is-warn">
-                降级：{{ t.degrade_reasons.join('；') }}
-              </div>
-              <div v-if="t.error" class="ew-turn-log is-bad">错误：{{ t.error }}</div>
-              <div class="ew-row">
-                <button
-                  v-if="t.stage1_preview"
-                  type="button"
-                  class="ew-btn ew-btn-sm"
-                  :aria-pressed="previewTabByRun[t.run_id] === 's1req'"
-                  @click="togglePreview(t.run_id, 's1req')"
-                >
-                  书记员请求
-                </button>
-                <button
-                  v-if="t.stage1_preview"
-                  type="button"
-                  class="ew-btn ew-btn-sm"
-                  :aria-pressed="previewTabByRun[t.run_id] === 's1res'"
-                  @click="togglePreview(t.run_id, 's1res')"
-                >
-                  书记员响应
-                </button>
-                <button v-if="!immersive && t.stage2_preview" type="button" class="ew-btn ew-btn-sm" :aria-pressed="previewTabByRun[t.run_id] === 's2req'" @click="togglePreview(t.run_id, 's2req')">主脑底座</button>
-                <button v-if="!immersive && t.stage2_preview?.hot_memories" type="button" class="ew-btn ew-btn-sm" :aria-pressed="previewTabByRun[t.run_id] === 's2hot'" @click="togglePreview(t.run_id, 's2hot')">预筛记忆 ({{ t.stage2_preview.hot_memories.length }})</button>
-                <button v-if="!immersive && t.stage2_preview" type="button" class="ew-btn ew-btn-sm" :aria-pressed="previewTabByRun[t.run_id] === 's2delta'" @click="togglePreview(t.run_id, 's2delta')">主脑变更集</button>
-              </div>
-              <pre v-if="previewTabByRun[t.run_id]">{{ previewContent(t) }}</pre>
-            </div>
-          </details>
-        </div>
-      </section>
-    </template>
+    <TraceInspector v-else :chat="chat" :immersive="immersive" :plugin-enabled="pluginEnabled"
+      :traces="traces" :worldbook-preview="worldbookPreview" :last-recall="lastRecall"
+      :recall-refreshing="recallRefreshing" :last-skip="lastSkip"
+      @refresh="emit('refresh-recall')" @copy="emit('copy-report')" @clear="emit('clear-traces')" />
   </div>
 </template>

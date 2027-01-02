@@ -13,12 +13,18 @@ import { applyManualEntityMerge, applyManualEntityPatch } from '@/engine/manual-
 import { buildStage2Turn0Messages } from '@/engine/prompts';
 import { projectWorldbookEntries } from '@/projection/worldbook';
 import { applyRomanceEvents, applyStanceEvents } from '@/rules/relation-rules';
+import { appendEntityScar, applyEntityRenames, mergeEntityIdentity } from '@/rules/entity-identity';
+import { applyKnowledgePropagations, reconcileIncomingMemories } from '@/rules/knowledge';
+import { isPluginEnabled, resolveModulePolicy } from '@/rules/plugins';
 import {
   BootstrapBatchOutputSchema,
+  MemoryRecordSchema,
+  RelationEdgeSchema,
   RevisionSchema,
   Stage1OutputSchema,
   ThreadRecordSchema,
   WorldDeltaSchema,
+  WorldMetricSchema,
   createDefaultChatMeta,
   createEmptySnapshot,
   type EntityRecord,
@@ -876,6 +882,161 @@ describe('确定性规则引擎', () => {
     });
     const cheerEntry = wbEntries.find((e) => e.comment.includes('逆者拉拉队'))!;
     expect(cheerEntry.keys).not.toContain('队长（未具名）');
+  });
+});
+
+describe('可选模块的生效条件', () => {
+  it('按存档默认值解析，关闭自动晋升后仍结算已有恋爱线', () => {
+    const snap = createEmptySnapshot();
+    expect(resolveModulePolicy({}, snap)).toMatchObject({
+      stanceEnabled: true, physiologyEnabled: false, skillsEnabled: false, factionTurnEnabled: false,
+      romanceAuto: true, romanceEnabled: true,
+    });
+    const chat = createDefaultChatMeta('c', 'c', {
+      stance: false, physiology: true, skills: true, romance_auto: false,
+    });
+    const npc = makeNpc('n', '阿宁', { romance_mode: 'on', status: 'unintroduced' });
+    snap.entities.push(npc);
+    expect(resolveModulePolicy(chat.switches, snap)).toMatchObject({
+      stanceEnabled: false, physiologyEnabled: true, skillsEnabled: true, romanceAuto: false, romanceEnabled: false,
+    });
+    npc.status = 'active';
+    expect(resolveModulePolicy(chat.switches, snap)).toMatchObject({ romanceAuto: false, romanceEnabled: true });
+    expect(isPluginEnabled('romance', chat, snap, null)).toBe(true);
+    npc.romance_mode = 'blocked';
+    expect(resolveModulePolicy(chat.switches, snap).romanceEnabled).toBe(false);
+  });
+
+  it('组织授权不受回合冷却影响，只有活跃组织可按日程或高压提前行动', () => {
+    const snap = createEmptySnapshot();
+    const group = makeNpc('g', '药堂', { kind: 'faction', sim_tier: 'background' });
+    snap.entities.push(group);
+    const policy = (storyDay: number | null) => resolveModulePolicy({ faction_turn: true }, snap, { storyDay });
+    expect(policy(4)).toMatchObject({ factionDelegationEnabled: true, factionTurnEnabled: false });
+    group.sim_tier = 'peripheral';
+    expect(policy(null).factionTurnEnabled).toBe(true);
+    snap.last_faction_turn_day = 4;
+    expect(policy(5).factionTurnEnabled).toBe(false);
+    expect(policy(7).factionTurnEnabled).toBe(true);
+    snap.metrics.push(WorldMetricSchema.parse({ metric_id: 'm', name: '缺药', kind: 'pressure', value: 75 }));
+    expect(policy(4)).toMatchObject({ factionDelegationEnabled: true, factionTurnEnabled: false });
+    expect(policy(5).factionTurnEnabled).toBe(true);
+    expect(resolveModulePolicy({ faction_turn: true }, snap, { storyDay: 5, factionTurnActive: false })
+      .factionTurnEnabled).toBe(false);
+    expect(resolveModulePolicy({ faction_turn: false }, snap, { storyDay: 7 })).toMatchObject({
+      factionDelegationEnabled: false, factionTurnEnabled: false,
+    });
+  });
+});
+
+describe('知情范围与转述', () => {
+  const ctx = { chatId: 'c', revId: 'r2', storyDay: 2, storyTime: '第2天', storyOrder: 2 };
+  const source = MemoryRecordSchema.parse({
+    chat_id: 'c', memory_id: 'm', created_rev_id: 'r1', created_at: 1, content_hash: 'h',
+    owner_ids: ['a'], source_type: 'witnessed', summary: '药堂明日开门。', key_dialogue: '明早见。',
+  });
+
+  it('合档后更正只替换收到消息者的版本，保留其他证人和原分支', () => {
+    const old = { ...source, owner_ids: ['old', 'b'] };
+    const correction = { ...source, memory_id: 'new', created_rev_id: 'r2', summary: '药堂后日开门。' };
+    const { toUpsert } = reconcileIncomingMemories([old], [
+      { record: correction, supersedesId: 'm' },
+      { record: { ...correction, memory_id: 'duplicate' } },
+    ], 'r2', new Set(['r1']), [makeNpc('a', '阿宁', { merged_from_ids: ['old'] })]);
+    expect(toUpsert).toHaveLength(3);
+    expect(toUpsert).toContainEqual(correction);
+    expect(toUpsert).toContainEqual(expect.objectContaining({
+      owner_ids: ['b'], origin_memory_id: 'm', summary: old.summary, created_rev_id: 'r2',
+    }));
+    expect(toUpsert.find(m => m.memory_id === 'm')?.invalidated_rev_ids).toEqual(['r2']);
+    expect(old.invalidated_rev_ids).toEqual([]);
+  });
+
+  it('同轮走样后再如实转述，主角只收到走样版本与完整路径', () => {
+    const actors = [makeNpc('a', '阿宁'), makeNpc('b', '小白')];
+    const { mutatedOrAdded } = applyKnowledgePropagations([source], [], actors, [
+      { memory_id: 'm', from_name: '阿宁', to_name: '小白', medium: '口头', is_public: true, distorted_summary: '药堂关门了。' },
+      { memory_id: 'm', from_name: '小白', to_name: ' lin ', medium: '信件' },
+    ], { ...ctx, playerName: 'Lin', allowedSceneIds: new Set(['a', 'b', 'PLAYER']) });
+    expect(mutatedOrAdded).toMatchObject([
+      { kind: 'rumor', owner_ids: ['b'], is_fallible: true },
+      { owner_ids: ['PLAYER'], summary: '药堂关门了。', origin_memory_id: 'm', is_fallible: true,
+        propagation_path: [
+          { from_id: 'a', to_id: 'b', distorted: true },
+          { from_id: 'b', to_id: 'PLAYER', distorted: false },
+        ] },
+    ]);
+    expect(mutatedOrAdded[1].key_dialogue).toBeUndefined();
+    expect(source.propagation_path).toEqual([]);
+  });
+
+  it('幕后新建的异地关系要到下一轮才能用来传信', () => {
+    const base = createEmptySnapshot();
+    base.entities = [makeNpc('a', '阿宁'), makeNpc('b', '小白')];
+    base.entities[1].state.location_detail = '码头';
+    const op = { from_name: '阿宁', to_name: '小白' };
+    const props = [{ ...op, memory_id: 'm', medium: '信件' }];
+    const result = applyWorldDelta(base, WorldDeltaSchema.parse({
+      social_relation_ops: [{ ...op, relation_type: '同门' }], knowledge_propagations: props,
+    }), { ...ctx, floor: 2, stanceEnabled: true, existingMemories: [source], allowedOffscreenIds: new Set(['a', 'b']) });
+    expect(result.snapshot.relations).toMatchObject([{ from_id: 'a', to_id: 'b' }]);
+    expect(result.memories).toEqual([]);
+    const next = applyKnowledgePropagations([source], [], result.snapshot.entities, props, {
+      ...ctx, revId: 'r3', storyOrder: 3, priorRelations: result.snapshot.relations, enforceRemoteRelationGate: true,
+    });
+    expect(next.mutatedOrAdded).toMatchObject([{
+      owner_ids: ['b'], visibility: 'secret', summary: source.summary, key_dialogue: source.key_dialogue,
+    }]);
+  });
+});
+
+describe('实体身份与合档', () => {
+  it('揭名保留旧称、移除与正名重复的别名，同步负责人且不允许改成主角名', () => {
+    const snap = createEmptySnapshot();
+    const npc = makeNpc('n', '药童', { name_provisional: true, aliases: ['阿宁', '林宁'] });
+    const group = makeNpc('g', '药堂', { kind: 'faction', leader_name: '药童' });
+    snap.entities.push(npc, group);
+    applyEntityRenames(snap, [
+      { from_name: '药童', to_name: '林宁' },
+      { from_name: '阿宁', to_name: '小乔' },
+    ], { playerName: '小乔', playerRegionId: null });
+    expect(npc).toMatchObject({ name: '林宁', aliases: ['阿宁', '药童'], name_provisional: false });
+    expect(group.leader_name).toBe('林宁');
+  });
+
+  it('合档唤醒预载人物，保留多级旧编号与最新进度，合并同向关系且移除自指', () => {
+    const snap = createEmptySnapshot();
+    const src = makeNpc('old', '药童', { aliases: ['阿宁', '玩家'], merged_from_ids: ['first'] });
+    const dst = makeNpc('n', '林宁', { aliases: ['阿宁'], status: 'unintroduced', name_provisional: true });
+    dst.state.doing = '留守药堂';
+    const group = makeNpc('g', '药堂', { kind: 'faction', leader_name: '阿宁' });
+    snap.entities.push(src, dst, group);
+    snap.relations = [
+      { from_id: 'n', to_id: 'g', summary: '旧职', last_interaction_day: 1, tags: ['师门'] },
+      { from_id: 'old', to_id: 'g', summary: '新职', last_interaction_day: 3, tags: ['师门', '掌柜'] },
+      { from_id: 'g', to_id: 'old', mandate: '代为收账' },
+      { from_id: 'n', to_id: 'old' },
+    ].map(edge => RelationEdgeSchema.parse(edge));
+    mergeEntityIdentity(snap, src, dst);
+    expect(src.status).toBe('archived');
+    expect(dst).toMatchObject({
+      aliases: ['阿宁', '药童'], merged_from_ids: ['old', 'first'], status: 'active',
+      name_provisional: false, state: { doing: '抓药' },
+    });
+    expect(group.leader_name).toBe('林宁');
+    expect(snap.relations).toMatchObject([
+      { from_id: 'n', to_id: 'g', summary: '新职', tags: ['师门', '掌柜'] },
+      { from_id: 'g', to_id: 'n', mandate: '代为收账' },
+    ]);
+  });
+
+  it('留痕按完整条目去重和淘汰，尊重性格锁', () => {
+    const npc = makeNpc('n', '阿宁', { scars: ['甲', '乙', '丙'] });
+    expect(appendEntityScar(npc, ' 乙 ')).toBe(false);
+    expect(appendEntityScar(npc, '失火后，每晚都会再查一次炉门。')).toBe(true);
+    npc.locked_fields.push('personality');
+    expect(appendEntityScar(npc, '丁')).toBe(false);
+    expect(npc.scars).toEqual(['乙', '丙', '失火后，每晚都会再查一次炉门。']);
   });
 });
 

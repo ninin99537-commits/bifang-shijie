@@ -1,6 +1,11 @@
 import { z } from 'zod';
 import { DirectorLedgerRecordSchema, DirectorSettingsSchema, validDirectorLedgers } from './director-schema';
+import { recordIntegrityError, revisionTreeIds } from './record-integrity';
+import { parseDayInput } from './calendar';
 export * from './director-schema';
+export * from './calendar';
+export { resolveRegionChain, COMM_DELAY_DAYS, evaluateRumorPropagation, collectReachablePublicRumors, isNarrativeRecord, effectiveMemoryKind } from './visibility';
+export { completeBranchIds, hashText } from './record-integrity';
 
 // ── 基础枚举（单一事实源） ───────────────────────────────────
 export const EntityKindSchema = z.enum(['npc', 'faction', 'region']);
@@ -726,29 +731,6 @@ export const GlobalSettingsSchema = z.object({
   bootstrap_lore_selection: z.record(z.string(), z.array(z.string())).default({}), // 按卡记忆勾选键
 });
 
-/** 导入、同步和清理都必须从指定节点完整回溯到根。重复经过的公共祖先只查一次。 */
-export function completeBranchIds(
-  revisions: readonly Pick<RevisionHeader, 'rev_id' | 'parent_rev_id'>[],
-  head: string | null, additional: readonly string[] = [],
-): Set<string> | null {
-  const parents = new Map(revisions.map(r => [r.rev_id, r.parent_rev_id]));
-  if (parents.size !== revisions.length) return null;
-  const ids = new Set<string>();
-  for (const start of [head, ...additional]) {
-    if (start === null || ids.has(start)) continue;
-    const path = new Set<string>();
-    let id: string | null = start;
-    while (id !== null && !ids.has(id)) {
-      const parent = parents.get(id);
-      if (!id?.trim() || parent === undefined || path.has(id)) return null;
-      path.add(id);
-      id = parent;
-    }
-    for (const key of path) ids.add(key);
-  }
-  return ids;
-}
-
 export const ChatBackupSchema = z
   .object({
     version: z.literal(1),
@@ -768,26 +750,15 @@ export const ChatBackupSchema = z
         });
       });
     }
-    const valid = completeBranchIds(data.revisions, data.chat.head_rev_id, data.revisions.map(r => r.rev_id));
+    const valid = revisionTreeIds(data.revisions, data.chat.head_rev_id)?.all;
     const fail = (message: string) => ctx.addIssue({ code: 'custom', message });
     if (!cid.trim()) return fail('备份聊天编号为空');
     if (!valid) return fail('备份头版本或祖先链不完整、循环，或版本编号重复');
     if (!validDirectorLedgers(data.director_ledgers ?? [], cid, valid, data.revisions)) {
       return fail('导演账本聊天、版本或伏笔记录不符');
     }
-    const memories = new Set<string>(), scenes = new Set<string>();
-    for (const m of data.memories) {
-      if (!m.memory_id.trim() || memories.has(m.memory_id)) return fail('备份记忆编号为空或重复');
-      if (!valid.has(m.created_rev_id) || m.invalidated_rev_ids.some(id => !valid.has(id))) {
-        return fail('备份记忆的创建或失效版本不存在');
-      }
-      memories.add(m.memory_id);
-    }
-    for (const s of data.scenes) {
-      if (!s.scene_id.trim() || scenes.has(s.scene_id)) return fail('备份纪要编号为空或重复');
-      if (!valid.has(s.rev_id)) return fail('备份纪要所属版本不存在');
-      scenes.add(s.scene_id);
-    }
+    const error = recordIntegrityError(valid, data.memories, data.scenes);
+    if (error) fail('备份' + error);
   });
 
 export const SyncManifestSchema = z.object({
@@ -897,69 +868,8 @@ function llmOptBool() {
   }, z.boolean().optional());
 }
 
-/** 校验公历年月日是否真实存在（拒绝 2025-02-31 静默顺延） */
-export function isValidGregorianYmd(year: number, month: number, day: number): boolean {
-  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
-  if (month < 1 || month > 12 || day < 1) return false;
-  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-  const maxDay = month === 2 ? (isLeap ? 29 : 28) : MONTH_DAYS_NON_LEAP[month - 1];
-  return day <= maxDay;
-}
-
-/** 构造安全 UTC 纪元日（修复 JS Date.UTC 对 0~99 年强制加 1900 的百年偏移坑，超界返回 NaN 供上游过滤） */
-export function utcDateToEpochDay(year: number, month: number, day: number): number {
-  const d = new Date(0);
-  d.setUTCFullYear(year, month - 1, day);
-  d.setUTCHours(0, 0, 0, 0);
-  const ms = d.getTime();
-  return Number.isFinite(ms) ? Math.floor(ms / 86_400_000) : Number.NaN;
-}
-
-export const CALENDAR_YMD_RE = /(?<!\d)(\d{3,6})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})(?!\d)/;
-const STORY_DAY_RE = /(?:第\s*(\d+)\s*[天日]|\bday\s*(\d+)\b(?!:\d{2}))/i;
-const DAY_INPUT_RE = new RegExp('^(?:' + CALENDAR_YMD_RE.source + '日?|' + STORY_DAY_RE.source + ')$', 'i');
-const WEEKDAY_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
-const HAS_WEEKDAY_RE = /星期[一二三四五六日天]|周[一二三四五六日天]|礼拜[一二三四五六日天]|\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/i;
-/** 仅在明确为 1900~2100 现代公历且原文未标星期时补注星期几；古代/星历/异界/第几天原样不动。 */
-export function formatStoryTimeWithWeekday(storyTime: string): string {
-  const clean = storyTime.trim();
-  if (!clean || HAS_WEEKDAY_RE.test(clean)) return storyTime;
-  const m = clean.match(/(\d{4})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})(?:日|号)?/);
-  if (!m) return storyTime;
-  const [full, y, mo, d] = [m[0], Number(m[1]), Number(m[2]), Number(m[3])];
-  if (y < 1900 || y > 2100 || !isValidGregorianYmd(y, mo, d)) return storyTime;
-  return storyTime.replace(full, `${full}（${WEEKDAY_ZH[new Date(Date.UTC(y, mo - 1, d)).getUTCDay()]}）`);
-}
-
-/** 明示纪年优先。只有时分、没有日期时才用纪元日大小推断。 */
-export function isCalendarDayMode(time: string | undefined, day: number | null): boolean {
-  if (time && CALENDAR_YMD_RE.test(time)) return parseStoryDay(time) !== null;
-  if (time && (parseStoryDay(time) !== null || /[年月日历纪]/.test(time))) return false;
-  return day !== null && Math.abs(day) > 1000;
-}
-
-/** 公历优先于同一句中的「第几天」，提取契约和剧情时钟共用。 */
-export function parseStoryDay(text: string, fallbackDay: number | null = null): number | null {
-  const date = text.match(CALENDAR_YMD_RE);
-  if (date) {
-    const [, y, m, d] = date.map(Number);
-    const epoch = isValidGregorianYmd(y, m, d) ? utcDateToEpochDay(y, m, d) : NaN;
-    return Number.isFinite(epoch) ? epoch : fallbackDay;
-  }
-  const day = text.match(STORY_DAY_RE);
-  const n = day ? Number(day[1] ?? day[2]) : NaN;
-  return Number.isSafeInteger(n) ? n : fallbackDay;
-}
-
 function llmDay() {
-  return z.preprocess((v) => {
-    if (typeof v === 'number') return Number.isFinite(v) ? Math.trunc(v) : null;
-    if (typeof v !== 'string') return null;
-    if (!/^-?\d+$/.test(v.trim())) {
-      return DAY_INPUT_RE.test(v.trim()) ? parseStoryDay(v.trim()) : null;
-    }
-    return Number.isSafeInteger(Number(v)) ? Number(v) : null;
-  }, z.number().nullable());
+  return z.preprocess(parseDayInput, z.number().nullable());
 }
 
 function llmEnum<const T extends readonly [string, ...string[]]>(
@@ -1869,13 +1779,6 @@ export function extractRevisionHeader(rev: Revision): RevisionHeader {
 export type PropagationHop = z.infer<typeof PropagationHopSchema>;
 export type MemoryRecord = z.infer<typeof MemoryRecordSchema>;
 
-/** 整楼纪要供叙事回顾。人物知识只来自单项记录或玩家明确授权的手动补录。 */
-export function isNarrativeRecord(m: MemoryRecord): boolean {
-  return m.kind === 'chronicle' && m.source_type !== 'told' && !m.propagation_path.length;
-}
-export function effectiveMemoryKind(m: MemoryRecord): MemoryKind {
-  return m.kind === 'chronicle' && !isNarrativeRecord(m) ? 'episodic' : m.kind;
-}
 export function isUncertainMemory(m: MemoryRecord): boolean {
   return !!m.is_fallible || m.kind === 'rumor' || m.source_type === 'rumor' || m.source_type === 'inferred';
 }
@@ -1952,17 +1855,6 @@ export function isEntityRecentlyRevealed(
   return true;
 }
 
-/** 轻量确定性指纹（FNV-1a 32-bit 十六进制，零加密依赖，同步快速） */
-export function hashText(text: string): string {
-  const s = String(text ?? '');
-  let h = 0x811c9dc5;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return (h >>> 0).toString(16).padStart(8, '0');
-}
-
 let idSeq = 0;
 export function makeId(prefix: string): string {
   idSeq = (idSeq + 1) & 0xffff;
@@ -1971,46 +1863,6 @@ export function makeId(prefix: string): string {
       ? crypto.randomUUID().replace(/-/g, '').slice(0, 10)
       : `${Math.random().toString(36).slice(2, 8)}${Math.random().toString(36).slice(2, 6)}`;
   return `${prefix}_${Date.now().toString(36)}_${idSeq.toString(36)}_${rand}`;
-}
-
-const MONTH_DAYS_NON_LEAP = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
-
-export function parseGregorianYmd(text?: string): { year: number; month: number; day: number } | null {
-  const s = String(text ?? '').trim();
-  if (!s) return null;
-  const m = s.match(/(\d{4})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})/);
-  if (!m) return null;
-  const year = Number(m[1]);
-  const month = Number(m[2]);
-  const day = Number(m[3]);
-  if (year < 100 || year > 9999 || !isValidGregorianYmd(year, month, day)) return null;
-  return { year, month, day };
-}
-
-function parseMonthDayOnly(text?: string): { month: number; day: number } | null {
-  const s = String(text ?? '').trim();
-  if (!s || /\d{4}/.test(s)) return null;
-  const m = s.match(/(?:^|\D)(\d{1,2})\s*[-/月.]\s*(\d{1,2})(?:\s*日|号|$|\D)/);
-  if (!m) return null;
-  const month = Number(m[1]);
-  const day = Number(m[2]);
-  if (month < 1 || month > 12 || day < 1 || day > (month === 2 ? 29 : MONTH_DAYS_NON_LEAP[month - 1])) {
-    return null;
-  }
-  return { month, day };
-}
-
-function parseExactNumericAge(ageText?: string): number | null {
-  const s = String(ageText ?? '').trim();
-  if (!s) return null;
-  const m = s.match(/^(?:约|大约|年约|现年|age\s*)?(\d{1,3})\s*(?:周岁|岁|years?\s*old|yo|y\/o)?$/i);
-  if (!m) return null;
-  const n = Number(m[1]);
-  return Number.isFinite(n) && n >= 0 && n <= 150 ? n : null;
-}
-
-function pad2(n: number): string {
-  return String(n).padStart(2, '0');
 }
 
 /** 进行中约定的 result 表示本次确认的进展，完成后由最终结果替换。 */
@@ -2026,141 +1878,6 @@ export function threadClockPatch(t: ThreadRecord, progress: number, steps: numbe
   const status: ThreadStatus = clock_progress === steps ? 'converging'
     : t.status === 'converging' ? 'active' : t.status;
   return { clock_steps: steps, clock_progress, status };
-}
-
-/** 仅接受 24 小时制时间。说明文字与相对日期一律由模型结合剧情判定。 */
-export function parseClockMinutes(text: string): number | null {
-  const clock = text.trim().match(/(?:^|[T\s])([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/);
-  return clock ? Number(clock[1]) * 60 + Number(clock[2]) : null;
-}
-
-export function deadlineFields(t: ThreadRecord, calendar: boolean) {
-  const day = t.due_day;
-  const date = day == null ? null : new Date(day * 86_400_000);
-  const minute = t.due_minute;
-  return {
-    day: calendar
-      ? date && Number.isFinite(date.getTime()) ? date.toISOString().split('T')[0] : ''
-      : String(day ?? ''),
-    clock: day == null || minute == null ? '' : `${pad2(Math.floor(minute / 60))}:${pad2(minute % 60)}`,
-  };
-}
-
-/** 同时给出原约和锚定的最终期限，避免次日把「明天」又往后推一天。 */
-export function formatPromiseTime(t: ThreadRecord): string {
-  const label = t.due_label ? `「${t.due_label}」` : '';
-  if (t.due_day === null) return label;
-  const calendar = isCalendarDayMode(t.last_progress_time, t.due_day);
-  const { day, clock } = deadlineFields(t, calendar);
-  const deadline = (calendar ? day : `第${day}天`) + (clock ? ' ' + clock : '');
-  return '（截至' + deadline + (label && deadline !== t.due_label ? '，立约时说' + label : '') + '）';
-}
-
-/**
- * 按年龄与当前公历时刻确定性推导出生日期（YYYY-MM-DD）：
- * - 已有完整 YYYY-MM-DD 生日直接规范化保留；
- * - 已有 MM-DD 生日且有确切数字年龄 → 结合 storyTime 自动补全准确出生年份；
- * - 无生日但有确切数字年龄与公历 storyTime → 用 seedKey 确定性均匀散列到全年 365 天（避免模型扎堆同一天生日）；
- * - 模糊年纪（如“三十出头”）或无公历纪年世界 → 保持原样不编造假年份。
- */
-export function deriveBirthDateFromAge(
-  ageText: string | undefined,
-  existingBirthDate: string | undefined,
-  storyTime: string | undefined,
-  seedKey: string,
-): string | undefined {
-  const cleanBirth = String(existingBirthDate ?? '').trim();
-  const fullBirth = parseGregorianYmd(cleanBirth);
-  if (fullBirth) {
-    return `${String(fullBirth.year).padStart(4, '0')}-${pad2(fullBirth.month)}-${pad2(fullBirth.day)}`;
-  }
-
-  const story = parseGregorianYmd(storyTime);
-  const ageNum = parseExactNumericAge(ageText);
-  const mdOnly = parseMonthDayOnly(cleanBirth);
-
-  if (mdOnly) {
-    if (story && ageNum !== null) {
-      const passed =
-        mdOnly.month < story.month || (mdOnly.month === story.month && mdOnly.day <= story.day);
-      const birthYear = story.year - ageNum - (passed ? 0 : 1);
-      if (birthYear >= 100) {
-        const safeDay =
-          mdOnly.month === 2 && mdOnly.day === 29 && !isValidGregorianYmd(birthYear, 2, 29)
-            ? 28
-            : mdOnly.day;
-        return `${String(birthYear).padStart(4, '0')}-${pad2(mdOnly.month)}-${pad2(safeDay)}`;
-      }
-    }
-    return `${pad2(mdOnly.month)}-${pad2(mdOnly.day)}`;
-  }
-
-  if (story && ageNum !== null) {
-    const hashNum = parseInt(hashText(seedKey), 16);
-    let dayOfYear = Math.abs(hashNum) % 365;
-    let month = 1;
-    for (let i = 0; i < MONTH_DAYS_NON_LEAP.length; i++) {
-      if (dayOfYear < MONTH_DAYS_NON_LEAP[i]) {
-        month = i + 1;
-        break;
-      }
-      dayOfYear -= MONTH_DAYS_NON_LEAP[i];
-    }
-    const day = dayOfYear + 1;
-    const passed = month < story.month || (month === story.month && day <= story.day);
-    const birthYear = story.year - ageNum - (passed ? 0 : 1);
-    if (birthYear >= 100) {
-      return `${String(birthYear).padStart(4, '0')}-${pad2(month)}-${pad2(day)}`;
-    }
-  }
-
-  return cleanBirth || undefined;
-}
-
-/** 根据出生日期与当前剧情时刻动态计算精确年龄（跨生日自动长一岁；无公历时回退 age 文本） */
-export function computeDisplayAge(birthDate: string | undefined, storyTime: string | undefined, fallbackAge?: string): string {
-  const b = parseGregorianYmd(birthDate);
-  const s = parseGregorianYmd(storyTime);
-  if (b && s) {
-    const months = (s.year - b.year) * 12 + (s.month - b.month) - (s.day < b.day ? 1 : 0);
-    const yrs = Math.floor(months / 12);
-    if (yrs > 0 && yrs <= 200) return `${yrs}岁`;
-    if (yrs === 0) {
-      if (months >= 1) return `${months}个月`;
-      const days = utcDateToEpochDay(s.year, s.month, s.day) - utcDateToEpochDay(b.year, b.month, b.day);
-      return days > 0 ? `${days}天` : '刚出生';
-    }
-  }
-  return String(fallbackAge ?? '').trim();
-}
-
-/** 计算距下次公历生日的临近提醒（0天=今日生日，1~3天=X天后生日，其余返回空串；兼容跨年与闰日） */
-export function computeBirthdayReminder(
-  birthDate: string | undefined,
-  storyTime: string | undefined,
-): string {
-  const s = parseGregorianYmd(storyTime);
-  if (!s) return '';
-  const bFull = parseGregorianYmd(birthDate);
-  const bMd = bFull ? { month: bFull.month, day: bFull.day } : parseMonthDayOnly(birthDate);
-  if (!bMd) return '';
-  const safeDay = (yr: number, mo: number, dy: number): number => {
-    if (mo === 2 && dy === 29) {
-      const leap = (yr % 4 === 0 && yr % 100 !== 0) || yr % 400 === 0;
-      return leap ? 29 : 28;
-    }
-    return dy;
-  };
-  const utcMs = (yr: number, mo: number, dy: number) => Date.UTC(yr, mo - 1, dy);
-  const todayMs = utcMs(s.year, s.month, s.day);
-  let targetMs = utcMs(s.year, bMd.month, safeDay(s.year, bMd.month, bMd.day));
-  if (targetMs < todayMs) {
-    targetMs = utcMs(s.year + 1, bMd.month, safeDay(s.year + 1, bMd.month, bMd.day));
-  }
-  const diffDays = Math.round((targetMs - todayMs) / 86_400_000);
-  if (diffDays === 0) return '今日生日';
-  if (diffDays > 0 && diffDays <= 3) return `${diffDays}天后生日`;
-  return '';
 }
 
 // ── 跨层共享领域契约纯函数（SSOT：rules / memory / projection / director-bridge 共用） ──
@@ -2221,103 +1938,6 @@ export function expandMergedEntityIds(
     out.add(id);
     out.add(canon);
     for (const oldId of reverse.get(canon) ?? []) out.add(oldId);
-  }
-  return out;
-}
-
-/** 沿 parent_id 收集地区继承链（自身 → 父大区 → 祖先大区，防环） */
-export function resolveRegionChain(
-  regionId: string | null | undefined,
-  entityById: ReadonlyMap<string, EntityRecord>,
-): EntityRecord[] {
-  const chain: EntityRecord[] = [];
-  const seen = new Set<string>();
-  let cur = regionId ? entityById.get(regionId) : undefined;
-  while (cur && cur.kind === 'region' && !seen.has(cur.entity_id)) {
-    seen.add(cur.entity_id);
-    chain.push(cur);
-    cur = cur.parent_id ? entityById.get(cur.parent_id) : undefined;
-  }
-  return chain;
-}
-
-export const COMM_DELAY_DAYS: Record<CommSpeed, { adjacent: number; far: number }> = {
-  ancient: { adjacent: 4, far: 7 },
-  early_modern: { adjacent: 1, far: 2 },
-  modern: { adjacent: 0, far: 0 },
-};
-
-/** 主角、幕后人物与只读查询共用传播规则。地区链从听者所在地向上排列。 */
-export function evaluateRumorPropagation(
-  rumor: RumorRecord,
-  playerRegionChain: readonly EntityRecord[],
-  entityById: ReadonlyMap<string, EntityRecord>,
-  storyDay: number | null,
-  commSpeed: CommSpeed | undefined,
-): { reachable: boolean; delayDays: number; relation: 'local' | 'adjacent' | 'far' } {
-  const playerIds = new Set(playerRegionChain.map((r) => r.entity_id));
-  const originId = rumor.origin_region_id ?? rumor.channels.find((c) => entityById.get(c)?.kind === 'region') ?? null;
-  const originChain = resolveRegionChain(originId, entityById);
-  // 明确发源地后，其他渠道不能扩大本地范围。未指定编号时可用渠道中的地区全名或别名定位。
-  const local = originId ? playerIds.has(originId) : rumor.channels.some((channel) => {
-    const name = channel.trim();
-    return name && playerRegionChain.some((reg) => name === reg.name || reg.aliases.includes(name));
-  });
-  if (rumor.spread_scope === 'local' && !local) {
-    return { reachable: false, delayDays: 0, relation: 'far' };
-  }
-
-  let relation: 'local' | 'adjacent' | 'far' = 'far';
-  if (local || originChain.some((r) => r.entity_id === playerRegionChain[0]?.entity_id)) {
-    relation = 'local';
-  } else if (playerRegionChain.some((reg) => originChain.some((origin) =>
-    reg.entity_id === origin.entity_id ||
-    reg.adjacent_region_ids?.includes(origin.entity_id) ||
-    origin.adjacent_region_ids?.includes(reg.entity_id),
-  ))) {
-    // 兄弟地区共享祖先，只按邻区传播。
-    relation = 'adjacent';
-  }
-
-  // 地域范围先于速度判定。缺少地区依据的区域传闻不能当作每个地方的本地消息。
-  if (rumor.spread_scope === 'regional' && relation === 'far') {
-    return { reachable: false, delayDays: 0, relation };
-  }
-  if (!commSpeed || commSpeed === 'modern' || relation === 'local') {
-    return { reachable: true, delayDays: 0, relation };
-  }
-
-  // 古代/近代传播时滞
-  const table = COMM_DELAY_DAYS[commSpeed];
-  const delayDays = relation === 'adjacent' ? table.adjacent : table.far;
-  if (
-    storyDay !== null &&
-    rumor.created_day !== null &&
-    rumor.created_day !== undefined &&
-    rumor.created_day + delayDays > storyDay
-  ) {
-    return { reachable: false, delayDays, relation };
-  }
-  return { reachable: true, delayDays, relation };
-}
-
-/** 收集当前传到听者所在地的成熟公开传闻。 */
-export function collectReachablePublicRumors(
-  rumors: readonly RumorRecord[],
-  playerRegionId: string | null,
-  entities: readonly EntityRecord[],
-  storyDay: number | null,
-  commSpeed: CommSpeed | undefined,
-): Array<{ rumor: RumorRecord; relation: 'local' | 'adjacent' | 'far'; delayDays: number }> {
-  const entityById = new Map(entities.map((e) => [e.entity_id, e]));
-  const playerRegionChain = resolveRegionChain(playerRegionId, entityById);
-  const out: Array<{ rumor: RumorRecord; relation: 'local' | 'adjacent' | 'far'; delayDays: number }> = [];
-  for (const r of rumors) {
-    if (r.status !== 'ripe' || r.visibility !== 'public') continue;
-    const ev = evaluateRumorPropagation(r, playerRegionChain, entityById, storyDay, commSpeed);
-    if (ev.reachable) {
-      out.push({ rumor: r, relation: ev.relation, delayDays: ev.delayDays });
-    }
   }
   return out;
 }

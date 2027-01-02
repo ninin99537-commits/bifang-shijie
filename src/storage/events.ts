@@ -82,7 +82,7 @@ export class WorldEventBus implements WorldEventSubscriber {
   /** 对外只读事件订阅视图（防止全局脚本伪造内部 emit） */
   readonlyView(): WorldEventSubscriber {
     return {
-      on: (event, handler) => this.on(event, handler),
+      on: (event, handler) => this.on(event, payload => handler(structuredClone(payload))),
     };
   }
 

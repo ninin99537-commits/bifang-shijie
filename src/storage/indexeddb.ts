@@ -1,6 +1,7 @@
 import { MAX_RUN_TRACES_PER_CHAT, advanceRoundHead, cursorAfterPush, directorWriteAllowed, findDirectorLedger, gcKeepIds, normalizeChatMeta, normalizeMemoryRecord, normalizeRevision, pruneInvalidatedRevs, resetChatMeta, syncStamp, type GcResult, type RoundCommitPayload, type SyncPullCommitPayload, type WorldRepository } from './repository';
 import { ChatBackupSchema, prepareDirectorLedgerWrite, DirectorLedgerRecordSchema, extractRevisionHeader, type DirectorLedgerRecord, type DirectorLedgerSaveOptions } from './schema';
 import { normalizeClues } from './clues';
+import { compareRevisionHeaders, ownershipChecks } from './record-integrity';
 import type { BootstrapTemplate, ChatBackup, ChatMeta, MemoryRecord, MemoryVector, Revision, RevisionHeader, RunTrace, SceneRecord } from './schema';
 
 export const DB_NAME = 'elsewhere_world_db';
@@ -216,10 +217,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
     )) as Revision[];
     const filtered = branchRevIds ? all.filter((r) => branchRevIds.has(r.rev_id)) : all;
     if (!filtered.length) return null;
-    // 优先返回 stage1_ok=true 的有效快照，避免失败重试记录遮蔽可用节点
-    filtered.sort(
-      (a, b) => Number(b.stage1_ok) - Number(a.stage1_ok) || b.created_at - a.created_at,
-    );
+    filtered.sort(compareRevisionHeaders);
     return normalizeRevision(filtered[0]);
   }
 
@@ -632,54 +630,10 @@ export class IndexedDbWorldRepository implements WorldRepository {
     };
   }
 
-  private async assertNoCrossChatConflict(
-    tx: IDBTransaction,
-    chatId: string,
-    revisions: readonly Revision[],
-    memories: readonly MemoryRecord[],
-    scenes: readonly SceneRecord[],
-    label: string,
-  ): Promise<void> {
-    const revStore = tx.objectStore('revisions');
-    const memStore = tx.objectStore('memories');
-    const sceneStore = tx.objectStore('scenes');
-
-    const [revHits, memHits, sceneHits] = await Promise.all([
-      Promise.all(
-        revisions.map(async (r) => ({
-          id: r.rev_id,
-          ex: (await reqToPromise(revStore.get(r.rev_id))) as Revision | undefined,
-        })),
-      ),
-      Promise.all(
-        memories.map(async (m) => ({
-          id: m.memory_id,
-          ex: (await reqToPromise(memStore.get(m.memory_id))) as MemoryRecord | undefined,
-        })),
-      ),
-      Promise.all(
-        scenes.map(async (s) => ({
-          id: s.scene_id,
-          ex: (await reqToPromise(sceneStore.get(s.scene_id))) as SceneRecord | undefined,
-        })),
-      ),
-    ]);
-
-    for (const h of revHits) {
-      if (h.ex && h.ex.chat_id !== chatId) {
-        throw new Error(`${label}校验失败：版本 ${h.id} 属于其他聊天`);
-      }
-    }
-    for (const h of memHits) {
-      if (h.ex && h.ex.chat_id !== chatId) {
-        throw new Error(`${label}校验失败：记忆 ${h.id} 属于其他聊天`);
-      }
-    }
-    for (const h of sceneHits) {
-      if (h.ex && h.ex.chat_id !== chatId) {
-        throw new Error(`${label}校验失败：场景 ${h.id} 属于其他聊天`);
-      }
-    }
+  private async assertOwnership(tx: IDBTransaction, batch: ChatBackup | SyncPullCommitPayload): Promise<void> {
+    await Promise.all(Array.from(ownershipChecks(batch), async ({ store, id, check }) => {
+      check(await reqToPromise(tx.objectStore(store).get(id)));
+    }));
   }
 
   async importChatBundle(bundle: ChatBackup): Promise<void> {
@@ -688,15 +642,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
     await this.withWriteTx(
       CHAT_STORES,
       async (tx) => {
-        await this.assertNoCrossChatConflict(
-          tx,
-          chatId,
-          valid.revisions,
-          valid.memories,
-          valid.scenes,
-          '备份',
-        );
-
+        await this.assertOwnership(tx, valid);
         const memStore = tx.objectStore('memories');
         const sceneStore = tx.objectStore('scenes');
 
@@ -721,24 +667,13 @@ export class IndexedDbWorldRepository implements WorldRepository {
 
   async commitSyncPull(payload: SyncPullCommitPayload): Promise<boolean> {
     const chatId = payload.chat.chat_id;
-    const allRevs = payload.headRev
-      ? [...payload.revisions, payload.headRev]
-      : payload.revisions;
     return this.withWriteTx(
       CHAT_STORES,
       async (tx) => {
         if (payload.expectedLocal !== undefined && syncStamp(await this.readBundle(tx, chatId)) !== payload.expectedLocal) {
           return false;
         }
-        await this.assertNoCrossChatConflict(
-          tx,
-          chatId,
-          allRevs,
-          payload.memories,
-          payload.scenes,
-          '同步',
-        );
-
+        await this.assertOwnership(tx, payload);
         const memStore = tx.objectStore('memories');
         const sceneStore = tx.objectStore('scenes');
 
@@ -746,7 +681,8 @@ export class IndexedDbWorldRepository implements WorldRepository {
         const ledgers = tx.objectStore('director_ledgers');
         for (const id of payload.deleteDirectorRevIds ?? []) ledgers.delete([chatId, id]);
         for (const row of payload.directorLedgers ?? []) ledgers.put(row);
-        for (const r of allRevs) putRevision(tx, r);
+        for (const r of payload.revisions) putRevision(tx, r);
+        if (payload.headRev) putRevision(tx, payload.headRev);
         const delSet = new Set(payload.deleteMemoryIds ?? []);
         if (delSet.size > 0) {
           for (const delId of delSet) {

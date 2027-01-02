@@ -1,11 +1,19 @@
 import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
+import {
+  computeBirthdayReminder, computeDisplayAge, deriveBirthDateFromAge, formatStoryTimeWithWeekday,
+  parseClockMinutes, parseDayInput, parseGregorianYmd, parseStoryDay, utcDateToEpochDay,
+} from '@/storage/calendar';
 import { IndexedDbWorldRepository } from '@/storage/indexeddb';
+import {
+  compareRevisionHeaders, completeBranchIds, ownershipChecks, recordIntegrityError, revisionTreeIds,
+} from '@/storage/record-integrity';
 import { collectAncestorRevIds, MemoryWorldRepository, resolveRollbackOnDelete, resolveRollbackOnEdit } from '@/storage/repository';
 import {
   createDefaultChatMeta,
   createEmptySnapshot,
   hashText,
+  SceneRecordSchema,
   type MemoryRecord,
   type Revision,
 } from '@/storage/schema';
@@ -63,6 +71,139 @@ function makeMem(chatId: string, id: string, revId: string, summary: string, pin
     created_at: Date.now(),
   };
 }
+
+describe('记录完整性', () => {
+  it('共同祖先只保留一次，断链、重复和循环都不能形成有效版本集', () => {
+    const root = { rev_id: 'root', parent_rev_id: null };
+    const head = { rev_id: 'head', parent_rev_id: 'root' };
+    const side = { rev_id: 'side', parent_rev_id: 'root' };
+    expect(revisionTreeIds([root, head, side], 'head')).toEqual({
+      ancestors: new Set(['head', 'root']), all: new Set(['head', 'root', 'side']),
+    });
+    expect(revisionTreeIds([root, head, { ...side, parent_rev_id: 'missing' }], 'head')).toBeNull();
+    expect(completeBranchIds([head], 'head')).toBeNull();
+    expect(completeBranchIds([root, root], 'root')).toBeNull();
+    expect(completeBranchIds([{ ...root, parent_rev_id: 'head' }, head], 'head')).toBeNull();
+  });
+
+  it('允许不同表同号，拒绝表内空号、重复和不存在的创建、失效、纪要版本', () => {
+    const ids = new Set(['root', 'next']);
+    const m = { memory_id: '1', created_rev_id: 'root', invalidated_rev_ids: ['next'] };
+    const s = { scene_id: '1', rev_id: 'next' };
+    expect(recordIntegrityError(ids, [m], [s])).toBeNull();
+    expect(recordIntegrityError(ids, [m, m], [])).toBe('记忆编号为空或重复');
+    expect(recordIntegrityError(ids, [{ ...m, memory_id: ' ' }], [])).toBe('记忆编号为空或重复');
+    expect(recordIntegrityError(ids, [], [s, s])).toBe('纪要编号为空或重复');
+    expect(recordIntegrityError(ids, [], [{ ...s, scene_id: '' }])).toBe('纪要编号为空或重复');
+    expect(recordIntegrityError(ids, [{ ...m, created_rev_id: 'missing' }], [])).toBe('记忆的创建或失效版本不存在');
+    expect(recordIntegrityError(new Set(['root']), [m], [])).toBe('记忆的创建或失效版本不存在');
+    expect(recordIntegrityError(new Set(['root']), [], [s])).toBe('纪要所属版本不存在');
+  });
+
+  it('检查同时核对传入记录和已占用的编号，包括单独传入的头版本', () => {
+    const batch = {
+      chat: createDefaultChatMeta('chat'), headRev: makeRev('chat', 'head', 1, 0, null, '正文', 1),
+      revisions: [], memories: [makeMem('other', 'm', 'head', '记录')], scenes: [],
+    };
+    const [head, memory] = ownershipChecks(batch);
+    expect(() => head.check()).not.toThrow();
+    expect(() => head.check({ chat_id: 'chat' })).not.toThrow();
+    expect(() => head.check({ chat_id: 'other' })).toThrow('版本 head 属于其他聊天');
+    expect(() => memory.check()).toThrow('记忆 m 属于其他聊天');
+  });
+
+  it('同分版本排序不受输入顺序和语言设置影响，只有相同编号才相等', () => {
+    const a = { stage1_ok: true, created_at: 1, rev_id: 'Z' };
+    const b = { ...a, rev_id: 'a' };
+    expect(compareRevisionHeaders(a, b)).toBeLessThan(0);
+    expect(compareRevisionHeaders(b, a)).toBeGreaterThan(0);
+    expect(compareRevisionHeaders(a, { ...a })).toBe(0);
+  });
+});
+
+describe('日历只使用传入的剧情时间', () => {
+  it('区分完整日期、剧情天数和时钟，拒绝无效公历日期', () => {
+    expect(parseGregorianYmd('1900-02-29')).toBeNull();
+    expect(parseGregorianYmd('2000-02-29')).toEqual({ year: 2000, month: 2, day: 29 });
+    expect(utcDateToEpochDay(99, 12, 31) + 1).toBe(utcDateToEpochDay(100, 1, 1));
+    expect(parseStoryDay('第7天 1970-01-01 08:00')).toBe(0);
+    expect(parseDayInput('第7天')).toBe(7);
+    expect(parseDayInput('第7天 08:00')).toBeNull();
+    expect(parseClockMinutes('1970-01-01 23:59')).toBe(1439);
+    expect(parseClockMinutes('24:00')).toBeNull();
+    expect(formatStoryTimeWithWeekday('1970-01-01 08:00')).toBe('1970-01-01（周四） 08:00');
+  });
+
+  it('补全生日保留原有种子结果，年龄随剧情日期变化，无纪年时保留原文', () => {
+    const birth = deriveBirthDateFromAge('18岁', undefined, '2024-05-09', 'seed');
+    expect(birth).toBe('2005-05-10');
+    expect(computeDisplayAge(birth, '2024-05-09')).toBe('18岁');
+    expect(computeDisplayAge(birth, '2024-05-10')).toBe('19岁');
+    expect(computeDisplayAge(birth, '第10天', '约二十岁')).toBe('约二十岁');
+    expect(deriveBirthDateFromAge('18岁', '02-29', '2025-03-01', 'seed')).toBe('2007-02-28');
+  });
+
+  it('跨年只提前三天提醒，闰日生日在平年按二月末提醒', () => {
+    expect(computeBirthdayReminder('01-02', '2024-12-29')).toBe('');
+    expect(computeBirthdayReminder('01-02', '2024-12-30')).toBe('3天后生日');
+    expect(computeBirthdayReminder('2000-02-29', '2024-02-28')).toBe('1天后生日');
+    expect(computeBirthdayReminder('2000-02-29', '2025-02-28')).toBe('今日生日');
+    expect(computeBirthdayReminder('02-29', '第1天')).toBe('');
+  });
+});
+
+describe.each(['memory', 'indexeddb'])('%s 版本选择与跨聊天保护', (storage) => {
+  function repository() {
+    return storage === 'memory' ? new MemoryWorldRepository() : new IndexedDbWorldRepository(crypto.randomUUID());
+  }
+
+  it('同楼同回复优先有效版本，再按时间和版本编号选取，分支限制先于排序', async () => {
+    const repo = repository();
+    const revision = makeRev('chat', 'z', 1, 0, null, '正文', 10);
+    try {
+      for (const rev of [
+        revision, { ...revision, rev_id: 'a' },
+        { ...revision, rev_id: 'old', created_at: 9 },
+        { ...revision, rev_id: 'failed', created_at: 11, stage1_ok: false },
+      ]) await repo.saveRevision(rev);
+      expect((await repo.findRevisionByFloorSwipe('chat', 1, 0))?.rev_id).toBe('a');
+      const branch = new Set(['failed', 'old', 'z']);
+      expect((await repo.findRevisionByFloorSwipe('chat', 1, 0, branch))?.rev_id).toBe('z');
+    } finally {
+      if (repo instanceof IndexedDbWorldRepository) await repo.close();
+    }
+  });
+
+  it.each([['版本', 'r'], ['记忆', 'm'], ['场景', 's']])('导入与同步都拒绝占用其他聊天的%s编号，原有数据不变', async (kind, key) => {
+    const repo = repository();
+    try {
+      await repo.commitRound({
+        revision: makeRev('other', 'r', 1, 0, null, '原文', 1),
+        memories: [makeMem('other', 'm', 'r', '原记忆')],
+        scene: SceneRecordSchema.parse({
+          chat_id: 'other', rev_id: 'r', scene_id: 's', created_at: 1,
+          title: '原场景', summary: '原纪要', narrative_markdown: '原记录',
+        }),
+      });
+      await repo.saveRevision(makeRev('target', 'keep', 1, 0, null, '本地', 1));
+      const original = (await repo.exportChatBundle('other'))!;
+      const id = kind === '版本' ? 'r' : 'new';
+      const chat = { ...createDefaultChatMeta('target'), head_rev_id: id };
+      const headRev = { ...original.revisions[0], chat_id: 'target', rev_id: id };
+      const memories = [makeMem('target', kind === '记忆' ? 'm' : 'new-m', id, '新记忆')];
+      const scenes = [{ ...original.scenes[0], chat_id: 'target', rev_id: id, scene_id: kind === '场景' ? 's' : 'new-s' }];
+      const rows = { chat, memories, scenes };
+      const message = `${kind} ${key} 属于其他聊天`;
+      await expect(repo.importChatBundle({ ...original, ...rows, revisions: [headRev] })).rejects.toThrow(message);
+      await expect(repo.commitSyncPull({ ...rows, headRev, revisions: [] })).rejects.toThrow(message);
+      expect(await repo.exportChatBundle('other')).toEqual({ ...original, exported_at: expect.any(Number) });
+      expect((await repo.getChat('target'))?.head_rev_id).toBe('keep');
+      expect(await repo.getRevision('new')).toBeNull();
+    } finally {
+      if (repo instanceof IndexedDbWorldRepository) await repo.close();
+    }
+  });
+});
 
 describe('IndexedDB 6 表存储与指针回滚', () => {
   it('另一窗口推进后，按旧目录清理也保留当前分支、祖先和记忆', async () => {

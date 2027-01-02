@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, ref, watch } from 'vue';
-import { effectiveMemoryKind, isNarrativeRecord, isUncertainMemory, type EntityRecord, type MemoryKind, type MemoryRecord, type RelationEdge, type Revision } from '@/storage/schema';
+import { publicKnowledge } from '@/storage/visibility';
+import { effectiveMemoryKind, isNarrativeRecord, isUncertainMemory, type CommSpeed, type EntityRecord, type MemoryKind, type MemoryRecord, type RelationEdge, type Revision } from '@/storage/schema';
 import {
   ENTITY_STATUS_LABEL,
   MEMORY_KIND_LABEL,
@@ -14,6 +15,7 @@ const props = defineProps<{
   revision: Revision | null;
   memories: MemoryRecord[];
   immersive: boolean;
+  commSpeed?: CommSpeed;
   busy?: boolean;
 }>();
 
@@ -80,7 +82,7 @@ const selectedMemoryId = ref<string | null>(null);
 const showAllRows = ref(false);
 
 watch(
-  () => props.revision?.chat_id,
+  [() => props.revision?.rev_id, () => props.immersive],
   () => {
     editingMemId.value = null;
     editingRelKey.value = null;
@@ -97,8 +99,10 @@ watch(
   },
 );
 
-const visibleEntities = computed(() => (props.revision?.snapshot.entities ?? [])
-  .filter(e => !props.immersive || e.visibility !== 'secret'));
+const knowledge = computed(() => props.immersive && props.revision
+  ? publicKnowledge(props.revision, props.commSpeed) : null);
+const view = computed(() => knowledge.value?.revision ?? props.revision);
+const visibleEntities = computed(() => view.value?.snapshot.entities ?? []);
 const npcs = computed(() => visibleEntities.value.filter(e => e.kind === 'npc' && e.status !== 'archived'));
 const graphEntities = computed(() =>
   visibleEntities.value.filter(
@@ -106,12 +110,8 @@ const graphEntities = computed(() =>
   ),
 );
 const entityById = computed(() => new Map(visibleEntities.value.map(e => [e.entity_id, e])));
-const visibleEndpoint = (id: string) => id === 'PLAYER' || entityById.value.has(id);
 const graphEntityById = computed(() => new Map(graphEntities.value.map((e) => [e.entity_id, e])));
-const relations = computed(() =>
-  (props.revision?.snapshot.relations ?? []).filter(r => !props.immersive ||
-    (r.visibility !== 'secret' && visibleEndpoint(r.from_id) && visibleEndpoint(r.to_id))),
-);
+const relations = computed(() => view.value?.snapshot.relations ?? []);
 
 watch(graphEntities, (list) => {
   if (centerId.value !== 'PLAYER' && !list.some((e) => e.entity_id === centerId.value)) {
@@ -328,6 +328,7 @@ function onSvgUp(): void {
 /* 全屏画布拖拽缩放 */
 let panDrag: { sx: number; sy: number; ox: number; oy: number } | null = null;
 function onZoomStageDown(ev: PointerEvent): void {
+  if (!zoomOpen.value) return;
   if ((ev.target as HTMLElement | null)?.closest('.ew-rel-node')) return;
   panDrag = { sx: ev.clientX, sy: ev.clientY, ox: zX.value, oy: zY.value };
 }
@@ -376,26 +377,31 @@ function openRelEdit(fromId: string, toId: string, relationType: string, summary
   relDraft.value = { fromId, toId, relation_type: relationType, summary };
 }
 function saveRelEdit(): void {
-  emit('update-relation', relDraft.value.fromId, relDraft.value.toId, {
-    relation_type: relDraft.value.relation_type.trim() || undefined,
-    summary: relDraft.value.summary.trim(),
-  });
+  const { fromId, toId, relation_type, summary } = relDraft.value;
+  const shown = relations.value.find(r => r.from_id === fromId && r.to_id === toId);
+  if (!shown) return;
+  const patch: Partial<Pick<RelationEdge, 'relation_type' | 'summary'>> = {};
+  if (relation_type.trim() !== (shown.relation_type ?? '').trim()) patch.relation_type = relation_type.trim() || undefined;
+  if (summary.trim() !== shown.summary.trim()) patch.summary = summary.trim();
+  if (Object.keys(patch).length) emit('update-relation', fromId, toId, patch);
   editingRelKey.value = null;
 }
 
 /* 记忆与知情链 */
 function isInvalidatedMem(m: MemoryRecord): boolean { return (m.invalidated_rev_ids?.length ?? 0) > 0; }
-const invalidatedCount = computed(() => props.memories.filter((m) => isInvalidatedMem(m)).length);
-function playerCanSee(m: MemoryRecord, allowInvalidated = false): boolean {
-  if (isInvalidatedMem(m)) return !props.immersive && allowInvalidated;
-  if (!props.immersive) return true;
-  return m.kind !== 'reflection' && m.visibility !== 'secret';
-}
+const records = computed(() => {
+  if (!props.immersive) return props.memories;
+  const access = knowledge.value;
+  if (!access) return [];
+  return props.memories.filter(m => !isInvalidatedMem(m) && m.reveal_order <= access.revision.story_order)
+    .flatMap(access.projectMemory);
+});
+const invalidatedCount = computed(() => records.value.filter(isInvalidatedMem).length);
 const visibleMemories = computed(() => {
   const q = debouncedQuery.value.trim().toLowerCase();
-  return props.memories
+  return records.value
     .filter((m) => {
-      if (!playerCanSee(m, showInvalidated.value)) return false;
+      if (isInvalidatedMem(m) && !showInvalidated.value) return false;
       if (kindFilter.value !== 'all' && effectiveMemoryKind(m) !== kindFilter.value) return false;
       if (!q) return true;
       return (
@@ -446,23 +452,23 @@ const visiblePropagationPath = computed(() => {
   return hops.filter((h) => (h.from_id === 'PLAYER' || h.to_id === 'PLAYER') && (h.from_id === 'PLAYER' || Boolean(nodeOf(h.from_id))) && (h.to_id === 'PLAYER' || Boolean(nodeOf(h.to_id))));
 });
 const disclosures = computed(() => {
-  const order = props.revision?.story_order ?? 0;
-  return (props.revision?.snapshot.disclosure_edges ?? []).filter(d => !props.immersive ||
-    (d.reveal_order <= order && visibleEndpoint(d.subject_id) && visibleEndpoint(d.object_id)));
+  const edges = view.value?.snapshot.disclosure_edges ?? [];
+  const access = knowledge.value;
+  return access ? edges.filter(d => access.visible(d.relation)) : edges;
 });
 
 const focusedOwned = computed(() => {
   const me = focused.value;
   if (!me) return [];
   const ids = entityIdSet(me);
-  return props.memories.filter((m) => playerCanSee(m) && !isNarrativeRecord(m) && m.owner_ids.some((id) => ids.has(id))).slice().reverse().slice(0, 8);
+  return records.value.filter((m) => !isInvalidatedMem(m) && !isNarrativeRecord(m) && m.owner_ids.some((id) => ids.has(id))).slice().reverse().slice(0, 8);
 });
 const focusedChronicles = computed(() => {
   const me = focused.value;
   if (!me) return [];
   const ids = entityIdSet(me);
-  return props.memories
-    .filter((m) => playerCanSee(m) && isNarrativeRecord(m) && m.focal_entity_ids.some((id) => ids.has(id)))
+  return records.value
+    .filter((m) => !isInvalidatedMem(m) && isNarrativeRecord(m) && m.focal_entity_ids.some((id) => ids.has(id)))
     .slice()
     .reverse()
     .slice(0, 8);
@@ -471,9 +477,9 @@ const focusedMentioned = computed(() => {
   const me = focused.value;
   if (!me) return [];
   const ids = entityIdSet(me);
-  return props.memories
+  return records.value
     .filter((m) =>
-      playerCanSee(m) &&
+      !isInvalidatedMem(m) &&
       m.entity_ids.some((id) => ids.has(id)) &&
       (isNarrativeRecord(m) ? !m.focal_entity_ids.some((id) => ids.has(id)) : !m.owner_ids.some((id) => ids.has(id))),
     )
@@ -493,7 +499,7 @@ function openMemEdit(m?: MemoryRecord): void {
   editingMemId.value = m ? m.memory_id : '__new__';
   memDraft.value = {
     summary: m?.summary ?? '', full_text: m?.full_text ?? '', key_dialogue: m?.key_dialogue ?? '',
-    location: m?.location ?? '', story_time: m?.story_time ?? props.revision?.story_time ?? '',
+    location: m?.location ?? '', story_time: m?.story_time ?? view.value?.story_time ?? '',
     kind: m?.kind ?? 'chronicle', pinned: m?.pinned ?? false, owner_ids: [...(m?.owner_ids ?? [])],
   };
 }
@@ -515,11 +521,14 @@ function saveMemEdit(): void {
       owner_ids: memDraft.value.owner_ids.length ? [...memDraft.value.owner_ids] : undefined,
     });
   } else if (editingMemId.value) {
-    emit('update-memory', editingMemId.value, {
-      summary: memDraft.value.summary.trim(), full_text: memDraft.value.full_text.trim(),
-      key_dialogue: memDraft.value.key_dialogue.trim(), location: memDraft.value.location.trim(),
-      story_time: memDraft.value.story_time.trim(),
-    });
+    const original = records.value.find(m => m.memory_id === editingMemId.value);
+    if (!original) return;
+    const patch: Partial<MemoryRecord> = {};
+    for (const key of ['summary', 'full_text', 'key_dialogue', 'location', 'story_time'] as const) {
+      const value = memDraft.value[key].trim();
+      if (value !== (original[key] ?? '').trim()) patch[key] = value;
+    }
+    if (Object.keys(patch).length) emit('update-memory', original.memory_id, patch);
   }
   editingMemId.value = null;
 }
@@ -556,7 +565,7 @@ function inspectMemoryInKnow(id: string): void {
         <div class="ew-row">
           <button v-if="centerId !== 'PLAYER'" type="button" class="ew-pill ew-pill-btn is-ok" @click="focusOn('PLAYER')">回「你」</button>
           <button type="button" class="ew-pill ew-pill-btn" @click="resetNodePositions()">↺ 复位</button>
-          <button type="button" class="ew-pill ew-pill-btn" @click="zoomOpen = true; resetZoom()">⤢ 全屏</button>
+          <button v-if="graphEntities.length && (centerId !== 'PLAYER' || neighbors.length)" type="button" class="ew-pill ew-pill-btn" @click="zoomOpen = true; resetZoom()">⤢ 全屏</button>
         </div>
       </div>
 
@@ -579,93 +588,110 @@ function inspectMemoryInKnow(id: string): void {
             <span>聚焦「{{ centerNode.name }}」· 拖动头像可自由挪位</span>
             <span>{{ relMode === 'bi' ? '→ 中心看对方 · ← 对方看中心' : '实线=明面 · 虚线=暗涌' }}</span>
           </div>
-          <div class="ew-rel-graph-wrap">
-            <svg class="ew-rel-svg" viewBox="0 0 380 310" @pointermove="onSvgMove" @pointerup="onSvgUp" @pointercancel="onSvgUp">
-              <defs>
-                <marker v-for="t in (['accent', 'rose', 'sky', 'gold'] as const)" :key="t" :id="`ew-m-${t}`" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
-                  <path d="M0 1 L7 4 L0 7 Z" :fill="toneVar(t)" />
-                </marker>
-                <clipPath v-for="n in canvasNodes" :key="`cp-${n.id}`" :id="`ew-cp-${n.id}`">
-                  <circle :cx="nodePositions.get(n.id)?.x ?? 0" :cy="nodePositions.get(n.id)?.y ?? 0" :r="n.id === centerId ? 22 : 19" />
-                </clipPath>
-              </defs>
+          <div :class="{ 'ew-zoom-modal': zoomOpen }" :role="zoomOpen ? 'dialog' : undefined"
+            :aria-modal="zoomOpen || undefined" :aria-label="zoomOpen ? '全屏关系图' : undefined">
+            <div v-if="zoomOpen" class="ew-zoom-head">
+              <b style="font-size:15px;">全屏关系图（可拖拽缩放）</b>
+              <button type="button" class="ew-pill ew-pill-btn" @click="zoomOpen = false">收起 ×</button>
+            </div>
+            <div :class="zoomOpen ? 'ew-zoom-stage' : 'ew-rel-graph-wrap'" @pointerdown="onZoomStageDown" @pointermove="onZoomStageMove" @pointerup="onZoomStageUp" @pointercancel="onZoomStageUp">
+              <div :class="{ 'ew-zoom-inner': zoomOpen }" :style="zoomOpen ? { transform: `translate(${zX}px, ${zY}px) scale(${zScale})` } : { display: 'contents' }">
+                <svg class="ew-rel-svg" viewBox="0 0 380 310" @pointermove="onSvgMove" @pointerup="onSvgUp" @pointercancel="onSvgUp">
+                  <defs>
+                    <marker v-for="t in (['accent', 'rose', 'sky', 'gold'] as const)" :key="t" :id="`ew-m-${t}`" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+                      <path d="M0 1 L7 4 L0 7 Z" :fill="toneVar(t)" />
+                    </marker>
+                    <clipPath v-for="n in canvasNodes" :key="`cp-${n.id}`" :id="`ew-cp-${n.id}`">
+                      <circle :cx="nodePositions.get(n.id)?.x ?? 0" :cy="nodePositions.get(n.id)?.y ?? 0" :r="n.id === centerId ? 22 : 19" />
+                    </clipPath>
+                  </defs>
 
-              <!-- 模式 A：手账全景 -->
-              <template v-if="relMode === 'full'">
-                <g v-for="p in canvasPairs" :key="p.key">
-                  <line
-                    :x1="nodePositions.get(p.aId)?.x" :y1="nodePositions.get(p.aId)?.y"
-                    :x2="nodePositions.get(p.bId)?.x" :y2="nodePositions.get(p.bId)?.y"
-                    :stroke="toneVar(p.tone)" :stroke-width="p.active ? 2 : 1.2"
-                    :stroke-dasharray="p.dashed ? '5 4' : undefined" :opacity="p.active ? 0.9 : 0.28"
-                  />
+                  <!-- 模式 A：手账全景 -->
+                  <template v-if="relMode === 'full'">
+                    <g v-for="p in canvasPairs" :key="p.key">
+                      <line
+                        :x1="nodePositions.get(p.aId)?.x" :y1="nodePositions.get(p.aId)?.y"
+                        :x2="nodePositions.get(p.bId)?.x" :y2="nodePositions.get(p.bId)?.y"
+                        :stroke="toneVar(p.tone)" :stroke-width="p.active ? 2 : 1.2"
+                        :stroke-dasharray="p.dashed ? '5 4' : undefined" :opacity="p.active ? 0.9 : 0.28"
+                      />
+                      <g
+                        v-if="p.active"
+                        style="cursor:pointer;"
+                        @click="selectedPairKey = p.aId === centerId ? p.bId : p.aId"
+                      >
+                        <rect
+                          :x="((nodePositions.get(p.aId)!.x + nodePositions.get(p.bId)!.x) / 2) - Math.max(26, p.label.length * 5.2 + 8)"
+                          :y="((nodePositions.get(p.aId)!.y + nodePositions.get(p.bId)!.y) / 2) - 9"
+                          :width="Math.max(52, p.label.length * 10.4 + 16)" height="18" rx="9"
+                          fill="var(--ew-surface)" :stroke="toneVar(p.tone)" stroke-width="1.2"
+                        />
+                        <text
+                          :x="(nodePositions.get(p.aId)!.x + nodePositions.get(p.bId)!.x) / 2"
+                          :y="(nodePositions.get(p.aId)!.y + nodePositions.get(p.bId)!.y) / 2 + 0.5"
+                          text-anchor="middle" dominant-baseline="middle" font-size="9.5" font-weight="600" :fill="toneVar(p.tone)"
+                        >{{ p.label }}</text>
+                      </g>
+                    </g>
+                  </template>
+
+                  <!-- 模式 B：双向箭头 -->
+                  <template v-else>
+                    <g v-for="a in arrows" :key="a.key" style="cursor:pointer;" @click="selectedPairKey = a.otherId">
+                      <line :x1="a.x1" :y1="a.y1" :x2="a.x2" :y2="a.y2" :stroke="toneVar(a.tone)" stroke-width="1.5"
+                        :stroke-dasharray="a.dashed ? '4 3' : undefined" :marker-end="`url(#ew-m-${a.tone})`" />
+                      <rect :x="a.mx - 36" :y="a.my - 7" width="72" height="14" rx="7" fill="var(--ew-surface)" :stroke="toneVar(a.tone)" stroke-width="1" />
+                      <text :x="a.mx" :y="a.my" text-anchor="middle" dominant-baseline="middle" font-size="8.5" font-weight="600" :fill="toneVar(a.tone)">{{ a.label }}</text>
+                    </g>
+                  </template>
+
+                  <!-- 头像节点 -->
                   <g
-                    v-if="p.active"
-                    style="cursor:pointer;"
-                    @click="selectedPairKey = p.aId === centerId ? p.bId : p.aId"
+                    v-for="n in canvasNodes"
+                    :key="n.id"
+                    class="ew-rel-node"
+                    @pointerdown="onNodeDown(n.id, $event)"
                   >
-                    <rect
-                      :x="((nodePositions.get(p.aId)!.x + nodePositions.get(p.bId)!.x) / 2) - Math.max(26, p.label.length * 5.2 + 8)"
-                      :y="((nodePositions.get(p.aId)!.y + nodePositions.get(p.bId)!.y) / 2) - 9"
-                      :width="Math.max(52, p.label.length * 10.4 + 16)" height="18" rx="9"
-                      fill="var(--ew-surface)" :stroke="toneVar(p.tone)" stroke-width="1.2"
+                    <title>{{ n.name }}</title>
+                    <circle v-if="n.id === centerId" :cx="nodePositions.get(n.id)?.x" :cy="nodePositions.get(n.id)?.y" r="29" :fill="toneVar(n.tone)" opacity="0.18" />
+                    <circle :cx="nodePositions.get(n.id)?.x" :cy="nodePositions.get(n.id)?.y" :r="n.id === centerId ? 24 : 21" fill="var(--ew-surface)" :stroke="toneVar(n.tone)" :stroke-width="n.id === centerId ? 2.5 : 1.8" />
+                    <image
+                      v-if="n.entity?.avatar_ref"
+                      :href="n.entity.avatar_ref"
+                      :x="(nodePositions.get(n.id)?.x ?? 0) - (n.id === centerId ? 22 : 19)"
+                      :y="(nodePositions.get(n.id)?.y ?? 0) - (n.id === centerId ? 22 : 19)"
+                      :width="n.id === centerId ? 44 : 38"
+                      :height="n.id === centerId ? 44 : 38"
+                      preserveAspectRatio="xMidYMin slice"
+                      :clip-path="`url(#ew-cp-${n.id})`"
                     />
                     <text
-                      :x="(nodePositions.get(p.aId)!.x + nodePositions.get(p.bId)!.x) / 2"
-                      :y="(nodePositions.get(p.aId)!.y + nodePositions.get(p.bId)!.y) / 2 + 0.5"
-                      text-anchor="middle" dominant-baseline="middle" font-size="9.5" font-weight="600" :fill="toneVar(p.tone)"
-                    >{{ p.label }}</text>
+                      v-else
+                      :x="nodePositions.get(n.id)?.x" :y="(nodePositions.get(n.id)?.y ?? 0) + 1"
+                      text-anchor="middle" dominant-baseline="middle" font-family="var(--ew-voice)" font-weight="700"
+                      :font-size="n.id === centerId ? 16 : 14" :fill="toneVar(n.tone)"
+                    >{{ n.name.slice(0, 1) }}</text>
+                    <rect
+                      :x="(nodePositions.get(n.id)?.x ?? 0) - 28" :y="(nodePositions.get(n.id)?.y ?? 0) + (n.id === centerId ? 22 : 19)"
+                      width="56" height="16" rx="8" fill="var(--ew-surface)" stroke="var(--ew-border)" stroke-width="1"
+                    />
+                    <text
+                      :x="nodePositions.get(n.id)?.x" :y="(nodePositions.get(n.id)?.y ?? 0) + (n.id === centerId ? 30.5 : 27.5)"
+                      text-anchor="middle" dominant-baseline="middle" font-size="9.5" font-weight="600" fill="var(--ew-text)"
+                      :textLength="n.name.length > 5 ? 52 : undefined" lengthAdjust="spacingAndGlyphs"
+                    >{{ nodeLabel(n.name) }}</text>
                   </g>
-                </g>
-              </template>
-
-              <!-- 模式 B：双向箭头 -->
-              <template v-else>
-                <g v-for="a in arrows" :key="a.key" style="cursor:pointer;" @click="selectedPairKey = a.otherId">
-                  <line :x1="a.x1" :y1="a.y1" :x2="a.x2" :y2="a.y2" :stroke="toneVar(a.tone)" stroke-width="1.5"
-                    :stroke-dasharray="a.dashed ? '4 3' : undefined" :marker-end="`url(#ew-m-${a.tone})`" />
-                  <rect :x="a.mx - 36" :y="a.my - 7" width="72" height="14" rx="7" fill="var(--ew-surface)" :stroke="toneVar(a.tone)" stroke-width="1" />
-                  <text :x="a.mx" :y="a.my" text-anchor="middle" dominant-baseline="middle" font-size="8.5" font-weight="600" :fill="toneVar(a.tone)">{{ a.label }}</text>
-                </g>
-              </template>
-
-              <!-- 头像节点 -->
-              <g
-                v-for="n in canvasNodes"
-                :key="n.id"
-                class="ew-rel-node"
-                @pointerdown="onNodeDown(n.id, $event)"
-              >
-                <title>{{ n.name }}</title>
-                <circle v-if="n.id === centerId" :cx="nodePositions.get(n.id)?.x" :cy="nodePositions.get(n.id)?.y" r="29" :fill="toneVar(n.tone)" opacity="0.18" />
-                <circle :cx="nodePositions.get(n.id)?.x" :cy="nodePositions.get(n.id)?.y" :r="n.id === centerId ? 24 : 21" fill="var(--ew-surface)" :stroke="toneVar(n.tone)" :stroke-width="n.id === centerId ? 2.5 : 1.8" />
-                <image
-                  v-if="n.entity?.avatar_ref"
-                  :href="n.entity.avatar_ref"
-                  :x="(nodePositions.get(n.id)?.x ?? 0) - (n.id === centerId ? 22 : 19)"
-                  :y="(nodePositions.get(n.id)?.y ?? 0) - (n.id === centerId ? 22 : 19)"
-                  :width="n.id === centerId ? 44 : 38"
-                  :height="n.id === centerId ? 44 : 38"
-                  preserveAspectRatio="xMidYMin slice"
-                  :clip-path="`url(#ew-cp-${n.id})`"
-                />
-                <text
-                  v-else
-                  :x="nodePositions.get(n.id)?.x" :y="(nodePositions.get(n.id)?.y ?? 0) + 1"
-                  text-anchor="middle" dominant-baseline="middle" font-family="var(--ew-voice)" font-weight="700"
-                  :font-size="n.id === centerId ? 16 : 14" :fill="toneVar(n.tone)"
-                >{{ n.name.slice(0, 1) }}</text>
-                <rect
-                  :x="(nodePositions.get(n.id)?.x ?? 0) - 28" :y="(nodePositions.get(n.id)?.y ?? 0) + (n.id === centerId ? 22 : 19)"
-                  width="56" height="16" rx="8" fill="var(--ew-surface)" stroke="var(--ew-border)" stroke-width="1"
-                />
-                <text
-                  :x="nodePositions.get(n.id)?.x" :y="(nodePositions.get(n.id)?.y ?? 0) + (n.id === centerId ? 30.5 : 27.5)"
-                  text-anchor="middle" dominant-baseline="middle" font-size="9.5" font-weight="600" fill="var(--ew-text)"
-                  :textLength="n.name.length > 5 ? 52 : undefined" lengthAdjust="spacingAndGlyphs"
-                >{{ nodeLabel(n.name) }}</text>
-              </g>
-            </svg>
+                </svg>
+              </div>
+            </div>
+            <div v-if="zoomOpen" class="ew-zoom-foot">
+              <div class="ew-row">
+                <button type="button" class="ew-btn ew-btn-sm" @click="adjustZoom(-0.2)">－ 缩小</button>
+                <button type="button" class="ew-btn ew-btn-sm" @click="resetZoom()">100%</button>
+                <button type="button" class="ew-btn ew-btn-sm" @click="adjustZoom(0.2)">＋ 放大</button>
+              </div>
+              <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" @click="zoomOpen = false">完成</button>
+            </div>
           </div>
           <div class="ew-rel-legend">
             <span><i style="background:var(--ew-rose)" />羁绊/恋爱</span>
@@ -736,9 +762,9 @@ function inspectMemoryInKnow(id: string): void {
                 <button type="button" class="ew-btn ew-btn-sm ew-btn-danger" :disabled="busy" @click="emit('delete-relation', edge.from_id, edge.to_id)">删</button>
               </div>
               <p class="ew-note" style="margin-top:4px;">{{ edge.summary || '暂无详细说明' }}</p>
-              <div v-if="(edge.modifiers ?? []).some((m) => m.unresolved && (!immersive || m.visibility !== 'secret'))" class="ew-row" style="margin-top:6px;">
+              <div v-if="(edge.modifiers ?? []).some((m) => m.unresolved)" class="ew-row" style="margin-top:6px;">
                 <span
-                  v-for="mod in (edge.modifiers ?? []).filter((m) => m.unresolved && (!immersive || m.visibility !== 'secret'))"
+                  v-for="mod in (edge.modifiers ?? []).filter((m) => m.unresolved)"
                   :key="mod.modifier_id"
                   class="ew-pill"
                   :class="mod.polarity === 'negative' ? 'is-warn' : mod.polarity === 'positive' ? 'is-ok' : ''"
@@ -984,57 +1010,5 @@ function inspectMemoryInKnow(id: string): void {
         </button>
       </div>
     </section>
-
-    <!-- 全屏关系图缩放弹窗 -->
-    <div v-if="zoomOpen" class="ew-zoom-modal" role="dialog" aria-modal="true" aria-label="全屏关系图">
-      <div class="ew-zoom-head">
-        <b style="font-size:15px;">全屏关系图（可拖拽缩放）</b>
-        <button type="button" class="ew-pill ew-pill-btn" @click="zoomOpen = false">收起 ×</button>
-      </div>
-      <div class="ew-zoom-stage" @pointerdown="onZoomStageDown" @pointermove="onZoomStageMove" @pointerup="onZoomStageUp" @pointercancel="onZoomStageUp">
-        <div class="ew-zoom-inner" :style="{ transform: `translate(${zX}px, ${zY}px) scale(${zScale})` }">
-          <svg class="ew-rel-svg" viewBox="0 0 380 310" @pointermove="onSvgMove" @pointerup="onSvgUp" @pointercancel="onSvgUp">
-            <defs>
-              <marker v-for="t in (['accent', 'rose', 'sky', 'gold'] as const)" :key="`zm-${t}`" :id="`ew-zm-${t}`" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
-                <path d="M0 1 L7 4 L0 7 Z" :fill="toneVar(t)" />
-              </marker>
-              <clipPath v-for="n in canvasNodes" :key="`zcp-${n.id}`" :id="`ew-zcp-${n.id}`">
-                <circle :cx="nodePositions.get(n.id)?.x ?? 0" :cy="nodePositions.get(n.id)?.y ?? 0" :r="n.id === centerId ? 22 : 19" />
-              </clipPath>
-            </defs>
-            <template v-if="relMode === 'full'">
-              <g v-for="p in canvasPairs" :key="`z-${p.key}`">
-                <line :x1="nodePositions.get(p.aId)?.x" :y1="nodePositions.get(p.aId)?.y" :x2="nodePositions.get(p.bId)?.x" :y2="nodePositions.get(p.bId)?.y" :stroke="toneVar(p.tone)" :stroke-width="p.active ? 2 : 1.2" :stroke-dasharray="p.dashed ? '5 4' : undefined" :opacity="p.active ? 0.9 : 0.28" />
-                <rect v-if="p.active" :x="((nodePositions.get(p.aId)!.x + nodePositions.get(p.bId)!.x) / 2) - 32" :y="((nodePositions.get(p.aId)!.y + nodePositions.get(p.bId)!.y) / 2) - 9" width="64" height="18" rx="9" fill="var(--ew-surface)" :stroke="toneVar(p.tone)" stroke-width="1.2" />
-                <text v-if="p.active" :x="(nodePositions.get(p.aId)!.x + nodePositions.get(p.bId)!.x) / 2" :y="(nodePositions.get(p.aId)!.y + nodePositions.get(p.bId)!.y) / 2 + 0.5" text-anchor="middle" dominant-baseline="middle" font-size="9.5" font-weight="600" :fill="toneVar(p.tone)">{{ p.label }}</text>
-              </g>
-            </template>
-            <template v-else>
-              <g v-for="a in arrows" :key="a.key" style="cursor:pointer;" @click="selectedPairKey = a.otherId">
-                <line :x1="a.x1" :y1="a.y1" :x2="a.x2" :y2="a.y2" :stroke="toneVar(a.tone)" stroke-width="1.5"
-                  :stroke-dasharray="a.dashed ? '4 3' : undefined" :marker-end="`url(#ew-zm-${a.tone})`" />
-                <rect :x="a.mx - 36" :y="a.my - 7" width="72" height="14" rx="7" fill="var(--ew-surface)" :stroke="toneVar(a.tone)" stroke-width="1" />
-                <text :x="a.mx" :y="a.my" text-anchor="middle" dominant-baseline="middle" font-size="8.5" font-weight="600" :fill="toneVar(a.tone)">{{ a.label }}</text>
-              </g>
-            </template>
-            <g v-for="n in canvasNodes" :key="`zn-${n.id}`" class="ew-rel-node" @pointerdown="onNodeDown(n.id, $event)">
-              <title>{{ n.name }}</title>
-              <circle :cx="nodePositions.get(n.id)?.x" :cy="nodePositions.get(n.id)?.y" :r="n.id === centerId ? 24 : 21" fill="var(--ew-surface)" :stroke="toneVar(n.tone)" stroke-width="2" />
-              <image v-if="n.entity?.avatar_ref" :href="n.entity.avatar_ref" :x="(nodePositions.get(n.id)?.x ?? 0) - (n.id === centerId ? 22 : 19)" :y="(nodePositions.get(n.id)?.y ?? 0) - (n.id === centerId ? 22 : 19)" :width="n.id === centerId ? 44 : 38" :height="n.id === centerId ? 44 : 38" preserveAspectRatio="xMidYMin slice" :clip-path="`url(#ew-zcp-${n.id})`" />
-              <text v-else :x="nodePositions.get(n.id)?.x" :y="(nodePositions.get(n.id)?.y ?? 0) + 1" text-anchor="middle" dominant-baseline="middle" font-family="var(--ew-voice)" font-weight="700" font-size="14" :fill="toneVar(n.tone)">{{ n.name.slice(0, 1) }}</text>
-              <text :x="nodePositions.get(n.id)?.x" :y="(nodePositions.get(n.id)?.y ?? 0) + 30" text-anchor="middle" font-size="10" font-weight="600" fill="var(--ew-text)" :textLength="n.name.length > 5 ? 58 : undefined" lengthAdjust="spacingAndGlyphs">{{ nodeLabel(n.name) }}</text>
-            </g>
-          </svg>
-        </div>
-      </div>
-      <div class="ew-zoom-foot">
-        <div class="ew-row">
-          <button type="button" class="ew-btn ew-btn-sm" @click="adjustZoom(-0.2)">－ 缩小</button>
-          <button type="button" class="ew-btn ew-btn-sm" @click="resetZoom()">100%</button>
-          <button type="button" class="ew-btn ew-btn-sm" @click="adjustZoom(0.2)">＋ 放大</button>
-        </div>
-        <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" @click="zoomOpen = false">完成</button>
-      </div>
-    </div>
   </div>
 </template>

@@ -1,6 +1,7 @@
 import { DEFAULT_LLM_RERANK_TIMEOUT_MS, type DecisionsConfig, type LlmRerankConfig } from '@/storage/schema';
+import { parseDecisionKeys, type DecisionKeyPool } from './decision-key-pool';
 
-export type RerankAnswers = Record<string, { score?: number; confidence?: number }>;
+export type RerankAnswers = Record<string, { score: number; confidence: number }>;
 
 export interface RecallTimeouts {
   l2TimeoutMs: number;
@@ -48,6 +49,23 @@ export function normalizeSystemOneUrl(baseUrl: string): string {
   if (/\/(?:systemone|decisions)$/i.test(clean)) return clean;
   if (/\/v\d+$/i.test(clean)) return `${clean}/systemone`;
   return `${clean}/v1/systemone`;
+}
+
+export function normalizeDecisionsUrl(url: string, model = ''): string {
+  const trimmed = String(url ?? '').trim();
+  if (!trimmed) return '';
+  if (isSystemOneEndpoint(trimmed, model)) return normalizeSystemOneUrl(trimmed);
+  if (trimmed.endsWith('#')) return trimmed.slice(0, -1).trim();
+  const clean = trimmed.replace(/\/+$/, '');
+  if (/\/decisions$/i.test(clean)) return clean;
+  if (/\/v1(?:beta)?$/i.test(clean)) return `${clean}/decisions`;
+  return `${clean}/v1beta/decisions`;
+}
+
+export function decisionsReady(cfg?: DecisionsConfig): boolean {
+  if (!cfg || cfg.enabled === false) return false;
+  const primaryReady = Boolean(cfg.baseUrl.trim() && cfg.model.trim() && parseDecisionKeys(cfg.keysRaw).length);
+  return primaryReady || llmRerankerReady(cfg.fallbackLlm);
 }
 
 const DEFAULT_SYSTEMONE_CRITERIA = ['0 - 完全无关', '1 - 弱关联', '2 - 明确相关', '3 - 高度关键'] as const;
@@ -157,68 +175,120 @@ function parseScoreObject(rawText: string, questionIds: readonly string[]): Rera
       if (typeof rec.score === 'number') num = rec.score;
       else if (typeof rec.score === 'string' && rec.score.trim()) num = Number(rec.score);
       if (typeof rec.confidence === 'number' && Number.isFinite(rec.confidence)) {
-        conf = Math.max(0, Math.min(1, rec.confidence));
+        conf = rec.confidence;
       }
     }
     if (num !== undefined && Number.isFinite(num)) {
-      answers[qid] = { score: Math.max(0, Math.min(3, num)), confidence: conf };
+      answers[qid] = normalizedScore(num, conf);
     }
   });
   return answers;
 }
 
-/**
- * vLLM Semantic Router / SystemOne（如 vllm-sr/mobius-1）专用决策评分器。
- * 协议要点：POST /v1/systemone、Authorization: Bearer、正文使用 state + questions（type="score"+criteria，不含 min/max）。
- */
-export async function runSystemOneRerankBatch(
+const RETRYABLE_DECISION_HTTP = new Set([408, 500, 502, 503, 504, 520, 522, 524]);
+const BLOCK_CODES = new Set(['PROHIBITED_CONTENT', 'HARM_CATEGORY', 'CONTENT_FILTER', 'SAFETY_BLOCK', 'SAFETY']);
+
+class RerankFailure extends Error {
+  constructor(
+    message: string,
+    readonly kind: 'blocked' | 'invalid' | 'rate' | 'auth' | 'transient' | 'fatal',
+    readonly status?: number,
+  ) {
+    super(message);
+  }
+}
+
+function isProviderBlock(data: unknown): boolean {
+  if (!data || typeof data !== 'object') return false;
+  const row = data as Record<string, unknown>;
+  if (row.blockReason) return true;
+  if ([row.status, row.code, row.message, row.finishReason].some(code => typeof code === 'string' && BLOCK_CODES.has(code))) {
+    return true;
+  }
+  return isProviderBlock(row.error) || isProviderBlock(row.promptFeedback) ||
+    (Array.isArray(row.candidates) && row.candidates.some(isProviderBlock));
+}
+
+/** 不转发服务端原文，避免错误消息带出请求内容或鉴权信息。 */
+async function checkResponse(res: Response): Promise<void> {
+  if (res.ok) return;
+  const message = '精排 HTTP ' + res.status;
+  if (res.status === 429) throw new RerankFailure(message + ' 限流', 'rate', res.status);
+  if ((res.status === 400 || res.status === 403) && isProviderBlock(await res.json().catch(() => null))) {
+    throw new RerankFailure('精排内容被安全策略拦截', 'blocked');
+  }
+  if (res.status === 401 || res.status === 403) throw new RerankFailure(message + ' 鉴权失败', 'auth', res.status);
+  throw new RerankFailure(message, RETRYABLE_DECISION_HTTP.has(res.status) ? 'transient' : 'fatal', res.status);
+}
+
+function normalizedScore(score: number, confidence: number) {
+  return {
+    score: Math.max(0, Math.min(3, score)),
+    confidence: Number.isFinite(confidence) ? Math.max(0, Math.min(1, confidence)) : 0,
+  };
+}
+
+/** 两种决策协议只在请求格式上分流，评分、漏答与错误使用同一份约定。 */
+async function requestDecisionScores(
+  provider: 'systemone' | 'decisions',
+  url: string,
+  cfg: LlmRerankConfig,
+  input: string,
+  questions: Record<string, unknown>,
+  fetchFn: typeof fetch,
+  signal?: AbortSignal,
+): Promise<RerankAnswers> {
+  signal?.throwIfAborted();
+  const ids = Object.keys(questions);
+  if (!ids.length) return {};
+  const model = cfg.model.trim();
+  if (!url || !model) throw new RerankFailure('决策精排模型地址或名称为空', 'fatal');
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const key = cfg.apiKey.trim();
+  const systemOne = provider === 'systemone';
+  if (key) {
+    if (systemOne) headers.Authorization = 'Bearer ' + key;
+    else headers['x-goog-api-key'] = key;
+  }
+  const { controller, cleanup } = linkTimeout(cfg.timeoutMs ?? DEFAULT_LLM_RERANK_TIMEOUT_MS, signal);
+  try {
+    const res = await fetchFn(url, {
+      method: 'POST', headers, signal: controller.signal,
+      body: JSON.stringify(systemOne ? { model, state: input, questions } : { model, input, questions }),
+    });
+    await checkResponse(res);
+    const data = await res.json().catch(err => {
+      if (err instanceof SyntaxError) return null;
+      throw err;
+    }) as { answers?: RerankAnswers } | null;
+    const answers: RerankAnswers = {};
+    for (const id of ids) {
+      const answer = data?.answers?.[id];
+      if (answer && Number.isFinite(answer.score)) answers[id] = normalizedScore(answer.score, answer.confidence);
+    }
+    if (Object.keys(answers).length) return answers;
+    if (isProviderBlock(data)) throw new RerankFailure('精排内容被安全策略拦截', 'blocked');
+    throw new RerankFailure('精排响应缺少有效 answers 评分字段', 'invalid');
+  } catch (err) {
+    signal?.throwIfAborted();
+    if (controller.signal.aborted) throw new RerankFailure('精排超时', 'fatal');
+    if (err instanceof RerankFailure) throw err;
+    throw new RerankFailure('精排网络请求失败', 'transient');
+  } finally {
+    cleanup();
+  }
+}
+
+export function runSystemOneRerankBatch(
   cfg: LlmRerankConfig,
   input: string,
   questions: Record<string, unknown>,
   fetchFn: typeof fetch = fetch,
   signal?: AbortSignal,
+  questionIds?: readonly string[],
 ): Promise<RerankAnswers> {
-  if (signal?.aborted) throw signal.reason ?? new DOMException('已中断', 'AbortError');
-  const cleanQuestions = sanitizeSystemOneQuestions(questions);
-  const qIds = Object.keys(cleanQuestions);
-  if (!qIds.length) return {};
-  const url = normalizeSystemOneUrl(cfg.baseUrl);
-  if (!url || !cfg.model.trim()) throw new Error('决策精排模型地址或名称为空');
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const key = cfg.apiKey.trim();
-  if (key) headers.Authorization = `Bearer ${key}`;
-  const { controller, cleanup } = linkTimeout(cfg.timeoutMs ?? DEFAULT_LLM_RERANK_TIMEOUT_MS, signal);
-  try {
-    const res = await fetchFn(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ model: cfg.model.trim(), state: input, questions: cleanQuestions }),
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      const cleanErr = errText.replace(/\s+/g, ' ').trim().slice(0, 120);
-      throw new Error(cleanErr ? `SystemOne 精排 HTTP ${res.status}: ${cleanErr}` : `SystemOne 精排 HTTP ${res.status}`);
-    }
-    const data = (await res.json().catch(() => null)) as { answers?: RerankAnswers } | null;
-    const rawAnswers = data?.answers;
-    if (!rawAnswers || !qIds.some((id) => Number.isFinite(rawAnswers[id]?.score))) {
-      throw new Error('SystemOne 精排响应缺少有效 answers 评分字段');
-    }
-    const answers: RerankAnswers = {};
-    for (const id of qIds) {
-      const ans = rawAnswers[id];
-      if (ans && typeof ans.score === 'number' && Number.isFinite(ans.score)) {
-        answers[id] = {
-          score: Math.max(0, Math.min(3, ans.score)),
-          confidence: typeof ans.confidence === 'number' && Number.isFinite(ans.confidence) ? ans.confidence : 0,
-        };
-      }
-    }
-    return answers;
-  } finally {
-    cleanup();
-  }
+  return requestDecisionScores('systemone', normalizeSystemOneUrl(cfg.baseUrl), cfg, input,
+    sanitizeSystemOneQuestions(questions, questionIds), fetchFn, signal);
 }
 
 /**
@@ -234,13 +304,7 @@ export async function runLlmRerankBatch(
   questions?: Record<string, unknown>,
 ): Promise<RerankAnswers> {
   if (isSystemOneEndpoint(cfg.baseUrl, cfg.model)) {
-    return runSystemOneRerankBatch(
-      cfg,
-      input,
-      sanitizeSystemOneQuestions(questions ?? {}, questionIds),
-      fetchFn,
-      signal,
-    );
+    return runSystemOneRerankBatch(cfg, input, questions ?? {}, fetchFn, signal, questionIds);
   }
   if (signal?.aborted) throw signal.reason ?? new DOMException('已中断', 'AbortError');
   if (!questionIds.length) return {};
@@ -273,11 +337,7 @@ export async function runLlmRerankBatch(
       }),
       signal: controller.signal,
     });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      const cleanErr = errText.replace(/\s+/g, ' ').trim().slice(0, 120);
-      throw new Error(cleanErr ? `快速精排 HTTP ${res.status}: ${cleanErr}` : `快速精排 HTTP ${res.status}`);
-    }
+    await checkResponse(res);
     const data = (await res.json()) as {
       choices?: Array<{ message?: { content?: unknown } }>;
     };
@@ -301,4 +361,67 @@ export async function runLlmRerankBatch(
   } finally {
     cleanup();
   }
+}
+
+export async function runDecisionBatch(
+  cfg: DecisionsConfig,
+  endpoint: string,
+  keys: string[],
+  input: string,
+  questions: Record<string, unknown>,
+  fetchFn: typeof fetch,
+  keyPool: DecisionKeyPool,
+  signal?: AbortSignal,
+  onProgress?: (stage: string) => void,
+): Promise<RerankAnswers> {
+  const primaryReady = Boolean(endpoint && keys.length > 0 && cfg.model.trim());
+  const fallbackCfg = llmRerankerReady(cfg.fallbackLlm) ? cfg.fallbackLlm! : null;
+  if (!primaryReady) {
+    if (fallbackCfg) return runLlmRerankBatch(fallbackCfg, input, Object.keys(questions), fetchFn, signal, questions);
+    throw new Error('Decisions Key 池或地址为空');
+  }
+  const systemOne = isSystemOneEndpoint(endpoint, cfg.model);
+  let lastErr = '';
+  let transientRetried = false;
+  const maxAttempts = Math.max(1, keys.length) + 1;
+  const bucket = `${endpoint}:${cfg.model.trim()}`;
+  const timeoutMs = cfg.timeoutMs ?? 15_000;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal?.aborted) throw signal.reason ?? new DOMException('已中断', 'AbortError');
+    const key = keyPool.acquire(keys, Date.now(), bucket);
+    if (!key) {
+      lastErr = '全部 Decisions Key 冷却中或正在使用';
+      break;
+    }
+    const leaseOwner = `ew_${attempt}_${Math.random().toString(36).slice(2, 7)}`;
+    keyPool.lease(key, timeoutMs + 2_000, leaseOwner);
+    const provider = { baseUrl: cfg.baseUrl, apiKey: key, model: cfg.model, timeoutMs };
+    try {
+      return await (systemOne
+        ? runSystemOneRerankBatch(provider, input, questions, fetchFn, signal)
+        : requestDecisionScores('decisions', endpoint, provider, input, questions, fetchFn, signal));
+    } catch (err) {
+      signal?.throwIfAborted();
+      if (!(err instanceof RerankFailure)) throw err;
+      lastErr = err.message;
+      if (err.kind === 'rate' || err.kind === 'auth') {
+        keyPool.cool(key, err.kind === 'rate' ? 60_000 : 300_000, Date.now(), 'http_' + err.status);
+        continue;
+      }
+      if (err.kind === 'invalid') {
+        keyPool.cool(key, 15_000, Date.now(), 'invalid_json_or_missing_answers');
+        continue;
+      }
+      if (err.kind !== 'transient' || transientRetried) break;
+      transientRetried = true;
+      if (err.status) await new Promise(r => setTimeout(r, 350));
+    } finally {
+      keyPool.release(key, leaseOwner);
+    }
+  }
+  if (fallbackCfg && !signal?.aborted) {
+    onProgress?.(isSystemOneEndpoint(fallbackCfg.baseUrl, fallbackCfg.model) ? '切换备用决策模型精排' : '切换备用快速模型精排');
+    return runLlmRerankBatch(fallbackCfg, input, Object.keys(questions), fetchFn, signal, questions);
+  }
+  throw new Error(lastErr || 'Decisions 精排失败');
 }

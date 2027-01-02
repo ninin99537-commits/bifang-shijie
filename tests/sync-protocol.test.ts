@@ -15,7 +15,9 @@ import {
   type SyncTransport,
 } from '@/storage/sync';
 import {
+  ChatBackupSchema,
   GlobalSettingsSchema,
+  SceneRecordSchema,
   createDefaultChatMeta,
   createEmptySnapshot,
   hashText,
@@ -88,6 +90,45 @@ function makeMem(memId: string, revId: string, summary: string, chatId = 'chat_s
 }
 
 describe('ST Files 跨端真增量同步协议与安全护栏', () => {
+  it.each([
+    ['created_rev_id', '记忆的创建或失效版本不存在'],
+    ['invalidated_rev_ids', '记忆的创建或失效版本不存在'],
+    ['rev_id', '纪要所属版本不存在'],
+  ])('备份和强制拉取都拒绝悬空的 %s，不能借用接收端的本地版本', async (field, reason) => {
+    const { transport, files } = createMemTransport();
+    const source = new MemoryWorldRepository(), target = new MemoryWorldRepository();
+    const id = 'chat_sync';
+    await source.commitRound({
+      revision: makeRev('r1', 1, null),
+      memories: [makeMem('m1', 'r1', '初遇')],
+      scene: SceneRecordSchema.parse({
+        chat_id: id, rev_id: 'r1', scene_id: 's1', title: '相遇', summary: '初遇',
+        narrative_markdown: '初遇', created_at: 1,
+      }),
+    });
+    await syncChatPush(source, transport, id);
+    await target.saveRevision(makeRev('local', 1, null));
+    const before = await target.exportChatBundle(id);
+    const bundle = ChatBackupSchema.parse(await source.exportChatBundle(id));
+    const path = [...files.keys()].find(key => key.endsWith('/manifest.json'))!;
+    const dir = path.substring(0, path.lastIndexOf('/') + 1);
+    const manifest = files.get(path) as SyncManifest;
+    if (field === 'rev_id') {
+      bundle.scenes[0].rev_id = 'local';
+      files.set(dir + manifest.files.scenes[0], bundle.scenes[0]);
+    } else {
+      if (field === 'created_rev_id') bundle.memories[0].created_rev_id = 'local';
+      else bundle.memories[0].invalidated_rev_ids = ['local'];
+      files.set(dir + manifest.files.memories, bundle.memories);
+      // 让分片指纹与内容一致，单独验证版本引用。
+      const json = JSON.stringify(bundle.memories);
+      manifest.files.memories_hash = `full:${hashText(json)}_${json.length}`;
+    }
+    expect(() => ChatBackupSchema.parse(bundle)).toThrow(reason);
+    await expect(syncChatPull(target, transport, id, { force: true })).rejects.toThrow(reason);
+    expect(await target.exportChatBundle(id)).toEqual({ ...before, exported_at: expect.any(Number) });
+  });
+
   it('记住过滤标签或整套开关只影响新聊天，旧聊天的同步标记与分片保持不动', async () => {
     const { transport, writeOrder } = createMemTransport();
     const repo = new MemoryWorldRepository();

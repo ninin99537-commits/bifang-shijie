@@ -23,6 +23,7 @@ export function useDirectorUi(
   hostFetch?: typeof fetch, delivery = createDirectorDelivery(),
 ) {
   const snapshot = shallowRef<Snapshot>();
+  const mainPrompt = ref('');
   const models = ref<string[]>([]);
   const fetching = ref(false);
   const enabled = computed(() => Boolean(director && chat.value?.switches.director_enabled));
@@ -34,9 +35,13 @@ export function useDirectorUi(
   async function refresh(id: string) {
     if (!director || id !== activeId.value) return;
     const seq = ++ticket;
+    mainPrompt.value = '';
     try {
       const next = await director.getSnapshot(id);
-      if (ticket === seq && id === currentChatId()) snapshot.value = next;
+      if (ticket !== seq || id !== currentChatId()) return;
+      snapshot.value = next;
+      const rendered = await director.getActiveMainPrompt(id, next.revId);
+      if (ticket === seq && id === currentChatId()) mainPrompt.value = rendered;
     } catch {
       if (ticket === seq) progress('读取导演账本失败', true);
     }
@@ -52,6 +57,7 @@ export function useDirectorUi(
     }
     if (id !== snapshot.value?.chatId || chat.value?.head_rev_id !== snapshot.value?.revId) snapshot.value = undefined;
     if (id) void refresh(id);
+    else mainPrompt.value = '';
   }, { immediate: true, flush: 'sync' });
 
   // 宿主适配器未单独转发正文编辑。仅导演等待期间核对原楼，编辑后取消旧请求。
@@ -124,7 +130,7 @@ export function useDirectorUi(
   }
 
   return {
-    snapshot, runtime, enabled, models, fetching, fetchModels, beforeGenerate, afterGenerate, cancelGeneration,
+    snapshot, mainPrompt, runtime, enabled, models, fetching, fetchModels, beforeGenerate, afterGenerate, cancelGeneration,
     command, clearLedger: () => command({ type: 'clear-ledger' }),
     orchestrate: () => run((d, id) => d.runManualOrchestrate(id)),
     discuss: (text: string) => run((d, id) => d.sendDiscussion(id, text)),

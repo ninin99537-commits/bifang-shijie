@@ -4,16 +4,14 @@ import App from './ui/App.vue';
 import { createDirectorDelivery } from './ui/director-bridge-ui';
 import { publicKnowledge } from './storage/visibility';
 import { IndexedDbWorldRepository } from './storage/indexeddb';
-import { collectAncestorRevIds } from './storage/repository';
-import { WorldEngine, buildRecallQueriesFromMessages, mergedStripTags, stripReplyTags } from './engine/pipeline';
+import { WorldEngine, mergedStripTags, stripReplyTags } from './engine/pipeline';
+import { buildRecallQueriesFromMessages, createRecallLifecycle } from './engine/main-recall';
 import { createOpenAiCaller } from './engine/llm-client';
 import { floorBoundary, floorContentHash, isCompleteRevision, packBranchFloor } from './engine/floors';
 import { createDirectorReader, createWorldReadAPI } from './director-bridge/api';
 import { DirectorEngine } from './director/engine';
 import { directorPublicAccess } from './director/evidence';
-import { filterVisibleMemories } from './memory/retrieval';
-import { resolveRecallTimeouts } from './memory/llm-reranker';
-import { buildSnapshotRecallCandidates, CHRONICLE_INDEX_LIMIT, projectWorldbookEntries, WORLDBOOK_PREFIX, type WorldbookEntrySpec } from './projection/worldbook';
+import { WORLDBOOK_PREFIX, type WorldbookEntrySpec } from './projection/worldbook';
 import {
   applyWorldInjection,
   createHostFetch,
@@ -39,15 +37,6 @@ function bootstrap(): void {
     initialSettings.backstage_llm?.baseUrl?.trim() && initialSettings.backstage_llm?.model?.trim(),
   );
   const repo = new IndexedDbWorldRepository();
-  let commitSeq = 0;
-  let recalling: { seq: number; chatId: string; revId: string } | null = null;
-  // 只保留召回顺序，每次刷新从当前分支读取正文和可见范围。
-  let lastRecallCache: {
-    chatId: string;
-    revId: string;
-    memoryIds: string[];
-    forceActivateIds?: Set<string>;
-  } | null = null;
   const hostFetch = createHostFetch();
   const delivery = createDirectorDelivery();
   const directorReader = createDirectorReader({ repo, getMemoryConfig: () => loadGlobalSettings().memory, fetchFn: hostFetch });
@@ -65,18 +54,17 @@ function bootstrap(): void {
     memoryConfig: initialSettings.memory,
     onWorldCommitted: async (rev, chatId, options) => {
       if (currentChatId() !== chatId) return;
-      const seq = ++commitSeq;
+      const commit = recall.begin(chatId, () => currentChatId() === chatId && loadGlobalSettings().enabled);
       try {
         const settings = loadGlobalSettings();
         // 全局总开关关闭时：零模型/向量/精排调用，立即清空内存注入并清扫本扩展写入的世界书条目（不删历史数据）
         if (settings.enabled === false) {
-          lastRecallCache = null;
           await applyWorldInjection([], 'off', '', {
             sweepStaleBooks: true,
             deleteEmptyChatBook: true,
             expectedChatId: chatId,
           });
-          engine.events.emit('recall:updated', { chatId, cleared: true });
+          commit.clear();
           return;
         }
         const target = settings.worldbook_target;
@@ -127,163 +115,25 @@ function bootstrap(): void {
         };
         if (!rev) {
           const { directorGuidance } = await projectionOptions();
-          if (seq === commitSeq && currentChatId() === chatId && loadGlobalSettings().enabled) {
-            lastRecallCache = null;
+          if (commit.current()) {
             await inject(directorGuidance ? [{
               id: 'director_guidance', comment: WORLDBOOK_PREFIX + '本幕导演指导',
               keys: [], constant: true, content: directorGuidance, role: 'memory',
             }] : []);
-            engine.events.emit('recall:updated', { chatId, cleared: true });
+            commit.clear();
           }
           return;
         }
 
-        // 当前聊天的最新提交立即投影，其他聊天的在途召回不能阻塞它。
-        if (!options?.runRecall) {
-          const allHeaders = await repo.listRevisionHeaders(chatId);
-          const anc = collectAncestorRevIds(allHeaders, rev.rev_id);
-          const allMems = await repo.listMemories(chatId, {
-            revIds: anc,
-            maxRevealOrder: rev.story_order,
-          });
-          const visibleAll = filterVisibleMemories(allMems, anc, rev.story_order);
-          const pinnedMemories = visibleAll
-            .filter((m) => m.pinned && m.kind !== 'reflection' && m.visibility !== 'secret')
-            .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at);
-          const chronicleIndex = visibleAll
-            .filter((m) => m.kind === 'chronicle' && m.visibility !== 'secret')
-            .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at)
-            .slice(-CHRONICLE_INDEX_LIMIT);
-          const projection = await projectionOptions();
-          if (
-            seq !== commitSeq ||
-            currentChatId() !== chatId ||
-            loadGlobalSettings().enabled === false
-          ) {
-            return;
-          }
-          const preservedRecall =
-            lastRecallCache &&
-            lastRecallCache.chatId === chatId &&
-            lastRecallCache.revId === rev.rev_id
-              ? lastRecallCache
-              : null;
-          const candidates = new Map(visibleAll.map((m) => [m.memory_id, m]));
-          if (preservedRecall) {
-            for (const m of buildSnapshotRecallCandidates(rev, chat?.comm_speed)) candidates.set(m.memory_id, m);
-          }
-          const recalledMemories = (preservedRecall?.memoryIds ?? []).flatMap((id) => candidates.get(id) ?? []);
-          await inject(
-            projectWorldbookEntries(rev, {
-              ...projection,
-              pinnedMemories,
-              chronicleIndex,
-              recalledMemories,
-            }),
-            preservedRecall?.forceActivateIds,
-          );
-          return;
-        }
-
-        // 生成前分层超时护栏（由 resolveRecallTimeouts 统一按模型类型计算）；任何超时只降级网络层，永远完整保留铭刻+目录+本地L1
-        const timeouts = resolveRecallTimeouts(settings.memory.decisions);
-        const recallCtrl = new AbortController();
-        const recallTimer = setTimeout(() => recallCtrl.abort(new Error('召回超时')), timeouts.totalTimeoutMs);
-        const recallStartedAt = Date.now();
-        recalling = { seq, chatId, revId: rev.rev_id };
-        engine.events.emit('recall:progress', {
-          chatId,
-          active: true,
-          stage: '准备查记忆',
-          startedAt: recallStartedAt,
-        });
-        let recall: Awaited<ReturnType<WorldEngine['prepareMainAiContext']>>;
-        try {
-          recall = await engine.prepareMainAiContext(chatId, queryBundle.focusedQuery, {
-            l3Query: queryBundle.fullContextQuery,
-            scanText: queryBundle.scanText,
-            skipRecentChronicles: options?.skipRecentChronicles,
-            visibleFromFloor: options?.visibleFromFloor,
-            l2TimeoutMs: timeouts.l2TimeoutMs,
-            l3TimeoutMs: timeouts.l3TimeoutMs,
-            onProgress: (stage) => {
-              if (seq === commitSeq && currentChatId() === chatId) {
-                engine.events.emit('recall:progress', {
-                  chatId,
-                  active: true,
-                  stage,
-                  startedAt: recallStartedAt,
-                });
-              }
-            },
-            signal: recallCtrl.signal,
-          });
-        } catch (err) {
-          // 极端异常保底：调用引擎统一本地 L1 兜底，绝不向主 AI 输出空目录
-          recall = await engine.prepareMainAiContextLocalFallback(
-            chatId,
-            rev,
-            queryBundle.focusedQuery,
-            `召回超时或异常已降级本地 L1: ${err instanceof Error ? err.message : String(err)}`,
-            undefined,
-            options?.skipRecentChronicles,
-            queryBundle.scanText,
-            options?.visibleFromFloor,
-          );
-        } finally {
-          if (recalling?.seq === seq) recalling = null;
-          clearTimeout(recallTimer);
-          engine.events.emit('recall:progress', { chatId, active: false });
-        }
-        const projection = await projectionOptions();
-        // 异步召回完成后再次核对开关、当前聊天与单调序号，防止慢请求覆盖新聊天、关开关或新提交
-        if (seq !== commitSeq || currentChatId() !== chatId || loadGlobalSettings().enabled === false) {
-          return;
-        }
-        const forceActivateIds =
-          recall.semanticGreenlightHits.length > 0
-            ? new Set(recall.semanticGreenlightHits.map((h) => h.id))
-            : undefined;
-        lastRecallCache = {
-          chatId,
-          revId: rev.rev_id,
-          memoryIds: recall.recalledMemories.map((m) => m.memory_id),
-          forceActivateIds,
-        };
-        const injected = await inject(
-          projectWorldbookEntries(rev, {
-            ...projection,
-            pinnedMemories: recall.pinnedMemories,
-            chronicleIndex: recall.chronicleIndex,
-            recalledMemories: recall.recalledMemories,
-          }),
-          forceActivateIds,
-        );
-        const degradeReasons = [...recall.degradeReasons];
-        if (!injected && target !== 'off') {
-          const tip =
-            target === 'memory'
-              ? '宿主未提供内存提示词注入接口，世界状态未注入'
-              : `世界书注入未生效（${target} 模式需安装酒馆助手并绑定目标世界书）`;
-          degradeReasons.push(tip);
-          console.warn(`[彼方世界] ${tip}`);
-        }
-        engine.events.emit('recall:updated', {
-          chatId,
-          revId: rev.rev_id,
-          at: Date.now(),
-          mode: recall.mode,
-          degradeReasons,
-          chronicleIndexCount: recall.chronicleIndex.length,
-          fixedIds: recall.fixedIds,
-          recalledMemories: recall.recalledMemories,
-          semanticGreenlightHits: recall.semanticGreenlightHits,
+        await commit.refresh({
+          rev, query: queryBundle, options, settings, commSpeed: chat?.comm_speed, projectionOptions, inject,
         });
       } catch (err) {
         console.warn('[彼方世界] 注入世界状态失败（已跳过）:', err);
       }
     },
   });
+  const recall = createRecallLifecycle(engine);
 
   const directorEngine = new DirectorEngine({
     repo: {
@@ -324,7 +174,7 @@ function bootstrap(): void {
     },
     onGuidanceUpdated: (chatId, revId) => {
       // 同一版本的生成前召回将在完成后读取最新指导，不能被轻量刷新抢先作废。
-      if (recalling?.seq === commitSeq && recalling.chatId === chatId && recalling.revId === revId) return;
+      if (recall.isRecalling(chatId, revId)) return;
       if (currentChatId() === chatId && loadGlobalSettings().enabled) {
         void engine.syncWorldbookForChat(chatId).catch(() => console.warn('[彼方世界] 导演指导刷新失败'));
       }

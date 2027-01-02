@@ -61,6 +61,56 @@ function makeNpc(id: string, name: string, extra?: Partial<EntityRecord>): Entit
 }
 
 describe('自主立场恋爱引擎（含性别定向护栏）与统一召回扩容', () => {
+  it('同轮自动晋升、保持普通立场和已开启恋爱线的冷战都只从 3 轮减到 2 轮', () => {
+    const base = createEmptySnapshot();
+    base.entities = [
+      makeNpc('a', '阿青', { romance_mode: 'auto' }),
+      makeNpc('b', '阿白', { romance_mode: 'auto' }),
+      makeNpc('c', '阿紫', { romance_mode: 'on' }),
+    ];
+    base.relations = base.entities.map(e => RelationEdgeSchema.parse({
+      from_id: e.entity_id, to_id: 'PLAYER', stance_value: 60,
+      emotion_state: 'cold_war', emotion_turns_left: 3,
+    }));
+    const { snapshot } = applyStage1Output(base, Stage1OutputSchema.parse({
+      story_time: '第2天',
+      presence_map: [
+        { name: '阿青', mode: 'on_scene', interaction_kind: 'romantic_signal' },
+        { name: '阿白', mode: 'on_scene', interaction_kind: 'business' },
+        { name: '阿紫', mode: 'on_scene', interaction_kind: 'private' },
+      ],
+    }), {
+      chatId: 'c', revId: 'r2', floor: 2, storyTime: '第2天', storyDay: 2, storyOrder: 2,
+      stanceEnabled: true, romanceAuto: true, romanceTargetGender: 'any',
+    });
+    expect(snapshot.entities.map(e => e.romance_mode)).toEqual(['on', 'auto', 'on']);
+    expect(snapshot.relations.map(r => [r.from_id, r.emotion_state, r.emotion_turns_left])).toEqual([
+      ['a', 'cold_war', 2], ['b', 'cold_war', 2], ['c', 'cold_war', 2],
+    ]);
+  });
+
+  it.each([
+    { stanceEnabled: true, mode: 'auto', expected: 'normal' },
+    { stanceEnabled: false, mode: 'on', expected: 'normal' },
+    { stanceEnabled: false, mode: 'auto', expected: 'jealous' },
+  ] as const)('禁用自动晋升时，立场 $stanceEnabled、恋爱 $mode 的最后一轮情绪按启用范围结算', ({
+    stanceEnabled, mode, expected,
+  }) => {
+    const base = createEmptySnapshot();
+    base.entities.push(makeNpc('a', '阿青', { romance_mode: mode }));
+    base.relations.push(RelationEdgeSchema.parse({
+      from_id: 'a', to_id: 'PLAYER', emotion_state: 'jealous', emotion_turns_left: 1,
+    }));
+    const { snapshot } = applyStage1Output(base, Stage1OutputSchema.parse({ story_time: '第2天' }), {
+      chatId: 'c', revId: 'r2', floor: 2, storyTime: '第2天', storyDay: 2, storyOrder: 2,
+      stanceEnabled, romanceAuto: false,
+    });
+    expect(snapshot.relations[0]).toMatchObject({
+      emotion_state: expected, emotion_turns_left: expected === 'normal' ? 0 : 1,
+    });
+    expect(base.relations[0].emotion_turns_left).toBe(1);
+  });
+
   it('单轮跳过 154 天最多扣 5 分，不跌破路人下限，次日不补扣', () => {
     const npcs = [makeNpc('a', '姐姐'), makeNpc('b', '邻居')];
     const edges = npcs.map((npc, i) => RelationEdgeSchema.parse({

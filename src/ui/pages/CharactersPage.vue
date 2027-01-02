@@ -84,8 +84,8 @@ const editDraft = ref({
   doing: '', mood_state: '', next_intent: '', current_goal: '', inner_burden: '',
   secret_scheme: '', resources: '', player_impression: '', relation_stage: '', visibility: 'public' as 'public' | 'secret',
   physio_mode: '' as '' | ManualPhysiologyPatch['mode'], physio_weeks: 0, physio_awareness: '未知' as '未知' | '疑似' | '已确认', physio_months: 0,
-  physio_initial: '',
 });
+let initialDraft: typeof editDraft.value;
 
 const STATUS_RANK: Record<EntityRecord['status'], number> = {
   active: 0,
@@ -96,23 +96,15 @@ const STATUS_RANK: Record<EntityRecord['status'], number> = {
   archived: 5,
 };
 
-const entityNameById = computed(
-  () => new Map((props.revision?.snapshot.entities ?? []).map((e) => [e.entity_id, e.name])),
-);
-const hiddenEntityIds = computed(() => {
-  const set = new Set<string>();
-  for (const e of props.revision?.snapshot.entities ?? []) {
-    if (e.status === 'archived' || (props.immersive && e.visibility === 'secret')) set.add(e.entity_id);
-  }
-  return set;
-});
+const knowledge = computed(() => props.immersive && props.revision
+  ? publicKnowledge(props.revision, props.commSpeed) : null);
+const view = computed(() => knowledge.value?.revision ?? props.revision);
+const entityNameById = computed(() => new Map((view.value?.snapshot.entities ?? [])
+  .filter(e => e.status !== 'archived').map(e => [e.entity_id, e.name])));
 function regionNameFor(regionId: string | null | undefined): string {
-  if (!regionId || hiddenEntityIds.value.has(regionId)) return '';
-  return entityNameById.value.get(regionId) ?? '';
+  return regionId ? entityNameById.value.get(regionId) ?? '' : '';
 }
 
-const view = computed(() => props.immersive && props.revision
-  ? publicKnowledge(props.revision, props.commSpeed).revision : props.revision);
 const allNpcs = computed(() => {
   const entities = view.value?.snapshot.entities ?? [];
   return entities.filter((e) => e.kind === 'npc' && e.status !== 'archived')
@@ -147,7 +139,7 @@ const selectedToneClass = computed(() =>
 );
 
 watch(
-  [() => props.revision?.chat_id, () => props.immersive],
+  [() => props.revision?.rev_id, () => props.immersive],
   () => {
     searchQuery.value = '';
     mobileDetailOpen.value = false;
@@ -203,7 +195,7 @@ function toneClass(idx: number): string {
 }
 
 function relFor(npc: EntityRecord) {
-  return props.revision?.snapshot.relations.find((r) => r.from_id === npc.entity_id && r.to_id === 'PLAYER' && (!props.immersive || r.visibility !== 'secret'));
+  return view.value?.snapshot.relations.find(r => r.from_id === npc.entity_id && r.to_id === 'PLAYER');
 }
 function romanceModeOf(npc: EntityRecord): RomanceMode {
   return npc.romance_mode ?? 'auto';
@@ -256,13 +248,12 @@ function curveHead(npc: EntityRecord, pts: RelationPoint[]): string {
 }
 
 function peerRelationsFor(entityId: string) {
-  return (props.revision?.snapshot.relations ?? [])
+  return (view.value?.snapshot.relations ?? [])
     .filter(
       (r) =>
         r.from_id === entityId &&
         r.to_id !== 'PLAYER' &&
-        (!props.immersive || r.visibility !== 'secret') &&
-        !hiddenEntityIds.value.has(r.to_id) &&
+        entityNameById.value.has(r.to_id) &&
         (r.relation_type || r.summary),
     )
     .map((r) => ({
@@ -287,7 +278,8 @@ const localRegions = computed(() => {
 
 function reflectionsFor(entity: EntityRecord) {
   const idSet = new Set([entity.entity_id, ...(entity.merged_from_ids ?? [])]);
-  return props.memories
+  const records = knowledge.value ? props.memories.flatMap(knowledge.value.projectMemory) : props.memories;
+  return records
     .filter((m) => m.kind === 'reflection' && !(m.invalidated_rev_ids?.length) && m.owner_ids.some((id) => idSet.has(id)))
     .slice(-2);
 }
@@ -335,63 +327,66 @@ function openEditForm(npc: EntityRecord): void {
       const weeks = p?.pregnancy_week ?? 0;
       const awareness = p?.awareness ?? '未知';
       const months = p?.lactation_month ?? 0;
-      return { physio_mode: mode, physio_weeks: weeks, physio_awareness: awareness, physio_months: months, physio_initial: `${mode}|${weeks}|${awareness}|${months}` };
+      return { physio_mode: mode, physio_weeks: weeks, physio_awareness: awareness, physio_months: months };
     })(),
   };
+  initialDraft = { ...editDraft.value };
   editOpenId.value = npc.entity_id;
 }
 
 function submitEditForm(npc: EntityRecord): void {
-  const name = editDraft.value.name.trim() || npc.name;
-  const aliases = editDraft.value.aliasesText.split(/[,，、;；]/).map((s) => s.trim()).filter((s) => s && s !== name);
-  const statePatch: Partial<EntityRecord['state']> = {
-    location_detail: editDraft.value.location_detail.trim(),
-    doing: editDraft.value.doing.trim(),
-    mood_state: editDraft.value.mood_state.trim(),
-    next_intent: editDraft.value.next_intent.trim(),
-    current_goal: editDraft.value.current_goal.trim() || undefined,
-    inner_burden: editDraft.value.inner_burden.trim() || undefined,
-    resources: editDraft.value.resources.trim() || undefined,
-  };
-  if (!props.immersive) statePatch.secret_scheme = editDraft.value.secret_scheme.trim() || undefined;
-  // 只提交改动，避免把见闻视角中被隐藏的值写成空白。
-  for (const key of Object.keys(statePatch) as (keyof typeof statePatch)[]) {
-    if ((statePatch[key] ?? '') === (npc.state[key] ?? '')) delete statePatch[key];
+  const draft = editDraft.value;
+  const changed = (key: keyof typeof draft) => draft[key].toString().trim() !== initialDraft[key].toString().trim();
+  const name = draft.name.trim() || initialDraft.name;
+  const state: Partial<EntityRecord['state']> = {};
+  for (const key of ['location_detail', 'doing', 'mood_state', 'next_intent'] as const) {
+    if (changed(key)) state[key] = draft[key].trim();
   }
-  const prevImp = relFor(npc)?.impression?.trim() || '';
-  const nextImp = editDraft.value.player_impression.trim();
-  const romanceNow = isRomanceOn(npc);
-  const prevStage = (romanceNow ? relFor(npc)?.affection_stage : relFor(npc)?.stance_stage) || '';
-  const nextStage = editDraft.value.relation_stage.trim();
-  const physioSig = `${editDraft.value.physio_mode}|${editDraft.value.physio_weeks}|${editDraft.value.physio_awareness}|${editDraft.value.physio_months}`;
+  for (const key of ['current_goal', 'inner_burden', 'resources', 'secret_scheme'] as const) {
+    if (changed(key) && (key !== 'secret_scheme' || !props.immersive)) state[key] = draft[key].trim() || undefined;
+  }
+  const patch: Partial<Omit<EntityRecord, 'state'>> = {};
+  if (changed('name') && name !== initialDraft.name) patch.name = name;
+  if (changed('identity_anchor')) patch.identity_anchor = draft.identity_anchor.trim();
+  for (const key of ['appearance', 'personality', 'background', 'speech_habit', 'core_boundary'] as const) {
+    if (changed(key)) patch[key] = draft[key].trim() || undefined;
+  }
+  if (changed('aliasesText')) {
+    const aliases = draft.aliasesText.split(/[,，、;；]/).map(s => s.trim()).filter(s => s && s !== name);
+    const unique = [...new Set(aliases)];
+    if (unique.join('、') !== initialDraft.aliasesText) {
+      const original = props.revision?.snapshot.entities.find(e => e.entity_id === npc.entity_id);
+      const hidden = original?.aliases.filter(alias => !npc.aliases.includes(alias)) ?? [];
+      patch.aliases = [...new Set([...unique, ...hidden])];
+    }
+  }
+  if (changed('scarsText')) {
+    const scars = draft.scarsText.split(/[;；\n]/).map(s => s.trim()).filter(Boolean).slice(0, 3);
+    if (scars.join('；') !== initialDraft.scarsText) patch.scars = scars;
+  }
+  if (!props.immersive && changed('visibility')) patch.visibility = draft.visibility;
+  const nextStage = draft.relation_stage.trim();
+  const physioChanged = (['physio_mode', 'physio_weeks', 'physio_awareness', 'physio_months'] as const).some(changed);
   const manualPhysio: ManualPhysiologyPatch | undefined =
-    canEditPhysiology(npc) && editDraft.value.physio_mode && physioSig !== editDraft.value.physio_initial
+    canEditPhysiology(npc) && draft.physio_mode && physioChanged
       ? {
-          mode: editDraft.value.physio_mode,
-          ...(editDraft.value.physio_mode === 'pregnant' ? {
-            ...(npc.physiology?.conception_day == null || Number(editDraft.value.physio_weeks) !== (npc.physiology.pregnancy_week ?? 0)
-              ? { weeks: Number(editDraft.value.physio_weeks) || 0 } : {}),
-            awareness: editDraft.value.physio_awareness,
+          mode: draft.physio_mode,
+          ...(draft.physio_mode === 'pregnant' ? {
+            ...(npc.physiology?.conception_day == null || Number(draft.physio_weeks) !== (npc.physiology.pregnancy_week ?? 0)
+              ? { weeks: Number(draft.physio_weeks) || 0 } : {}),
+            awareness: draft.physio_awareness,
           } : {}),
-          ...(editDraft.value.physio_mode === 'lactation' ? { months: Number(editDraft.value.physio_months) || 0 } : {}),
+          ...(draft.physio_mode === 'lactation' ? { months: Number(draft.physio_months) || 0 } : {}),
         }
       : undefined;
-  emit('update-entity', npc.entity_id, {
-    name,
-    aliases,
-    identity_anchor: editDraft.value.identity_anchor.trim(),
-    appearance: editDraft.value.appearance.trim() || undefined,
-    personality: editDraft.value.personality.trim() || undefined,
-    scars: editDraft.value.scarsText.split(/[;；\n]/).map((s) => s.trim()).filter(Boolean).slice(0, 3),
-    background: editDraft.value.background.trim() || undefined,
-    speech_habit: editDraft.value.speech_habit.trim() || undefined,
-    core_boundary: editDraft.value.core_boundary.trim() || undefined,
-    ...(nextImp !== prevImp ? { player_impression: nextImp } : {}),
-    ...(nextStage && nextStage !== prevStage ? (romanceNow ? { affection_stage: nextStage } : { stance_stage: nextStage }) : {}),
+  const changes = {
+    ...patch,
+    ...(changed('player_impression') ? { player_impression: draft.player_impression.trim() } : {}),
+    ...(nextStage && changed('relation_stage') ? (isRomanceOn(npc) ? { affection_stage: nextStage } : { stance_stage: nextStage }) : {}),
     ...(manualPhysio ? { manual_physiology: manualPhysio } : {}),
-    ...(!props.immersive ? { visibility: editDraft.value.visibility } : {}),
-    state: statePatch,
-  });
+    ...(Object.keys(state).length ? { state } : {}),
+  };
+  if (Object.keys(changes).length) emit('update-entity', npc.entity_id, changes);
   editOpenId.value = null;
 }
 
@@ -409,7 +404,7 @@ function submitMerge(npc: EntityRecord): void {
 function openDeceasedForm(npc: EntityRecord): void {
   deceasedForm.value = {
     id: npc.entity_id,
-    time: npc.deceased_at || props.revision?.story_time || '',
+    time: npc.deceased_at || view.value?.story_time || '',
     reason: npc.deceased_reason || '',
   };
 }
@@ -417,7 +412,7 @@ function openDeceasedForm(npc: EntityRecord): void {
 function submitDeceased(npc: EntityRecord): void {
   emit('update-entity', npc.entity_id, {
     status: 'deceased',
-    deceased_at: deceasedForm.value.time.trim() || props.revision?.story_time || '',
+    deceased_at: deceasedForm.value.time.trim() || view.value?.story_time || '',
     deceased_reason: deceasedForm.value.reason.trim(),
   });
   deceasedForm.value.id = null;
@@ -604,11 +599,11 @@ function onAvatarPick(npc: EntityRecord, ev: Event): void {
                 <span v-if="relFor(selectedNpc)?.emotion_state && relFor(selectedNpc)?.emotion_state !== 'normal' && relFor(selectedNpc)?.emotion_state !== 'ruptured'" class="ew-pill is-warn">
                   {{ RELATION_EMOTION_LABEL[relFor(selectedNpc)!.emotion_state!] }}
                 </span>
-                <span v-if="computeDisplayAge(selectedNpc.birth_date, revision?.story_time, selectedNpc.age)" class="ew-pill">
-                  {{ computeDisplayAge(selectedNpc.birth_date, revision?.story_time, selectedNpc.age) }}
+                <span v-if="computeDisplayAge(selectedNpc.birth_date, view?.story_time, selectedNpc.age)" class="ew-pill">
+                  {{ computeDisplayAge(selectedNpc.birth_date, view?.story_time, selectedNpc.age) }}
                 </span>
-                <span v-if="computeBirthdayReminder(selectedNpc.birth_date, revision?.story_time)" class="ew-pill is-accent">
-                  {{ computeBirthdayReminder(selectedNpc.birth_date, revision?.story_time) }}
+                <span v-if="computeBirthdayReminder(selectedNpc.birth_date, view?.story_time)" class="ew-pill is-accent">
+                  {{ computeBirthdayReminder(selectedNpc.birth_date, view?.story_time) }}
                 </span>
                 <span v-if="physioDisplay(selectedNpc)" class="ew-pill">{{ physioDisplay(selectedNpc) }}</span>
               </div>

@@ -4,17 +4,18 @@
 
 ## 0. AI 接手开工硬指令（每次新会话必守）
 
-- **动工前先答两问**：任何功能改动或修 Bug 前，先确认①是否直修根因（而非在外层叠特殊分支）、②若将来关闭或删除该功能，是否零残留零死字段。
+- **第一性原理先于修补（铁律）**：每次修复问题都**先别急着打补丁**，必须从第一性原理出发重新分析问题——先问自己：**「假设没有现在这套实现，你会怎么设计？」**再对比当前实现，找到问题**最早出现的地方**（源头数据结构、不变量、职责归属或接口契约），确认之后再决定怎么改。
+- **动工前再答两问**：①是否直修根因（而非在外层叠特殊分支）、②若将来关闭或删除该功能，是否零残留零死字段。
 - **交差前必跑三门禁**：`pnpm typecheck`（含全部 `.vue` 严格检查）+ `pnpm test`（含 `tests/architecture-deps.test.ts` 五层依赖守门与 `tests/engineering-guardrails.test.ts` 防膨胀/防死字段/防契约漂移看门狗）+ `pnpm build`（改动 `src/` 后同步更新 `dist/`），全绿方可交付。
 - **向用户汇报用大白话**：用户非程序员，对外说明禁止堆砌代码术语与专业缩写。
 
 ---
 
-## 1. 修根不打补丁
+## 1. 第一性原理与修根不打补丁
 
-- 遇到 Bug、状态错位或逻辑摩擦时，**必须回到源头数据结构、不变量或核心抽象修复**。
+- 遇到 Bug、状态错位、耦合摩擦或性能/体积压力时，**禁止顺手在症状处贴补丁**；先按第一性原理推演「如果没有现有实现，最干净的模型/边界应该长什么样」，再回溯定位当前实现里**问题最早出现的位置**，回到源头数据结构、不变量或核心抽象修复。
 - 严禁在调用链外层套 `if (fallback / compat / specialCase)` 补丁，严禁叠“兜底二号 / 三号”。
-- 当一个修复需要改 3 处以上分散的 `if` 时，说明模型建错了——停下来重构数据形状，而不是继续打补丁。
+- 当一个修复需要改 3 处以上分散的 `if` 时，说明模型或职责边界建错了——停下来重构数据形状或深模块边界，而不是继续打补丁。
 
 ## 2. 单一事实源（SSOT）
 
@@ -55,9 +56,9 @@
 |---|---|---|---|
 | **Layer 0** | `src/storage/` | 契约 SSOT（`schema.ts`）、事件总线（`events.ts`）、仓储接口与实现（`repository.ts`/`indexeddb.ts`/`sync.ts`） | 仅限 `storage/` 内部 |
 | **Layer 1** | `src/rules/`<br>`src/memory/`<br>`src/projection/` | 纯领域逻辑（零 DOM、零宿主）：世界结算规则 / 混合召回与去重演化 / 世界书与主 AI 记忆投影 | `storage/`；`projection/` 仅可读取 `memory/` 的检索类型，三者之间严禁循环依赖 |
-| **Layer 2** | `src/engine/` | 推演编排：LLM 客户端、提示词、世界冷启动（`bootstrap.ts`）、手动编辑（`manual-ops.ts`）、`WorldEngine`（`pipeline.ts`） | `storage/`、`rules/`、`memory/`、`projection/`（严禁碰 `host/`、`ui/`、`director-bridge/`） |
-| **Layer 3** | `src/host/`<br>`src/director-bridge/` | 外部适配器边界：`host/` 是唯一允许碰 `SillyTavern`/`TavernHelper`/`localStorage`/DOM 注入的模块；`director-bridge/` 专供未来「剧情导演」只读查询与事件订阅 | `host/` → `storage/`、`projection/`<br>`director-bridge/` → `storage/`、`memory/`<br>两者互不依赖，且均严禁依赖 `engine/` 或 `ui/` |
-| **Layer 4** | `src/ui/`<br>`src/index.ts` | Vue 工作台与唯一组合根：`ui/pages/*` 为纯展示子页（仅收 props / 发 emit，严禁直接 import `host/`、`engine/`、`memory/`、`storage/indexeddb`、`storage/sync`）；`index.ts` 负责总装配 | `index.ts` 与 `App.vue` 协调各层 |
+| **Layer 2** | `src/engine/`<br>`src/director/` | 推演编排与内置可选剧情导演：`engine/` 负责 LLM 客户端、提示词、冷启动、手动编辑与 `WorldEngine`；`director/` 负责书纲、章契约、伏笔证据链、共创商议/灵感槽与 `DirectorEngine`（两者互不直接 import，均零宿主/DOM 依赖） | `engine/` → `storage/`、`rules/`、`memory/`、`projection/`<br>`director/` → `storage/`、`rules/`、`director-bridge/`（仅类型/只读接口）<br>均严禁碰 `host/`、`ui/` |
+| **Layer 3** | `src/host/`<br>`src/director-bridge/` | 外部适配器边界：`host/` 是唯一允许碰 `SillyTavern`/`TavernHelper`/`localStorage`/DOM 注入的模块；`director-bridge/` 提供只读查询与事件订阅（服务外部脚本与内置导演） | `host/` → `storage/`、`projection/`<br>`director-bridge/` → `storage/`、`memory/`<br>两者互不依赖，且均严禁依赖 `engine/`、`director/` 或 `ui/` |
+| **Layer 4** | `src/ui/`<br>`src/index.ts` | Vue 工作台与唯一组合根：`ui/pages/*` 为纯展示子页（仅收 props / 发 emit，严禁直接 import `host/`、`engine/`、`director/`、`memory/`、`storage/indexeddb`、`storage/sync`、`storage/repository`）；`index.ts` 与 `App.vue` 负责总装配与协调 | `index.ts` 与 `App.vue` 协调各层 |
 
 > 扩展新能力（例如未来接入「剧情导演」或替换检索模型）时，只能沿上述单向边界接插槽，不得破坏下层纯粹性。
 

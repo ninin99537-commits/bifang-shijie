@@ -5,6 +5,7 @@ import { WorldEngine } from '@/engine/pipeline';
 import { applyWorldInjection } from '@/host/st-host';
 import { collectUnmatchedGreenlightCandidates, projectWorldbookEntries, WORLDBOOK_PREFIX } from '@/projection/worldbook';
 import { DB_VERSION, IndexedDbWorldRepository } from '@/storage/indexeddb';
+import { WorldEventBus } from '@/storage/events';
 import { MemoryWorldRepository, type WorldRepository } from '@/storage/repository';
 import {
   canWriteDirectorLedger, createEmptyDirectorLedgerState, DirectorEvidenceRefSchema, DirectorForeshadowSchema,
@@ -53,6 +54,29 @@ function digest(value: unknown) {
   const json = JSON.stringify(value);
   return hashText(json) + '_' + json.length;
 }
+
+it('外部订阅各自收到独立副本，改写嵌套内容不影响后续订阅和内部原件', () => {
+  const bus = new WorldEventBus();
+  const external = bus.readonlyView();
+  const payload = { chatId, revId: 'root', floor: 1, storyTime: '第1天', highlights: ['原文'] };
+  const expected = structuredClone(payload);
+  const mutate = vi.fn((event: WorldEventMap['round:committed']) => {
+    event.revId = 'changed';
+    event.highlights.push('外部改写');
+  });
+  const unsubscribe = external.on('round:committed', mutate);
+  const reader = vi.fn(), internal = vi.fn();
+  external.on('round:committed', reader);
+  bus.on('round:committed', internal);
+  bus.emit('round:committed', payload);
+  expect(payload).toEqual(expected);
+  expect(reader).toHaveBeenCalledWith(expected);
+  expect(reader.mock.calls[0][0]).not.toBe(payload);
+  expect(internal.mock.calls[0][0]).toBe(payload);
+  unsubscribe();
+  bus.emit('round:committed', payload);
+  expect(mutate).toHaveBeenCalledTimes(1);
+});
 
 it('导演配置和运行记录互相独立，空账本不会共用统计数组', () => {
   const settings = GlobalSettingsSchema.parse({});

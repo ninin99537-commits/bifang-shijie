@@ -370,9 +370,7 @@ describe('玩家体验核心修复回归验证', () => {
     });
     const view = (immersive: boolean, scenes = [scene]) => renderToString(h(NowPage, {
       revision: rev, scenes, immersive, busy: false, skillsEnabled: false,
-      bootstrapCatalog: null, bootstrapSelectedKeys: [], bootstrapExcludedReasons: {},
-      bootstrapAiBusy: false, bootstrapHasSavedSelection: false, bootstrapBatchChars: 1000,
-      bootstrapResumeInfo: null, unprocessedAiFloors: [],
+      unprocessedAiFloors: [],
     }));
     const other = { ...scene, rev_id: 'other', focal_highlights: ['别的分支'] };
     const publicPage = await view(true);

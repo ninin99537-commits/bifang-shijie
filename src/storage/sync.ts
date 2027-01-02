@@ -1,4 +1,5 @@
 import { createAutoSyncController as autoSync } from './auto-sync';
+import { completeBranchIds, recordIntegrityError, revisionTreeIds } from './record-integrity';
 import {
   normalizeMemoryRecord,
   normalizeRevision,
@@ -14,7 +15,6 @@ import {
   RevisionSchema,
   SceneRecordSchema,
   SyncManifestSchema,
-  completeBranchIds,
   createDefaultChatMeta,
   hashText,
   makeId,
@@ -361,8 +361,9 @@ export async function syncChatPull(
     ? [...remoteRevs.filter((r) => r.rev_id !== headRev!.rev_id), headRev]
     : remoteRevs;
   const remoteHead = manifest.head_rev_id;
-  const remoteAncestors = completeBranchIds(allRemoteRevs, remoteHead);
-  if (!remoteAncestors) throw new Error('远端头版本或祖先链不完整');
+  const remoteTree = revisionTreeIds(allRemoteRevs, remoteHead);
+  if (!remoteTree) throw new Error('远端头版本或祖先链不完整');
+  const remoteAncestors = remoteTree.ancestors;
   let directorLedgers: DirectorLedgerRecord[] = [];
   const ledgerFile = manifest.files.director_ledgers;
   if (ledgerFile) {
@@ -403,15 +404,17 @@ export async function syncChatPull(
   )) return conflict;
 
   // 3. 仅增量拉取本地尚不存在的幕后纪要文件
-  const localScenes = local?.scenes ?? [];
-  const localSceneIds = new Set(localScenes.map((s) => s.scene_id));
+  const localScenes = new Map(local?.scenes.map(s => [s.scene_id, s]));
   const fetchedScenes: SceneRecord[] = [];
-  const remoteSceneIds: string[] = [];
+  const remoteScenes: SceneRecord[] = [];
   for (const scFile of manifest.files.scenes) {
     const safeSc = assertSafeRelPath(scFile);
     const matchId = safeSc.match(/([^/]+)\.json$/)?.[1];
-    if (matchId) remoteSceneIds.push(matchId);
-    if (!opts?.force && matchId && localSceneIds.has(matchId)) continue;
+    const cached = matchId && localScenes.get(matchId);
+    if (!opts?.force && cached) {
+      remoteScenes.push(cached);
+      continue;
+    }
     const rawSc = await transport.readJson<unknown>(`${dir}/${safeSc}`);
     if (!rawSc) {
       throw new Error(`远端纪要分片缺失或损坏: ${safeSc}`);
@@ -420,9 +423,13 @@ export async function syncChatPull(
     if (parsedSc.chat_id !== chatId) {
       throw new Error(`远端场景 ${parsedSc.scene_id} 不属于当前聊天`);
     }
+    remoteScenes.push(parsedSc);
     fetchedScenes.push(parsedSc);
     count++;
   }
+
+  const error = recordIntegrityError(remoteTree.all, memories, remoteScenes);
+  if (error) throw new Error('远端' + error);
 
   // 4. 计算被远端删除的祖先链记忆（防止设备 A 删除的记忆在设备 B 反向复活）
   const remoteMemIds = new Set(memories.map((m) => m.memory_id));
@@ -469,13 +476,12 @@ export async function syncChatPull(
 
   if (untracked && branch && branch.digest() !== branch.digest(chat)) return conflict;
   chat.head_rev_id = remoteHead;
-  const mergedSceneIds = [...new Set([...remoteSceneIds])];
   const syncedDigest = computeSyncDigest(
     chat,
     headRev,
     memoriesHash,
     branchHashes(allRemoteRevs, remoteAncestors),
-    mergedSceneIds,
+    remoteScenes.map(s => s.scene_id),
     branchLedgers(directorLedgers, remoteAncestors).ledgerHash,
   );
   chat.sync_cursor = {

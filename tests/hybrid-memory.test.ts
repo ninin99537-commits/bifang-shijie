@@ -5,6 +5,7 @@ import {
   createDefaultChatMeta,
   createEmptySnapshot,
   hashText,
+  RevisionSchema,
   type EntityRecord,
   type MemoryRecord,
   type Revision,
@@ -15,12 +16,15 @@ import {
   FINE_BATCH_SIZE,
   FULL_COARSE_LIMIT,
   parseDecisionKeys,
+  prewarmMemoryVectors,
   searchMemoriesHybrid,
   selectSemanticGreenlightEntries,
 } from '@/memory/hybrid-retriever';
 import { resolveRecallTimeouts, runLlmRerankBatch } from '@/memory/llm-reranker';
 import {
+  buildSnapshotRecallCandidates,
   collectUnmatchedGreenlightCandidates,
+  partitionSnapshotRecall,
   projectWorldbookEntries,
   renderMemoryPrompt,
 } from '@/projection/worldbook';
@@ -52,6 +56,181 @@ function mkMem(id: string, summary: string, rev = 'r1'): MemoryRecord {
     created_at: 1,
   };
 }
+
+describe('公开记忆、向量与统一精排', () => {
+  const embedding = { baseUrl: 'https://vector.invalid', apiKey: '', model: 'test-vector' };
+  const decisions = { baseUrl: 'https://score.invalid', keysRaw: 'simulated', model: 'test-score' };
+  const request = { query: '渡口', max_order: 1, ancestor_rev_ids: new Set(['r1']) };
+
+  function snapshot() {
+    return RevisionSchema.parse({
+      chat_id: 'c1', rev_id: 'r1', story_order: 1, story_day: 1, floor: 1, created_at: 1, player_region_id: 'here',
+      snapshot: {
+        entities: [
+          { entity_id: 'here', kind: 'region', name: '渡口' },
+          { entity_id: 'far', kind: 'region', name: '北城' },
+        ],
+        rumors: [
+          { rumor_id: 'far', origin_region_id: 'far', spread_scope: 'local', status: 'ripe', earliest_reveal_day: 1,
+            core_fact: '粮仓已空', mutated_text: '城中断粮', external_sign: '仓门封条' },
+          { rumor_id: 'hidden', visibility: 'secret', status: 'ripe', earliest_reveal_day: 1,
+            core_fact: '暗渡军饷', mutated_text: '军船夜航' },
+        ],
+      },
+    });
+  }
+
+  it('已有实体表也检查未传到本地和保密的消息，查询、向量、精排和降级结果都遵守同一范围', async () => {
+    const repo = new MemoryWorldRepository();
+    const rev = snapshot();
+    const rows = [
+      mkMem('far', '渡口听说城中断粮'), mkMem('secret', '渡口传出军船夜航'),
+      { ...mkMem('safe', '渡口恢复通航'), full_text: '粮仓已空', location: '仓门封条', concepts: ['暗渡军饷'],
+        key_dialogue: '军船夜航', open_hooks: ['城中断粮'], source_detail: '临时保密内容' },
+    ];
+    await repo.commitRound({ revision: rev, memories: rows });
+    const bodies: string[] = [];
+    const fetchFn: typeof fetch = async (_, init) => {
+      bodies.push(String(init?.body));
+      const { input } = JSON.parse(String(init?.body));
+      if (Array.isArray(input)) return Response.json({ data: input.map(() => ({ embedding: [1, 0] })) });
+      return Response.json({ answers: { q0: { score: 3 } } });
+    };
+    const opts = {
+      chatId: 'c1', repo, allMemories: rows, disclosureEdges: [], request: { ...request, entities: rev.snapshot.entities },
+      config: { embedding, decisions }, fetchFn, hiddenTexts: ['临时保密内容'], keyPool: new DecisionKeyPool(),
+    };
+    const result = await searchMemoriesHybrid(opts);
+    expect(result.mode).toBe('full');
+    expect(result.hits.map(h => h.memory.memory_id)).toEqual(['safe']);
+    expect(bodies.filter(body => body.includes('渡口恢复通航'))).toHaveLength(2);
+    const vectorOnly = await searchMemoriesHybrid({ ...opts, skipL3: true, hiddenTexts: undefined });
+    const blocked = await searchMemoriesHybrid({ ...opts, request: { ...opts.request, query: '渡口军船夜航' } });
+    expect(blocked.mode).toBe('fallback_local');
+    expect(bodies).toHaveLength(4);
+    const local = await searchMemoriesHybrid({ ...opts, config: { embedding }, fetchFn: async () => { throw Error('离线'); } });
+    expect(local.mode).toBe('fallback_local');
+    expect(JSON.stringify([bodies, result, blocked, local])).not.toContain('临时保密内容');
+    for (const text of ['粮仓已空', '城中断粮', '仓门封条', '暗渡军饷', '军船夜航']) {
+      expect(JSON.stringify([bodies, result, vectorOnly, blocked, local])).not.toContain(text);
+    }
+    expect(rows[2].full_text).toBe('粮仓已空');
+  });
+
+  it('预热与在线检索共用实际发送文本的指纹，只改地点也重新计算向量', async () => {
+    const repo = new MemoryWorldRepository();
+    const memory = { ...mkMem('location', '寄存行李'), location: '车站', key_dialogue: '等我回来。', concepts: ['寄存'] };
+    const documents: string[] = [];
+    const fetchFn: typeof fetch = async (_, init) => {
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      return Response.json({ data: input.map(text => {
+        if (text !== request.query) documents.push(text);
+        return { embedding: text.startsWith('车站') ? [0, 1] : [1, 0] };
+      }) });
+    };
+    const opts = { repo, chatId: 'c1', config: { embedding }, fetchFn };
+    expect(await prewarmMemoryVectors({ ...opts, memories: [memory] })).toBe(1);
+    const search = () => searchMemoriesHybrid({ ...opts, request, allMemories: [memory], disclosureEdges: [] });
+    expect((await search()).hits).toHaveLength(0);
+    memory.location = '客栈';
+    expect((await search()).hits.map(h => h.memory.memory_id)).toEqual(['location']);
+    expect(await prewarmMemoryVectors({ ...opts, memories: [memory] })).toBe(0);
+    expect(documents).toEqual(['车站 寄存行李 等我回来。 寄存', '客栈 寄存行李 等我回来。 寄存']);
+    const [saved] = await repo.getVectorsByModel('c1', embedding.model);
+    expect(saved.content_hash).toBe(hashText(documents[1]));
+    expect(memory.content_hash).toBe(hashText(memory.summary));
+  });
+
+  it('虚拟条目改地点后重新匹配并精排，原文不变时只编码查询，不落盘', async () => {
+    const repo = new MemoryWorldRepository();
+    const memory = { ...mkMem('vthr:location', '取回书信'), location: '青城' };
+    const sent: string[] = [];
+    const run = () => searchMemoriesHybrid({
+      chatId: 'c1', repo, allMemories: [memory], disclosureEdges: [], request, config: { embedding, decisions },
+      minDecisionScore: 1, keyPool: new DecisionKeyPool(),
+      fetchFn: async (_, init) => {
+        const { input } = JSON.parse(String(init?.body));
+        sent.push(String(input));
+        return Array.isArray(input) ? Response.json({ data: [{ embedding: [1, 0] }] })
+          : Response.json({ answers: { q0: { score: input.includes('白城') ? 3 : 0 } } });
+      },
+    });
+    expect((await run()).hits).toHaveLength(0);
+    expect((await run()).hits).toHaveLength(0);
+    memory.location = '白城';
+    expect((await run()).hits).toHaveLength(1);
+    expect(sent.filter(text => text.includes('青城'))).toHaveLength(2);
+    expect(sent.filter(text => text.includes('白城'))).toHaveLength(2);
+    expect(await repo.getVectorsByModel('c1', embedding.model)).toEqual([]);
+  });
+
+  it('SystemOne 主用与备用走同一协议，忽略未请求的编号并将 8 分限制到 3 分', async () => {
+    const model = { baseUrl: 'https://router.invalid', apiKey: 'simulated', model: 'mobius-1' };
+    const bodies: string[] = [];
+    const fetchFn: typeof fetch = async (url, init) => {
+      if (String(url).includes('score.invalid')) return new Response(null, { status: 400 });
+      bodies.push(String(init?.body));
+      return Response.json({ answers: { q0: { score: 8, confidence: 9 }, unrelated: { score: 2 } } });
+    };
+    const results = [];
+    for (const provider of [
+      { baseUrl: model.baseUrl, model: model.model, keysRaw: model.apiKey },
+      { ...decisions, fallbackLlm: model },
+    ]) {
+      const result = await searchMemoriesHybrid({
+        repo: new MemoryWorldRepository(), chatId: 'c1', allMemories: [mkMem('ferry', '渡口来信')],
+        disclosureEdges: [], request, config: { decisions: provider }, fetchFn, keyPool: new DecisionKeyPool(),
+      });
+      expect(result.hits[0].reasons).toContain('L3:3');
+      results.push(result.hits);
+    }
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).toEqual(bodies[1]);
+    expect(JSON.parse(bodies[0])).toHaveProperty('state');
+    expect(results[0]).toEqual(results[1]);
+  });
+
+  it('精排补回的重复事实只保留一次，不合并其他见证人与未履行的约定', async () => {
+    const rows = ['first', 'copy', 'other', 'vthr:p1', 'vthr:p2'].map(id =>
+      ({ ...mkMem(id, '渡口还书'), owner_ids: [id === 'other' ? 'b' : 'a'] }));
+    const run = (dedup: boolean) => searchMemoriesHybrid({
+      chatId: 'c1', repo: new MemoryWorldRepository(), disclosureEdges: [], allMemories: rows,
+      request: { ...request, dedup }, pendingIds: new Set(['vthr:p1', 'vthr:p2']),
+      config: { decisions }, keyPool: new DecisionKeyPool(),
+      fetchFn: async (_, init) => {
+        const { questions } = JSON.parse(String(init?.body));
+        return Response.json({ answers: Object.fromEntries(Object.keys(questions).map(id => [id, { score: 3 }])) });
+      },
+    });
+    const ids = (await run(true)).hits.map(h => h.memory.memory_id);
+    expect(ids).toHaveLength(4);
+    expect(ids).toEqual(expect.arrayContaining(['other', 'vthr:p1', 'vthr:p2']));
+    expect((await run(false)).hits).toHaveLength(5);
+  });
+
+  it('公开快照一次分出常驻、候选与未了约定的原话编号', () => {
+    const source = snapshot();
+    const rev = RevisionSchema.parse({ ...source, snapshot: {
+      ...source.snapshot,
+      rumors: [...source.snapshot.rumors, ...Array.from({ length: 4 }, (_, i) => ({
+        rumor_id: 'r' + i, origin_region_id: 'here', status: 'ripe', earliest_reveal_day: 1,
+        core_fact: '船次' + i, mutated_text: '船次' + i,
+      }))],
+      threads: [
+        { thread_id: 'open', kind: 'promise', title: '还书', content: '归还原书', source_memory_id: 'quote' },
+        { thread_id: 'closed', kind: 'promise', title: '借书', content: '已借', status: 'completed' },
+        { thread_id: 'hidden', kind: 'promise', title: '保密', content: '城中断粮', source_memory_id: 'other' },
+        ...Array.from({ length: 4 }, (_, i) => ({ thread_id: 't' + i, kind: 'schedule', title: '开船' + i, content: '出港' })),
+      ],
+    } });
+    const plan = partitionSnapshotRecall(rev);
+    expect(plan.ambientRumors.map(x => x.rumor.rumor_id)).toEqual(['r1', 'r2', 'r3']);
+    expect(plan.ambientBlueLight.map(t => t.thread_id)).toEqual(['t0', 't1', 't2']);
+    expect(plan.candidates.map(m => m.memory_id)).toEqual(['vrum:r0', 'vthr:open', 'vthr:t3']);
+    expect(plan.pendingIds).toEqual(new Set(['vthr:open', 'quote']));
+    expect(buildSnapshotRecallCandidates(rev)).toEqual(plan.candidates);
+  });
+});
 
 describe('三路满配记忆引擎与逐级降级', () => {
   it('L2 增量向量指纹 + L3 Decisions 多 Key 轮询与 429 冷却 -> full 模式', async () => {
