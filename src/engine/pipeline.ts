@@ -37,6 +37,7 @@ import {
   type WorldMetric,
 } from '@/storage/schema';
 import { WorldEventBus } from '@/storage/events';
+import { publicAccess } from '@/storage/visibility';
 import { resolveStoryStep, storyMinutes } from '@/rules/story-time';
 import { findSwipeRevision, floorBoundary, floorContentHash, isCompleteRevision, mergedStripTags, stripReplyTags } from './floors';
 export { mergedStripTags, stripReplyTags } from './floors';
@@ -668,6 +669,9 @@ export class WorldEngine {
       if (!latestChat) throw new DOMException('聊天已删除', 'AbortError');
       checkHead(latestChat.head_rev_id);
       await this.repo.commitRound({ revision: rev, expectedHeadRevId, advanceHead: true, memories: [] });
+      if (expectedHeadRevId !== null) {
+        this.events.emit('branch:changed', { chatId: req.chatId, revId, reason: 'reset' });
+      }
       latestChat.world_baseline = result.worldBaseline;
       if (!latestChat.comm_speed && result.commSpeed) latestChat.comm_speed = result.commSpeed;
       latestChat.bootstrapped_at = Date.now();
@@ -755,7 +759,12 @@ export class WorldEngine {
     const query = recentText.trim();
     const l3Query = (options?.l3Query ?? recentText).trim();
     const scanText = options?.scanText ?? recentText;
-    const semanticGreenlightOn = Boolean(decisionsReady(this.memoryConfig?.decisions) && this.memoryConfig?.decisions?.semanticGreenlight && l3Query);
+    // 多行底牌可能只有一行进入近期对话。保留本地完整检索，含保密原文的查询不外发。
+    const hidden = head.snapshot.entities.flatMap(e => e.state.secret_scheme?.split('\n') ?? []);
+    const { visible } = publicAccess(head.snapshot.entities, hidden);
+    const external = [query, l3Query].every(text => !text || visible(text)) ? this.memoryConfig : undefined;
+    const semanticGreenlightOn = decisionsReady(external?.decisions) && external?.decisions?.semanticGreenlight &&
+      l3Query && (!scanText.trim() || visible(scanText));
     const unmatchedGreenlight = semanticGreenlightOn
       ? collectUnmatchedGreenlightCandidates(
           projectWorldbookEntries(head, {
@@ -816,7 +825,7 @@ export class WorldEngine {
               max_order: head.story_order,
               ancestor_rev_ids: ancestorIds,
             },
-            config: this.memoryConfig,
+            config: external,
             l2TimeoutMs: options?.l2TimeoutMs,
             minDecisionScore: 0,
             skipL3: true,
@@ -865,7 +874,7 @@ export class WorldEngine {
               max_order: head.story_order,
               ancestor_rev_ids: ancestorIds,
             },
-            config: this.memoryConfig,
+            config: external,
             pendingIds: plan.pendingIds,
             l3Query: l3Query || undefined,
             l2TimeoutMs: options?.l2TimeoutMs,
@@ -881,11 +890,11 @@ export class WorldEngine {
       unmatchedGreenlight.length > 0
         ? selectSemanticGreenlightEntries({
             cfg:
-              this.memoryConfig?.decisions &&
+              external?.decisions &&
               options?.l3TimeoutMs &&
-              this.memoryConfig.decisions.timeoutMs === undefined
-                ? { ...this.memoryConfig.decisions, timeoutMs: options.l3TimeoutMs }
-                : this.memoryConfig?.decisions,
+              external.decisions.timeoutMs === undefined
+                ? { ...external.decisions, timeoutMs: options.l3TimeoutMs }
+                : external?.decisions,
             query: l3Query,
             candidates: unmatchedGreenlight.map((e) => ({ id: e.id, comment: e.comment, content: e.content })),
             onProgress: options?.onProgress,
@@ -1302,6 +1311,9 @@ export class WorldEngine {
           .filter((m) => m.created_rev_id === revId)
           .map((m) => m.memory_id);
         baseRevCommitted = baseRev;
+        if (prevHeader && prevHeader.rev_id !== baseRev.parent_rev_id) {
+          this.events.emit('branch:changed', { chatId: req.chatId, revId, reason: 'swipe' });
+        }
       });
       if (runSignal.aborted || this.getChatEpoch(req.chatId) !== runEpoch) {
         throw new DOMException('已中断', 'AbortError');
@@ -1951,10 +1963,7 @@ export class WorldEngine {
               for (const memId of committedStage1MemoryIds) {
                 await this.repo.deleteMemory(req.chatId, memId).catch(() => undefined);
               }
-              latestChat.head_rev_id = prevRev?.rev_id ?? null;
-              latestChat.updated_at = Date.now();
-              await this.repo.saveChat(latestChat).catch(() => undefined);
-              await this.onWorldCommitted?.(prevRev, req.chatId);
+              await this.moveHead(latestChat, prevRev, 'rollback');
             } else {
               await this.onWorldCommitted?.(baseRevCommitted, req.chatId);
             }
@@ -1969,6 +1978,18 @@ export class WorldEngine {
   }
 
   // ── 极简指针回滚与快照操作（全部按 chatId 串行化并推进代际，防在途异步覆写） ──
+  private async moveHead(chat: ChatMeta, target: Revision | null, reason: 'rollback' | 'swipe' | 'checkout') {
+    const previousHeadRevId = chat.head_rev_id;
+    chat.head_rev_id = target?.rev_id ?? null;
+    chat.updated_at = Date.now();
+    await this.repo.saveChat(chat);
+    if (previousHeadRevId !== chat.head_rev_id) {
+      this.events.emit('branch:changed', { chatId: chat.chat_id, revId: chat.head_rev_id, reason });
+    }
+    await this.onWorldCommitted?.(target, chat.chat_id);
+    return target;
+  }
+
   async rollbackFloorDelete(chatId: string, maxFloor: number): Promise<Revision | null> {
     this.bumpChatEpoch(chatId);
     return this.enqueueChatMutation(chatId, async () => {
@@ -1985,11 +2006,7 @@ export class WorldEngine {
       const headers = await this.repo.listRevisionHeaders(chatId);
       const targetHeader = resolveRollbackOnDelete(headers, chat.head_rev_id, maxFloor);
       const target = targetHeader ? await this.repo.getRevision(targetHeader.rev_id) : null;
-      chat.head_rev_id = target?.rev_id ?? null;
-      chat.updated_at = Date.now();
-      await this.repo.saveChat(chat);
-      await this.onWorldCommitted?.(target, chatId);
-      return target;
+      return this.moveHead(chat, target, 'rollback');
     });
   }
   async switchSwipe(
@@ -2008,24 +2025,13 @@ export class WorldEngine {
         : null;
       // 只有前情一致的同楼回复才可复用，正文相同也不能跨分支。
       const boundary = floorBoundary(headers, chat, floor);
-      const { parent } = boundary;
       const targetHeader = findSwipeRevision(headers, boundary, floor, swipeId, content);
-      if (targetHeader) {
-        const target = await this.repo.getRevision(targetHeader.rev_id);
-        chat.head_rev_id = target?.rev_id ?? null;
-        chat.updated_at = Date.now();
-        await this.repo.saveChat(chat);
-        await this.onWorldCommitted?.(target, chatId);
-        return { revision: target, matched: Boolean(target) };
-      }
       // 切到了尚未推演的新 swipe：若当前 head 覆盖了该楼层，回退到上一楼祖先
-      if (headHeader && headHeader.floor >= floor) {
-        const fallback = parent ? await this.repo.getRevision(parent.rev_id) : null;
-        chat.head_rev_id = fallback?.rev_id ?? null;
-        chat.updated_at = Date.now();
-        await this.repo.saveChat(chat);
-        await this.onWorldCommitted?.(fallback, chatId);
-        return { revision: fallback, matched: false };
+      if (targetHeader || (headHeader && headHeader.floor >= floor)) {
+        const next = targetHeader ?? boundary.parent;
+        const revision = next ? await this.repo.getRevision(next.rev_id) : null;
+        await this.moveHead(chat, revision, 'swipe');
+        return { revision, matched: Boolean(targetHeader && revision) };
       }
       const head = headHeader ? await this.repo.getRevision(headHeader.rev_id) : null;
       return { revision: head, matched: false };
@@ -2039,11 +2045,7 @@ export class WorldEngine {
       if (!chat) return null;
       const target = await this.repo.getRevision(revId);
       if (!target || target.chat_id !== chatId) return null;
-      chat.head_rev_id = target.rev_id;
-      chat.updated_at = Date.now();
-      await this.repo.saveChat(chat);
-      await this.onWorldCommitted?.(target, chatId);
-      return target;
+      return this.moveHead(chat, target, 'checkout');
     });
   }
 
@@ -2063,6 +2065,7 @@ export class WorldEngine {
       await this.ensureChat(chatId);
       await this.repo.resetChatData(chatId, currentMaxFloor);
       clearRetrieverCaches(chatId);
+      this.events.emit('branch:changed', { chatId, revId: null, reason: 'reset' });
       await this.onWorldCommitted?.(null, chatId);
     });
   }
@@ -2111,6 +2114,7 @@ export class WorldEngine {
         revision: nextRev, expectedHeadRevId: head.rev_id, advanceHead: true, memories: [],
         scene: scene ? { ...scene, rev_id: nextRev.rev_id, scene_id: makeId('scn') } : null,
       });
+      this.events.emit('branch:changed', { chatId, revId: nextRev.rev_id, reason: 'manual_edit' });
       await this.onWorldCommitted?.(nextRev, chatId);
       return nextRev;
     });

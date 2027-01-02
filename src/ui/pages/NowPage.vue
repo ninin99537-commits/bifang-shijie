@@ -38,6 +38,11 @@ const props = defineProps<{
   bootstrapBatchChars: number;
   bootstrapResumeInfo: { completed: number; total: number; error: string } | null;
   unprocessedAiFloors: number[];
+  directorEnabled?: boolean;
+  directorBusy?: boolean;
+  directorAdoptedText?: string;
+  directorTopInspiration?: { id: string; category: string; title: string; suggestion: string; public_reason: string } | null;
+  directorOnStageLabel?: string;
 }>();
 
 const emit = defineEmits<{
@@ -65,6 +70,10 @@ const emit = defineEmits<{
   (e: 'go-settings'): void;
   (e: 'go-characters', entityId?: string): void;
   (e: 'toggle-immersive'): void;
+  (e: 'adopt-director-inspiration', id: string): void;
+  (e: 'swap-director-inspiration', id: string): void;
+  (e: 'snooze-director-inspiration'): void;
+  (e: 'open-director-tab'): void;
 }>();
 
 type NowTab = 'todo' | 'me' | 'changes' | 'backstage';
@@ -430,6 +439,34 @@ function changedText(fields: string[]): string {
         </button>
       </div>
     </header>
+
+    <details v-if="directorEnabled" class="ew-soft-box">
+      <summary style="cursor: pointer">
+        <b>本幕建议</b>
+        <span class="ew-pill" role="status">
+          <i class="ew-status-dot" aria-hidden="true"></i>
+          {{ directorBusy ? '排戏中…' : directorOnStageLabel || '待排戏' }}
+        </span>
+        <span v-if="directorAdoptedText" class="ew-pill is-ok">已采纳</span>
+      </summary>
+      <p v-if="directorAdoptedText" class="ew-prose">{{ directorAdoptedText }}</p>
+      <template v-else-if="directorTopInspiration">
+        <p class="ew-prose"><b>{{ directorTopInspiration.title }}</b> · {{ directorTopInspiration.suggestion }}</p>
+        <p class="ew-muted">因果依据：{{ directorTopInspiration.public_reason }}</p>
+      </template>
+      <p v-else class="ew-prose">还没有建议，去和导演聊聊吧。</p>
+      <div class="ew-row" style="margin-top: 8px">
+        <template v-if="!directorAdoptedText && directorTopInspiration">
+          <button type="button" class="ew-btn ew-btn-sm ew-btn-primary" :disabled="directorBusy"
+            @click="emit('adopt-director-inspiration', directorTopInspiration.id)">采纳</button>
+          <button type="button" class="ew-btn ew-btn-sm" :disabled="directorBusy"
+            @click="emit('swap-director-inspiration', directorTopInspiration.id)">换一条</button>
+          <button type="button" class="ew-btn ew-btn-sm" :disabled="directorBusy"
+            @click="emit('snooze-director-inspiration')">暂缓</button>
+        </template>
+        <button type="button" class="ew-btn ew-btn-sm ew-btn-ghost" @click="emit('open-director-tab')">进入导演</button>
+      </div>
+    </details>
 
     <!-- 彼方来信信笺卡 -->
     <div v-if="proactiveList.length > 0" class="ew-now-letter">

@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onErrorCaptured, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import type { WorldEngine } from '@/engine/pipeline';
+import type { DirectorEngine } from '@/director/engine';
+import { PRESET_DEFAULTS, renderDirectorMainPrompt } from '@/director/prompts';
+import { createEmptyDirectorLedgerState, type DirectorSettings } from '@/storage/director-schema';
+import { useDirectorUi, type createDirectorDelivery } from './director-bridge-ui';
 import { floorBoundary, floorContentHash, matchesFloorContent, packBranchFloor } from '@/engine/floors';
 import { BootstrapBatchError, bootstrapCheckpoint, type BootstrapCheckpoint, computeBootstrapSourceHash, type BootstrapSource } from '@/engine/bootstrap';
 import { createOpenAiCaller, fetchModelList } from '@/engine/llm-client';
@@ -29,22 +33,27 @@ import {
   type OrbPosition,
 } from '@/host/st-host';
 import NowPage from './pages/NowPage.vue';
+import DirectorPage from './pages/DirectorPage.vue';
 import CharactersPage from './pages/CharactersPage.vue';
 import WorldPage from './pages/WorldPage.vue';
 import GraphMemoryPage from './pages/GraphMemoryPage.vue';
 import TraceSettingsPage from './pages/TraceSettingsPage.vue';
 import { recallCounts, UI_THEME_LABEL, UI_THEME_OPTIONS, WORLDBOOK_TARGET_LABEL } from './labels';
 
-const props = defineProps<{ engine: WorldEngine }>();
+const props = defineProps<{
+  engine: WorldEngine; director?: DirectorEngine; hostFetch?: typeof fetch; delivery?: ReturnType<typeof createDirectorDelivery>;
+}>();
 
 const TABS = [
   { id: 'now', label: '此刻', short: '此刻' },
   { id: 'characters', label: '人物', short: '人物' },
   { id: 'world', label: '世界', short: '世界' },
   { id: 'graph', label: '关系与记忆', short: '记忆' },
+  { id: 'director', label: '导演', short: '导演' },
   { id: 'trace', label: '轨迹与设置', short: '设置' },
 ] as const;
 type TabId = (typeof TABS)[number]['id'];
+const visibleTabs = computed(() => TABS.filter(tab => tab.id !== 'director' || props.director));
 
 const open = ref(false);
 const orbEl = ref<HTMLButtonElement | null>(null);
@@ -253,6 +262,10 @@ function onOrbClick(): void {
 }
 
 const chat = ref<ChatMeta | null>(null);
+const controls = useDirectorUi(props.director, chat, globalSettings, setProgress, props.hostFetch, props.delivery);
+const { snapshot: directorState, runtime: directorRuntime, enabled: directorEnabled, models: directorModels } = controls;
+const directorBusy = computed(() => busy.value || !pluginEnabled.value || !chat.value ||
+  controls.fetching.value || Boolean(directorState.value?.busy));
 const revisions = shallowRef<RevisionHeader[]>([]);
 const rawRevision = shallowRef<Revision | null>(null);
 /** 合并聊天级单份头像后的当前展示快照（仅叠加当前这一份 head，绝不污染数百份历史快照） */
@@ -308,7 +321,9 @@ const syncCtrl = createAutoSyncController({
     if (patch.toast && !open.value) showToast(patch.toast.text, patch.toast.tone, 'trace');
   },
   onPulled: async (chatId) => {
+    props.director?.notifyExternalReplacement(chatId);
     if (currentChatId() !== chatId) return;
+    controls.cancelGeneration();
     await refresh();
     if (currentChatId() === chatId) await props.engine.syncWorldbookForChat(chatId);
   },
@@ -366,6 +381,12 @@ const worldbookPreview = computed(() =>
   globalSettings.value.worldbook_target !== 'off' &&
   revision.value
     ? projectWorldbookEntries(revision.value, {
+        hideWriterSchemes: immersive.value,
+        directorEnabled: directorEnabled.value,
+        directorGuidance: directorState.value && renderDirectorMainPrompt(
+          directorState.value.ledger ?? createEmptyDirectorLedgerState(), globalSettings.value.director,
+          directorRuntime.value, directorEnabled.value,
+        ),
         stanceEnabled: chat.value?.switches.stance ?? true,
         physiologyEnabled: Boolean(chat.value?.switches.physiology),
         skillsEnabled: Boolean(chat.value?.switches.skills),
@@ -972,10 +993,11 @@ function onResetOrbPos(): void {
 }
 
 function onExportSettings(includeKeys: boolean): void {
-  const copy = structuredClone(globalSettings.value);
+  const copy = GlobalSettingsSchema.parse(globalSettings.value);
   if (!includeKeys) {
     copy.llm.apiKey = '';
     if (copy.backstage_llm) copy.backstage_llm.apiKey = '';
+    if (copy.director_llm) copy.director_llm.apiKey = '';
     for (const key of Object.keys(copy.presets)) {
       copy.presets[key].apiKey = '';
     }
@@ -999,9 +1021,9 @@ async function onImportSettings(file: File): Promise<void> {
   try {
     const raw = JSON.parse(await file.text());
     const parsed = GlobalSettingsSchema.parse(raw);
-    if (persistSettings(parsed, '已导入全局配置并生效') && pluginEnabled.value && chat.value) {
-      await props.engine.syncWorldbookForChat(chat.value.chat_id);
-    }
+    if (!persistSettings(parsed, '已导入全局配置并生效')) return;
+    if (!parsed.enabled) await disableExtension();
+    else if (chat.value) await props.engine.syncWorldbookForChat(chat.value.chat_id);
   } catch (err) {
     setProgress(`导入全局配置失败：${err instanceof Error ? err.message : String(err)}`, true);
   }
@@ -1029,6 +1051,21 @@ function onSaveBackstageLlm(cfg: LlmConfig | null): void {
     ...(cfg.timeoutMs !== undefined ? { timeoutMs: cfg.timeoutMs } : {}),
   };
   persistSettings({ ...globalSettings.value, backstage_llm }, '幕后推演独立模型已保存');
+}
+
+async function saveDirectorSettings(director: DirectorSettings, start = false) {
+  if (!persistSettings({ ...globalSettings.value, director }, '导演偏好已保存')) return;
+  const id = chat.value?.chat_id;
+  if (!id || !pluginEnabled.value || !directorEnabled.value) return;
+  await props.engine.syncWorldbookForChat(id);
+  if (start && director.auto_orchestrate && chat.value?.chat_id === id && chat.value.head_rev_id) await controls.orchestrate();
+}
+
+function saveDirectorLlm(config?: LlmConfig) {
+  const next = { ...globalSettings.value };
+  if (config?.baseUrl.trim() && config.model.trim()) next.director_llm = config;
+  else delete next.director_llm;
+  persistSettings(next, next.director_llm ? '导演模型已保存' : '导演已改用主模型');
 }
 
 function onSaveMemoryCfg(cfg: MemoryRuntimeConfig): void {
@@ -1074,6 +1111,15 @@ async function restoreCurrentChat(): Promise<void> {
   if (ticket === epoch && currentChatId() === chatId) await refresh();
 }
 
+async function disableExtension() {
+  syncCtrl.cancelPending();
+  controls.cancelGeneration();
+  if (chat.value) props.director?.invalidateChat(chat.value.chat_id);
+  invalidateInFlight();
+  lastRecall.value = null;
+  await applyWorldInjection([], 'off', '', { sweepStaleBooks: true, deleteEmptyChatBook: true });
+}
+
 async function onToggleEnabled(next: boolean): Promise<void> {
   if (toggleEnabledInFlight) return;
   toggleEnabledInFlight = true;
@@ -1081,13 +1127,7 @@ async function onToggleEnabled(next: boolean): Promise<void> {
     await runUiAction(next ? '开启扩展' : '关闭扩展', async () => {
       if (!persistSettings({ ...globalSettings.value, enabled: next })) return;
       if (!next) {
-        syncCtrl.cancelPending();
-        invalidateInFlight();
-        lastRecall.value = null;
-        await applyWorldInjection([], 'off', '', {
-          sweepStaleBooks: true,
-          deleteEmptyChatBook: true,
-        }).catch(() => {});
+        await disableExtension();
         setProgress('已关闭彼方世界：不再调用模型，已清理当前世界书条目与内存注入（历史数据完整保留）');
         return;
       }
@@ -1273,7 +1313,9 @@ async function onImportChat(file: File): Promise<void> {
     invalidateInFlight();
     props.engine.bumpChatEpoch(bundle.chat.chat_id);
     await props.engine.repo.importChatBundle(bundle);
+    props.director?.notifyExternalReplacement(bundle.chat.chat_id);
     if (bundle.chat.chat_id === currentChatId()) {
+      controls.cancelGeneration();
       await props.engine.syncWorldbookForChat(bundle.chat.chat_id);
     }
     const ctx = readCurrentChatContext();
@@ -1310,9 +1352,9 @@ async function onClearTraces(): Promise<void> {
   });
 }
 
-async function onCopyReport(): Promise<void> {
+async function onCopyReport(directorReport?: string): Promise<void> {
   const latest = traces.value[0] ?? null;
-  const report = [
+  const report = directorReport ?? [
     `[彼方世界排障报告] ${new Date().toISOString()}`,
     `chat=${chat.value?.chat_id ?? 'none'} head=${chat.value?.head_rev_id ?? 'none'} revCount=${revisions.value.length}`,
     `model=${llmConfig.value.model || '未填'} wbTarget=${globalSettings.value.worldbook_target}`,
@@ -1376,6 +1418,7 @@ async function editSnapshot(label: string, save: (rev: Revision) => Promise<Revi
   if (!rev || busy.value || currentChatId() !== rev.chat_id) return;
   if (pendingSwipe) return setProgress('正在切换回复，未保存。请切换完成后重新核对。', true);
   await runUiAction(label, async () => {
+    props.director?.notifyHostActivity(rev.chat_id);
     const saved = await save(rev);
     if (currentChatId() !== rev.chat_id) return;
     setProgress(saved ? `已${label}` : '回复、记录或所选变量已变化，未保存。请重新打开核对。', !saved);
@@ -1684,7 +1727,8 @@ watch(activeTab, async () => {
 });
 
 /** 统一重置单聊级界面态（切聊或返回酒馆首页时共用，防止冲突横幅/状态栏跨聊污染） */
-function resetChatScopedUiState(clearData = false): void {
+function resetChatScopedUiState(): void {
+  controls.cancelGeneration();
   void syncCtrl.flushPending();
   invalidateInFlight();
   lastSkip.value = null;
@@ -1696,15 +1740,13 @@ function resetChatScopedUiState(clearData = false): void {
   setProgress('');
   onCloseBootstrapPicker();
   bootstrapResumeState.value = null;
-  if (clearData) {
-    chat.value = null;
-    rawRevision.value = null;
-    revisions.value = [];
-    memories.value = [];
-    scenes.value = [];
-    traces.value = [];
-    unprocessedAiFloors.value = [];
-  }
+  chat.value = null;
+  rawRevision.value = null;
+  revisions.value = [];
+  memories.value = [];
+  scenes.value = [];
+  traces.value = [];
+  unprocessedAiFloors.value = [];
 }
 
 function onHorizontalWheel(ev: WheelEvent): void {
@@ -1762,13 +1804,25 @@ onMounted(() => {
         deleteEmptyChatBook: true,
       }).catch(() => {});
     } else if (chat.value) {
+      if (directorEnabled.value && !chat.value.head_rev_id) void props.engine.syncWorldbookForChat(chat.value.chat_id);
       void probeRemoteSync(chat.value.chat_id);
     }
   });
   scheduleBootRetry();
   disposeEvents = subscribeHostEvents({
-    onMessageReceived: () => {
+    onGenerationStopped: () => {
+      controls.cancelGeneration();
+      const id = currentChatId();
+      if (id) props.director?.notifyHostActivity(id);
+    },
+    onMessageReceived: async floor => {
       if (!pluginEnabled.value) return;
+      if (directorEnabled.value) {
+        const ctx = readCurrentChatContext();
+        if (ctx) props.director?.notifyHostActivity(ctx.chatId);
+        const reply = ctx?.messages[floor];
+        if (ctx && reply && !reply.isUser && reply.text.trim()) await controls.afterGenerate(ctx.chatId);
+      }
       scheduleAutoRun();
     },
     onMessageDeleted: async (maxFloor) => {
@@ -1776,6 +1830,8 @@ onMounted(() => {
       const ctx = readCurrentChatContext();
       if (!ctx) return;
       const targetChatId = ctx.chatId;
+      props.director?.notifyHostActivity(targetChatId);
+      controls.cancelGeneration();
       invalidateInFlight();
       const ticket = epoch;
       await runUiAction('删楼回退', async () => {
@@ -1789,6 +1845,8 @@ onMounted(() => {
       const ctx = readCurrentChatContext();
       if (!ctx) return;
       const targetChatId = ctx.chatId;
+      props.director?.notifyHostActivity(targetChatId);
+      controls.cancelGeneration();
       // 在首次异步读取前标记分支切换，只有最后一次切换可以重新开放保存。
       invalidateInFlight();
       const swipe = Symbol();
@@ -1825,6 +1883,7 @@ onMounted(() => {
       const ctx = readCurrentChatContext();
       // 仅在用户点击发送前触发一次完整混合召回（L1/L2/L3），并按实际可见楼层对齐保底起点
       if (ctx) {
+        controls.beforeGenerate(ctx.chatId);
         await props.engine.syncWorldbookForChat(ctx.chatId, {
           runRecall: true,
           ...info,
@@ -1832,7 +1891,7 @@ onMounted(() => {
       }
     },
     onChatChanged: async (chatId) => {
-      resetChatScopedUiState(!chatId);
+      resetChatScopedUiState();
       if (!chatId) {
         // 离开聊天回到酒馆首页：清空界面与内存提示词残留
         await applyWorldInjection([], 'off', '').catch(() => {});
@@ -1881,12 +1940,12 @@ let chatWatchTimer: ReturnType<typeof setInterval> | null = null;
 function syncWithHostChat(): void {
   const id = currentChatId();
   if (!id && chat.value) {
-    resetChatScopedUiState(true);
+    resetChatScopedUiState();
     void applyWorldInjection([], 'off', '').catch(() => {});
     return;
   }
   if (id && chat.value?.chat_id !== id) {
-    resetChatScopedUiState(false);
+    resetChatScopedUiState();
     void refresh().then(() => {
       if (currentChatId() !== id) return;
       if (!pluginEnabled.value) {
@@ -2021,7 +2080,7 @@ onUnmounted(() => {
           </div>
           <nav class="ew-nav" aria-label="主导航">
             <button
-              v-for="tab in TABS"
+              v-for="tab in visibleTabs"
               :key="tab.id"
               type="button"
               class="ew-nav-btn"
@@ -2050,6 +2109,9 @@ onUnmounted(() => {
                 <template v-else-if="tab.id === 'graph'">
                   <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
                   <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+                </template>
+                <template v-else-if="tab.id === 'director'">
+                  <path d="M3 10h18v10H3zM3 10 2 6l18-4 1 4zM7 5l3 3m3-4 3 3M9 14h6" />
                 </template>
                 <template v-else>
                   <circle cx="12" cy="12" r="3" />
@@ -2119,6 +2181,11 @@ onUnmounted(() => {
             <p v-if="!ready" class="ew-empty">正在读取世界数据…</p>
             <NowPage
               v-else-if="activeTab === 'now'"
+              :director-enabled="directorEnabled" :director-busy="directorBusy"
+              :director-adopted-text="directorRuntime.adopted_oneshot_guide?.text"
+              :director-top-inspiration="directorRuntime.inspiration_candidates[0]" :director-on-stage-label="directorState?.onStage.kind"
+              @open-director-tab="activeTab = 'director'" @adopt-director-inspiration="controls.adopt"
+              @swap-director-inspiration="controls.swap" @snooze-director-inspiration="controls.snooze(3)"
               :resource-options="resourceOptions"
               :revision="revision" :scenes="scenes" :immersive="immersive" :comm-speed="chat?.comm_speed" :busy="busy"
               :skills-enabled="Boolean(chat?.switches.skills)"
@@ -2167,6 +2234,23 @@ onUnmounted(() => {
               @toggle-memory="onToggleMemory" @update-memory="onUpdateMemory" @delete-memory="onDeleteMemory"
               @add-memory="onAddMemory" @update-relation="onUpdateRelation" @delete-relation="onDeleteRelation"
               @remove-relation-modifier="onRemoveRelationModifier" @toggle-disclosure-lock="onToggleDisclosureLock"
+            />
+            <DirectorPage
+              v-else-if="activeTab === 'director' && director"
+              :director-enabled="directorEnabled" :busy="directorBusy" :immersive="immersive"
+              :chat-id="chat?.chat_id ?? null" :rev-id="directorState?.revId ?? null"
+              :settings="globalSettings.director" :preset-defaults="PRESET_DEFAULTS" :runtime="directorRuntime"
+              :ledger="directorState?.ledger ?? null" :entities="revision?.snapshot.entities ?? []"
+              :on-stage-kind="directorState?.onStage.kind ?? '关闭'" :director-llm="globalSettings.director_llm"
+              :director-models="directorModels" @update-enabled="onSaveSwitches({ director_enabled: $event })"
+              @orchestrate="controls.orchestrate" @resume="controls.command({ type: 'reset-breaker' })"
+              @finish-onboarding="saveDirectorSettings($event, true)" @save-settings="saveDirectorSettings"
+              @save-director-llm="saveDirectorLlm" @fetch-models="controls.fetchModels" @copy-report="onCopyReport"
+              @clear-ledger="controls.clearLedger" @ledger-action="controls.command"
+              @send-discussion="controls.discuss" @confirm-proposal="controls.confirm" @discard-proposal="controls.discard"
+              @revoke-guide="controls.revoke" @generate-inspirations="controls.generate" @adopt-inspiration="controls.adopt"
+              @swap-inspiration="controls.swap" @snooze-inspiration="controls.snooze"
+              @save-note="controls.command({ type: 'save-note', ...$event })"
             />
             <TraceSettingsPage
               v-else

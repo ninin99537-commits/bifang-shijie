@@ -3,7 +3,9 @@ import {
   ChatBackupSchema,
   ChatSwitchesSchema,
   completeBranchIds,
+  prepareDirectorLedgerWrite,
   createDefaultChatMeta,
+  DirectorLedgerRecordSchema,
   extractRevisionHeader,
   hashText,
 } from './schema';
@@ -11,6 +13,8 @@ import type {
   BootstrapTemplate,
   ChatBackup,
   ChatMeta,
+  DirectorLedgerRecord,
+  DirectorLedgerSaveOptions,
   MemoryRecord,
   MemoryVector,
   Revision,
@@ -25,6 +29,7 @@ export interface GcResult {
   deletedRevisions: number;
   deletedMemories: number;
   deletedScenes: number;
+  deletedDirectorLedgers?: number;
 }
 
 /** 只比较落盘内容，导出时间不会使同一份存档发生冲突。 */
@@ -32,7 +37,8 @@ export function syncStamp(bundle: ChatBackup | null): string {
   if (!bundle) return '';
   const { chat, revisions, memories, scenes } = bundle;
   const digest = (record: unknown) => hashText(JSON.stringify(record));
-  return JSON.stringify([digest(chat), revisions.map(digest), memories.map(digest), scenes.map(digest)]);
+  return JSON.stringify([digest(chat), revisions.map(digest), memories.map(digest), scenes.map(digest),
+    (bundle.director_ledgers ?? []).map(digest)]);
 }
 
 export interface SyncPullCommitPayload {
@@ -43,6 +49,8 @@ export interface SyncPullCommitPayload {
   headRev: Revision | null;
   memories: MemoryRecord[];
   deleteMemoryIds?: string[];
+  directorLedgers?: DirectorLedgerRecord[];
+  deleteDirectorRevIds?: string[];
   scenes: SceneRecord[];
 }
 
@@ -70,6 +78,11 @@ export interface WorldRepository {
   saveRevision(rev: Revision, advanceHead?: boolean): Promise<void>;
   /** 单事务原子提交整轮变更（记忆 + 快照 + 推进头指针 + 可选幕后台账） */
   commitRound(payload: RoundCommitPayload): Promise<void>;
+
+  getDirectorLedger(chatId: string, revId: string): Promise<DirectorLedgerRecord | null>;
+  resolveDirectorLedger(chatId: string, revId: string): Promise<DirectorLedgerRecord | null>;
+  saveDirectorLedger(record: DirectorLedgerRecord, opts?: DirectorLedgerSaveOptions): Promise<boolean>;
+  listDirectorLedgers(chatId: string): Promise<DirectorLedgerRecord[]>;
 
   getMemory(chatId: string, memoryId: string): Promise<MemoryRecord | null>;
   listMemories(
@@ -99,6 +112,30 @@ export interface WorldRepository {
   getBootstrapTemplate(charKey: string): Promise<BootstrapTemplate | null>;
   saveBootstrapTemplate(tpl: BootstrapTemplate): Promise<void>;
   commitSyncPull(payload: SyncPullCommitPayload): Promise<boolean>;
+}
+
+export function directorWriteAllowed(chat: ChatMeta | undefined, opts?: DirectorLedgerSaveOptions) {
+  return (opts?.expectedHeadRevId === undefined || (chat?.head_rev_id ?? null) === opts.expectedHeadRevId)
+    && (!opts?.requireDirectorEnabled || chat?.switches.director_enabled === true);
+}
+
+/** 沿父链按需读取，空账本是显式清空标记，不能再向上继承。 */
+export async function findDirectorLedger(
+  chatId: string, revId: string,
+  header: (id: string) => Promise<RevisionHeader | undefined>,
+  ledger: (id: string) => Promise<DirectorLedgerRecord | undefined>,
+): Promise<DirectorLedgerRecord | null> {
+  const visited = new Set<string>();
+  let id: string | null = revId;
+  while (id && !visited.has(id)) {
+    visited.add(id);
+    const rev = await header(id);
+    if (rev?.chat_id !== chatId) return null;
+    const row = await ledger(id);
+    if (row) return row.chat_id === chatId && row.state !== null ? row : null;
+    id = rev.parent_rev_id;
+  }
+  return null;
 }
 
 export function resetChatMeta(chat: ChatMeta, floor: number | null): ChatMeta {
@@ -327,6 +364,8 @@ export function resolveRollbackOnEdit<
 export class MemoryWorldRepository implements WorldRepository {
   private chats = new Map<string, ChatMeta>();
   private revisions = new Map<string, Revision>();
+  private ledgers = new Map<string, DirectorLedgerRecord>();
+  private ledgerWrites = new Map<string, Promise<boolean>>();
   private memories = new Map<string, MemoryRecord>();
   private vectors = new Map<string, MemoryVector>();
   private scenes = new Map<string, SceneRecord>();
@@ -400,6 +439,45 @@ export class MemoryWorldRepository implements WorldRepository {
       this.scenes.set(scene.scene_id, structuredClone(scene));
     }
     if (chat) this.chats.set(chat.chat_id, chat);
+  }
+
+  async getDirectorLedger(chatId: string, revId: string): Promise<DirectorLedgerRecord | null> {
+    const row = this.ledgers.get(revId);
+    return row?.chat_id === chatId ? structuredClone(row) : null;
+  }
+
+  async resolveDirectorLedger(chatId: string, revId: string): Promise<DirectorLedgerRecord | null> {
+    return structuredClone(await findDirectorLedger(chatId, revId,
+      async id => this.revisions.get(id), async id => this.ledgers.get(id)));
+  }
+
+  async saveDirectorLedger(record: DirectorLedgerRecord, opts?: DirectorLedgerSaveOptions): Promise<boolean> {
+    const incoming = DirectorLedgerRecordSchema.parse(record);
+    const chatId = incoming.chat_id;
+    const write = () => {
+      if (!directorWriteAllowed(this.chats.get(chatId), opts)) return false;
+      const revisions = [...this.revisions.values()].filter(r => r.chat_id === chatId);
+      const row = prepareDirectorLedgerWrite(this.ledgerRows(chatId), revisions, incoming);
+      this.ledgers.set(row.rev_id, row);
+      return true;
+    };
+    const previous = this.ledgerWrites.get(chatId) ?? Promise.resolve();
+    const next = previous.then(write, write);
+    this.ledgerWrites.set(chatId, next);
+    try {
+      return await next;
+    } finally {
+      if (this.ledgerWrites.get(chatId) === next) this.ledgerWrites.delete(chatId);
+    }
+  }
+
+  private ledgerRows(chatId: string) {
+    return [...this.ledgers.values()].filter(row => row.chat_id === chatId)
+      .sort((a, b) => a.rev_id < b.rev_id ? -1 : a.rev_id > b.rev_id ? 1 : 0);
+  }
+
+  async listDirectorLedgers(chatId: string): Promise<DirectorLedgerRecord[]> {
+    return structuredClone(this.ledgerRows(chatId));
   }
 
   async getMemory(chatId: string, memoryId: string): Promise<MemoryRecord | null> {
@@ -511,9 +589,11 @@ export class MemoryWorldRepository implements WorldRepository {
     let deletedRevisions = 0;
     let deletedMemories = 0;
     let deletedScenes = 0;
+    let deletedDirectorLedgers = 0;
     for (const [id, r] of this.revisions) {
       if (r.chat_id === chatId && !keepRevIds.has(id)) {
         this.revisions.delete(id);
+        if (this.ledgers.delete(id)) deletedDirectorLedgers++;
         deletedRevisions++;
       }
     }
@@ -542,10 +622,11 @@ export class MemoryWorldRepository implements WorldRepository {
         this.traces.delete(id);
       }
     }
-    return { deletedRevisions, deletedMemories, deletedScenes };
+    return { deletedRevisions, deletedMemories, deletedScenes, ...(deletedDirectorLedgers && { deletedDirectorLedgers }) };
   }
 
   private deleteChatRows(chatId: string): void {
+    for (const [id, row] of this.ledgers) if (row.chat_id === chatId) this.ledgers.delete(id);
     for (const [id, r] of this.revisions) {
       if (r.chat_id === chatId) this.revisions.delete(id);
     }
@@ -580,6 +661,7 @@ export class MemoryWorldRepository implements WorldRepository {
       memories: [...this.memories.values()].filter(belongs).map(normalizeMemoryRecord)
         .sort((a, b) => a.created_at - b.created_at),
       scenes: [...this.scenes.values()].filter(belongs).sort((a, b) => b.created_at - a.created_at),
+      director_ledgers: this.ledgerRows(chatId),
     };
   }
 
@@ -618,6 +700,7 @@ export class MemoryWorldRepository implements WorldRepository {
       this.memories.set(m.memory_id, normalizeMemoryRecord(structuredClone(m)));
     }
     for (const s of valid.scenes) this.scenes.set(s.scene_id, structuredClone(s));
+    for (const row of valid.director_ledgers ?? []) this.ledgers.set(row.rev_id, row);
   }
 
   async saveSyncCursor(chatId: string, cursor: ChatMeta['sync_cursor'], pushedHead?: string | null): Promise<void> {
@@ -651,6 +734,10 @@ export class MemoryWorldRepository implements WorldRepository {
       }
     }
     if (payload.cleared) this.deleteChatRows(chatId);
+    for (const id of payload.deleteDirectorRevIds ?? []) {
+      if (this.ledgers.get(id)?.chat_id === chatId) this.ledgers.delete(id);
+    }
+    for (const row of payload.directorLedgers ?? []) this.ledgers.set(row.rev_id, structuredClone(row));
     for (const r of payload.revisions) {
       this.revisions.set(r.rev_id, normalizeRevision(structuredClone(r)));
     }

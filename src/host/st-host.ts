@@ -133,7 +133,8 @@ export function applyVisibleMessageWindow(
 }
 
 export interface HostEvents {
-  onMessageReceived?: (floor: number) => void;
+  onMessageReceived?: (floor: number) => void | Promise<void>;
+  onGenerationStopped?: () => void;
   onMessageDeleted?: (maxFloor: number) => void;
   onMessageSwiped?: (floor: number, swipeId: number) => void;
   onBeforeGenerate?: (info?: { visibleFromFloor?: number; skipRecentChronicles?: number }) => Promise<void> | void;
@@ -218,7 +219,6 @@ export function loadGlobalSettings(): GlobalSettings {
         const obj = JSON.parse(rawV2) as Record<string, unknown>;
         if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
           const salvaged: Record<string, unknown> = {};
-          const defaults = GlobalSettingsSchema.parse({});
           const salvageLlmBlock = (raw: unknown): Record<string, unknown> | undefined => {
             if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
             const r = raw as Record<string, unknown>;
@@ -231,11 +231,17 @@ export function loadGlobalSettings(): GlobalSettings {
             if (typeof r.timeoutMs === 'number' && Number.isFinite(r.timeoutMs)) out.timeoutMs = Math.max(5000, Math.min(600000, Math.round(r.timeoutMs)));
             return out;
           };
-          for (const key of Object.keys(defaults)) {
+          for (const key of Object.keys(GlobalSettingsSchema.shape)) {
             if (!Object.hasOwn(obj, key)) continue;
             if (GlobalSettingsSchema.safeParse({ [key]: obj[key] }).success) salvaged[key] = obj[key];
-            else if (key === 'llm' || key === 'backstage_llm') { const fixed = salvageLlmBlock(obj[key]); if (fixed) salvaged[key] = fixed; }
-            else if (key === 'presets' && obj.presets && typeof obj.presets === 'object' && !Array.isArray(obj.presets)) {
+            else if (key === 'llm' || key === 'backstage_llm' || key === 'director_llm') {
+              const fixed = salvageLlmBlock(obj[key]);
+              if (fixed) salvaged[key] = fixed;
+            } else if (key === 'director' && obj.director && typeof obj.director === 'object') {
+              const schema = GlobalSettingsSchema.shape.director.unwrap();
+              salvaged.director = Object.fromEntries(Object.entries(obj.director).filter(([field, value]) =>
+                Object.hasOwn(schema.shape, field) && schema.safeParse({ [field]: value }).success));
+            } else if (key === 'presets' && obj.presets && typeof obj.presets === 'object' && !Array.isArray(obj.presets)) {
               const nextPresets: Record<string, unknown> = {};
               for (const [pk, pv] of Object.entries(obj.presets as Record<string, unknown>)) {
                 const fixed = salvageLlmBlock(pv);
@@ -1101,22 +1107,14 @@ export async function applyWorldInjection(
       return syncMemoryPrompt(renderMemoryPrompt(entries, recentText, forceActivateIds), placement);
     }
     // 绿灯保留在世界书，只有本轮未命中关键词的补亮条目才需要额外注入。
-    const transientMemories = entries.filter(
-      (e) => e.role === 'memory' || Boolean(forceActivateIds?.has(e.id)),
-    );
     const persistentEntries = entries.filter((e) => e.role !== 'memory');
-    const ok = await syncWorldbookEntries(persistentEntries, target, placement, isCurrent);
+    const ok = await syncWorldbookEntries(persistentEntries, target, placement, isCurrent).catch(() => false);
     if (!isCurrent()) return false;
-    if (ok) {
-      // 仅对“未被世界书关键词命中”的语义补亮条目与 memory 条目走内存注入，避免同一份档案在世界书和内存重复出现两遍
-      const haystack = recentText.toLowerCase();
-      const dedupedTransient = transientMemories.filter(
-        (e) => e.role === 'memory' || !e.keys.some((key) => matchesKeywordInText(haystack, key)),
-      );
-      syncMemoryPrompt(renderMemoryPrompt(dedupedTransient, recentText, forceActivateIds), placement);
-    } else {
-      syncMemoryPrompt('');
-    }
+    const haystack = recentText.toLowerCase();
+    const transient = entries.filter(e => e.role === 'memory' ||
+      (forceActivateIds?.has(e.id) && !e.keys.some(key => matchesKeywordInText(haystack, key))));
+    const prompt = ok ? renderMemoryPrompt(transient, recentText, forceActivateIds) : '';
+    const delivered = syncMemoryPrompt(prompt, placement);
     if (!isCurrent()) return false;
     const th = getTh();
     const activeBook =
@@ -1124,10 +1122,10 @@ export async function applyWorldInjection(
         ? (th?.getCharWorldbookNames?.('current')?.primary ?? th?.getCurrentCharPrimaryLorebook?.() ?? null)
         : (th?.getChatWorldbookName?.('current') ?? null);
     await sweep(activeBook);
-    return ok && isCurrent();
+    return ok && (!prompt || delivered) && isCurrent();
   };
-  const next = injectionChain.then(run, run);
-  injectionChain = next.catch(() => {});
+  const next = injectionChain.then(run, run).catch(() => false);
+  injectionChain = next;
   return next;
 }
 
@@ -1163,12 +1161,13 @@ export function subscribeHostEvents(handlers: HostEvents): () => void {
     const CHAT_LOAD_MUTE_MS = 1500;
     let chatLoadedAt = 0;
 
+    if (handlers.onGenerationStopped) bind(types.GENERATION_STOPPED, handlers.onGenerationStopped);
     if (handlers.onMessageReceived) {
       bind(types.MESSAGE_RECEIVED, (id) => {
         const floor = Number(id ?? -1);
         if (floor <= 0) return;
         if (chatLoadedAt > 0 && Date.now() - chatLoadedAt < CHAT_LOAD_MUTE_MS) return;
-        handlers.onMessageReceived?.(floor);
+        return handlers.onMessageReceived?.(floor);
       });
     }
     if (handlers.onMessageDeleted) {

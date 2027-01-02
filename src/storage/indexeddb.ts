@@ -1,11 +1,11 @@
-import { MAX_RUN_TRACES_PER_CHAT, advanceRoundHead, cursorAfterPush, gcKeepIds, normalizeChatMeta, normalizeMemoryRecord, normalizeRevision, pruneInvalidatedRevs, resetChatMeta, syncStamp, type GcResult, type RoundCommitPayload, type SyncPullCommitPayload, type WorldRepository } from './repository';
-import { ChatBackupSchema, extractRevisionHeader } from './schema';
+import { MAX_RUN_TRACES_PER_CHAT, advanceRoundHead, cursorAfterPush, directorWriteAllowed, findDirectorLedger, gcKeepIds, normalizeChatMeta, normalizeMemoryRecord, normalizeRevision, pruneInvalidatedRevs, resetChatMeta, syncStamp, type GcResult, type RoundCommitPayload, type SyncPullCommitPayload, type WorldRepository } from './repository';
+import { ChatBackupSchema, prepareDirectorLedgerWrite, DirectorLedgerRecordSchema, extractRevisionHeader, type DirectorLedgerRecord, type DirectorLedgerSaveOptions } from './schema';
 import { normalizeClues } from './clues';
 import type { BootstrapTemplate, ChatBackup, ChatMeta, MemoryRecord, MemoryVector, Revision, RevisionHeader, RunTrace, SceneRecord } from './schema';
 
 export const DB_NAME = 'elsewhere_world_db';
-export const DB_VERSION = 3;
-const CHAT_STORES = ['chats', 'revisions', 'revision_headers', 'memories', 'memory_vectors', 'scenes', 'run_traces'];
+export const DB_VERSION = 4;
+const CHAT_STORES = ['chats', 'revisions', 'revision_headers', 'memories', 'memory_vectors', 'scenes', 'run_traces', 'director_ledgers'];
 
 function putRevision(tx: IDBTransaction, revision: Revision): void {
   tx.objectStore('revisions').put(normalizeRevision(revision));
@@ -88,6 +88,10 @@ export class IndexedDbWorldRepository implements WorldRepository {
             headers.put(extractRevisionHeader(row.value));
             row.continue();
           };
+        }
+        if (!db.objectStoreNames.contains('director_ledgers')) {
+          const s = db.createObjectStore('director_ledgers', { keyPath: ['chat_id', 'rev_id'] });
+          s.createIndex('chat_id', 'chat_id');
         }
         if (!db.objectStoreNames.contains('memories')) {
           const s = db.createObjectStore('memories', { keyPath: 'memory_id' });
@@ -266,6 +270,39 @@ export class IndexedDbWorldRepository implements WorldRepository {
         tx.objectStore('scenes').put(scene);
       }
     });
+  }
+
+  async getDirectorLedger(chatId: string, revId: string): Promise<DirectorLedgerRecord | null> {
+    const tx = (await this.open()).transaction('director_ledgers');
+    return await reqToPromise(tx.objectStore('director_ledgers').get([chatId, revId])) ?? null;
+  }
+
+  async resolveDirectorLedger(chatId: string, revId: string): Promise<DirectorLedgerRecord | null> {
+    const tx = (await this.open()).transaction(['revision_headers', 'director_ledgers']);
+    return findDirectorLedger(chatId, revId,
+      id => reqToPromise(tx.objectStore('revision_headers').get(id)),
+      id => reqToPromise(tx.objectStore('director_ledgers').get([chatId, id])));
+  }
+
+  async saveDirectorLedger(record: DirectorLedgerRecord, opts?: DirectorLedgerSaveOptions): Promise<boolean> {
+    const incoming = DirectorLedgerRecordSchema.parse(record);
+    const chatId = incoming.chat_id;
+    return this.withWriteTx(['chats', 'revision_headers', 'director_ledgers'], async tx => {
+      const chat = await reqToPromise(tx.objectStore('chats').get(chatId));
+      if (!directorWriteAllowed(chat, opts)) return false;
+      const store = tx.objectStore('director_ledgers');
+      const [rows, headers] = await Promise.all([
+        reqToPromise(store.index('chat_id').getAll(chatId)),
+        reqToPromise(tx.objectStore('revision_headers').index('chat_id').getAll(chatId)),
+      ]);
+      store.put(prepareDirectorLedgerWrite(rows, headers, incoming));
+      return true;
+    });
+  }
+
+  async listDirectorLedgers(chatId: string): Promise<DirectorLedgerRecord[]> {
+    const tx = (await this.open()).transaction('director_ledgers');
+    return reqToPromise(tx.objectStore('director_ledgers').index('chat_id').getAll(chatId));
   }
 
   async getMemory(chatId: string, memoryId: string): Promise<MemoryRecord | null> {
@@ -473,6 +510,8 @@ export class IndexedDbWorldRepository implements WorldRepository {
         const orphan = (pk: IDBValidKey) => !keepRevIds.has(String(pk));
         const deletedRevisions = await deleteByIndexKeyCursor(revisions, 'chat_id', chatId, orphan);
         await deleteByIndexKeyCursor(tx.objectStore('revision_headers'), 'chat_id', chatId, orphan);
+        const deletedDirectorLedgers = await deleteByIndexKeyCursor(tx.objectStore('director_ledgers'),
+          'chat_id', chatId, key => Array.isArray(key) && orphan(key[1]));
 
         let deletedMemories = 0;
         const liveMemIds = new Set<string>();
@@ -532,7 +571,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
           req.onerror = () => reject(req.error ?? new Error('GC trace cursor failed'));
         });
 
-        return { deletedRevisions, deletedMemories, deletedScenes };
+        return { deletedRevisions, deletedMemories, deletedScenes, ...(deletedDirectorLedgers && { deletedDirectorLedgers }) };
       },
     );
   }
@@ -540,6 +579,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
   private async deleteChatRows(tx: IDBTransaction, chatId: string): Promise<void> {
     await deleteByIndexKeyCursor(tx.objectStore('revisions'), 'chat_id', chatId);
     await deleteByIndexKeyCursor(tx.objectStore('revision_headers'), 'chat_id', chatId);
+    await deleteByIndexKeyCursor(tx.objectStore('director_ledgers'), 'chat_id', chatId);
     await deleteByIndexKeyCursor(tx.objectStore('memories'), 'chat_id', chatId);
     await this.deleteChatVectors(tx.objectStore('memory_vectors'), chatId);
     const range = IDBKeyRange.bound([chatId, -Infinity], [chatId, Infinity]);
@@ -559,10 +599,10 @@ export class IndexedDbWorldRepository implements WorldRepository {
     );
   }
 
-  /** 单只读事务导出全部 4 表，保证并发推演下备份快照内部一致 */
+  /** 单只读事务导出，保证并发推演下备份快照内部一致 */
   async exportChatBundle(chatId: string): Promise<ChatBackup | null> {
     const db = await this.open();
-    const tx = db.transaction(['chats', 'revisions', 'memories', 'scenes'], 'readonly');
+    const tx = db.transaction(['chats', 'revisions', 'memories', 'scenes', 'director_ledgers'], 'readonly');
     return this.readBundle(tx, chatId);
   }
 
@@ -573,11 +613,12 @@ export class IndexedDbWorldRepository implements WorldRepository {
     if (!rawChat) return null;
     const chat = normalizeChatMeta(rawChat);
     const sceneRange = IDBKeyRange.bound([chatId, -Infinity], [chatId, Infinity]);
-    const [rawRevs, rawMems, rawScenes] = (await Promise.all([
+    const [rawRevs, rawMems, rawScenes, director_ledgers] = (await Promise.all([
       reqToPromise(tx.objectStore('revisions').index('chat_id').getAll(chatId)),
       reqToPromise(tx.objectStore('memories').index('chat_id').getAll(chatId)),
       reqToPromise(tx.objectStore('scenes').index('chat_created').getAll(sceneRange)),
-    ])) as [Revision[], MemoryRecord[], SceneRecord[]];
+      reqToPromise(tx.objectStore('director_ledgers').index('chat_id').getAll(chatId)),
+    ])) as [Revision[], MemoryRecord[], SceneRecord[], DirectorLedgerRecord[]];
     return {
       version: 1,
       exported_at: Date.now(),
@@ -587,6 +628,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
         .map(normalizeRevision),
       memories: rawMems.sort((a, b) => a.created_at - b.created_at).map(normalizeMemoryRecord),
       scenes: rawScenes.sort((a, b) => b.created_at - a.created_at),
+      director_ledgers,
     };
   }
 
@@ -664,6 +706,7 @@ export class IndexedDbWorldRepository implements WorldRepository {
         for (const r of valid.revisions) putRevision(tx, r);
         for (const m of valid.memories) memStore.put(normalizeMemoryRecord(m));
         for (const s of valid.scenes) sceneStore.put(s);
+        for (const row of valid.director_ledgers ?? []) tx.objectStore('director_ledgers').put(row);
       },
     );
   }
@@ -700,6 +743,9 @@ export class IndexedDbWorldRepository implements WorldRepository {
         const sceneStore = tx.objectStore('scenes');
 
         if (payload.cleared) await this.deleteChatRows(tx, chatId);
+        const ledgers = tx.objectStore('director_ledgers');
+        for (const id of payload.deleteDirectorRevIds ?? []) ledgers.delete([chatId, id]);
+        for (const row of payload.directorLedgers ?? []) ledgers.put(row);
         for (const r of allRevs) putRevision(tx, r);
         const delSet = new Set(payload.deleteMemoryIds ?? []);
         if (delSet.size > 0) {

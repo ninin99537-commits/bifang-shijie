@@ -399,7 +399,7 @@
   #elsewhere-world-root .ew-main { padding: 16px var(--ew-gutter) 24px; }
   #elsewhere-world-root .ew-side { grid-column: 1; grid-row: 3; height: auto; padding: 0 6px env(safe-area-inset-bottom, 0px); border-bottom: 0; border-top: 1px solid var(--ew-border); background: var(--ew-nav-bg); z-index: 30; }
   #elsewhere-world-root .ew-wordmark { display: none; }
-  #elsewhere-world-root .ew-nav { display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; height: auto; padding: 3px 0; }
+  #elsewhere-world-root .ew-nav { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px; height: auto; padding: 3px 0; }
   #elsewhere-world-root .ew-nav-btn { flex-direction: column; justify-content: center; gap: 3px; min-height: 52px; padding: 5px 2px; border-radius: 10px; font-size: 12px; text-align: center; }
   #elsewhere-world-root .ew-nav-btn.is-active { background: var(--ew-accent-soft); }
   #elsewhere-world-root .ew-nav-btn.is-active::after { content: none; }

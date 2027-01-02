@@ -1,3 +1,4 @@
+import { createAutoSyncController as autoSync } from './auto-sync';
 import {
   normalizeMemoryRecord,
   normalizeRevision,
@@ -8,6 +9,7 @@ import {
   BootstrapTemplateSchema,
   ChatMetaSchema,
   ChatSwitchesSchema,
+  DirectorLedgerRecordSchema,
   MemoryRecordSchema,
   RevisionSchema,
   SceneRecordSchema,
@@ -16,9 +18,11 @@ import {
   createDefaultChatMeta,
   hashText,
   makeId,
+  validDirectorLedgers,
   type BootstrapTemplate,
   type ChatBackup,
   type ChatMeta,
+  type DirectorLedgerRecord,
   type MemoryRecord,
   type Revision,
   type SceneRecord,
@@ -58,7 +62,6 @@ async function readManifest(transport: SyncTransport, chatId: string): Promise<S
   if (raw === null) return null;
   const manifest = SyncManifestSchema.parse(raw);
   if (manifest.chat_id !== chatId) throw new Error('同步清单 chat_id 不匹配');
-  if (manifest.schema_ver !== 1) throw new Error(`不支持的远端同步协议版本: v${manifest.schema_ver}`);
   return manifest;
 }
 
@@ -117,12 +120,16 @@ function computeSyncDigest(
   memoriesHash: string,
   ancestors: number | string[],
   sceneIds: readonly string[],
+  ledgerHash?: string,
 ): string {
   const avatarEntries = Object.entries(chat.entity_avatars ?? {}).sort(([a], [b]) =>
     a.localeCompare(b),
   );
   const avatarHash = hashText(JSON.stringify(avatarEntries));
-  const { backstage_enabled, ...baseSwitches } = chat.switches;
+  // 旧设备没有的默认开关不参与比对，保留其余字段的原始顺序。
+  const sw: Partial<ChatMeta['switches']> = { ...chat.switches };
+  if (sw.backstage_enabled !== false) delete sw.backstage_enabled;
+  if (!sw.director_enabled && !ledgerHash) delete sw.director_enabled;
   const digest = contentDigest({
     head: chat.head_rev_id,
     title: chat.title,
@@ -130,12 +137,13 @@ function computeSyncDigest(
     comm: chat.comm_speed ?? null,
     boot: chat.bootstrapped_at ?? null,
     clear: chat.cleared_after_floor ?? null,
-    sw: backstage_enabled === false ? chat.switches : baseSwitches,
+    sw,
     av: avatarHash,
     headHash: headRev ? contentDigest(headRev) : null,
     memHash: memoriesHash,
     anc: ancestors,
     scenes: [...sceneIds].sort(),
+    ledgerHash,
   });
   if (Array.isArray(ancestors)) return 'tree:' + digest;
   return memoriesHash.startsWith(FULL_DIGEST_PREFIX) ? FULL_DIGEST_PREFIX + digest : digest;
@@ -158,12 +166,17 @@ async function descendsFrom(io: SyncTransport, manifest: SyncManifest, base?: st
     seen.add(parent);
     const raw = await io.readJson<unknown>(`${safeChatDir(manifest.chat_id)}/${parent}/commit.json`);
     const result = SyncManifestSchema.safeParse(raw);
-    if (!result.success || result.data.chat_id !== manifest.chat_id || result.data.etag !== parent ||
-        result.data.schema_ver !== 1) return false;
+    if (!result.success || result.data.chat_id !== manifest.chat_id || result.data.etag !== parent) return false;
     parent = result.data.parent_etag;
   }
   return false;
 }
+function branchLedgers(rows: DirectorLedgerRecord[] = [], ids: Set<string>) {
+  const byRev = new Map(rows.map(row => [row.rev_id, row]));
+  const ledgers = [...ids].flatMap(id => byRev.get(id) ?? []);
+  return { ledgers, ledgerHash: ledgers.length ? contentDigest(ledgers) : undefined };
+}
+
 function currentBranch(bundle: ChatBackup) {
   const { chat, revisions } = bundle;
   const head = revisions.find((r) => r.rev_id === chat.head_rev_id) ?? null;
@@ -176,13 +189,14 @@ function currentBranch(bundle: ChatBackup) {
   const scenes = bundle.scenes.filter((s) => ids.has(s.rev_id));
   const sceneIds = scenes.map((s) => s.scene_id);
   const hashes = branchHashes(revisions, ids);
-  const digest = (meta = chat) => computeSyncDigest(meta, head, memoriesHash, hashes, sceneIds);
+  const { ledgers, ledgerHash } = branchLedgers(bundle.director_ledgers, ids);
+  const digest = (meta = chat) => computeSyncDigest(meta, head, memoriesHash, hashes, sceneIds, ledgerHash);
   const matches = (synced: string) => {
     if (synced.startsWith('tree:')) return digest() === synced;
     const hash = synced.startsWith(FULL_DIGEST_PREFIX) ? memoryPart(branchRows).memoriesHash : untaggedMemoryHash(branchRows);
-    return computeSyncDigest(chat, head, hash, ids.size, sceneIds) === synced;
+    return computeSyncDigest(chat, head, hash, ids.size, sceneIds, ledgerHash) === synced;
   };
-  return { ids, memories, scenes, memoriesHash, digest, matches };
+  return { ids, memories, scenes, memoriesHash, ledgers, ledgerHash, digest, matches };
 }
 
 function checkPart(path: string, expected: string | undefined, actual: string) {
@@ -231,6 +245,11 @@ export async function syncChatPull(
     }
     checkPart(manifest.files.chat_meta, manifest.files.chat_meta_hash, contentDigest(raw));
     remoteMeta = RemoteChatMetaSchema.parse(raw);
+    // v1 没有账本分片。先看原始开关是否存在，避免把解析时补的默认值当成远端主动关闭。
+    if (manifest.schema_ver === 1 && remoteMeta.switches &&
+        (raw as Partial<ChatMeta>).switches?.director_enabled === undefined) {
+      remoteMeta.switches.director_enabled = chat.switches.director_enabled;
+    }
     if (remoteMeta.head_rev_id !== undefined && remoteMeta.head_rev_id !== manifest.head_rev_id) {
       throw new Error('远端聊天进度与同步清单不一致');
     }
@@ -344,6 +363,39 @@ export async function syncChatPull(
   const remoteHead = manifest.head_rev_id;
   const remoteAncestors = completeBranchIds(allRemoteRevs, remoteHead);
   if (!remoteAncestors) throw new Error('远端头版本或祖先链不完整');
+  let directorLedgers: DirectorLedgerRecord[] = [];
+  const ledgerFile = manifest.files.director_ledgers;
+  if (ledgerFile) {
+    const raw = await transport.readJson<unknown>(`${dir}/${assertSafeRelPath(ledgerFile)}`);
+    if (raw === null) throw new Error(`远端导演账本分片缺失: ${ledgerFile}`);
+    checkPart(ledgerFile, manifest.files.director_ledgers_hash, contentDigest(raw));
+    directorLedgers = z.array(DirectorLedgerRecordSchema).nonempty().parse(raw);
+    if (!validDirectorLedgers(directorLedgers, chatId, remoteAncestors, allRemoteRevs)) {
+      throw new Error('远端导演账本聊天、分支版本或伏笔记录不符');
+    }
+    count++;
+  }
+  const incomingLedgers = new Map(directorLedgers.map(row => [row.rev_id, row]));
+  const deleteDirectorRevIds: string[] = [];
+  const retained: DirectorLedgerRecord[] = [];
+  for (const row of local?.director_ledgers ?? []) {
+    if (!remoteAncestors.has(row.rev_id)) {
+      retained.push(row);
+      continue;
+    }
+    // 上次同步指纹只覆盖本地当前分支。远端切入本地旁支时，不能用主分支的指纹授权覆盖旁支。
+    const incoming = incomingLedgers.get(row.rev_id);
+    if (!opts?.force && (untracked || !branch?.ids.has(row.rev_id)) &&
+        JSON.stringify(row) !== JSON.stringify(incoming)) return conflict;
+    if (!incoming) deleteDirectorRevIds.push(row.rev_id);
+  }
+  if (retained.length && !manifest.cleared) {
+    const merged = new Map(localRevs);
+    for (const rev of allRemoteRevs) merged.set(rev.rev_id, rev);
+    const revisions = [...merged.values()];
+    const ids = completeBranchIds(revisions, remoteHead, retained.map(row => row.rev_id));
+    if (!ids || !validDirectorLedgers([...directorLedgers, ...retained], chatId, ids, revisions)) return conflict;
+  }
   const localClean = Boolean(branch && synced && !verifyRows);
   if (!opts?.force && chat.head_rev_id && (
     remoteHead === null ? !manifest.cleared || !localClean :
@@ -424,6 +476,7 @@ export async function syncChatPull(
     memoriesHash,
     branchHashes(allRemoteRevs, remoteAncestors),
     mergedSceneIds,
+    branchLedgers(directorLedgers, remoteAncestors).ledgerHash,
   );
   chat.sync_cursor = {
     remote_manifest_etag: manifest.etag,
@@ -445,6 +498,8 @@ export async function syncChatPull(
     headRev,
     memories,
     deleteMemoryIds,
+    directorLedgers,
+    deleteDirectorRevIds,
     scenes: fetchedScenes,
   });
   if (!committed) {
@@ -470,7 +525,7 @@ export async function syncChatPush(
   const { chat } = local;
   const branch = currentBranch(local);
   if (!branch) throw new Error('本地当前版本缺失，已停止推送');
-  const { ids, memories, scenes, memoriesHash } = branch;
+  const { ids, memories, scenes, memoriesHash, ledgers, ledgerHash } = branch;
   const digest = branch.digest();
 
   const dir = safeChatDir(chatId);
@@ -515,6 +570,8 @@ export async function syncChatPush(
     ? previous.chat_meta : await upload('chat-meta.json', chatMetaPayload);
   const memoriesFile = previous?.memories_hash === memoriesHash
     ? previous.memories : await upload('memories.json', memories);
+  const ledgerFile = ledgerHash && (previous?.director_ledgers_hash === ledgerHash && previous.director_ledgers
+    ? previous.director_ledgers : await upload('director_ledgers.json', ledgers));
 
   const oldScenes = byName(previous?.scenes);
   const scenePaths: string[] = [];
@@ -524,7 +581,7 @@ export async function syncChatPush(
   }
   const nextManifest: SyncManifest = {
     chat_id: chatId,
-    schema_ver: 1,
+    schema_ver: ledgerHash ? 2 : 1,
     head_rev_id: chat.head_rev_id,
     ...(!chat.head_rev_id && { cleared: true as const }),
     etag: version, parent_etag: remoteManifest?.etag ?? null,
@@ -537,6 +594,7 @@ export async function syncChatPush(
       rev_hashes: revHashes,
       memories: memoriesFile,
       memories_hash: memoriesHash,
+      ...(ledgerFile && { director_ledgers: ledgerFile, director_ledgers_hash: ledgerHash }),
       scenes: scenePaths,
     },
   };
@@ -614,165 +672,7 @@ export async function syncBootstrapTemplate(
   return { status: 'pushed', template: local! };
 }
 
-export interface AutoSyncUiState {
-  statusText?: string;
-  conflict?: { local_head: string | null; remote_head: string | null } | null;
-  remoteUpdateAvailable?: boolean;
-  toast?: { text: string; tone: 'info' | 'warn' };
-}
-
-export interface AutoSyncController {
-  schedulePush(chatId: string, charKey?: string): void;
-  notifyIdle(): void;
-  flushPending(): Promise<void>;
-  cancelPending(): void;
-  syncOnEnter(chatId: string, charKey?: string, opts?: { pushIfClean?: boolean }): Promise<void>;
-  manualPull(chatId: string, charKey?: string, force?: boolean): Promise<void>;
-  manualPush(chatId: string, charKey?: string, force?: boolean): Promise<void>;
-  dispose(): void;
-}
-
-/** 关闭自动同步后，进入聊天仍检查远端清单并提醒用户。 */
-export function createAutoSyncController(opts: {
-  repo: WorldRepository;
-  transport: SyncTransport;
-  isEnabled: () => boolean;
-  isBusy: () => boolean;
-  getCurrentChatId: () => string | null;
-  debounceMs?: number;
-  onState: (chatId: string, patch: AutoSyncUiState) => void;
-  onPulled: (chatId: string) => Promise<void>;
-  onTemplatePulled?: (tpl: BootstrapTemplate) => void;
-}): AutoSyncController {
-  const debounceMs = opts.debounceMs ?? 2500;
-  let queue: Promise<void> = Promise.resolve();
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let pending: { chatId: string; charKey?: string } | null = null;
-  let disposed = false;
-
-  const enqueue = (task: () => Promise<void>): Promise<void> => {
-    const next = queue.then(task, task);
-    queue = next.catch(() => {});
-    return next;
-  };
-  const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
-  const fmtNow = () => {
-    const d = new Date();
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  };
-  const syncTplSafe = async (charKey?: string) => {
-    if (!charKey) return;
-    try {
-      const res = await syncBootstrapTemplate(opts.repo, opts.transport, charKey);
-      if (res.status === 'pulled') opts.onTemplatePulled?.(res.template);
-    } catch { /* 模板同步失败不阻断聊天同步 */ }
-  };
-
-  const runPush = async (chatId: string, charKey: string | undefined, force: boolean, auto: boolean) => {
-    if (disposed || (auto && !opts.isEnabled())) return;
-    if (auto && opts.isBusy() && opts.getCurrentChatId() === chatId) { pending = { chatId, charKey }; return; }
-    try {
-      const res = await syncChatPush(opts.repo, opts.transport, chatId, { force });
-      await syncTplSafe(charKey);
-      if (res.status === 'conflict') {
-        opts.onState(chatId, {
-          conflict: { local_head: res.local_head, remote_head: res.remote_head },
-          statusText: auto ? '自动推送检测到双端分叉，已停止覆盖' : '检测到冲突',
-          ...(auto ? { toast: { text: '自动同步检测到双端进度分叉，已暂停覆盖，请点此选择保留哪一份', tone: 'warn' } } : {}),
-        });
-      } else if (res.status === 'synced') {
-        opts.onState(chatId, {
-          conflict: null, remoteUpdateAvailable: false,
-          statusText: auto ? `已自动推送 · ${fmtNow()}` : `已推送 ${res.files_count} 个文件`,
-        });
-      } else if (!auto) {
-        opts.onState(chatId, { conflict: null, statusText: '无可推送内容' });
-      }
-    } catch (err) {
-      opts.onState(chatId, { statusText: `${auto ? '自动推送' : '推送'}失败：${err instanceof Error ? err.message : String(err)}` });
-    }
-  };
-
-  const runPull = async (chatId: string, charKey: string | undefined, force: boolean, auto: boolean) => {
-    if (disposed) return;
-    try {
-      await syncTplSafe(charKey);
-      const res = await syncChatPull(opts.repo, opts.transport, chatId, { force });
-      if (res.status === 'conflict') {
-        opts.onState(chatId, {
-          conflict: { local_head: res.local_head, remote_head: res.remote_head },
-          remoteUpdateAvailable: true,
-          statusText: auto ? '自动拉取检测到本地有未同步改动，已停止覆盖' : '拉取检测到本地有未同步进度，已阻止覆盖',
-          ...(auto ? { toast: { text: '远端有新进度且本机有改动，已停止自动覆盖，请点此确认', tone: 'warn' } } : {}),
-        });
-        return;
-      }
-      opts.onState(chatId, {
-        conflict: null, remoteUpdateAvailable: false,
-        statusText: res.status === 'noop' ? (auto ? undefined : '已是最新') : (auto ? `已自动拉取远端进度 · ${fmtNow()}` : `已拉取 ${res.files_count} 个文件`),
-        ...(auto && res.status === 'synced' ? { toast: { text: '已自动同步远端最新世界进度', tone: 'info' } } : {}),
-      });
-      if (res.status === 'synced') await opts.onPulled(chatId);
-    } catch (err) {
-      if (!auto) opts.onState(chatId, { statusText: `拉取失败：${err instanceof Error ? err.message : String(err)}` });
-    }
-  };
-
-  const armTimer = () => {
-    clearTimer();
-    timer = setTimeout(() => {
-      timer = null;
-      if (disposed || !opts.isEnabled() || !pending) return;
-      if (opts.isBusy() && opts.getCurrentChatId() === pending.chatId) return;
-      const target = pending; pending = null;
-      void enqueue(() => runPush(target.chatId, target.charKey, false, true));
-    }, debounceMs);
-  };
-
-  return {
-    schedulePush(chatId, charKey) {
-      if (disposed || !opts.isEnabled() || !chatId) return;
-      if (pending && pending.chatId !== chatId) {
-        const prev = pending; pending = null; clearTimer();
-        void enqueue(() => runPush(prev.chatId, prev.charKey, false, true));
-      }
-      pending = { chatId, charKey };
-      if (!opts.isBusy() || opts.getCurrentChatId() !== chatId) armTimer();
-    },
-    notifyIdle() { if (!disposed && opts.isEnabled() && pending) armTimer(); },
-    flushPending() {
-      clearTimer();
-      const target = pending; pending = null;
-      if (disposed || !opts.isEnabled() || !target) return Promise.resolve();
-      return enqueue(() => runPush(target.chatId, target.charKey, false, true));
-    },
-    cancelPending() { clearTimer(); pending = null; },
-    syncOnEnter(chatId, charKey, enterOpts) {
-      return enqueue(async () => {
-        if (disposed || !chatId) return;
-        const auto = opts.isEnabled();
-        if (auto) await syncTplSafe(charKey);
-        try {
-          const probe = await checkRemoteSyncUpdate(opts.repo, opts.transport, chatId);
-          if (disposed || opts.getCurrentChatId() !== chatId) return;
-          if (probe.hasUpdate) {
-            if (auto && !opts.isBusy()) await runPull(chatId, undefined, false, true);
-            else opts.onState(chatId, { remoteUpdateAvailable: true, toast: { text: '检测到远端有更新的世界进度，点此打开拉取', tone: 'warn' } });
-          } else {
-            opts.onState(chatId, { remoteUpdateAvailable: false });
-            if (auto && enterOpts?.pushIfClean && !opts.isBusy()) await runPush(chatId, undefined, false, true);
-          }
-        } catch { opts.onState(chatId, { remoteUpdateAvailable: false }); }
-      });
-    },
-    manualPull(chatId, charKey, force = false) {
-      if (pending?.chatId === chatId) { clearTimer(); pending = null; }
-      return enqueue(() => runPull(chatId, charKey, force, false));
-    },
-    manualPush(chatId, charKey, force = false) {
-      if (pending?.chatId === chatId) { clearTimer(); pending = null; }
-      return enqueue(() => runPush(chatId, charKey, force, false));
-    },
-    dispose() { disposed = true; clearTimer(); pending = null; },
-  };
-}
+export type { AutoSyncController, AutoSyncUiState } from './auto-sync';
+export const createAutoSyncController = autoSync.bind(null, {
+  syncChatPush, syncChatPull, checkRemoteSyncUpdate, syncBootstrapTemplate,
+});

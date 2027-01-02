@@ -1,14 +1,19 @@
 import { createApp, type App as VueApp } from 'vue';
 import './ui/styles.css';
 import App from './ui/App.vue';
+import { createDirectorDelivery } from './ui/director-bridge-ui';
+import { publicKnowledge } from './storage/visibility';
 import { IndexedDbWorldRepository } from './storage/indexeddb';
 import { collectAncestorRevIds } from './storage/repository';
 import { WorldEngine, buildRecallQueriesFromMessages, mergedStripTags, stripReplyTags } from './engine/pipeline';
 import { createOpenAiCaller } from './engine/llm-client';
-import { createWorldReadAPI } from './director-bridge/api';
+import { floorBoundary, floorContentHash, isCompleteRevision, packBranchFloor } from './engine/floors';
+import { createDirectorReader, createWorldReadAPI } from './director-bridge/api';
+import { DirectorEngine } from './director/engine';
+import { directorPublicAccess } from './director/evidence';
 import { filterVisibleMemories } from './memory/retrieval';
 import { resolveRecallTimeouts } from './memory/llm-reranker';
-import { buildSnapshotRecallCandidates, CHRONICLE_INDEX_LIMIT, projectWorldbookEntries } from './projection/worldbook';
+import { buildSnapshotRecallCandidates, CHRONICLE_INDEX_LIMIT, projectWorldbookEntries, WORLDBOOK_PREFIX, type WorldbookEntrySpec } from './projection/worldbook';
 import {
   applyWorldInjection,
   createHostFetch,
@@ -35,6 +40,7 @@ function bootstrap(): void {
   );
   const repo = new IndexedDbWorldRepository();
   let commitSeq = 0;
+  let recalling: { seq: number; chatId: string; revId: string } | null = null;
   // 只保留召回顺序，每次刷新从当前分支读取正文和可见范围。
   let lastRecallCache: {
     chatId: string;
@@ -43,7 +49,9 @@ function bootstrap(): void {
     forceActivateIds?: Set<string>;
   } | null = null;
   const hostFetch = createHostFetch();
-  const engine = new WorldEngine({
+  const delivery = createDirectorDelivery();
+  const directorReader = createDirectorReader({ repo, getMemoryConfig: () => loadGlobalSettings().memory, fetchFn: hostFetch });
+  const engine: WorldEngine = new WorldEngine({
     readMessageResources,
     fetchFn: hostFetch,
     repo,
@@ -87,13 +95,44 @@ function bootstrap(): void {
           depth: settings.injection_depth,
           role: settings.injection_role,
         };
+        const revId = rev?.rev_id ?? null;
+        const generation = options?.runRecall ? delivery.current(chatId) : undefined;
+        const directorEnabled = Boolean(chat?.switches.director_enabled && target !== 'off');
+        let guideId: string | undefined;
+        const projectionOptions = async () => {
+          if (directorEnabled && generation && !generation.guideId) {
+            const state = await directorEngine.getSnapshot(chatId);
+            const guide = state.runtime.adopted_oneshot_guide;
+            if (guide && state.revId === revId && state.onStage.kind === '下令' &&
+              directorPublicAccess(state.ledger, rev?.snapshot, rev ? publicKnowledge(rev, chat?.comm_speed).visible : undefined)
+                .visible(guide.text)) guideId = guide.id;
+          }
+          return {
+            stanceEnabled: chat?.switches.stance ?? true,
+            physiologyEnabled: chat?.switches.physiology ?? false,
+            skillsEnabled: chat?.switches.skills ?? false,
+            commSpeed: chat?.comm_speed,
+            directorEnabled,
+            directorGuidance: directorEnabled ? await directorEngine.getActiveMainPrompt(chatId, revId) : '',
+          };
+        };
+        const inject = async (entries: WorldbookEntrySpec[], forceActivateIds?: Set<string>) => {
+          const ok = await applyWorldInjection(entries, target, queryBundle.scanText, {
+            placement, forceActivateIds, expectedChatId: chatId,
+          });
+          if (ok && generation && guideId && generation === delivery.current(chatId) &&
+            entries.some(e => e.id === 'director_guidance') &&
+            directorEngine.markOneShotDelivered(chatId, guideId, revId)) generation.guideId = guideId;
+          return ok;
+        };
         if (!rev) {
-          if (seq === commitSeq && currentChatId() === chatId) {
+          const { directorGuidance } = await projectionOptions();
+          if (seq === commitSeq && currentChatId() === chatId && loadGlobalSettings().enabled) {
             lastRecallCache = null;
-            await applyWorldInjection([], target, queryBundle.scanText, {
-              placement,
-              expectedChatId: chatId,
-            });
+            await inject(directorGuidance ? [{
+              id: 'director_guidance', comment: WORLDBOOK_PREFIX + '本幕导演指导',
+              keys: [], constant: true, content: directorGuidance, role: 'memory',
+            }] : []);
             engine.events.emit('recall:updated', { chatId, cleared: true });
           }
           return;
@@ -115,6 +154,7 @@ function bootstrap(): void {
             .filter((m) => m.kind === 'chronicle' && m.visibility !== 'secret')
             .sort((a, b) => a.reveal_order - b.reveal_order || a.created_at - b.created_at)
             .slice(-CHRONICLE_INDEX_LIMIT);
+          const projection = await projectionOptions();
           if (
             seq !== commitSeq ||
             currentChatId() !== chatId ||
@@ -133,23 +173,14 @@ function bootstrap(): void {
             for (const m of buildSnapshotRecallCandidates(rev, chat?.comm_speed)) candidates.set(m.memory_id, m);
           }
           const recalledMemories = (preservedRecall?.memoryIds ?? []).flatMap((id) => candidates.get(id) ?? []);
-          await applyWorldInjection(
+          await inject(
             projectWorldbookEntries(rev, {
-              stanceEnabled: chat?.switches.stance ?? true,
-              physiologyEnabled: chat?.switches.physiology ?? false,
-              skillsEnabled: chat?.switches.skills ?? false,
-              commSpeed: chat?.comm_speed,
+              ...projection,
               pinnedMemories,
               chronicleIndex,
               recalledMemories,
             }),
-            target,
-            queryBundle.scanText,
-            {
-              placement,
-              forceActivateIds: preservedRecall?.forceActivateIds,
-              expectedChatId: chatId,
-            },
+            preservedRecall?.forceActivateIds,
           );
           return;
         }
@@ -159,6 +190,7 @@ function bootstrap(): void {
         const recallCtrl = new AbortController();
         const recallTimer = setTimeout(() => recallCtrl.abort(new Error('召回超时')), timeouts.totalTimeoutMs);
         const recallStartedAt = Date.now();
+        recalling = { seq, chatId, revId: rev.rev_id };
         engine.events.emit('recall:progress', {
           chatId,
           active: true,
@@ -199,9 +231,11 @@ function bootstrap(): void {
             options?.visibleFromFloor,
           );
         } finally {
+          if (recalling?.seq === seq) recalling = null;
           clearTimeout(recallTimer);
           engine.events.emit('recall:progress', { chatId, active: false });
         }
+        const projection = await projectionOptions();
         // 异步召回完成后再次核对开关、当前聊天与单调序号，防止慢请求覆盖新聊天、关开关或新提交
         if (seq !== commitSeq || currentChatId() !== chatId || loadGlobalSettings().enabled === false) {
           return;
@@ -216,19 +250,14 @@ function bootstrap(): void {
           memoryIds: recall.recalledMemories.map((m) => m.memory_id),
           forceActivateIds,
         };
-        const injected = await applyWorldInjection(
+        const injected = await inject(
           projectWorldbookEntries(rev, {
-            stanceEnabled: chat?.switches.stance ?? true,
-            physiologyEnabled: chat?.switches.physiology ?? false,
-            skillsEnabled: chat?.switches.skills ?? false,
-            commSpeed: chat?.comm_speed,
+            ...projection,
             pinnedMemories: recall.pinnedMemories,
             chronicleIndex: recall.chronicleIndex,
             recalledMemories: recall.recalledMemories,
           }),
-          target,
-          queryBundle.scanText,
-          { placement, forceActivateIds, expectedChatId: chatId },
+          forceActivateIds,
         );
         const degradeReasons = [...recall.degradeReasons];
         if (!injected && target !== 'off') {
@@ -256,6 +285,52 @@ function bootstrap(): void {
     },
   });
 
+  const directorEngine = new DirectorEngine({
+    repo: {
+      getChat: id => repo.getChat(id),
+      resolveDirectorLedger: (id, rev) => repo.resolveDirectorLedger(id, rev),
+      listRevisionHeaders: id => repo.listRevisionHeaders(id),
+      async saveDirectorLedger(record, opts) {
+        const saved = await repo.saveDirectorLedger(record, opts);
+        if (saved) engine.events.emit('world:mutated', { chatId: record.chat_id });
+        return saved;
+      },
+    },
+    events: engine.events, reader: directorReader,
+    get temperatureOverride() { return loadGlobalSettings().director_llm?.temperature; },
+    getSettings: () => loadGlobalSettings().director,
+    getLlmCaller: () => {
+      const { director_llm, llm } = loadGlobalSettings();
+      const config = director_llm?.baseUrl.trim() && director_llm.model.trim() ? director_llm : llm;
+      return createOpenAiCaller(config, hostFetch);
+    },
+    getChatEnabled: async chatId => loadGlobalSettings().enabled !== false &&
+      Boolean((await repo.getChat(chatId))?.switches.director_enabled),
+    getFloorContext: async (chatId, rev) => {
+      const chat = await repo.getChat(chatId);
+      if (!chat || chat.head_rev_id !== rev.rev_id || !isCompleteRevision(rev)) return null;
+      const headers = await repo.listRevisionHeaders(chatId);
+      const ctx = readCurrentChatContext();
+      if (!ctx || ctx.chatId !== chatId) return null;
+      const reply = ctx.messages.find(m => m.floor === rev.floor && !m.isUser);
+      if (!reply) return null;
+      const boundary = floorBoundary(headers, chat, rev.floor);
+      const payload = packBranchFloor(ctx.messages, boundary, rev.floor, { savedHash: rev.floor_content_hash });
+      return {
+        floor: reply.floor, swipe_id: reply.swipeId,
+        floor_content_hash: floorContentHash(payload),
+        text: stripReplyTags(reply.text, mergedStripTags(chat.switches.strip_tags)),
+      };
+    },
+    onGuidanceUpdated: (chatId, revId) => {
+      // 同一版本的生成前召回将在完成后读取最新指导，不能被轻量刷新抢先作废。
+      if (recalling?.seq === commitSeq && recalling.chatId === chatId && recalling.revId === revId) return;
+      if (currentChatId() === chatId && loadGlobalSettings().enabled) {
+        void engine.syncWorldbookForChat(chatId).catch(() => console.warn('[彼方世界] 导演指导刷新失败'));
+      }
+    },
+  });
+
   // 严格遵守 AGENTS.md 第 7 节：外部全局仅暴露只读查询 API 与只读事件订阅视图，不暴露写权限 engine / emit 或明文密钥配置
   g.ElsewhereWorld = {
     api: createWorldReadAPI(repo),
@@ -268,7 +343,7 @@ function bootstrap(): void {
     host.id = 'elsewhere-world-root';
     document.body.appendChild(host);
   }
-  const app = createApp(App, { engine });
+  const app = createApp(App, { engine, director: directorEngine, hostFetch, delivery });
   app.mount(host);
   g[GLOBAL_MOUNT_KEY] = app;
   console.info('[彼方世界] 扩展已加载');

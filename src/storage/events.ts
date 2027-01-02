@@ -19,6 +19,11 @@ export interface MainAiRecallSnapshot {
 }
 
 export interface WorldEventMap {
+  'branch:changed': {
+    chatId: string;
+    revId: string | null;
+    reason: 'rollback' | 'swipe' | 'checkout' | 'reset' | 'manual_edit';
+  };
   'stage1:committed': {
     chatId: string;
     revId: string;

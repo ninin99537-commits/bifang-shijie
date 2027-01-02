@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { DirectorLedgerRecordSchema, DirectorSettingsSchema, validDirectorLedgers } from './director-schema';
+export * from './director-schema';
 
 // ── 基础枚举（单一事实源） ───────────────────────────────────
 export const EntityKindSchema = z.enum(['npc', 'faction', 'region']);
@@ -41,6 +43,7 @@ export const ChatSwitchesSchema = z.object({
   auto_update: z.boolean().default(true),
   lag_one_floor: z.boolean().default(false),
   backstage_enabled: z.boolean().default(true),
+  director_enabled: z.boolean().default(false),
   faction_turn: z.boolean().default(false),
   physiology: z.boolean().default(false),
   skills: z.boolean().default(false),
@@ -698,6 +701,10 @@ export const BootstrapTemplateSchema = z.object({
   created_at: z.number(),
 });
 
+export const LlmConfigSchema = LlmPresetSchema.extend({
+  temperature: z.number().min(0).max(2).optional(),
+  maxTokens: z.number().int().min(256).max(65536).optional(),
+});
 export const UiThemeSchema = z.enum(['auto', 'jade', 'mist', 'paper', 'cream', 'night']);
 export const GlobalSettingsSchema = z.object({
   enabled: z.boolean().default(true), // 全局总开关：关闭后停用一切调用并清理注入
@@ -705,6 +712,8 @@ export const GlobalSettingsSchema = z.object({
   ui_theme: UiThemeSchema.default('auto'), // 界面主题：自适应/青石夜雨/晴岚清蓝/素纸青墨/柔杏暖白/深空柔夜
   llm: LlmPresetSchema.default(() => LlmPresetSchema.parse({})),
   backstage_llm: LlmPresetSchema.optional(), // 可选独立 Stage 2 幕后主脑模型
+  director_llm: LlmConfigSchema.optional(),
+  director: DirectorSettingsSchema.default(() => DirectorSettingsSchema.parse({})),
   presets: z.record(z.string(), LlmPresetSchema).default({}),
   worldbook_target: WorldbookTargetSchema.default('memory'),
   injection_position: InjectionPositionSchema.default('in_chat'), // 默认聊天流内保护缓存
@@ -748,6 +757,7 @@ export const ChatBackupSchema = z
     revisions: z.array(RevisionSchema),
     memories: z.array(MemoryRecordSchema),
     scenes: z.array(SceneRecordSchema),
+    director_ledgers: z.array(DirectorLedgerRecordSchema).optional(),
   })
   .superRefine((data, ctx) => {
     const cid = data.chat.chat_id;
@@ -762,6 +772,9 @@ export const ChatBackupSchema = z
     const fail = (message: string) => ctx.addIssue({ code: 'custom', message });
     if (!cid.trim()) return fail('备份聊天编号为空');
     if (!valid) return fail('备份头版本或祖先链不完整、循环，或版本编号重复');
+    if (!validDirectorLedgers(data.director_ledgers ?? [], cid, valid, data.revisions)) {
+      return fail('导演账本聊天、版本或伏笔记录不符');
+    }
     const memories = new Set<string>(), scenes = new Set<string>();
     for (const m of data.memories) {
       if (!m.memory_id.trim() || memories.has(m.memory_id)) return fail('备份记忆编号为空或重复');
@@ -779,7 +792,7 @@ export const ChatBackupSchema = z
 
 export const SyncManifestSchema = z.object({
   chat_id: z.string(),
-  schema_ver: z.number().int().positive(),
+  schema_ver: z.literal([1, 2]),
   head_rev_id: z.string().nullable(),
   cleared: z.literal(true).optional(),
   etag: z.string(),
@@ -798,9 +811,13 @@ export const SyncManifestSchema = z.object({
     rev_hashes: z.record(z.string(), z.string()).optional(),
     memories: z.string(),
     memories_hash: z.string().optional(),
+    director_ledgers: z.string().min(1).optional(),
+    director_ledgers_hash: z.string().min(1).optional(),
     scenes: z.array(z.string()).default([]),
   }),
-});
+}).refine(({ schema_ver, files: f }) => schema_ver === 2
+  ? !!f.director_ledgers && !!f.director_ledgers_hash
+  : !f.director_ledgers && !f.director_ledgers_hash, 'v2 导演账本清单与协议版本不符');
 
 // ── LLM 边界宽松原语（仅用于 AI 输出解析，6 张存储表保持 100% 严格） ──
 function llmStr(fallback = '') {
@@ -1874,10 +1891,6 @@ export type BootstrapLoreSourceKind = z.infer<typeof BootstrapLoreSourceKindSche
 export type BootstrapLoreCandidate = z.infer<typeof BootstrapLoreCandidateSchema>;
 export type BootstrapLoreCatalog = z.infer<typeof BootstrapLoreCatalogSchema>;
 export type BootstrapTemplate = z.infer<typeof BootstrapTemplateSchema>;
-export const LlmConfigSchema = LlmPresetSchema.extend({
-  temperature: z.number().min(0).max(2).optional(),
-  maxTokens: z.number().int().min(256).max(65536).optional(),
-});
 export type LlmPreset = z.infer<typeof LlmPresetSchema>;
 export type LlmConfig = z.infer<typeof LlmConfigSchema>;
 export type EmbeddingConfig = z.infer<typeof EmbeddingConfigSchema>;

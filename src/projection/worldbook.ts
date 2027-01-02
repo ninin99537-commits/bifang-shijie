@@ -36,6 +36,8 @@ export interface WorldbookEntrySpec {
   role: 'overview' | 'detail' | 'archive' | 'reunion' | 'chronicle_index' | 'memory';
   /** 是否允许在开启「绿灯语义补亮」开关时参与未命中关键词的克制语义补亮（仅活跃人物明细/阔别重逢/重要物品详情） */
   semanticEligible?: boolean;
+  /** 人物底牌只给主写手，送往外部精排时使用这份公开正文。 */
+  semanticCandidateContent?: string;
 }
 
 export const WORLDBOOK_PREFIX = '【彼方世界】';
@@ -380,6 +382,9 @@ function visibleAliasesForEntity(
 }
 
 export interface WorldbookOptions {
+  directorGuidance?: string;
+  directorEnabled?: boolean;
+  hideWriterSchemes?: boolean;
   stanceEnabled?: boolean;
   physiologyEnabled?: boolean;
   skillsEnabled?: boolean;
@@ -406,7 +411,8 @@ export function projectWorldbookEntries(
   const snap = rev.snapshot;
   const entries: WorldbookEntrySpec[] = [];
   const entityById = new Map(entities.map(e => [e.entity_id, e]));
-  const schemes = new Map(source.snapshot.entities.map(e => [e.entity_id, e.state.secret_scheme]));
+  const schemes = opts?.hideWriterSchemes ? undefined :
+    new Map(source.snapshot.entities.map(e => [e.entity_id, e.state.secret_scheme]));
   const safeScheme = buildSecretNameFilter(source.snapshot.entities);
   const relationsByFrom = new Map<string, RelationEdge[]>();
   for (const r of snap.relations) {
@@ -779,7 +785,7 @@ export function projectWorldbookEntries(
     const publicPromises = snap.threads.filter(
       t => t.kind === 'promise' && t.owner_id === npc.entity_id && t.status === 'active',
     );
-    const rawSecretScheme = schemes.get(npc.entity_id)?.trim() || '';
+    const rawSecretScheme = schemes?.get(npc.entity_id)?.trim() || '';
     const directorScheme = safeScheme(rawSecretScheme) ? rawSecretScheme : '';
     // 蓝灯【活跃众人近况】已包含 位置/在做/打算，绿灯只补充深度静态档案、深层状态与写手控场底牌，不再重复输出
     const lines = [
@@ -796,9 +802,6 @@ export function projectWorldbookEntries(
       npc.state.mood_state ? `状态：${npc.state.mood_state}` : '',
       npc.state.current_goal ? `目标：${npc.state.current_goal}` : '',
       npc.state.inner_burden ? `心事：${npc.state.inner_burden}` : '',
-      directorScheme
-        ? `幕后底牌（仅限写手控场，主角尚不知情，严禁借旁白或无关角色提前泄底）：${directorScheme}`
-        : '',
       npc.state.anomaly_trace ? `异常痕迹：${npc.state.anomaly_trace}` : '',
       npc.state.resources ? `筹码：${npc.state.resources}` : '',
       npc.state.injury_stamina ? `身体：${npc.state.injury_stamina}` : '',
@@ -823,12 +826,16 @@ export function projectWorldbookEntries(
         : '',
     ].filter(Boolean);
 
+    const publicContent = lines.join('\n');
     entries.push({
       id: `detail:${npc.entity_id}`,
       comment: `${WORLDBOOK_PREFIX}人物明细·${npc.name}`,
       keys: visibleAliasesForEntity(npc, rev, entityById),
       constant: false,
-      content: lines.join('\n'),
+      content: directorScheme
+        ? `${publicContent}\n幕后底牌（仅限写手控场，主角尚不知情，严禁借旁白或无关角色提前泄底）：${directorScheme}`
+        : publicContent,
+      ...(directorScheme && { semanticCandidateContent: publicContent }),
       role: 'detail',
       semanticEligible: true,
     });
@@ -1116,6 +1123,11 @@ export function projectWorldbookEntries(
     });
   }
 
+  const guidance = opts?.directorEnabled && opts.directorGuidance?.trim();
+  if (guidance) entries.push({
+    id: 'director_guidance', comment: `${WORLDBOOK_PREFIX}本幕导演指导`,
+    keys: [], constant: true, content: guidance, role: 'memory',
+  });
   return entries;
 }
 
@@ -1153,7 +1165,9 @@ export function collectUnmatchedGreenlightCandidates(
       entry.semanticEligible &&
       entry.content.trim().length > 0 &&
       !entry.keys.some((k) => matchesKeywordInText(haystack, k)),
-  );
+  ).map(({ semanticCandidateContent, ...entry }) => ({
+    ...entry, content: semanticCandidateContent ?? entry.content,
+  }));
 }
 
 /** 纯函数：将投影条目按常驻蓝灯 + 最近正文关键词命中（及可选 L3 语义补亮 ID）拼装为原生内存注入文本 */

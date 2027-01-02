@@ -1,15 +1,18 @@
 import { collectAncestorRevIds, type WorldRepository } from '@/storage/repository';
 import { publicKnowledge } from '@/storage/visibility';
 import { WorldEventBus, type WorldEventMap, type WorldEventSubscriber } from '@/storage/events';
-import { searchMemoriesL1, type MemorySearchResult } from '@/memory/retrieval';
+import { filterVisibleMemories, searchMemoriesL1, type MemorySearchRequest, type MemorySearchResult } from '@/memory/retrieval';
+import { searchMemoriesHybrid } from '@/memory/hybrid-retriever';
 import {
   buildEntityCanonicalMap,
   canonicalizeEntityId,
+  completeBranchIds,
   collectReachablePublicRumors as collectReachableRumorsSSOT,
-  type CommSpeed,
   type EntityKind,
   type EntityRecord,
   type MemoryKind,
+  type MemoryRecord,
+  type MemoryRuntimeConfig,
   type RelationEdge,
   type Revision,
   type RumorRecord,
@@ -70,8 +73,7 @@ function sanitizeEntityForPublic(e: EntityRecord): EntityRecord {
   return next;
 }
 
-function sanitizeRevisionForPublic(rev: Revision, commSpeed?: CommSpeed): Revision {
-  const { revision, entities } = publicKnowledge(rev, commSpeed);
+function sanitizeRevisionForPublic({ revision, entities }: ReturnType<typeof publicKnowledge>): Revision {
   return {
     ...revision,
     snapshot: { ...revision.snapshot, entities: entities.map(sanitizeEntityForPublic) },
@@ -83,7 +85,7 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
     const chat = await repo.getChat(chatId);
     if (!chat?.head_rev_id) return null;
     const head = await repo.getRevision(chat.head_rev_id);
-    return head && scope === 'public' ? sanitizeRevisionForPublic(head, chat.comm_speed) : head;
+    return head && scope === 'public' ? sanitizeRevisionForPublic(publicKnowledge(head, chat.comm_speed)) : head;
   }
 
   return {
@@ -186,6 +188,78 @@ export function createWorldReadAPI(repo: WorldRepository): WorldReadAPI {
       if (!headers.some((r) => r.rev_id === chat.head_rev_id)) return [];
       const ancestorIds = collectAncestorRevIds(headers, chat.head_rev_id);
       return repo.listScenes(chatId, undefined, limit, ancestorIds);
+    },
+  };
+}
+
+/** 打开时固定版本、祖先链和知情范围。后续查询不再读取当前头指针。 */
+export function createDirectorReader({ repo, getMemoryConfig, fetchFn }: {
+  repo: WorldRepository;
+  getMemoryConfig?: () => MemoryRuntimeConfig | undefined;
+  fetchFn?: typeof fetch;
+}) {
+  return {
+    async open({ chatId, revId, scope, signal }: {
+      chatId: string;
+      revId?: string;
+      scope: WorldReadScope;
+      signal?: AbortSignal;
+    }) {
+      signal?.throwIfAborted();
+      if (scope !== 'public' && scope !== 'god') throw new Error('必须明确指定导演读取范围');
+      const chat = await repo.getChat(chatId);
+      const target = revId ?? chat?.head_rev_id;
+      if (!chat || !target) throw new Error('聊天尚无可读取的版本');
+      const [raw, headers] = await Promise.all([repo.getRevision(target), repo.listRevisionHeaders(chatId)]);
+      signal?.throwIfAborted();
+      const ancestors = completeBranchIds(headers, target);
+      if (!raw || raw.chat_id !== chatId || !ancestors) throw new Error('版本不属于当前聊天或祖先链不完整');
+
+      const view = scope === 'public' ? publicKnowledge(raw, chat.comm_speed) : undefined;
+      const revision = view ? sanitizeRevisionForPublic(view) : raw;
+      const { snapshot, story_order } = revision;
+      const meta = { ...chat, head_rev_id: target };
+      if (view) {
+        if (!view.visible(meta.world_baseline)) meta.world_baseline = '';
+        const visibleIds = new Set(snapshot.entities.map(e => e.entity_id));
+        meta.entity_avatars = Object.fromEntries(Object.entries(meta.entity_avatars).filter(([id]) => visibleIds.has(id)));
+      }
+
+      const visibleMemories = async (ids?: readonly string[], kinds?: MemoryKind[]) => {
+        signal?.throwIfAborted();
+        const rows = ids
+          ? await Promise.all([...new Set(ids)].map(id => repo.getMemory(chatId, id)))
+          : await repo.listMemories(chatId, { revIds: ancestors, maxRevealOrder: story_order });
+        signal?.throwIfAborted();
+        const owned = rows.filter((m): m is MemoryRecord =>
+          m?.chat_id === chatId && ancestors.has(m.created_rev_id));
+        const visible = filterVisibleMemories(owned, ancestors, story_order, kinds);
+        return view ? visible.flatMap(view.projectMemory) : visible;
+      };
+
+      return {
+        getRevision: () => structuredClone(revision),
+        getChatMeta: () => structuredClone(meta),
+        lookupMemoriesByIds: (ids: readonly string[]) => visibleMemories(ids),
+        async getRecentChronicles(limit = 10) {
+          const rows = await visibleMemories(undefined, ['chronicle']);
+          return rows.sort((a, b) => b.reveal_order - a.reveal_order || b.created_at - a.created_at)
+            .slice(0, Math.max(0, limit));
+        },
+        async recallMemories(req: Pick<MemorySearchRequest, 'query' | 'entity_ids' | 'kinds' | 'limit'>) {
+          const allMemories = await visibleMemories();
+          const request = { ...req, entities: snapshot.entities, max_order: story_order, ancestor_rev_ids: ancestors };
+          const config = getMemoryConfig?.();
+          if (!config || (view && !view.visible(req.query))) {
+            return searchMemoriesL1(allMemories, snapshot.disclosure_edges, request);
+          }
+          const result = await searchMemoriesHybrid({
+            repo, chatId, allMemories, disclosureEdges: snapshot.disclosure_edges, request, config, fetchFn, signal,
+          });
+          signal?.throwIfAborted();
+          return result;
+        },
+      };
     },
   };
 }

@@ -221,8 +221,9 @@ const ALLOWED_TARGET_LAYERS: Record<string, ReadonlySet<string>> = {
   engine: new Set(['storage', 'rules', 'memory', 'projection', 'engine']),
   host: new Set(['storage', 'projection', 'host']),
   'director-bridge': new Set(['storage', 'memory', 'director-bridge']),
+  director: new Set(['storage', 'rules', 'director-bridge', 'director']),
   'ui-page': new Set(['storage', 'projection', 'ui', 'ui-page']),
-  ui: new Set(['storage', 'projection', 'engine', 'host', 'ui', 'ui-page']),
+  ui: new Set(['storage', 'projection', 'engine', 'director', 'host', 'ui', 'ui-page']),
   root: new Set([
     'storage',
     'rules',
@@ -231,6 +232,7 @@ const ALLOWED_TARGET_LAYERS: Record<string, ReadonlySet<string>> = {
     'engine',
     'host',
     'director-bridge',
+    'director',
     'ui',
     'ui-page',
     'root',
@@ -238,7 +240,7 @@ const ALLOWED_TARGET_LAYERS: Record<string, ReadonlySet<string>> = {
 };
 
 /** 严禁触碰任何宿主/DOM 全局对象的纯逻辑层（Layer 0 / 1 / 2） */
-const PURE_LAYERS = new Set(['storage', 'rules', 'memory', 'projection', 'engine']);
+const PURE_LAYERS = new Set(['storage', 'rules', 'memory', 'projection', 'engine', 'director']);
 
 describe('架构分层依赖守卫（AGENTS.md 第 7 节 · AST 级强约束）', () => {
   it('所有 src 文件必须严格遵循 5 层单向依赖、零循环依赖、且 Layer 0/1/2 零宿主依赖', () => {
